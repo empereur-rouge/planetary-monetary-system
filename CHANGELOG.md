@@ -114,6 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   et aux soldes par path-adresse (pas de body pour porter `public_key_hex`) — les
   clients passent par `/v1/balance` pour le solde unifié.
 
+### Infrastructure
+- **build(docker)** : l'étape `apt-get install` du `Dockerfile` (clang/llvm pour
+  RocksDB) est câblée en **boucle de retry** (`Acquire::Retries` +
+  `Acquire::http::Pipeline-Depth=0` + re-run jusqu'à 8×) — la CDN Debian (Fastly)
+  coupait par intermittence les téléchargements des gros `.deb` LLVM (« Remote end
+  closed connection »), faisant échouer le build de l'image (donc l'upgrade testnet)
+  sans toucher au VPS. apt cache les paquets déjà récupérés + reprend les gros
+  fichiers, donc chaque tentative progresse jusqu'à complétion. **Binaire
+  0.32.0 inchangé** — durcissement de la recette de build uniquement.
+
 ## [0.31.0] - Unreleased — Provisionnement custodial d'assets (token + SFT sans token admin, protocole 2.8)
 
 > `Cargo.toml` workspace `0.30.3 → 0.31.0` (feature MINOR). `DAG_VERSION`

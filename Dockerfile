@@ -13,15 +13,33 @@ RUN npm run build
 # ------------------------------------------------------------------------------
 FROM rustlang/rust:nightly AS builder
 
-# Install build dependencies for RocksDB and Protobuf
-RUN apt-get update && apt-get install -y \
-    clang \
-    llvm \
-    libclang-dev \
-    protobuf-compiler \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+# Install build dependencies for RocksDB and Protobuf.
+# The Debian CDN (Fastly) intermittently resets connections on the large LLVM
+# .debs ("Error reading from server. Remote end closed connection" / repeated
+# "Tried to start delayed item ... but failed", seen 2026-07). apt's in-session
+# Acquire::Retries alone doesn't recover, so we RE-RUN apt-get install in a loop:
+# apt caches successfully-fetched packages and resumes partial large files via
+# Range requests, so each attempt makes cumulative progress until complete.
+# Pipeline-Depth=0 disables HTTP pipelining (the direct cause of the delayed-item
+# resets on flaky links).
+RUN apt-get update -o Acquire::Retries=5 && \
+    for i in $(seq 1 8); do \
+        echo "=== apt-get install attempt $i/8 ==="; \
+        apt-get install -y \
+            -o Acquire::Retries=5 \
+            -o Acquire::http::Pipeline-Depth=0 \
+            clang \
+            llvm \
+            libclang-dev \
+            protobuf-compiler \
+            pkg-config \
+            libssl-dev \
+        && break; \
+        echo "=== attempt $i failed; sleeping 15s before retry ==="; \
+        sleep 15; \
+    done && \
+    dpkg -s clang protobuf-compiler libssl-dev pkg-config >/dev/null && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
