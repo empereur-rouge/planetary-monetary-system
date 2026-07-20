@@ -27,7 +27,6 @@ pub use fee_policy::{
     load_storage_fee_per_kb,
     load_burn_rate_bps,
     is_nft_type_fee_exempt,
-    try_consume_gas,
 };
 
 pub use coin_selection::{select_utxos, select_utxos_multi};

@@ -1,4 +1,3 @@
-use crate::api::AppState;
 use pms_config::{
     FeeDistributionConfig, FeeTier, FeesSettings, LedgerFeesOverride, RuntimeConfig,
 };
@@ -509,37 +508,3 @@ pub fn is_nft_type_fee_exempt(
     }
 }
 
-/// Consume gas from a ledger's gas pool.
-/// Only applies to non-"main" ledgers when gas_per_tx is configured.
-/// Returns Ok(()) if consumption succeeded or gas pool is not required.
-/// Returns Err(message) with a user-friendly error when pool is depleted.
-pub fn try_consume_gas(state: &AppState) -> Result<(), String> {
-    // Main ledger never requires gas pool
-    if state.ledger_id == "main" {
-        return Ok(());
-    }
-
-    let eff = &state.effective_fees;
-    let gas_per_tx: Decimal = eff
-        .gas_per_tx
-        .as_ref()
-        .and_then(|s| Decimal::from_str_exact(s).ok())
-        .unwrap_or(Decimal::ZERO);
-
-    if gas_per_tx.is_zero() {
-        return Ok(());
-    }
-
-    let min_balance: Decimal = eff
-        .gas_pool_min_balance
-        .as_ref()
-        .and_then(|s| Decimal::from_str_exact(s).ok())
-        .unwrap_or(Decimal::ZERO);
-
-    use pms_storage::GasPoolStorage;
-    state
-        .store
-        .consume_gas(&state.ledger_id, gas_per_tx, min_balance)
-        .map(|_| ())
-        .map_err(|e| format!("Gas pool depleted for ledger '{}': {e}", state.ledger_id))
-}

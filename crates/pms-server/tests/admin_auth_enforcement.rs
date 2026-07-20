@@ -81,8 +81,6 @@ fn admin_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/admin/contracts/some-contract"),
         ("PUT", "/admin/contracts/some-contract"),
         ("POST", "/admin/contracts/some-contract/toggle"),
-        ("POST", "/admin/gas-pool/deposit"),
-        ("POST", "/admin/gas-pool/withdraw"),
     ]
 }
 

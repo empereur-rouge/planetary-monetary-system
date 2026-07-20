@@ -337,7 +337,10 @@ impl RocksStore {
             "addr_type_activity", // Per-address-per-type index: [addr][0x00][cat:1][ts:8][block_id] -> ""
             "activity_items", // Pre-computed activity items: same key as addr_activity -> JSON(Vec<StoredActivityItem>)
             "contracts",     // Declarative smart contracts: contract_id -> Contract (JSON)
-            "gas_pools",     // Gas pools per ledger: ledger_id -> GasPool (JSON)
+            // DÉPRÉCIÉE (2.9) : vidée par `mig_13_to_14`, plus jamais écrite.
+            // Conservée dans la liste parce qu'une base existante la contient et
+            // que RocksDB refuse d'ouvrir une DB dont un CF n'est pas déclaré.
+            "gas_pools",
             "sponsor_pools", // Sponsor pools per asset (2.9): asset_id -> SponsorPool (JSON)
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",   // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)

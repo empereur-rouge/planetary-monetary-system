@@ -25,7 +25,6 @@ use crate::api_fn::contracts::{
     toggle_contract, update_contract,
 };
 use crate::api_fn::coordinator::get_coordinator_info;
-use crate::api_fn::gas_pool::{admin_gas_pool_deposit, admin_gas_pool_withdraw, get_gas_pool};
 use crate::api_fn::version::get_version;
 use crate::api_fn::dag::{get_dag_status, get_tips};
 use crate::api_fn::estimate_fee::estimate_fee;
@@ -683,8 +682,6 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
             post(toggle_contract),
         )
         // Admin Gas Pool API - Per-ledger gas pool management (CF writes)
-        .route("/admin/gas-pool/deposit", post(admin_gas_pool_deposit))
-        .route("/admin/gas-pool/withdraw", post(admin_gas_pool_withdraw))
         // Preuve de réserves — verify recompute l'état disque, ne produit
         // AUCUN bloc → admin_recovery (diagnostiquable même en read-only).
         .route(
@@ -754,8 +751,6 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     let ledger_routes = Router::new().route("/v1/ledgers", get(list_ledgers));
 
     // Gas pool endpoints (public, read-only)
-    let gas_pool_routes = Router::new()
-        .route("/v1/gas-pool/{ledger_id}", get(get_gas_pool));
 
     // Bridge endpoints (public, read-only)
     let bridge_routes = Router::new()
@@ -834,7 +829,6 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         .merge(node_admin_routes)
         .merge(ledger_routes)
         .merge(bridge_routes)
-        .merge(gas_pool_routes)
         .merge(per_ledger_router)
         .merge(debug)
         .merge(dashboard)

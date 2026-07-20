@@ -301,10 +301,6 @@ pub async fn mint_nft(
     headers: HeaderMap,
     Json(req): Json<MintNftRequest>,
 ) -> impl IntoResponse {
-    // 0. Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
 
     // 1. Vérif basique
     if req.token_id.len() != 64 {
@@ -644,10 +640,6 @@ pub async fn burn_nft(
     State(state): State<AppState>,
     Json(wb): Json<WireBlock>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
 
     use pms_storage::NftStorage;
 
@@ -952,10 +944,6 @@ pub async fn burn_nft_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftSimpleRequest>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
 
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;
@@ -1125,10 +1113,6 @@ pub async fn burn_nft_batch_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftBatchSimpleRequest>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
 
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;

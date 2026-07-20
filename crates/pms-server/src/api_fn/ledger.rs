@@ -278,15 +278,10 @@ pub async fn admin_create_ledger(
 
     match mgr.add_ledger(def.clone()).await {
         Ok(instance) => {
-            // Auto-create gas pool (balance=0) for the new ledger
-            {
-                use pms_storage::GasPoolStorage;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let pool = pms_types_economics::GasPool::new(req.id.clone(), now_ms);
-                if let Err(e) = state.store.put_gas_pool(&pool) {
-                    tracing::warn!("Failed to create gas pool for ledger '{}': {e}", req.id);
-                }
-            }
+            // Plus de gas pool per-ledger (protocole 2.9) : il était keyé par
+            // ledger, admin-only, et surtout adossé à AUCUN PMS réel. Le gaz se
+            // facture désormais PAR ASSET, sur une réserve à contrepartie UTXO
+            // vérifiable — cf. `SponsorPool` et `sponsor_pool_address`.
 
             // Persist ledger definition to RocksDB (survives restart)
             {

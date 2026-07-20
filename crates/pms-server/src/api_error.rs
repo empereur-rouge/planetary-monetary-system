@@ -151,7 +151,6 @@ pub enum ApiError {
     /// 5010 — Per-ledger gas pool empty (subscription / non-main
     /// ledger). Public says "Operation unavailable", logs say which
     /// ledger.
-    GasPoolEmpty(String),
     /// Réserve de sponsorisation épuisée (protocole 2.9). L'émetteur du token
     /// doit la réapprovisionner ; la transaction est REFUSÉE, pas acceptée
     /// gratuitement — c'est précisément ce que 2.9 remplace.
@@ -220,7 +219,6 @@ impl ApiError {
             ApiError::CryptoFailure { .. } => 4010,
             ApiError::AuthorizationSignatureInvalid { .. } => 4020,
             ApiError::RateLimited => 5001,
-            ApiError::GasPoolEmpty(_) => 5010,
             ApiError::SponsorPoolEmpty { .. } => 5011,
             ApiError::SponsorQuotaExceeded { .. } => 5012,
             ApiError::SponsorNotEligible { .. } => 5013,
@@ -242,7 +240,6 @@ impl ApiError {
             | ApiError::InsufficientScope { .. }
             | ApiError::Forbidden { .. } => StatusCode::FORBIDDEN,
             ApiError::ReadOnly { .. }
-            | ApiError::GasPoolEmpty(_)
             | ApiError::SponsorPoolEmpty { .. }
             | ApiError::SubscriptionInactive(_)
             | ApiError::EmissionBudgetExhausted { .. }
@@ -332,7 +329,6 @@ impl ApiError {
 
             // Resource / quota.
             ApiError::RateLimited => "Rate limit exceeded".into(),
-            ApiError::GasPoolEmpty(_) => "Service temporarily unavailable".into(),
             // Messages publics VAGUES : révéler « le pool de tel token est vide »
             // ou « tu es sous le minimum sponsorisable » permettrait de sonder la
             // politique et la trésorerie d'un émetteur sans jamais transiger.
@@ -399,7 +395,6 @@ impl ApiError {
             ApiError::CryptoFailure { reason } => reason.clone(),
             ApiError::AuthorizationSignatureInvalid { reason } => reason.clone(),
             ApiError::RateLimited => "rate limit exceeded".into(),
-            ApiError::GasPoolEmpty(id) => format!("gas pool empty for ledger: {}", id),
             ApiError::SponsorPoolEmpty { asset_id } => {
                 format!("sponsor pool exhausted for asset: {asset_id}")
             }
@@ -581,7 +576,6 @@ mod tests {
             ApiError::CryptoFailure { reason: "x".into() }.code(),
             ApiError::AuthorizationSignatureInvalid { reason: "x".into() }.code(),
             ApiError::RateLimited.code(),
-            ApiError::GasPoolEmpty("x".into()).code(),
             ApiError::SponsorPoolEmpty { asset_id: "x".into() }.code(),
             ApiError::SponsorQuotaExceeded { asset_id: "x".into() }.code(),
             ApiError::SponsorNotEligible { asset_id: "x".into() }.code(),

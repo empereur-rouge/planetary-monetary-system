@@ -194,9 +194,6 @@ pub async fn market_settle(
     State(state): State<AppState>,
     Json(req): Json<SettleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // 0) Gas pool (custom ledgers only).
-    tx_helpers::try_consume_gas(&state).map_err(|_| ApiError::GasPoolEmpty(state.ledger_id.clone()))?;
-
     // 1) Wallets + adresses.
     let seller_wallet = wallet_from_b64(&req.seller_private_key_b64).map_err(|e| {
         ApiError::InvalidField {

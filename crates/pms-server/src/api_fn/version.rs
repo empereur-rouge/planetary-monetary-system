@@ -143,7 +143,12 @@ use crate::api::AppState;
 /// le déposant) et `GET /v1/sponsor/pool/{asset_id}` (public, pour que
 /// l'invariant de réserve soit vérifiable par tous). Nouveau
 /// `PlainPayload::SponsorDeposit` (DAG_VERSION 3.18.0).
-pub const API_VERSION: u32 = 44;
+/// v45 (protocole 2.9 P2e) : le gas pool **per-ledger** est retiré —
+/// `POST /admin/gas-pool/{deposit,withdraw}` et `GET /v1/gas-pool/{ledger_id}`
+/// renvoient 404, et le code d'erreur `5010` (GasPoolEmpty) n'existe plus. Son
+/// crédit n'était adossé à aucun PMS ; il est remplacé par la réserve PAR ASSET
+/// à contrepartie UTXO vérifiable (`GET /v1/sponsor/pool/{asset_id}`).
+pub const API_VERSION: u32 = 45;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,6 +280,9 @@ mod tests {
         //          création de token et de classe SFT).
         // v0.33.0: 43 → 44 (protocole 2.9 phase 2 : POST /v1/sponsor/deposit +
         //          GET /v1/sponsor/pool/{asset_id} ; PlainPayload::SponsorDeposit).
-        assert_eq!(parsed.api_version, 44);
+        // v0.33.0: 44 → 45 (protocole 2.9 P2e : retrait du gas pool per-ledger —
+        //          POST /admin/gas-pool/{deposit,withdraw} et
+        //          GET /v1/gas-pool/{ledger_id} SUPPRIMÉS, code 5010 retiré).
+        assert_eq!(parsed.api_version, 45);
     }
 }

@@ -60,6 +60,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Removed (P2e — le gas pool per-ledger disparaît)
+
+- **BREAKING(api)** : `POST /admin/gas-pool/deposit`, `POST /admin/gas-pool/withdraw`
+  et `GET /v1/gas-pool/{ledger_id}` sont **supprimés** (404). Code d'erreur
+  `5010` `GasPoolEmpty` retiré de la grille.
+- **removed** : `try_consume_gas` et ses 8 gardes de handler, le trait
+  `GasPoolStorage` et son implémentation RocksDB, le type `GasPool`, le module
+  `pms-economics::gas_pool`, et l'auto-création d'un pool à la création d'un
+  ledger.
+- **Pourquoi** : ce pool était keyé par *ledger*, admin-only, et surtout **adossé
+  à aucun PMS réel** — son endpoint de dépôt écrivait le crédit directement en
+  base, sans qu'un seul PMS soit débité ni qu'un bloc DAG soit forgé. Il
+  consommait « à la tentative et pas au succès » (aucun refund sur échec
+  ultérieur) et son read-modify-write n'était protégé par aucun lock. Le laisser
+  vivre à côté de la réserve 2.9 aurait fait deux pots à remplir pour un seul
+  service, dont un fictif.
+- La CF `gas_pools` reste **déclarée** (vide) : une base existante la contient et
+  RocksDB refuse d'ouvrir une DB dont un column family n'est pas listé.
+- **changed(api)** : `API_VERSION` `44 → 45`.
+
 ### Added (P2d — franchise d'amorçage)
 
 - **feat(governance)** : `RuntimeConfig.gas_franchise_pms` +

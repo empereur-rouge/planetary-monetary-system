@@ -803,7 +803,7 @@ mod data_preservation_tests {
     /// réseau ; ce test verrouille la décision.
     #[tokio::test]
     async fn mig_13_to_14_purges_unbacked_gas_pools_and_opens_sponsor_pools() {
-        use crate::{GasPoolStorage, SponsorPoolStorage};
+        use crate::SponsorPoolStorage;
         use rust_decimal::Decimal;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -818,17 +818,19 @@ mod data_preservation_tests {
         .unwrap();
         store.ensure_schema().await.unwrap();
 
-        // Une DB « pré-2.9 » : deux gas pools per-ledger approvisionnés.
-        store.deposit_gas("eden", Decimal::from(500)).unwrap();
-        store.deposit_gas("farm", Decimal::from(42)).unwrap();
+        // Une DB « pré-2.9 » : deux gas pools per-ledger approvisionnés. Écrits
+        // en JSON BRUT dans le CF — l'API `deposit_gas` n'existe plus, et c'est
+        // de toute façon plus fidèle : on simule une base héritée, pas un appel.
+        let cf_gas = store.cf("gas_pools");
+        for (ledger, balance) in [("eden", "500"), ("farm", "42")] {
+            let legacy = format!(
+                r#"{{"ledger_id":"{ledger}","balance":"{balance}","total_consumed":"0","total_deposited":"{balance}","created_at":1700000000000}}"#
+            );
+            store.db.put_cf(&cf_gas, ledger.as_bytes(), legacy.as_bytes()).unwrap();
+        }
         let before = cf_entry_count(&store, "gas_pools");
         println!("gas_pools avant migration : {before} entrée(s)");
         assert_eq!(before, 2, "le fixture doit bien écrire 2 pools");
-        assert_eq!(
-            store.get_gas_pool("eden").unwrap().map(|p| p.balance),
-            Some(Decimal::from(500)),
-            "solde fictif bien présent avant migration"
-        );
 
         // Rembobine à 13 et rejoue la migration.
         store.set_version(13).await.unwrap();
@@ -839,7 +841,7 @@ mod data_preservation_tests {
         println!("gas_pools après migration : {after} entrée(s)");
         assert_eq!(after, 0, "les soldes non adossés DOIVENT être purgés");
         assert!(
-            store.get_gas_pool("eden").unwrap().is_none(),
+            store.db.get_cf(&store.cf("gas_pools"), b"eden").unwrap().is_none(),
             "aucun solde fictif ne survit à la migration"
         );
 
