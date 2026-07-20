@@ -70,6 +70,18 @@ pub struct RocksStore {
     /// Cached RuntimeConfig with 500ms TTL. Avoids RocksDB read + JSON deser
     /// on every `persist_block()` call. Write-through on `set_runtime_config()`.
     pub(crate) runtime_config_cache: parking_lot::Mutex<Option<(std::time::Instant, pms_config::RuntimeConfig)>>,
+    /// Politique de sponsorisation **pré-parsée** par asset (protocole 2.9).
+    ///
+    /// Le chemin de facturation la lit à chaque transaction sponsorisée. Sans
+    /// cache, c'est un point-read RocksDB + un `serde_json::from_slice` du
+    /// `TokenMetadata` entier + quatre `Decimal::from_str_exact`, par
+    /// transaction, sur un moteur qui tient 10k TPS.
+    ///
+    /// **Pas de TTL** — contrairement au cache de `RuntimeConfig` : l'entrée est
+    /// invalidée explicitement par les deux SEULS écrivains du registre
+    /// (`put_token`/`register_token` et `put_sft_class`), donc l'invalidation est
+    /// close par construction. Un TTL n'apporterait qu'un délai de cohérence.
+    pub(crate) asset_policy_cache: dashmap::DashMap<String, std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>,
     /// In-memory set of frozen addresses. Populated at bootstrap from the
     /// `compliance_frozen` CF. Updated on freeze/unfreeze. Turns O(N) RocksDB
     /// reads per TxUtxo into O(N) DashSet lookups (lock-free, no I/O).
@@ -424,6 +436,7 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),
@@ -599,6 +612,7 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),

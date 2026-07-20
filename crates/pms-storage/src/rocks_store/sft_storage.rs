@@ -33,6 +33,10 @@ impl SftClassStorage for RocksStore {
         let cf = self.cf("sft_classes");
         let json = serde_json::to_vec(class)?;
         self.db.put_cf(&cf, class.asset_id.as_bytes(), &json)?;
+        // Invalidation du cache de politique : `put_sft_class` et
+        // `put_token`/`register_token` sont les SEULS écrivains du registre, donc
+        // couvrir ces trois points ferme l'invalidation par construction.
+        self.invalidate_asset_policy(&class.asset_id);
         Ok(())
     }
 

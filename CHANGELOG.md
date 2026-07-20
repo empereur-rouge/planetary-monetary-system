@@ -60,6 +60,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P2c-1 — facturation sponsorisée : résolution et calcul)
+
+- **feat(types)** : `ResolvedAssetPolicy` + `TokenMetadata::resolve_sponsor_policy()`
+  — vue **pré-parsée** de la politique. Le registre stocke les montants en
+  `String` (bon choix pour la persistance) mais le chemin de facturation les lit
+  à chaque transaction sponsorisée : les re-parser à chaque fois, c'est un
+  `from_slice` du `TokenMetadata` entier plus quatre `from_str_exact`, sur un
+  moteur à 10k TPS. Un montant corrompu est traité comme **absent**, jamais comme
+  zéro — le repli sûr est « pas de limite connue », pas « limite à zéro ».
+- **feat(storage)** : cache `asset_policy_cache` sur `RocksStore`, **sans TTL** —
+  invalidé explicitement par les trois écrivains du registre (`register_token`,
+  `put_token`, `put_sft_class`), donc l'invalidation est close par construction.
+  Un asset inconnu n'est pas mis en cache négativement : créé après coup, il
+  devient visible immédiatement.
+- **feat(economics)** : `quote_sponsored_gas` —
+  `fee = clamp(plancher, montant × gas_rate × ratio × congestion, max_fee_émetteur)`
+  et le verdict de payeur (`User` / `Pool`). Le `gas_rate` déclaré par l'émetteur
+  est le seul pont entre un montant en unités de token et un frais libellé en
+  PMS. **Le plancher gagne toujours** : une borne `max_fee_per_tx_pms` inférieure
+  ne fait pas descendre le frais en dessous — un émetteur ne peut pas sous-coter
+  le coût anti-spam du réseau, seulement refuser de couvrir au-delà de sa borne
+  (et alors la transaction n'est pas sponsorisée). Le mode `Preferred` dépense le
+  PMS de l'utilisateur avant celui de l'émetteur.
+
 ### Added (P2b-2 — dépôt : la réserve devient réellement adossée)
 
 - **feat(consensus)** : `PlainPayload::SponsorDeposit { asset_id, tx }` —

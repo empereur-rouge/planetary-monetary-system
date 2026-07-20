@@ -2539,6 +2539,7 @@ version = "0.1.0"
 dependencies = [
  "parking_lot",
  "pms-types-economics",
+ "pms-types-payload",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

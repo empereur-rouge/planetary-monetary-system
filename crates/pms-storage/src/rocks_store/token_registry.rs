@@ -122,6 +122,42 @@ impl RocksStore {
 
     /// Enregistre un nouveau token dans le registre.
     /// Retourne une erreur si le token existe déjà ou metadata is invalid.
+    /// Politique de sponsorisation **pré-parsée** d'un asset (token OU classe
+    /// SFT), mise en cache. `None` = asset inconnu.
+    ///
+    /// Même ordre de résolution que `resolve_asset_metadata_strict` côté
+    /// consensus — token d'abord, puis classe SFT.
+    pub fn resolve_asset_policy(
+        &self,
+        asset_id: &str,
+    ) -> Result<Option<std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>> {
+        if let Some(hit) = self.asset_policy_cache.get(asset_id) {
+            return Ok(Some(hit.clone()));
+        }
+        let meta = match self.get_token(asset_id)? {
+            Some(m) => Some(m),
+            None => {
+                use crate::SftClassStorage;
+                self.get_sft_class(asset_id)?.map(|c| c.to_token_metadata())
+            }
+        };
+        let Some(meta) = meta else {
+            // Un asset inconnu n'est PAS mis en cache : sinon un asset créé après
+            // coup resterait invisible jusqu'au redémarrage.
+            return Ok(None);
+        };
+        let resolved = std::sync::Arc::new(meta.resolve_sponsor_policy());
+        self.asset_policy_cache
+            .insert(asset_id.to_string(), resolved.clone());
+        Ok(Some(resolved))
+    }
+
+    /// Purge l'entrée de cache d'un asset. Appelée par TOUS les écrivains du
+    /// registre — c'est ce qui rend l'invalidation close par construction.
+    pub(crate) fn invalidate_asset_policy(&self, asset_id: &str) {
+        self.asset_policy_cache.remove(asset_id);
+    }
+
     pub fn register_token(&self, metadata: &TokenMetadata) -> Result<()> {
         // Validate metadata format
         Self::validate_token_metadata(metadata)?;
@@ -136,6 +172,7 @@ impl RocksStore {
 
         let json = serde_json::to_vec(metadata)?;
         self.db.put_cf(&cf, key, json)?;
+        self.invalidate_asset_policy(&metadata.asset_id);
         Ok(())
     }
 
@@ -147,6 +184,7 @@ impl RocksStore {
         let cf = self.cf_token_registry();
         let json = serde_json::to_vec(metadata)?;
         self.db.put_cf(&cf, metadata.asset_id.as_bytes(), json)?;
+        self.invalidate_asset_policy(&metadata.asset_id);
         Ok(())
     }
 

@@ -264,3 +264,53 @@ async fn token_metadata_without_max_supply() -> Result<()> {
 
     Ok(())
 }
+
+/// Le cache de politique de sponsorisation (2.9) DOIT être invalidé par tous les
+/// écrivains du registre. Un cache périmé sur ce chemin, c'est facturer selon une
+/// politique que l'émetteur a déjà changée — ou continuer à sponsoriser un token
+/// dont il vient de couper la sponsorisation.
+#[tokio::test]
+async fn asset_policy_cache_is_invalidated_by_every_registry_writer() {
+    use pms_types_payload::GasSponsorMode;
+
+    let ts = mk_store("pms:cache").await.expect("store");
+    let store = &ts.store;
+
+    let mut meta = edenite_metadata();
+    meta.asset_id = "cachetok".into();
+    meta.gas_sponsor_mode = Some(GasSponsorMode::Required);
+    meta.gas_rate = Some("0.0004".into());
+    store.register_token(&meta).expect("register");
+
+    // 1re lecture : peuple le cache.
+    let p1 = store.resolve_asset_policy("cachetok").unwrap().expect("policy");
+    println!("après register : mode={:?} gas_rate={:?}", p1.mode, p1.gas_rate);
+    assert_eq!(p1.mode, GasSponsorMode::Required);
+    assert_eq!(p1.gas_rate, Some(rust_decimal::Decimal::from_str_exact("0.0004").unwrap()));
+
+    // 2e lecture : doit venir du cache et donner le MÊME Arc (preuve du hit).
+    let p2 = store.resolve_asset_policy("cachetok").unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&p1, &p2), "la 2e lecture doit être un hit de cache");
+
+    // L'émetteur coupe la sponsorisation via `put_token`.
+    meta.gas_sponsor_mode = Some(GasSponsorMode::Disabled);
+    meta.gas_rate = None;
+    store.put_token(&meta).expect("put_token");
+
+    let p3 = store.resolve_asset_policy("cachetok").unwrap().unwrap();
+    println!("après put_token : mode={:?} gas_rate={:?}", p3.mode, p3.gas_rate);
+    assert_eq!(p3.mode, GasSponsorMode::Disabled, "le cache DOIT avoir été invalidé");
+    assert!(p3.gas_rate.is_none());
+    assert!(!std::sync::Arc::ptr_eq(&p1, &p3), "nouvelle entrée, pas l'ancienne");
+
+    // Un asset inconnu n'est pas mis en cache négativement : créé après coup, il
+    // doit devenir visible immédiatement.
+    assert!(store.resolve_asset_policy("latecomer").unwrap().is_none());
+    let mut late = edenite_metadata();
+    late.asset_id = "latecomer".into();
+    late.gas_sponsor_mode = Some(GasSponsorMode::Preferred);
+    store.register_token(&late).expect("register late");
+    let p4 = store.resolve_asset_policy("latecomer").unwrap().expect("visible immédiatement");
+    println!("asset créé après un miss : mode={:?}", p4.mode);
+    assert_eq!(p4.mode, GasSponsorMode::Preferred);
+}

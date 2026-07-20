@@ -928,6 +928,69 @@ pub fn validate_sponsor_fields(
     Ok(parsed_rate)
 }
 
+/// Vue **pré-parsée** de la politique de sponsorisation d'un asset, telle que
+/// le chemin de facturation la consomme (protocole 2.9).
+///
+/// # Pourquoi un type distinct de [`TokenMetadata`]
+///
+/// Le registre stocke chaque montant en `String` — c'est le bon choix pour la
+/// persistance (pas de perte de précision, format stable sur le fil). Mais le
+/// chemin de facturation lit ces valeurs à CHAQUE transaction sponsorisée : les
+/// re-parser à chaque fois, c'est un `serde_json::from_slice` du
+/// `TokenMetadata` entier plus quatre `Decimal::from_str_exact`, sur un moteur
+/// qui tient 10k TPS. Cette struct est ce qu'on met en cache — parsé une fois,
+/// invalidé à l'écriture du registre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAssetPolicy {
+    /// Qui paie le gaz des transactions portant cet asset.
+    pub mode: GasSponsorMode,
+    /// Prix déclaré d'une unité, en PMS. `None` ⇒ pas de composante
+    /// proportionnelle, seul le plancher réseau s'applique.
+    pub gas_rate: Option<rust_decimal::Decimal>,
+    /// `creator` de l'asset — l'autorisateur des mutations de politique et de
+    /// pool. Recopié ici pour éviter une seconde lecture de registre.
+    pub creator: String,
+    /// Plafond de dépense du pool sur 24 h glissantes.
+    pub daily_cap_pms: Option<rust_decimal::Decimal>,
+    /// Quota de transactions sponsorisées par adresse et par 24 h.
+    pub per_address_daily_tx: Option<u32>,
+    /// Montant de transfert minimum, en unités du token, pour être éligible.
+    pub min_transfer_amount: Option<rust_decimal::Decimal>,
+    /// Frais maximum sponsorisé pour une transaction, en PMS.
+    pub max_fee_per_tx_pms: Option<rust_decimal::Decimal>,
+    /// Seules les adresses inscrites par l'émetteur sont sponsorisées.
+    pub allowlist_only: bool,
+}
+
+impl TokenMetadata {
+    /// Projette les champs de sponsorisation en leur forme pré-parsée.
+    ///
+    /// Un montant illisible est traité comme **absent**, pas comme zéro : le
+    /// registre valide déjà le format à l'écriture (`validate_sponsor_fields`,
+    /// appelé par `put_token` et `put_sft_class`), donc ce cas n'arrive que sur
+    /// une base corrompue — et une limite absente est le repli SÛR (on refuse de
+    /// sponsoriser plutôt que d'inventer une borne à zéro qui bloquerait tout,
+    /// ou une borne infinie qui ouvrirait le pool).
+    pub fn resolve_sponsor_policy(&self) -> ResolvedAssetPolicy {
+        let dec = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .and_then(|v| rust_decimal::Decimal::from_str_exact(v).ok())
+        };
+        let limits = self.sponsor_limits.as_ref();
+        ResolvedAssetPolicy {
+            mode: self.effective_sponsor_mode(),
+            gas_rate: dec(&self.gas_rate),
+            creator: self.creator.clone(),
+            daily_cap_pms: limits.and_then(|l| dec(&l.daily_cap_pms)),
+            per_address_daily_tx: limits.and_then(|l| l.per_address_daily_tx),
+            min_transfer_amount: limits.and_then(|l| dec(&l.min_transfer_amount)),
+            max_fee_per_tx_pms: limits.and_then(|l| dec(&l.max_fee_per_tx_pms)),
+            allowlist_only: limits.is_some_and(|l| l.allowlist_only),
+        }
+    }
+}
+
 /// Métadonnées d'un token enregistré dans le DAG.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenMetadata {
