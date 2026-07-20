@@ -72,6 +72,7 @@ impl RocksStore {
                 10 => self.mig_10_to_11().await?,
                 11 => self.mig_11_to_12().await?,
                 12 => self.mig_12_to_13().await?,
+                13 => self.mig_13_to_14().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -677,6 +678,57 @@ impl RocksStore {
         );
         Ok(())
     }
+
+    /// Migration 13→14 (protocole 2.9, sponsorisation du gaz) : prépare le CF
+    /// `sponsor_pools` et **PURGE `gas_pools`**.
+    ///
+    /// # Pourquoi une purge et pas une migration des soldes
+    ///
+    /// Les soldes `gas_pools` ne sont adossés à RIEN : `POST /admin/gas-pool/deposit`
+    /// écrivait le crédit directement en base, sans qu'un seul PMS soit débité de
+    /// qui que ce soit et sans bloc DAG. Les migrer vers un pool à réserve réelle
+    /// transformerait du crédit fictif en créance réelle sur le réseau.
+    ///
+    /// Techniquement la migration serait de toute façon indécidable : `GasPool`
+    /// est keyé par `ledger_id` et n'a pas de champ `asset_id` ; il n'existe
+    /// aucune table de correspondance ledger→token. Une heuristique qui se
+    /// tromperait sur un pool approvisionné serait une perte de fonds.
+    ///
+    /// Les pools repartent donc de zéro et doivent être approvisionnés en vrai
+    /// PMS via `SponsorDeposit`. Migration **transformante** (pas le touch
+    /// additif de 12→13) et **idempotente** : `ensure_schema` peut la rejouer.
+    async fn mig_13_to_14(&self) -> std::result::Result<(), MigError> {
+        // Purge de `gas_pools` par lot — le CF reste déclaré le temps que le code
+        // du gas pool per-ledger soit retiré, mais il ne doit plus porter de solde.
+        let cf_gas = self.cf("gas_pools");
+        let mut batch = rocksdb::WriteBatch::default();
+        let mut purged = 0usize;
+        for item in self.db.iterator_cf(&cf_gas, rocksdb::IteratorMode::Start) {
+            let (k, _v) = item.map_err(|e| MigError::Any(anyhow!(e)))?;
+            batch.delete_cf(&cf_gas, &k);
+            purged += 1;
+        }
+        if purged > 0 {
+            self.db
+                .write(batch)
+                .map_err(|e| MigError::Any(anyhow!(e)))?;
+        }
+
+        // Touch du nouveau CF : un problème de création se manifeste ici plutôt
+        // qu'à la première écriture réelle.
+        let cf_new = self.cf("sponsor_pools");
+        self.db
+            .put_cf(&cf_new, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf_new, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+
+        tracing::info!(
+            "Migration 13→14: sponsor_pools CF ready; {purged} unbacked gas_pools entrie(s) purged (gas sponsorship 2.9)"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -742,6 +794,87 @@ mod data_preservation_tests {
             metadata: None,
         };
         store.append_block_atomic(&sb).await.unwrap();
+    }
+
+    /// Migration 13→14 (protocole 2.9) : les soldes `gas_pools` — du crédit
+    /// écrit en base sans qu'aucun PMS n'ait été débité — sont PURGÉS, et le CF
+    /// `sponsor_pools` devient utilisable. Une migration qui les aurait
+    /// convertis aurait transformé du crédit fictif en créance réelle sur le
+    /// réseau ; ce test verrouille la décision.
+    #[tokio::test]
+    async fn mig_13_to_14_purges_unbacked_gas_pools_and_opens_sponsor_pools() {
+        use crate::{GasPoolStorage, SponsorPoolStorage};
+        use rust_decimal::Decimal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksStore::new(
+            tmp.path().to_str().unwrap(),
+            256,
+            "pms:test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .unwrap();
+        store.ensure_schema().await.unwrap();
+
+        // Une DB « pré-2.9 » : deux gas pools per-ledger approvisionnés.
+        store.deposit_gas("eden", Decimal::from(500)).unwrap();
+        store.deposit_gas("farm", Decimal::from(42)).unwrap();
+        let before = cf_entry_count(&store, "gas_pools");
+        println!("gas_pools avant migration : {before} entrée(s)");
+        assert_eq!(before, 2, "le fixture doit bien écrire 2 pools");
+        assert_eq!(
+            store.get_gas_pool("eden").unwrap().map(|p| p.balance),
+            Some(Decimal::from(500)),
+            "solde fictif bien présent avant migration"
+        );
+
+        // Rembobine à 13 et rejoue la migration.
+        store.set_version(13).await.unwrap();
+        store.ensure_schema().await.unwrap();
+        assert_eq!(store.get_version().await.unwrap(), CURRENT_VER);
+
+        let after = cf_entry_count(&store, "gas_pools");
+        println!("gas_pools après migration : {after} entrée(s)");
+        assert_eq!(after, 0, "les soldes non adossés DOIVENT être purgés");
+        assert!(
+            store.get_gas_pool("eden").unwrap().is_none(),
+            "aucun solde fictif ne survit à la migration"
+        );
+
+        // Le nouveau CF est opérationnel et repart de zéro.
+        assert!(store.get_sponsor_pool("eden").unwrap().is_none(), "aucun pool hérité");
+        let created = store
+            .ensure_sponsor_pool("edenite", Decimal::from(3), 1_700_000_000_000)
+            .unwrap();
+        let pool = store.get_sponsor_pool("edenite").unwrap().expect("pool créé");
+        println!(
+            "sponsor_pool créé={created} franchise={} déposé={} disponible={} retirable={}",
+            pool.franchise, pool.deposited, pool.available(), pool.withdrawable()
+        );
+        assert!(created);
+        assert_eq!(pool.franchise, Decimal::from(3));
+        assert_eq!(pool.deposited, Decimal::ZERO, "un pool neuf n'est adossé à rien tant qu'on n'a pas déposé");
+        assert_eq!(pool.withdrawable(), Decimal::ZERO, "la franchise n'est pas retirable");
+
+        // Idempotence : la franchise n'est offerte qu'une fois.
+        let again = store
+            .ensure_sponsor_pool("edenite", Decimal::from(3), 1_700_000_001_000)
+            .unwrap();
+        let pool2 = store.get_sponsor_pool("edenite").unwrap().unwrap();
+        println!("2e ensure → created={again} franchise={}", pool2.franchise);
+        assert!(!again, "ensure_sponsor_pool est idempotent");
+        assert_eq!(pool2.franchise, Decimal::from(3), "la franchise n'est PAS re-créditée");
+
+        // Rejouer la migration entière ne doit rien casser (ensure_schema replay).
+        store.set_version(13).await.unwrap();
+        store.ensure_schema().await.unwrap();
+        assert_eq!(
+            store.get_sponsor_pool("edenite").unwrap().map(|p| p.franchise),
+            Some(Decimal::from(3)),
+            "la migration est idempotente : elle ne touche pas les pools 2.9"
+        );
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use thiserror::Error;
 
 /// Version logique du schéma attendu par ce binaire.
 /// Incrémentez lorsqu'une nouvelle migration est introduite.
-pub const CURRENT_VER: i64 = 13;
+pub const CURRENT_VER: i64 = 14;
 
 /// Version du protocole DAG (SemVer).
 /// - MAJOR : changement incompatible (refus de démarrer, migration manuelle requise)
@@ -118,7 +118,9 @@ pub const CURRENT_VER: i64 = 13;
 // `sponsor_version` porté par l'entrée de registre. Quatre champs additifs sur
 // `TokenMetadata`/`SftClass`, tous `#[serde(default)]` : un JSON de registre
 // pré-2.9 se relit à l'identique et vaut `Disabled` (pas de sponsorisation). Aucun
-// nouveau CF → CURRENT_VER reste 13. Additif → MINOR, migration auto, pas de wipe.
+// nouveau CF en phase 1. Additif → MINOR, migration auto, pas de wipe. (La phase 2
+// porte CURRENT_VER 13→14 pour le CF `sponsor_pools` — cf. `mig_13_to_14`, qui
+// purge au passage les soldes `gas_pools`, non adossés à du PMS réel.)
 // (Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
 // `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.)
 pub const DAG_VERSION: &str = "3.17.0";

@@ -572,6 +572,56 @@ pub fn royalty_update_signing_message(
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Domaine de dérivation de l'adresse de réserve d'un pool de sponsorisation.
+const SPONSOR_POOL_DOMAIN_TAG: &[u8] = b"pms-sponsor-pool-v1";
+/// Préfixe des adresses de réserve. Ne collisionne ni avec bech32m (`pms1…`,
+/// `8e1…`) ni avec une pubkey hex ni avec `msig1…`.
+pub const SPONSOR_POOL_PREFIX: &str = "spool1";
+
+/// Adresse de la réserve PMS d'un asset sponsorisé (protocole 2.9 §4.1).
+///
+/// Dérivée déterministiquement de l'`asset_id`, sur le modèle exact de
+/// `multisig_address` (domaine + préfixe + 20 premiers octets du SHA-256).
+///
+/// # Propriétés — c'est là que tient toute la sécurité de la réserve
+///
+/// - **Publiquement dérivable** : n'importe qui calcule l'adresse et vérifie le
+///   solde on-chain. Un dépôt est adressable sans lookup, et la preuve de
+///   réserve est une somme d'UTXOs que tout auditeur peut refaire.
+/// - **Aucune clé privée n'existe pour cette adresse.** `unlock_matches_address`
+///   ne peut donc JAMAIS l'autoriser : ni la forme pubkey-hex (ce n'est pas une
+///   pubkey), ni la forme bech32m (ce n'est pas un bech32m valide). Un `TxUtxo`
+///   normal ne peut structurellement pas dépenser la réserve. C'est un trou noir
+///   — sauf pour les deux payloads coordinator-only dont le consensus re-dérive
+///   lui-même le montant légal (`SponsorSettle`, `SponsorWithdraw`, phase 3).
+/// - `address_identity` la classe `nonkey:` : elle n'est jamais confondue avec
+///   l'identité d'une vraie partie dans la comptabilité des flux.
+///
+/// # Examples
+///
+/// ```
+/// # use pms_types_payload::{sponsor_pool_address, SPONSOR_POOL_PREFIX};
+/// let addr = sponsor_pool_address("edenite");
+/// assert!(addr.starts_with(SPONSOR_POOL_PREFIX));
+/// // Déterministe : deux appels donnent la même adresse.
+/// assert_eq!(addr, sponsor_pool_address("edenite"));
+/// // Et deux assets distincts ne partagent jamais de réserve.
+/// assert_ne!(addr, sponsor_pool_address("edenit"));
+/// ```
+pub fn sponsor_pool_address(asset_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(SPONSOR_POOL_DOMAIN_TAG);
+    // Longueur préfixée : sans elle, `("ab", "c")` et `("a", "bc")` — deux
+    // asset_id concaténables — pourraient dériver la même réserve. Ici il n'y a
+    // qu'un champ, mais la discipline évite d'introduire la faille en ajoutant
+    // un second champ plus tard.
+    hasher.update((asset_id.len() as u64).to_be_bytes());
+    hasher.update(asset_id.as_bytes());
+    let digest = hasher.finalize();
+    format!("{SPONSOR_POOL_PREFIX}{}", hex::encode(&digest[..20]))
+}
+
 /// Message canonique que le `creator` d'un asset signe pour AUTORISER un
 /// changement de **politique de sponsorisation du gaz** (protocole 2.9).
 ///

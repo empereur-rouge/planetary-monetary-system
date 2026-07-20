@@ -326,6 +326,7 @@ impl RocksStore {
             "activity_items", // Pre-computed activity items: same key as addr_activity -> JSON(Vec<StoredActivityItem>)
             "contracts",     // Declarative smart contracts: contract_id -> Contract (JSON)
             "gas_pools",     // Gas pools per ledger: ledger_id -> GasPool (JSON)
+            "sponsor_pools", // Sponsor pools per asset (2.9): asset_id -> SponsorPool (JSON)
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",   // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
             // Coordinator key rotation history (audit item 8, v0.7.4):
@@ -493,6 +494,7 @@ impl RocksStore {
         "activity_items",
         "contracts",
         "gas_pools",
+        "sponsor_pools",
         "ledger_subscriptions",
         "ledger_defs",
         "coordinator_key_history",

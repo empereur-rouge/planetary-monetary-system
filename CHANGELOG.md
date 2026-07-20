@@ -60,6 +60,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P2a — fondation du pool à réserve réelle)
+
+- **feat(types)** : `SponsorPool` — comptabilité du pool d'un asset (`deposited`,
+  `franchise`, `consumed`, `settled`, `version`). Quatre cumuls monotones plutôt
+  qu'un solde, parce que la consommation ne dépense **pas** d'UTXO : si chaque
+  transaction sponsorisée en dépensait un, l'adresse de réserve deviendrait un
+  point chaud et deux transactions concurrentes du même token se disputeraient le
+  même UTXO. Même forme que le `FeePool` existant — accumuler, régler
+  périodiquement en un bloc.
+- **feat(types)** : `sponsor_pool_address(asset_id)` = `spool1` + 20 premiers
+  octets de `SHA-256("pms-sponsor-pool-v1" ‖ len ‖ asset_id)`. **Aucune clé
+  privée n'existe pour cette adresse** : `unlock_matches_address` ne peut jamais
+  l'autoriser, donc un `TxUtxo` normal ne peut structurellement pas dépenser la
+  réserve. Publiquement dérivable, donc la preuve de réserve est une somme
+  d'UTXOs que tout auditeur peut refaire.
+- **feat(storage)** : CF `sponsor_pools` (`asset_id` → `SponsorPool`) +
+  `SponsorPoolStorage`. `ensure_sponsor_pool` est idempotent — la franchise
+  d'amorçage n'est offerte qu'une fois par asset.
+
+### Changed (P2a)
+
+- **changed(storage)** : `CURRENT_VER` `13 → 14`. `mig_13_to_14` **purge les
+  soldes `gas_pools`** au lieu de les migrer. Ces soldes n'étaient adossés à
+  rien : `POST /admin/gas-pool/deposit` écrivait le crédit directement en base,
+  sans qu'un seul PMS soit débité ni qu'un bloc DAG soit forgé. Les convertir en
+  pool à réserve réelle aurait transformé du crédit fictif en créance sur le
+  réseau. La migration serait de toute façon indécidable : `GasPool` est keyé par
+  `ledger_id`, n'a pas d'`asset_id`, et aucune table de correspondance
+  ledger→token n'existe. Migration transformante et idempotente.
+  ⚠️ **Les pools existants (testnet uniquement) repartent de zéro** et doivent
+  être approvisionnés en vrai PMS.
+
 ### Added (P1 — politique de sponsorisation par asset)
 
 - **feat(types)** : quatre champs additifs sur `TokenMetadata` **et** `SftClass`
