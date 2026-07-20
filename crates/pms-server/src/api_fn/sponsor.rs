@@ -79,6 +79,83 @@ impl SponsorPolicyInput {
     }
 }
 
+/// Crédite la **franchise d'amorçage** à la réserve d'un asset qui vient d'être
+/// créé (protocole 2.9 §7).
+///
+/// # L'invariant qui empêche la machine à imprimer
+///
+/// La franchise doit rester **strictement inférieure** au `token_creation_fee`
+/// effectif. Sinon créer des tokens en série devient rentable : chaque création
+/// coûte N et rapporte ≥ N de capacité DAG gratuite. Le contrôle porte sur les
+/// frais RÉSOLUS (`EffectiveFees` + `RuntimeConfig`), pas sur la config globale
+/// — les deux valeurs sont surchargeables par ledger, et un opérateur pourrait
+/// autrement ouvrir la faille sur un seul ledger.
+///
+/// **Fail-safe** : si l'invariant est violé, on n'octroie RIEN et on logge une
+/// erreur, plutôt que de bloquer la création du token. Une config mal réglée ne
+/// doit ni distribuer d'argent gratuit ni casser le service.
+///
+/// La franchise n'est jamais retirable ([`SponsorPool::withdrawable`]) : sans
+/// ça, créer un token puis retirer la franchise serait un faucet.
+pub fn grant_bootstrap_franchise(state: &AppState, asset_id: &str) {
+    use pms_storage::SponsorPoolStorage;
+
+    let rc = state.store.get_runtime_config().unwrap_or_default();
+    let dec = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| Decimal::from_str_exact(v).ok())
+    };
+    let franchise = dec(rc.gas_franchise_pms.as_deref()).unwrap_or(Decimal::ZERO);
+    if franchise <= Decimal::ZERO {
+        return; // désactivée : rien à faire, cas nominal.
+    }
+
+    let creation_fee = dec(rc.token_creation_fee.as_deref())
+        .or_else(|| dec(state.effective_fees.token_creation_fee.as_deref()))
+        .unwrap_or(Decimal::ZERO);
+    let franchise = match effective_franchise(franchise, creation_fee) {
+        Some(f) => f,
+        None => {
+            tracing::error!(
+                "franchise d'amorçage NON octroyée pour {asset_id} : \
+                 gas_franchise_pms ({franchise}) >= token_creation_fee ({creation_fee}). \
+                 Créer des tokens en série deviendrait rentable — corriger la config."
+            );
+            return;
+        }
+    };
+
+    match state
+        .store
+        .ensure_sponsor_pool(asset_id, franchise, pms_utils::ts_ms() as i64)
+    {
+        Ok(true) => tracing::info!("⛽ Franchise d'amorçage : {asset_id} crédité de {franchise} PMS"),
+        // Pool déjà existant : la franchise n'est offerte qu'UNE fois par asset.
+        Ok(false) => {}
+        Err(e) => tracing::warn!("franchise d'amorçage {asset_id}: {e}"),
+    }
+}
+
+/// Décide si une franchise peut être octroyée, au vu du coût de création d'un
+/// token. `None` = refus.
+///
+/// **L'invariant anti-farming** : `franchise < token_creation_fee`, strictement.
+/// À égalité, créer un token est déjà gratuit en net ; au-dessus, c'est
+/// rentable. Dans les deux cas, créer des tokens en série devient un moyen de
+/// farmer de la capacité DAG aux frais du réseau.
+///
+/// Fonction pure, séparée de [`grant_bootstrap_franchise`] pour être testable
+/// sans monter un `AppState` — c'est la règle qui protège la trésorerie
+/// commune, elle mérite son propre test.
+pub(crate) fn effective_franchise(franchise: Decimal, creation_fee: Decimal) -> Option<Decimal> {
+    if franchise <= Decimal::ZERO || franchise >= creation_fee {
+        None
+    } else {
+        Some(franchise)
+    }
+}
+
 /// Deltas sur la politique courante (partagé par prepare + update).
 ///
 /// Deltas et non valeurs absolues, comme `RoyaltyUpdate` : un champ omis est
@@ -414,4 +491,47 @@ pub async fn sponsor_deposit(
             "block_id": block_id,
         })),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_franchise;
+    use rust_decimal::Decimal;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).expect("décimal de test valide")
+    }
+
+    /// L'invariant qui empêche la franchise de devenir une machine à imprimer.
+    #[test]
+    fn franchise_must_stay_below_the_token_creation_fee() {
+        let cases = [
+            ("franchise saine",        dec("0.5"), dec("100"), Some(dec("0.5"))),
+            ("juste sous le coût",     dec("99.99999999"), dec("100"), Some(dec("99.99999999"))),
+            ("ÉGALE au coût",          dec("100"), dec("100"), None),
+            ("au-dessus du coût",      dec("150"), dec("100"), None),
+            ("coût de création nul",   dec("0.5"), dec("0"),   None),
+            ("franchise désactivée",   dec("0"),   dec("100"), None),
+            ("franchise négative",     dec("-1"),  dec("100"), None),
+        ];
+        println!("--- octroi de la franchise (franchise vs coût de création) ---");
+        for (label, franchise, fee, expected) in cases {
+            let got = effective_franchise(franchise, fee);
+            let verdict = match got {
+                Some(v) => format!("octroyée {v}"),
+                None => "REFUSÉE".to_string(),
+            };
+            println!("  {label:<24} franchise={franchise:<12} coût={fee:<5} → {verdict}");
+            assert_eq!(got, expected, "cas « {label} »");
+        }
+    }
+
+    /// À égalité, créer un token coûte N et rapporte N : le farming est déjà
+    /// rentable en capacité DAG. C'est pour ça que la comparaison est stricte.
+    #[test]
+    fn equality_is_already_farmable_hence_rejected() {
+        assert_eq!(effective_franchise(dec("100"), dec("100")), None);
+        // Un centième de PMS d'écart suffit à rendre le farming perdant.
+        assert_eq!(effective_franchise(dec("99.99"), dec("100")), Some(dec("99.99")));
+    }
 }

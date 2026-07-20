@@ -194,6 +194,21 @@ pub struct RuntimeConfig {
     /// Borne haute du couloir. `None` = pas de plafond.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_rate_max: Option<String>,
+    /// Franchise d'amorçage créditée à la réserve d'un asset à sa création
+    /// (protocole 2.9 §7), en PMS. `None`/`0` = désactivée.
+    ///
+    /// Résout le problème de l'œuf et la poule : un token neuf dont la réserve
+    /// est vide est bloqué en écriture dès la première seconde. La franchise est
+    /// du crédit OFFERT — donc **non retirable**, sinon créer un token puis
+    /// retirer la franchise serait un faucet.
+    ///
+    /// Invariant impératif : elle doit rester **strictement inférieure** au
+    /// `token_creation_fee` effectif, sans quoi créer des tokens en série
+    /// devient un moyen rentable de farmer de la capacité DAG gratuite. Vérifié
+    /// à l'octroi, sur les frais RÉSOLUS (les deux valeurs sont surchargeables
+    /// par ledger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_franchise_pms: Option<String>,
 
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
@@ -267,6 +282,7 @@ impl Default for RuntimeConfig {
             emission_epoch_duration_sec: None,
             gas_rate_min: None,
             gas_rate_max: None,
+            gas_franchise_pms: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -324,6 +340,9 @@ impl RuntimeConfig {
             ConfigUpdate::SetGasRateCorridor { min, max } => {
                 new_config.gas_rate_min = min.clone();
                 new_config.gas_rate_max = max.clone();
+            }
+            ConfigUpdate::SetGasFranchise { amount } => {
+                new_config.gas_franchise_pms = amount.clone();
             }
             ConfigUpdate::SetMaxMint { amount } => {
                 new_config.max_mint_per_block = *amount;
@@ -535,6 +554,10 @@ pub enum ConfigUpdate {
         max: Option<String>,
     },
 
+    /// Définir la franchise d'amorçage des réserves de sponsorisation
+    /// (protocole 2.9 §7). `None` = désactivée.
+    SetGasFranchise { amount: Option<String> },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -545,6 +568,9 @@ impl ConfigUpdate {
         match self {
             Self::SetFeeRate { bps } => format!("SetFeeRate({}bps)", bps),
             Self::SetBaseFee { fee } => format!("SetBaseFee({})", fee),
+            Self::SetGasFranchise { amount } => {
+                format!("SetGasFranchise({})", amount.as_deref().unwrap_or("none"))
+            }
             Self::SetGasRateCorridor { min, max } => format!(
                 "SetGasRateCorridor(min={}, max={})",
                 min.as_deref().unwrap_or("none"),

@@ -68,6 +68,9 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // Le couloir du `gas_rate` (2.9) borne un prix déclaré par les
         // émetteurs : calibrage anti-abus, pas pouvoir de mint ni distribution.
         ConfigUpdate::SetGasRateCorridor { .. } => GovernanceTier::Operator,
+        // La franchise est une SUBVENTION du réseau : elle engage la trésorerie
+        // commune, pas un simple calibrage de frais. Palier Politique.
+        ConfigUpdate::SetGasFranchise { .. } => GovernanceTier::Policy,
 
         // ── Batch : le palier le plus élevé de ses composants ──
         ConfigUpdate::BatchUpdate(updates) => updates

@@ -60,6 +60,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P2d — franchise d'amorçage)
+
+- **feat(governance)** : `RuntimeConfig.gas_franchise_pms` +
+  `ConfigUpdate::SetGasFranchise` (palier **Policy** — la franchise engage la
+  trésorerie commune, ce n'est pas un simple calibrage de frais). Créditée à la
+  réserve d'un asset à sa création, elle résout l'œuf et la poule : sans elle,
+  un token sponsorisé neuf est bloqué en écriture dès la première seconde.
+- **feat(sponsor)** : `effective_franchise` — l'invariant anti-farming.
+  `franchise < token_creation_fee`, **strictement** : à égalité, créer un token
+  coûte N et rapporte N en capacité DAG, le farming est déjà rentable. Vérifié
+  sur les frais RÉSOLUS (`RuntimeConfig` > `EffectiveFees`), pas sur la config
+  globale — les deux valeurs sont surchargeables par ledger, et un opérateur
+  pourrait autrement ouvrir la faille sur un seul ledger. **Fail-safe** : en cas
+  de violation on n'octroie rien et on logge une erreur, plutôt que de bloquer
+  la création du token.
+- La franchise n'entre jamais dans `withdrawable` et sa consommation n'entre
+  jamais dans `settleable` : c'est du crédit offert, sans contrepartie UTXO —
+  il n'y a rien à brûler pour elle, et la retirer serait un faucet.
+
+> ⚠️ **Activer la franchise passe par la gouvernance.** `POST /admin/config`
+> forge une `GovernanceProposal` depuis v0.16.0, et poser une franchise est un
+> *desserrage* → timelock plein du palier Policy. Ce n'est pas un réglage
+> qu'on pousse à chaud.
+
 ### Changed (P2c-2 — LE WAIVER DISPARAÎT : la réserve paie, ou la tx est refusée)
 
 - **BREAKING(fees) — le waiver silencieux est supprimé.** Jusqu'ici, un

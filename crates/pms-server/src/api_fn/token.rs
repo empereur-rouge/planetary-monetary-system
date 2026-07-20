@@ -178,6 +178,11 @@ pub async fn admin_create_token(
         );
     }
 
+    // Franchise d'amorçage (2.9 §7) : sans elle, un asset sponsorisé neuf est
+    // bloqué en écriture tant que son émetteur n'a pas déposé — l'œuf et la
+    // poule. Dérivable du bloc de création, donc pas de bloc dédié.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &req.asset_id);
+
     // Create TokenCreate block on-chain
     use pms_storage::PutResult;
     use pms_types_block::Block;

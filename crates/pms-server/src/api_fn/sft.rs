@@ -125,6 +125,10 @@ pub async fn admin_create_sft_class(
     };
     // La validation (format, asset_id==collection:class, unicité…) vit dans persist.
     let block_id = forge_sft_block(&state, PlainPayload::SftClassCreate(class), "SftClassCreate").await?;
+    // Franchise d'amorçage (2.9 §7). Octroyée APRÈS le forge : c'est l'arm
+    // consensus `SftClassCreate` qui écrit la classe au registre, donc avant ce
+    // point l'asset n'existe pas encore.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &asset_id);
     Ok(Json(json!({
         "status": "ok",
         "asset_id": asset_id,

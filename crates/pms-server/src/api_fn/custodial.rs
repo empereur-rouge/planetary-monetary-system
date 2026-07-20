@@ -115,6 +115,10 @@ pub async fn create_sft_class_custodial(
     let block_id =
         forge_persist_plain(&state, PlainPayload::SftClassCreate(class), "SftClassCreateCustodial")
             .await?;
+    // Franchise d'amorçage (2.9 §7). Octroyée APRÈS le forge : c'est l'arm
+    // consensus `SftClassCreate` qui écrit la classe au registre, donc avant ce
+    // point l'asset n'existe pas encore.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &asset_id);
     Ok(Json(json!({
         "status": "ok",
         "asset_id": asset_id,
@@ -223,6 +227,11 @@ pub async fn create_token_custodial(
             field: "token",
             reason: format!("registry rejected: {e}"),
         })?;
+    // Franchise d'amorçage (2.9 §7) : sans elle, un asset sponsorisé neuf est
+    // bloqué en écriture tant que son émetteur n'a pas déposé — l'œuf et la
+    // poule. Dérivable du bloc de création, donc pas de bloc dédié.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &req.asset_id);
+
     let block_id = forge_persist_plain(
         &state,
         PlainPayload::TokenCreate(metadata.clone()),
