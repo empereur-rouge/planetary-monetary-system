@@ -234,8 +234,15 @@ async fn s4_batch_atomicity_across_reopen() {
         let blocks: Vec<StoredBlock> = (0..batch_size)
             .map(|i| make_block(&format!("batch-{i:04}"), None))
             .collect();
-        let refs: Vec<(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])> =
-            blocks.iter().map(|b| (b, None, &[][..])).collect();
+        let refs: Vec<pms_storage::BlockWrite<'_>> = blocks
+            .iter()
+            .map(|b| pms_storage::BlockWrite {
+                block: b,
+                delta: None,
+                parent_counts: &[],
+                sponsor_pools: &[],
+            })
+            .collect();
 
         let inserted = store.append_blocks_batch(&refs).await.expect("batch write");
         assert_eq!(
@@ -301,7 +308,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
     impl DagStorage for AlwaysFails {
         async fn append_blocks_batch(
             &self,
-            _blocks: &[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])],
+            _blocks: &[pms_storage::BlockWrite<'_>],
         ) -> Result<usize> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(anyhow!("simulated permanent disk error"))
@@ -351,6 +358,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
         delta: None,
         newly_finalized: vec![],
         parent_count_updates: vec![],
+        sponsor_pool_updates: vec![],
     })
     .await
     .expect("first send while task is alive");
@@ -371,6 +379,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
             delta: None,
             newly_finalized: vec![],
             parent_count_updates: vec![],
+            sponsor_pool_updates: vec![],
         })
         .await;
     println!("[S5] post-shutdown send result = {:?}", post_send.is_err());

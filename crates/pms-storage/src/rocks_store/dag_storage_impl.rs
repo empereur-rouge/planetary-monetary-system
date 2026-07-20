@@ -672,10 +672,7 @@ impl DagStorage for RocksStore {
     /// Duplicate blocks are detected via `multi_get_cf` (one batch read instead
     /// of N individual reads) and skipped. `maybe_trim_tips()` is called once
     /// at the end instead of per-block.
-    async fn append_blocks_batch(
-        &self,
-        blocks: &[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])],
-    ) -> Result<usize> {
+    async fn append_blocks_batch(&self, blocks: &[crate::BlockWrite<'_>]) -> Result<usize> {
         use crate::helpers::{key_time_index, ts_to_be, u64_to_le};
         use rocksdb::WriteBatch;
         use std::collections::HashMap;
@@ -736,7 +733,8 @@ impl DagStorage for RocksStore {
         {
             let bloom = self.recent_blocks_bloom.read();
             if bloom.is_warmed() {
-                for (i, (b, _, _)) in blocks.iter().enumerate() {
+                for (i, w) in blocks.iter().enumerate() {
+                    let b = w.block;
                     if bloom.maybe_contains(b.id.as_bytes()) {
                         maybe_existing_idx.push(i);
                         bloom_hits += 1;
@@ -751,7 +749,7 @@ impl DagStorage for RocksStore {
         if !maybe_existing_idx.is_empty() {
             let lookup_keys: Vec<_> = maybe_existing_idx
                 .iter()
-                .map(|&i| (cf_blocks.clone(), blocks[i].0.id.as_bytes().to_vec()))
+                .map(|&i| (cf_blocks.clone(), blocks[i].block.id.as_bytes().to_vec()))
                 .collect();
             let results = self
                 .db
@@ -791,7 +789,8 @@ impl DagStorage for RocksStore {
         // and the WriteBatch only retains the last `put_cf`, so the
         // running max preserves correctness.
         let mut parent_counts: HashMap<&[u8], u64> = HashMap::new();
-        for (i, (_, _, pc)) in blocks.iter().enumerate() {
+        for (i, w) in blocks.iter().enumerate() {
+            let pc = w.parent_counts;
             if existing[i] {
                 continue;
             }
@@ -809,7 +808,8 @@ impl DagStorage for RocksStore {
         let mut count = 0usize;
         let now_ts = crate::helpers::now_ms_i64();
 
-        for (i, (b, delta, _pc)) in blocks.iter().enumerate() {
+        for (i, w) in blocks.iter().enumerate() {
+            let (b, delta) = (w.block, w.delta);
             if existing[i] {
                 continue; // block already persisted
             }
@@ -840,6 +840,18 @@ impl DagStorage for RocksStore {
             if let Some(consumed_key) = custodial_key {
                 let cf_custodial = self.cf("custodial_mint_consumed");
                 batch.put_cf(&cf_custodial, consumed_key.as_bytes(), b.id.as_bytes());
+            }
+
+            // Pools de sponsorisation (2.9) — état ABSOLU post-mutation calculé
+            // par le producteur sous le lock par asset. Dans le MÊME batch que
+            // le bloc : un crash entre les deux laisserait la réserve UTXO et sa
+            // comptabilité désaccordées (invariant I1 de la spec). CF résolu
+            // paresseusement — un lot sans sponsorisation ne le touche jamais.
+            if !w.sponsor_pools.is_empty() {
+                let cf_pools = self.cf("sponsor_pools");
+                for pool in w.sponsor_pools {
+                    batch.put_cf(&cf_pools, pool.asset_id.as_bytes(), &serde_json::to_vec(pool)?);
+                }
             }
 
             // ── DAG indices (inlined from apply_dag_indices, using
@@ -908,7 +920,8 @@ impl DagStorage for RocksStore {
             // dedup read. Acquired under write-lock briefly; the
             // hot read-path uses `read()` and never blocks.
             let mut bloom = self.recent_blocks_bloom.write();
-            for (i, (b, _, _)) in blocks.iter().enumerate() {
+            for (i, w) in blocks.iter().enumerate() {
+                let b = w.block;
                 if !existing[i] {
                     bloom.insert(b.id.as_bytes());
                 }

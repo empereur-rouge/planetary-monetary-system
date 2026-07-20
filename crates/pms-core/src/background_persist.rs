@@ -18,7 +18,7 @@
 //! ```
 
 use crate::background_activity::ActivityJob;
-use pms_storage::{DagStorage, StoredBlock, UtxoDelta};
+use pms_storage::{BlockWrite, DagStorage, StoredBlock, UtxoDelta};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -47,6 +47,15 @@ pub struct PersistJob {
     /// for any given parent reflects the highest count, so RocksDB
     /// converges to the in-memory truth.
     pub parent_count_updates: Vec<(String, u64)>,
+    /// État post-mutation des pools de sponsorisation touchés par ce bloc
+    /// (protocole 2.9), calculé au commit-point sous le lock par asset.
+    ///
+    /// Même discipline que `parent_count_updates` : le producteur, seul à
+    /// détenir l'autorité RAM, calcule la valeur ABSOLUE ; le consommateur
+    /// l'écrit telle quelle dans le `WriteBatch` du bloc. Écrire un delta
+    /// serait faux — le batch ne retient que le dernier `put_cf` d'une clé, donc
+    /// deux dépôts du même asset dans un même lot en perdraient un.
+    pub sponsor_pool_updates: Vec<pms_types_economics::SponsorPool>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -187,18 +196,13 @@ where
             // The third tuple field is the producer-supplied
             // `parent_count_updates`; the consumer uses it to write the
             // children_count CF without any LSM reads.
-            let block_refs: Vec<(
-                &StoredBlock,
-                Option<&UtxoDelta>,
-                &[(String, u64)],
-            )> = batch
+            let block_refs: Vec<BlockWrite<'_>> = batch
                 .iter()
-                .map(|j| {
-                    (
-                        &j.block,
-                        j.delta.as_ref(),
-                        j.parent_count_updates.as_slice(),
-                    )
+                .map(|j| BlockWrite {
+                    block: &j.block,
+                    delta: j.delta.as_ref(),
+                    parent_counts: j.parent_count_updates.as_slice(),
+                    sponsor_pools: j.sponsor_pool_updates.as_slice(),
                 })
                 .collect();
 

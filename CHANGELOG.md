@@ -60,6 +60,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Changed (P2b-1 — plomberie d'écriture atomique du pool)
+
+- **changed(storage)** : `DagStorage::append_blocks_batch` prend désormais un
+  `&[BlockWrite]` au lieu d'un `&[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])]`.
+  Struct nommée plutôt qu'un uplet qui allait passer à quatre éléments, et
+  surtout : elle porte la règle explicitement — tout état dérivé écrit dans le
+  `WriteBatch` d'un bloc est **calculé par le producteur sous l'autorité RAM et
+  écrit en valeur ABSOLUE**. Un `WriteBatch` ne retient que le dernier `put_cf`
+  d'une clé, donc deux blocs du même lot qui muteraient la même clé par delta en
+  perdraient un silencieusement.
+- **changed(core)** : `PersistJob.sponsor_pool_updates` — l'état post-mutation
+  des pools touchés, sur le modèle exact de `parent_count_updates`. Le pool est
+  ainsi écrit dans le MÊME `WriteBatch` que le bloc qui le mute : un crash entre
+  les deux laisserait la réserve UTXO et sa comptabilité désaccordées
+  (invariant I1 de la spec). Lock par asset (`sponsor_pool_guard`) déclaré au
+  commit-point sur le modèle de `custodial_mint_cap_guard`, pour sérialiser la
+  fenêtre lecture-du-solde → apply — le bug exact que porte l'ancien
+  `consume_gas`, dont le read-modify-write n'est protégé par rien.
+
 ### Added (P2a — fondation du pool à réserve réelle)
 
 - **feat(types)** : `SponsorPool` — comptabilité du pool d'un asset (`deposited`,

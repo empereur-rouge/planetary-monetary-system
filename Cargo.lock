@@ -2512,6 +2512,7 @@ dependencies = [
  "pms-testkit",
  "pms-types",
  "pms-types-contract",
+ "pms-types-economics",
  "pms-types-nft",
  "pms-utils",
  "pms-wallet",

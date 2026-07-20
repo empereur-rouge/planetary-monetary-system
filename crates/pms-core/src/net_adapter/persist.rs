@@ -638,6 +638,15 @@ where
         // jusqu'après `apply_diff` (section 5) : deux mints concurrents du MÊME asset
         // ne peuvent pas lire la même `circulating_supply` obsolète et dépasser le cap.
         let mut custodial_mint_cap_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        // Lock par asset du pool de sponsorisation (2.9), même forme que
+        // `custodial_mint_cap_guard` : il sérialise la fenêtre lecture-du-solde →
+        // apply, faute de quoi deux blocs concurrents du même asset liraient le
+        // même solde et le dépenseraient deux fois (le bug exact de l'ancien
+        // `consume_gas`). `None` pour tout autre payload → `drop` no-op.
+        let mut sponsor_pool_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        // État post-mutation des pools touchés, écrit en absolu dans le
+        // `WriteBatch` du bloc par le consommateur (cf. `BlockWrite`).
+        let mut sponsor_pool_updates: Vec<pms_types_economics::SponsorPool> = Vec::new();
         if let Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint {
             asset_id,
             outputs,
@@ -2298,6 +2307,9 @@ where
         // RAM est à jour (`apply_diff`) : un mint concurrent du même asset lira la
         // nouvelle `circulating`. No-op pour tout autre payload (guard = None).
         drop(custodial_mint_cap_guard);
+        // Relâché DÈS que le solde RAM/durable du pool est cohérent, pour qu'un
+        // bloc concurrent du même asset lise la nouvelle valeur.
+        drop(sponsor_pool_guard);
 
         let t_utxo = t0.elapsed();
 
@@ -2486,6 +2498,7 @@ where
         // covers everything that still needs a stable string reference below.
         let payload_json_for_event = sb.payload_json.clone().unwrap_or_default();
         let job = PersistJob {
+            sponsor_pool_updates,
             block: sb,
             delta,
             newly_finalized,

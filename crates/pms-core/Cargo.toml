@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 pms-types = { path = "../pms-types" }
 pms-storage = { path = "../pms-storage" }
+pms-types-economics = { path = "../pms-types-economics" }
 pms-utils = { path = "../pms-utils" }
 pms-network = { path = "../pms-network" }
 pms-interface = { path = "../pms-interface" }
