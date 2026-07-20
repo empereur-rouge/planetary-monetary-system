@@ -2865,6 +2865,7 @@ dependencies = [
  "pms-types-nft",
  "pms-types-transaction",
  "rand 0.9.2",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",

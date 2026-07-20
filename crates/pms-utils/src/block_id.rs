@@ -53,6 +53,7 @@ pub fn compute_block_id(
                 PlainPayload::TokenCreate(_) => "TokenCreate",
                 PlainPayload::SftClassCreate(_) => "SftClassCreate",
                 PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
+                PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
                 PlainPayload::CustodialMint { .. } => "CustodialMint",
                 PlainPayload::BridgeLock { .. } => "BridgeLock",
                 PlainPayload::BridgeMint { .. } => "BridgeMint",

@@ -330,8 +330,18 @@ Le fichier `crates/pms-server/tests/dag_sandbox.rs` fournit un **moteur PMS comp
 **Commande d'exécution :**
 ```bash
 # Tous les tests sandbox (release, ignored, avec output)
-cargo test --release -p pms-server --test dag_sandbox -- --ignored --nocapture
+cargo test --release -p pms-server --test dag_sandbox -- --ignored --test-threads=4 --nocapture
+```
 
+⚠️ **`--test-threads=4` est OBLIGATOIRE sur le FS externe (`/Volumes/Crutial X9 …`).**
+Sans lui, la suite sandbox échoue en masse sur `Error: missing field \`rocks\`` —
+c'est le flake I/O déjà documenté pour `cargo test --workspace` (lecture de config
+transitoirement droppée sous parallélisme maximal), **PAS une régression du code**.
+Observé le 2026-07-20 : 11 échecs à parallélisme par défaut, 50/50 verts à
+`--test-threads=4`, sur le même commit. Toujours re-tester à parallélisme réduit
+avant de conclure à une régression.
+
+```bash
 # Un test spécifique
 cargo test --release -p pms-server --test dag_sandbox test_edn_transfer_fee_flow -- --ignored --nocapture
 ```

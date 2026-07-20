@@ -387,6 +387,7 @@ pub fn validate_block(
             | PlainPayload::TokenCreate(_)
             | PlainPayload::SftClassCreate(_)
             | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
             | PlainPayload::BridgeLock { .. }
             | PlainPayload::BridgeMint { .. }
             | PlainPayload::Freeze { .. }

@@ -81,6 +81,19 @@ impl RocksStore {
         )
         .map_err(|e| anyhow::anyhow!(e))?;
 
+        // sponsorisation du gaz (2.9) : format des montants + quotas non nuls.
+        // Source unique partagée avec l'arm consensus `SponsorPolicyUpdate` et
+        // `put_sft_class` (le pendant classe SFT). Le COULOIR gouverné sur `gas_rate` n'est PAS
+        // vérifié ici : c'est un paramètre de gouvernance, contrôlé à l'écriture
+        // d'une politique (handler + consensus), pas un invariant de registre —
+        // sinon resserrer le couloir invaliderait rétroactivement des tokens
+        // déjà enregistrés et légitimes.
+        pms_types_payload::validate_sponsor_fields(
+            metadata.gas_rate.as_deref(),
+            metadata.sponsor_limits.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
         // mint collatéralisé (2.3 v2) : cohérence des trois champs
         match (&metadata.collateral_address, metadata.collateral_ratio_bps) {
             (Some(addr), ratio) => {

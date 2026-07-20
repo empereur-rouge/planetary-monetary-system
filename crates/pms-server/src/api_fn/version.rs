@@ -127,7 +127,18 @@ use crate::api::AppState;
 /// le solde **unit les formes-propriétaire** (adresse interrogée + pubkey hex),
 /// levant l'asymétrie « dépensable mais invisible ». Rétro-compatible (champ
 /// absent = comportement historique, une seule forme).
-pub const API_VERSION: u32 = 42;
+/// v42 (protocole 2.9 phase 0) : l'assiette du frais de protocole est restreinte
+/// aux outputs NATIFS — un transfert / mint / bridge de token custom n'est plus
+/// taxé sur ses unités de token converties en PMS. `POST /v1/estimate-fee`
+/// renvoie donc un `fee` différent pour toute requête portant un `asset_id`, et
+/// intègre désormais le multiplicateur de congestion (jusque-là code mort).
+/// v43 (protocole 2.9 phase 1) : politique de sponsorisation du gaz par asset —
+/// `GET /v1/sponsor/policy/{asset_id}` (public), `POST /v1/sponsor/policy` et
+/// `/prepare` (API-key, autorisés par la SIGNATURE du `creator`, PAS admin).
+/// Les 4 endpoints de création de token / classe SFT acceptent en plus
+/// `gas_sponsor_mode`, `gas_rate` et `sponsor_limits`. Nouveau
+/// `PlainPayload::SponsorPolicyUpdate` (DAG_VERSION 3.17.0).
+pub const API_VERSION: u32 = 43;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -253,6 +264,10 @@ mod tests {
         //          token converti en PMS ; POST /v1/estimate-fee renvoie donc un
         //          `fee` différent pour une requête portant un `asset_id`. Le
         //          multiplicateur de congestion est appliqué aux cotations).
-        assert_eq!(parsed.api_version, 42);
+        // v0.33.0: 42 → 43 (protocole 2.9 phase 1 : GET /v1/sponsor/policy/{asset_id},
+        //          POST /v1/sponsor/policy[/prepare], + champs gas_sponsor_mode /
+        //          gas_rate / sponsor_limits acceptés par les 4 endpoints de
+        //          création de token et de classe SFT).
+        assert_eq!(parsed.api_version, 43);
     }
 }

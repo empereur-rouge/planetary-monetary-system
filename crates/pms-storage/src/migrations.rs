@@ -111,7 +111,17 @@ pub const CURRENT_VER: i64 = 13;
 // CURRENT_VER reste 13) → MINOR, migration auto, pas de wipe. (Mixed-version P2P :
 // un nœud 3.15.x REJETTE un settlement/burn hex-form qu'un 3.16.x accepte →
 // divergence consensus ; upgrade coordonné requis avant d'émettre de tels blocs.)
-pub const DAG_VERSION: &str = "3.16.0";
+// 3.16.0 → 3.17.0 (protocole 2.9 phase 1, sponsorisation du gaz) : nouveau payload
+// `PlainPayload::SponsorPolicyUpdate` — politique de sponsorisation (mode, `gas_rate`,
+// garde-fous) d'un token/classe SFT, autorisée par la SIGNATURE du `creator`
+// embarquée (PAS l'admin du DAG), anti-replay par compteur monotone
+// `sponsor_version` porté par l'entrée de registre. Quatre champs additifs sur
+// `TokenMetadata`/`SftClass`, tous `#[serde(default)]` : un JSON de registre
+// pré-2.9 se relit à l'identique et vaut `Disabled` (pas de sponsorisation). Aucun
+// nouveau CF → CURRENT_VER reste 13. Additif → MINOR, migration auto, pas de wipe.
+// (Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
+// `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.)
+pub const DAG_VERSION: &str = "3.17.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

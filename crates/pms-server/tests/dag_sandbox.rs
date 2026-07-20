@@ -8136,3 +8136,161 @@ async fn test_balance_unifies_address_forms() -> Result<()> {
     println!("  ✅ solde unifié sur les formes — dépensable == visible avec public_key_hex");
     Ok(())
 }
+
+/// e2e (protocole 2.9 phase 1) — POLITIQUE DE SPONSORISATION DU GAZ sur le chemin
+/// réel `/v1`, SANS token admin. Prouve que : (1) la politique est posée à la
+/// création par la seule clé du créateur et relue publiquement, (2) elle est
+/// modifiable par la signature du créateur, (3) une signature capturée n'est PAS
+/// rejouable après un changement (compteur `sponsor_version` monotone), (4) une
+/// clé qui n'est pas le créateur est refusée, (5) le format des montants est
+/// validé. Aucun PMS ne bouge en phase 1 : le pool arrive en phase 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_policy_end_to_end() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let creator_addr = creator.get_address("8e");
+    let intruder = Wallet::generate();
+    let net = sandbox.network_id.clone();
+
+    println!("\n=== [SPONSOR 2.9 — politique de gaz, autorisée par le CRÉATEUR] ===");
+    println!("  créateur = {creator_addr}");
+
+    // ── (1) Création custodiale AVEC politique de sponsorisation ────────────
+    let (st, created) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"sponsotok","symbol":"SPO","name":"Sponsored Token","decimals":8,
+                "max_supply":"1000000",
+                "creator_private_key_b64": creator.private_key_b64,
+                // Champs 2.9 (aplatis dans la requête).
+                "gas_sponsor_mode":"Required",
+                "gas_rate":"0.0004",
+                "sponsor_limits": {
+                    "daily_cap_pms":"50",
+                    "per_address_daily_tx":20,
+                    "min_transfer_amount":"0.5",
+                    "max_fee_per_tx_pms":"0.01",
+                    "allowlist_only": false
+                }
+            }),
+        )
+        .await;
+    println!("  [1] create avec politique → {st} {created:?}");
+    anyhow::ensure!(st.is_success(), "token create failed: {created}");
+    sleep(Duration::from_millis(150)).await;
+
+    let (st, pol) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    println!("  [1] GET politique → {st} {pol:?}");
+    anyhow::ensure!(st.is_success(), "policy read failed");
+    assert_eq!(pol["gas_sponsor_mode"].as_str(), Some("Required"), "mode posé à la création");
+    assert_eq!(pol["gas_rate"].as_str(), Some("0.0004"), "gas_rate posé à la création");
+    assert_eq!(pol["sponsor_limits"]["per_address_daily_tx"].as_u64(), Some(20), "garde-fous posés");
+    assert_eq!(pol["sponsor_version"].as_u64(), Some(0), "version initiale = 0");
+    assert_eq!(pol["creator"].as_str(), Some(creator_addr.as_str()), "creator = clé fournie");
+
+    // ── (2) Le créateur bascule en Preferred et resserre le quota ───────────
+    // On CAPTURE la signature v0 pour le test de rejeu (3).
+    let msg_v0 = pms_types::sponsor_policy_update_signing_message(
+        &net,
+        "sponsotok",
+        Some(pms_types::GasSponsorMode::Preferred),
+        Some("0.0004"),
+        None,
+        0,
+    );
+    let sig_v0 = creator.sign(&msg_v0).expect("creator sign v0");
+
+    let (st, upd) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Preferred",
+                "clear_limits": true,
+                "authorizer_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [2] update (custodial, v0) → {st} {upd:?}");
+    anyhow::ensure!(st.is_success(), "policy update failed: {upd}");
+    sleep(Duration::from_millis(150)).await;
+
+    let (_, pol2) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    println!("  [2] politique après update → {pol2:?}");
+    assert_eq!(pol2["gas_sponsor_mode"].as_str(), Some("Preferred"), "mode changé");
+    assert_eq!(pol2["gas_rate"].as_str(), Some("0.0004"), "gas_rate CONSERVÉ (delta, pas absolu)");
+    assert!(pol2["sponsor_limits"].is_null(), "clear_limits a bien effacé les garde-fous");
+    assert_eq!(pol2["sponsor_version"].as_u64(), Some(1), "version incrémentée");
+
+    // ── (3) Rejeu de la signature v0 : la version a avancé → refus ──────────
+    let (st, replay) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Preferred",
+                "clear_limits": true,
+                "auth_pubkey_hex": creator.public_key_hex,
+                "auth_signature_b64": sig_v0,
+            }),
+        )
+        .await;
+    println!("  [3] REJEU de la sig v0 (version courante = 1) → {st} {replay:?}");
+    assert_eq!(st.as_u16(), 409, "rejet consensus = 409 Conflict (got {st})");
+    assert_eq!(replay["code"].as_u64(), Some(3070), "code stable 3070: {replay:?}");
+    let (_, pol3) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(pol3["sponsor_version"].as_u64(), Some(1), "le rejeu n'a RIEN changé");
+
+    // ── (4) Une clé qui n'est pas le créateur est refusée ───────────────────
+    let (st, forbidden) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Disabled",
+                "authorizer_private_key_b64": intruder.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [4] update par un tiers → {st} {forbidden:?}");
+    assert_eq!(st.as_u16(), 403, "une clé non-créateur doit être refusée (got {st})");
+    let (_, pol4) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(pol4["gas_sponsor_mode"].as_str(), Some("Preferred"), "état inchangé après refus");
+
+    // ── (5) Montants invalides refusés AVANT de forger quoi que ce soit ─────
+    for (label, body) in [
+        ("gas_rate négatif", json!({"asset_id":"sponsotok","gas_rate":"-1","authorizer_private_key_b64":creator.private_key_b64})),
+        ("gas_rate 9 décimales", json!({"asset_id":"sponsotok","gas_rate":"0.000000001","authorizer_private_key_b64":creator.private_key_b64})),
+        ("quota à 0", json!({"asset_id":"sponsotok","sponsor_limits":{"per_address_daily_tx":0},"authorizer_private_key_b64":creator.private_key_b64})),
+    ] {
+        let (st, err) = sandbox.post(None, "/v1/sponsor/policy", body).await;
+        println!("  [5] {label:<22} → {st} {err:?}");
+        assert_eq!(st.as_u16(), 400, "« {label} » doit être rejeté en 400 (got {st})");
+    }
+    let (_, pol5) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(pol5["sponsor_version"].as_u64(), Some(1), "aucun bloc forgé par les rejets de format");
+
+    // ── (6) Un asset SANS politique reste Disabled (défaut sûr) ─────────────
+    let plain = Wallet::generate();
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"plaintok","symbol":"PLN","name":"Plain","decimals":8,
+            "creator_private_key_b64": plain.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "plain token create failed");
+    sleep(Duration::from_millis(150)).await;
+    let (_, pol6) = sandbox.admin_get("/v1/sponsor/policy/plaintok").await;
+    println!("  [6] token sans politique → {pol6:?}");
+    assert_eq!(pol6["gas_sponsor_mode"].as_str(), Some("Disabled"), "défaut = personne ne sponsorise");
+    assert!(pol6["gas_rate"].is_null(), "pas de gas_rate par défaut");
+
+    println!("  ✅ politique de sponsorisation : posée, modifiable par le créateur seul, non rejouable");
+    Ok(())
+}

@@ -83,6 +83,10 @@ fn register_sft_class(
         royalty_bps: Some(500),
         royalty_beneficiary: Some(authority_addr.into()),
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
     store.put_sft_class(&class).expect("register sft class");
 }
@@ -201,6 +205,10 @@ async fn custodial_mint_token_valid() -> anyhow::Result<()> {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
     store.register_token(&tk).expect("register token");
 

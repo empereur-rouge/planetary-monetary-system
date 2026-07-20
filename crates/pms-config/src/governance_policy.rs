@@ -22,6 +22,7 @@
 
 use crate::governance::GovernanceTier;
 use crate::runtime::{ConfigUpdate, RuntimeConfig};
+use rust_decimal::Decimal;
 
 /// Sens d'un changement vis-à-vis du **risque pour les détenteurs**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,9 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         ConfigUpdate::SetContractDeploymentFee { .. } => GovernanceTier::Operator,
         ConfigUpdate::SetStorageFeePerKb { .. } => GovernanceTier::Operator,
         ConfigUpdate::SetDynamicFee { .. } => GovernanceTier::Operator,
+        // Le couloir du `gas_rate` (2.9) borne un prix déclaré par les
+        // émetteurs : calibrage anti-abus, pas pouvoir de mint ni distribution.
+        ConfigUpdate::SetGasRateCorridor { .. } => GovernanceTier::Operator,
 
         // ── Batch : le palier le plus élevé de ses composants ──
         ConfigUpdate::BatchUpdate(updates) => updates
@@ -115,6 +119,38 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
             }
             _ => Direction::Loosen,
         },
+        // Couloir du `gas_rate` (2.9) : POSER ou RESSERRER des bornes réduit ce
+        // qu'un émetteur peut déclarer — donc ce qu'il peut faire brûler à ses
+        // utilisateurs en mode Disabled/Preferred ⇒ resserrage, instantané.
+        // Élargir ou retirer une borne rouvre cette latitude ⇒ timelock plein.
+        // Passer d'aucune borne à une borne est bien un resserrage (le défaut
+        // `None` = aucune limite), à l'inverse du couloir d'émission dont le
+        // défaut est le boot config, plus restrictif que l'absence.
+        ConfigUpdate::SetGasRateCorridor { min, max } => {
+            let dec = |o: &Option<String>| {
+                o.as_deref()
+                    .map(str::trim)
+                    .and_then(|s| rust_decimal::Decimal::from_str_exact(s).ok())
+            };
+            // Une borne resserre si elle se durcit ; poser une borne là où il
+            // n'y en avait aucune resserre (défaut `None` = aucune limite) ;
+            // retirer une borne existante desserre. Exprimé UNE fois, appliqué
+            // aux deux côtés — deux blocs jumeaux se désynchronisent.
+            let tightens = |cur: Option<Decimal>, new: Option<Decimal>, harder: fn(Decimal, Decimal) -> bool| {
+                match (cur, new) {
+                    (Some(c), Some(n)) => harder(n, c),
+                    (Some(_), None) => false,
+                    _ => true,
+                }
+            };
+            let min_ok = tightens(dec(&current.gas_rate_min), dec(min), |n, c| n >= c);
+            let max_ok = tightens(dec(&current.gas_rate_max), dec(max), |n, c| n <= c);
+            if min_ok && max_ok {
+                Direction::Tighten
+            } else {
+                Direction::Loosen
+            }
+        }
         // Un batch est tighten SEULEMENT si TOUS ses composants le sont (sinon un
         // desserrage caché passerait en instantané).
         ConfigUpdate::BatchUpdate(updates) => {

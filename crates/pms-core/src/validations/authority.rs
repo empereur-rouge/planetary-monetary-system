@@ -268,12 +268,20 @@ pub fn validate_payload_authority(
         // vérification (signature + binding `unlock_matches_address` contre le
         // `mint_authority` résolu du registre + anti-replay + cap) est faite au
         // persist (`do_persist_block_internal`), comme l'ownership d'un TxUtxo.
+        // SponsorPolicyUpdate est autorisé par la SIGNATURE du `creator` de
+        // l'asset (protocole 2.9), PAS par le coordinateur — même modèle que
+        // RoyaltyUpdate. La politique de sponsorisation engage l'argent du pool,
+        // qui appartient à celui qui l'a approvisionné : le coordinateur ne doit
+        // pas pouvoir l'ouvrir au spam ni couper le service d'un émetteur. La
+        // vérification (signature + binding `unlock_matches_address` contre le
+        // `creator` résolu du registre + version monotone) est faite au persist.
         PlainPayload::Genesis
         | PlainPayload::Mint { .. }
         | PlainPayload::TxUtxo(_)
         | PlainPayload::TokenBurn { .. }
         | PlainPayload::MarketSettle { .. }
         | PlainPayload::RoyaltyUpdate { .. }
+        | PlainPayload::SponsorPolicyUpdate { .. }
         | PlainPayload::CustodialMint { .. }
         | PlainPayload::Nft(_) => Ok(()),
     }

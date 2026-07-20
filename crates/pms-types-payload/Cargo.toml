@@ -10,6 +10,9 @@ pms-types-nft = { path = "../pms-types-nft" }
 pms-types-contract = { path = "../pms-types-contract" }
 pms-config = { path = "../pms-config" }
 serde = { version = "1.0.219", features = ["derive"] }
+# Validation des montants de sponsorisation (protocole 2.9) au plus près du type
+# qu'ils décorent. Déjà tiré transitivement via `pms-config` — coût de compilation nul.
+rust_decimal = "1"
 rand = "0.9"
 aes-gcm = { version = "0.10", features = [] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }

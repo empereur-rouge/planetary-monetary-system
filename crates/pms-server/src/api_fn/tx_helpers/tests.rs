@@ -355,3 +355,20 @@ fn change_is_excluded_across_address_forms() {
     );
     assert_eq!(taxable, taxable_same_form, "la forme d'adresse ne doit rien changer");
 }
+
+#[test]
+fn sponsor_decimals_match_amount_precision() {
+    // `SPONSOR_DECIMALS` (pms-types-payload) recopie la précision du protocole
+    // plutôt que d'importer `pms-token` dans le crate de types. Ce test est le
+    // verrou de cette recopie : si la précision monétaire bouge, la validation
+    // des montants de sponsorisation doit bouger avec, sinon elle continuerait
+    // d'imposer 8 décimales à des champs (gas_rate, daily_cap_pms,
+    // max_fee_per_tx_pms) que la couche arithmétique traiterait autrement.
+    println!("SPONSOR_DECIMALS = {}", pms_types_payload::SPONSOR_DECIMALS);
+    println!("Amount::DECIMALS  = {}", pms_token::Amount::DECIMALS);
+    assert_eq!(
+        pms_types_payload::SPONSOR_DECIMALS,
+        pms_token::Amount::DECIMALS,
+        "la précision des montants de sponsorisation a divergé de celle du protocole"
+    );
+}

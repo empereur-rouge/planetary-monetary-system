@@ -40,6 +40,10 @@ fn edenite_metadata() -> TokenMetadata {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     }
 }
 
@@ -59,6 +63,10 @@ fn gold_metadata() -> TokenMetadata {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     }
 }
 

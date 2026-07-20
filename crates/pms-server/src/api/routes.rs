@@ -114,6 +114,12 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         // Royalty change — returns the canonical message the CURRENT beneficiary
         // must sign to authorize a change (no block; non-custodial signing path).
         .route("/v1/royalty/prepare", post(crate::api_fn::market::royalty_prepare))
+        // Sponsor policy change (protocole 2.9) — returns the canonical message
+        // the asset CREATOR must sign (no block; non-custodial signing path).
+        .route(
+            "/v1/sponsor/policy/prepare",
+            post(crate::api_fn::sponsor::sponsor_policy_prepare),
+        )
         // Custodial mint prepare (protocole 2.8) — returns the message + nonce the
         // mint_authority must sign (no block; non-custodial signing path).
         .route(
@@ -155,6 +161,13 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/royalty/update",
             post(crate::api_fn::market::royalty_update),
+        )
+        // Sponsor policy change (protocole 2.9) — authorized by the asset
+        // CREATOR's signature (no admin token). Produces a SponsorPolicyUpdate
+        // block; the creator's signature is re-verified at consensus.
+        .route(
+            "/v1/sponsor/policy",
+            post(crate::api_fn::sponsor::sponsor_policy_update),
         )
         // Custodial provisioning (protocole 2.8) — create + mint token/SFT
         // authorized by the CREATOR's / mint_authority's key (NO admin token).
@@ -209,7 +222,14 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
 
     let token_routes = Router::new()
         .route("/v1/tokens", get(list_tokens))
-        .route("/v1/tokens/{asset_id}", get(get_token));
+        .route("/v1/tokens/{asset_id}", get(get_token))
+        // Sponsor policy (protocole 2.9) — public : un utilisateur doit pouvoir
+        // savoir AVANT de transiger s'il devra détenir du PMS, et un auditeur
+        // doit pouvoir lire les garde-fous d'un pool.
+        .route(
+            "/v1/sponsor/policy/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_policy),
+        );
 
     let history = Router::new()
         .route("/v1/history/encrypted", get(get_encrypted_history))

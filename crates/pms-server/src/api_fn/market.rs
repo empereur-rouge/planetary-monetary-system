@@ -130,6 +130,66 @@ pub(crate) async fn forge_persist_plain(
     }
 }
 
+/// Résout `(auth_pubkey_hex, auth_signature_b64)` pour une mutation de registre
+/// autorisée par signature détachée : soit le serveur signe avec la clé
+/// custodiée fournie (après avoir vérifié qu'elle EST l'autorisateur attendu),
+/// soit l'appelant fournit une signature pré-calculée et le coordinateur ne voit
+/// jamais la clé.
+///
+/// **Source unique** partagée par `royalty_update` (2.7) et `sponsor_policy_update`
+/// (2.9) — et destinée aux futures mutations signées du créateur. C'est le chemin
+/// d'AUTORISATION : deux copies manuscrites signifient qu'un durcissement futur
+/// (comparaison à temps constant, refus d'une clé ET d'une signature fournies
+/// ensemble, rate-limit) atterrit sur l'une et silencieusement pas sur l'autre.
+///
+/// `role` n'apparaît QUE dans la raison interne loggée — le message public d'un
+/// 403 reste volontairement vague (anti-enumeration).
+pub(crate) fn resolve_authorization(
+    private_key_b64: Option<&str>,
+    auth_pubkey_hex: Option<&str>,
+    auth_signature_b64: Option<&str>,
+    msg: &str,
+    expected_authorizer: &str,
+    role: &'static str,
+) -> Result<(String, String), ApiError> {
+    if let Some(pk_b64) = private_key_b64 {
+        let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
+            field: "authorizer_private_key_b64",
+            reason: e.to_string(),
+        })?;
+        if !pms_core::validations::ownership::unlock_matches_address(
+            &wallet.public_key_hex,
+            expected_authorizer,
+        ) {
+            return Err(ApiError::Forbidden {
+                reason: format!("provided key is not the {role}"),
+            });
+        }
+        let sig = wallet.sign(msg).map_err(|e| ApiError::Internal {
+            reason: format!("authorizer sign failed: {e:?}"),
+        })?;
+        return Ok((wallet.public_key_hex.clone(), sig));
+    }
+    match (auth_pubkey_hex, auth_signature_b64) {
+        // Voie pré-signée : le consensus re-vérifie tout (défense en profondeur).
+        (Some(pk), Some(sig)) => Ok((pk.to_string(), sig.to_string())),
+        _ => Err(ApiError::InvalidField {
+            field: "authorization",
+            reason: "provide authorizer_private_key_b64 OR (auth_pubkey_hex + auth_signature_b64)"
+                .into(),
+        }),
+    }
+}
+
+/// `resolve_meta` + 404 typé — le motif exact répété par tous les handlers de
+/// politique d'asset.
+pub(crate) fn resolve_meta_or_404(state: &AppState, asset_id: &str) -> Result<TokenMetadata, ApiError> {
+    resolve_meta(state, asset_id).ok_or_else(|| ApiError::NotFound {
+        kind: "asset",
+        id: asset_id.to_string(),
+    })
+}
+
 pub async fn market_settle(
     State(state): State<AppState>,
     Json(req): Json<SettleRequest>,
@@ -530,37 +590,14 @@ pub async fn royalty_update(
         current.royalty_version,
     );
 
-    // Obtenir (auth_pubkey_hex, auth_signature_b64).
-    let (auth_pubkey_hex, auth_signature_b64) = if let Some(pk_b64) = &req.authorizer_private_key_b64
-    {
-        // Voie custodiale : reconstruit le wallet, vérifie qu'il EST le
-        // bénéficiaire courant (403 Forbidden sinon), puis signe.
-        let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
-            field: "authorizer_private_key_b64",
-            reason: e.to_string(),
-        })?;
-        if !pms_core::validations::ownership::unlock_matches_address(
-            &wallet.public_key_hex,
-            &authorizer,
-        ) {
-            return Err(ApiError::Forbidden {
-                reason: "provided key is not the current royalty beneficiary".into(),
-            });
-        }
-        let sig = wallet.sign(&msg).map_err(|e| ApiError::Internal {
-            reason: format!("authorizer sign failed: {e:?}"),
-        })?;
-        (wallet.public_key_hex.clone(), sig)
-    } else if let (Some(pk), Some(sig)) = (&req.auth_pubkey_hex, &req.auth_signature_b64) {
-        // Voie pré-signée : le coordinateur ne voit jamais la clé. Persist vérifie.
-        (pk.clone(), sig.clone())
-    } else {
-        return Err(ApiError::InvalidField {
-            field: "authorization",
-            reason: "provide authorizer_private_key_b64 OR (auth_pubkey_hex + auth_signature_b64)"
-                .into(),
-        });
-    };
+    let (auth_pubkey_hex, auth_signature_b64) = resolve_authorization(
+        req.authorizer_private_key_b64.as_deref(),
+        req.auth_pubkey_hex.as_deref(),
+        req.auth_signature_b64.as_deref(),
+        &msg,
+        &authorizer,
+        "current royalty beneficiary",
+    )?;
 
     let payload = PlainPayload::RoyaltyUpdate {
         asset_id: req.asset_id.clone(),

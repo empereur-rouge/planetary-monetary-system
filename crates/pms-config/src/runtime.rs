@@ -179,11 +179,63 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emission_epoch_duration_sec: Option<u64>,
 
+    /// Couloir gouverné du `gas_rate` déclaré par un émetteur de token
+    /// (protocole 2.9) : prix minimum d'une unité d'asset custom, en PMS.
+    /// `None` = pas de plancher.
+    ///
+    /// Pourquoi un couloir et pas juste un plancher : l'émetteur a intérêt à
+    /// SOUS-déclarer (son pool se vide moins vite), et c'est le plancher de
+    /// frais réseau qui couvre ce cas. Mais en mode `Disabled`/`Preferred`
+    /// c'est l'UTILISATEUR qui paie — un émetteur malveillant pourrait
+    /// sur-déclarer pour faire brûler le PMS de ses propres utilisateurs. Le
+    /// couloir ferme les deux côtés.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate_min: Option<String>,
+    /// Borne haute du couloir. `None` = pas de plafond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate_max: Option<String>,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
     /// Timestamp Unix (ms) de la dernière mise à jour
     pub updated_at_timestamp: i64,
+}
+
+impl RuntimeConfig {
+    /// Vérifie qu'un `gas_rate` déclaré tient dans le couloir gouverné.
+    ///
+    /// **Source unique** partagée par le handler HTTP ET l'arm consensus — le
+    /// consensus ne fait jamais confiance à la couche HTTP, mais les deux
+    /// doivent appliquer EXACTEMENT la même règle. Deux copies manuscrites
+    /// avaient déjà divergé sur le cas non-parseable.
+    ///
+    /// Prend le taux **déjà parsé** (cf. `validate_sponsor_fields`, qui le
+    /// renvoie) : pas de re-parsing, donc pas de branche de repli silencieuse.
+    /// Une borne stockée non-parseable est ignorée — une config corrompue ne
+    /// doit pas bloquer un émetteur légitime, le format des bornes étant validé
+    /// à l'écriture de la config.
+    pub fn check_gas_rate_corridor(&self, gas_rate: Option<Decimal>) -> Result<(), String> {
+        let Some(rate) = gas_rate else {
+            return Ok(());
+        };
+        let bound = |raw: &Option<String>| {
+            raw.as_deref()
+                .map(str::trim)
+                .and_then(|s| Decimal::from_str_exact(s).ok())
+        };
+        if let Some(min) = bound(&self.gas_rate_min)
+            && rate < min
+        {
+            return Err(format!("gas_rate below the governed corridor minimum ({min})"));
+        }
+        if let Some(max) = bound(&self.gas_rate_max)
+            && rate > max
+        {
+            return Err(format!("gas_rate above the governed corridor maximum ({max})"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -213,6 +265,8 @@ impl Default for RuntimeConfig {
             emission_floor_bps: None,
             emission_target_bps: None,
             emission_epoch_duration_sec: None,
+            gas_rate_min: None,
+            gas_rate_max: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -266,6 +320,10 @@ impl RuntimeConfig {
             }
             ConfigUpdate::SetMinPow { bits } => {
                 new_config.min_pow_bits = *bits;
+            }
+            ConfigUpdate::SetGasRateCorridor { min, max } => {
+                new_config.gas_rate_min = min.clone();
+                new_config.gas_rate_max = max.clone();
             }
             ConfigUpdate::SetMaxMint { amount } => {
                 new_config.max_mint_per_block = *amount;
@@ -468,6 +526,15 @@ pub enum ConfigUpdate {
         epoch_duration_sec: u64,
     },
 
+    /// Définir le couloir gouverné du `gas_rate` de sponsorisation (protocole
+    /// 2.9). Montants decimal string (`None` = borne absente). Resserrer le
+    /// couloir n'invalide PAS les registres existants : le couloir est vérifié
+    /// à l'écriture d'une politique, pas à la lecture.
+    SetGasRateCorridor {
+        min: Option<String>,
+        max: Option<String>,
+    },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -478,6 +545,11 @@ impl ConfigUpdate {
         match self {
             Self::SetFeeRate { bps } => format!("SetFeeRate({}bps)", bps),
             Self::SetBaseFee { fee } => format!("SetBaseFee({})", fee),
+            Self::SetGasRateCorridor { min, max } => format!(
+                "SetGasRateCorridor(min={}, max={})",
+                min.as_deref().unwrap_or("none"),
+                max.as_deref().unwrap_or("none")
+            ),
             Self::SetCoordinatorFee { bps } => format!("SetCoordinatorFee({}bps)", bps),
             Self::SetTreasuryFee { bps } => format!("SetTreasuryFee({}bps)", bps),
             Self::SetMinPow { bits } => format!("SetMinPow({}bits)", bits),

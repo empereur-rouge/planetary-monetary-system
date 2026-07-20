@@ -551,13 +551,60 @@ Chaque test affiche ses valeurs clés en `println!` et n'est validé que sur la 
    remplacement par un prix de marché (`oracle-pms`, `amm-pms`) est un chantier
    distinct. Le couloir gouverné (§3) est ce qui rend la v1 tenable en attendant.
 2. **Sponsorisation des NFT/SFT** — cette spec couvre les transferts de tokens
-   fongibles. Étendre `mint_nft`/`burn_nft` au pool est mécaniquement identique mais
-   demande de décider quel pool paie pour une classe `collection:class`.
+   fongibles. Étendre `mint_nft`/`burn_nft` au pool est mécaniquement identique.
+   **Décision prise en phase 1 : le pool est PAR CLASSE, pas par collection.**
+   `SftClass` porte ses propres champs de sponsorisation et
+   `to_token_metadata()` les propage tels quels, donc chaque `collection:class`
+   a sa politique et aura son pool. Justification : une classe est déjà un asset
+   à part entière pour le moteur UTXO (supply, royalty, demurrage propres), et
+   deux classes d'une même collection peuvent avoir des économies très
+   différentes. Revenir à un pool par collection après la phase 2 coûterait une
+   migration de la CF `sponsor_pools` — c'est le moment de contredire ce choix,
+   pas après.
 3. **`add_to_fee_pool` hors WriteBatch** (§6.2①) — bug latent préexistant, à traiter
    dans un ticket séparé.
 4. **Cross-ledger** — un token bridgé vers un autre ledger n'y a pas de pool. Refus
    explicite ou pool par (ledger, asset) ? À trancher avant la phase 3.
-5. **Multiplicateur de congestion non opposable au client** (constaté en phase 0) —
+5. **Cache de politique d'asset — à construire EN phase 2, pas après.** La phase 2
+   lit la politique de sponsorisation à chaque transaction sponsorisée, côté
+   serveur (facturation) ET côté consensus. Or `get_token` est un point-read
+   RocksDB non caché suivi d'un `serde_json::from_slice` de tout le
+   `TokenMetadata`, et chaque montant de politique est une `String` re-parsée à
+   chaque transaction : une passe JSON + quatre parses décimaux par transaction,
+   sur un moteur qui tient 10k TPS. La forme visée est un
+   `DashMap<String, Arc<ResolvedAssetPolicy>>` de valeurs **pré-parsées**,
+   invalidé dans `put_token` et `put_sft_class` — les deux seuls écrivains, donc
+   l'invalidation est close par construction. À bâtir avec la facturation :
+   les compteurs RAM de la phase 4 (`per_address_daily_tx`) et le lookup
+   d'allowlist auront besoin du même point d'accroche, et glisser un cache sous
+   un chemin de facturation déjà vivant est le pire moment pour le faire.
+6. **`SftClass::to_token_metadata()` clone toute la struct pour lire un champ.**
+   Le résolveur de demurrage (`persist.rs`, par asset custom distinct et par
+   `TxUtxo`) matérialise un `TokenMetadata` entier pour ne lire que
+   `demurrage_bps_per_day`. Pré-existant, mais la phase 1 l'aggrave : une classe
+   sponsorisée ajoute jusqu'à 4 allocations (~150-250 ns/tx). Le correctif est un
+   résolveur à portée de champ, à faire **avec** le cache du point 5 — pas avant,
+   sinon on le refait deux fois.
+7. **`SponsorPolicyUpdate` est invisible dans l'activité et l'historique wallet.**
+   Les cinq sites de classification (`pms-storage/helpers/classify.rs`,
+   `pms-wallet/history.rs`, `pms-server/api_fn/activity/classify.rs`) ont un
+   catch-all `_ =>`, donc le nouveau payload compile sans y apparaître : aucune
+   erreur, aucun test rouge. Sans conséquence en phase 1 (aucun mouvement de
+   fonds), **inacceptable en phase 3** où `SponsorDeposit` / `SponsorWithdraw` /
+   `SponsorSettle` déplacent du PMS et doivent apparaître dans l'historique du
+   créateur. Le correctif durable n'est pas d'ajouter cinq lignes mais de rendre
+   ces `match` exhaustifs (retirer les `_ =>`), pour que le compilateur refuse
+   d'oublier les payloads de la phase 3. À faire au début de la phase 3, avec
+   l'adresse à indexer choisie et testée (attention aux formes d'adresse :
+   `auth_pubkey_hex` est une pubkey, pas la forme canonique bech32m du créateur).
+8. **`admin_create_token` pose une politique de sponsorisation sous token admin,
+   sans signature du créateur.** Défendable — sur ce chemin le créateur EST le
+   coordinateur — mais ça fait deux voies d'entrée à deux modèles de confiance
+   pour le même champ, et une seule est vérifiée au consensus. À revoir si le
+   chemin admin doit survivre à la phase 2. Ce handler renvoie aussi ses erreurs
+   en `{"error": ...}` au lieu de l'enveloppe `{"code", "message"}` — dette
+   pré-existante du handler entier, à traiter dans sa migration `ApiError`.
+9. **Multiplicateur de congestion non opposable au client** (constaté en phase 0) —
    `apply_fee_multiplier` s'applique aux chemins de cotation et de construction, pas
    au chemin de validation `wallet_send_tx`, qui reste un plancher hors congestion.
    L'y appliquer rejetterait une transaction honnêtement cotée par `prepare_tx`

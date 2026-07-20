@@ -13,6 +13,23 @@ use pms_types_payload::SftClass;
 
 impl SftClassStorage for RocksStore {
     fn put_sft_class(&self, class: &SftClass) -> Result<()> {
+        // Invariants de FORMAT, comme `put_token` → `validate_token_metadata`.
+        // Sans ça, `put_sft_class` était un `put_cf` brut : l'arm consensus
+        // `SftClassCreate` était le SEUL garde d'une classe SFT, alors que toute
+        // écriture de registre token passe par la couche storage. Un `gas_rate`
+        // malformé aurait atterri au registre, que le chemin de facturation
+        // (protocole 2.9 phase 2) lit et parse à chaque transaction.
+        pms_types_payload::validate_royalty_fields(
+            class.royalty_bps,
+            class.royalty_beneficiary.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("sft class {}: {e}", class.asset_id))?;
+        pms_types_payload::validate_sponsor_fields(
+            class.gas_rate.as_deref(),
+            class.sponsor_limits.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("sft class {}: {e}", class.asset_id))?;
+
         let cf = self.cf("sft_classes");
         let json = serde_json::to_vec(class)?;
         self.db.put_cf(&cf, class.asset_id.as_bytes(), &json)?;
@@ -105,6 +122,10 @@ mod tests {
             royalty_bps: None,
             royalty_beneficiary: None,
             royalty_version: 0,
+            gas_rate: None,
+            gas_sponsor_mode: None,
+            sponsor_limits: None,
+            sponsor_version: 0,
         }
     }
 

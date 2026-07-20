@@ -224,6 +224,47 @@ pub enum PlainPayload {
         /// royalty_beneficiary)`.
         auth_signature_b64: String,
     },
+    /// Met à jour la **politique de sponsorisation du gaz** d'un asset déjà
+    /// enregistré (token OU classe SFT) — protocole 2.9. **Autorisé par la
+    /// SIGNATURE du `creator`**, PAS par le coordinateur/admin.
+    ///
+    /// L'autorisateur est le `creator` et non le `mint_authority` : la politique
+    /// engage l'argent du pool de sponsorisation, qui appartient à celui qui l'a
+    /// approvisionné, pas à celui qui a le droit d'émettre des unités. Les deux
+    /// rôles sont volontairement dissociables (un opérateur custodial peut
+    /// détenir le `mint_authority` sans pouvoir toucher à la trésorerie).
+    ///
+    /// Les trois champs sont les nouvelles valeurs **ABSOLUES** à écrire, mêmes
+    /// sémantiques que sur [`TokenMetadata`] (`None` ⇒ champ effacé, donc
+    /// `gas_sponsor_mode: None` ⇒ retour à [`GasSponsorMode::Disabled`] et
+    /// `sponsor_limits: None` ⇒ **plus aucun garde-fou**).
+    ///
+    /// # Autorité (consensus)
+    /// Le validateur EXIGE que `auth_signature_b64` soit une signature valide de
+    /// `auth_pubkey_hex` sur [`sponsor_policy_update_signing_message`], ET que
+    /// `auth_pubkey_hex` dérive l'adresse `creator` de l'asset. Le bloc reste
+    /// forgé par le Coordinator (single-writer) mais le Coordinator NE PEUT PAS
+    /// modifier la politique sans cette signature. Anti-replay : la signature
+    /// commit à `sponsor_version`, qui avance à chaque application.
+    SponsorPolicyUpdate {
+        /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
+        asset_id: String,
+        /// Nouveau mode (`None` ⇒ `Disabled`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gas_sponsor_mode: Option<GasSponsorMode>,
+        /// Nouveau prix d'une unité en PMS (`None` ⇒ pas de composante
+        /// proportionnelle). Borné par le couloir gouverné.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gas_rate: Option<String>,
+        /// Nouveaux garde-fous (`None` ⇒ aucune limite).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sponsor_limits: Option<SponsorLimits>,
+        /// Clé publique secp256k1 (hex sec1) de l'AUTORISATEUR = `creator`.
+        auth_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) de l'autorisateur sur
+        /// [`sponsor_policy_update_signing_message`].
+        auth_signature_b64: String,
+    },
     /// Mint d'un asset custom (token fongible OU classe SFT) autorisé par la
     /// **signature du wallet `mint_authority`** embarquée — PAS par le token admin
     /// du DAG (protocole 2.8, provisionnement custodial). Modèle exact de
@@ -531,6 +572,53 @@ pub fn royalty_update_signing_message(
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Message canonique que le `creator` d'un asset signe pour AUTORISER un
+/// changement de **politique de sponsorisation du gaz** (protocole 2.9).
+///
+/// Même contrat que [`royalty_update_signing_message`] : domaine dédié, bound au
+/// `network_id` (anti-replay cross-chain), **source UNIQUE** partagée par le
+/// signeur (endpoint/SDK) et le validateur consensus, et commit à la version
+/// COURANTE (`current_version` = `sponsor_version`) — une signature capturée
+/// sur-DAG est morte dès qu'un changement a atterri.
+///
+/// La signature commit aux TROIS champs de politique, garde-fous compris : sans
+/// ça, un intermédiaire pourrait rejouer une autorisation de changement de mode
+/// en y greffant des `sponsor_limits` vides et ouvrir le pool au spam.
+pub fn sponsor_policy_update_signing_message(
+    network_id: &str,
+    asset_id: &str,
+    gas_sponsor_mode: Option<GasSponsorMode>,
+    gas_rate: Option<&str>,
+    sponsor_limits: Option<&SponsorLimits>,
+    current_version: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        asset_id: &'a str,
+        gas_sponsor_mode: Option<GasSponsorMode>,
+        gas_rate: Option<&'a str>,
+        sponsor_limits: Option<&'a SponsorLimits>,
+        current_version: u64,
+    }
+    let canon = Canon {
+        domain: "pms-sponsor-policy-v1",
+        network_id,
+        asset_id,
+        gas_sponsor_mode,
+        gas_rate,
+        sponsor_limits,
+        current_version,
+    };
+    // Infaillible et déterministe : champs scalaires / `&str` / struct à ordre
+    // de déclaration fixe. `.expect` plutôt qu'un fail-open vers un hash
+    // constant (ne jamais dégrader silencieusement un message de sécurité).
+    let bytes = serde_json::to_vec(&canon).expect("canonical sponsor message is infallible");
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Message canonique que le `mint_authority` d'un asset signe pour AUTORISER un
 /// mint custodial (protocole 2.8). Bound au `network_id` (anti-replay cross-chain)
 /// + domaine dédié. Renvoie le SHA-256 hex du JSON canonique
@@ -629,6 +717,134 @@ pub fn validate_royalty_fields(
     Ok(())
 }
 
+/// Mode de sponsorisation du gaz d'un asset custom (protocole 2.9).
+///
+/// Détermine QUI paie le frais de protocole — toujours libellé en PMS — quand
+/// une transaction porte cet asset. Le PMS natif (`asset_id = None`) n'est
+/// jamais sponsorisé.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum GasSponsorMode {
+    /// L'utilisateur paie en PMS, sinon la transaction est refusée. Défaut —
+    /// comportement historique, et le seul qui ne coûte rien à l'émetteur.
+    #[default]
+    Disabled,
+    /// L'utilisateur paie s'il détient du PMS, sinon le pool de l'émetteur paie.
+    /// Migration douce d'une base d'utilisateurs déjà pourvue en PMS.
+    Preferred,
+    /// Le pool de l'émetteur paie toujours ; l'utilisateur ne touche jamais de
+    /// PMS. Cible « UX sans crypto visible » d'un token d'entreprise.
+    Required,
+}
+
+/// Garde-fous anti-vidange du pool de sponsorisation (protocole 2.9 §8).
+///
+/// Sans limites, un pool sponsorisé est **vidable** : un attaquant détenant une
+/// seule unité du token spamme des transferts de poussière et brûle les PMS de
+/// l'émetteur. C'est le problème classique des paymasters ERC-4337 — les
+/// limites ne sont pas un confort, elles sont ce qui rend la sponsorisation
+/// déployable sur un réseau ouvert.
+///
+/// Montants en decimal string (jamais de `f64` : [`TokenMetadata`] dérive `Eq`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SponsorLimits {
+    /// Plafond de dépense du pool sur une fenêtre glissante de 24 h, en PMS.
+    /// `None` = pas de plafond. **Durable** (compté dans la CF du pool) : c'est
+    /// de l'argent, il ne doit pas se réinitialiser au redémarrage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cap_pms: Option<String>,
+    /// Quota de transactions sponsorisées par adresse et par 24 h. `None` = pas
+    /// de quota. Compté **en RAM** : une écriture CF par transaction et par
+    /// adresse serait une amplification d'écriture inacceptable dans le chemin
+    /// chaud. Perdre le compteur au redémarrage est acceptable pour un rate
+    /// limit — l'exposition résiduelle reste bornée par `daily_cap_pms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_address_daily_tx: Option<u32>,
+    /// Montant de transfert minimum, en unités du token, pour être éligible à
+    /// la sponsorisation. Tue le spam de poussière. `None` = pas de minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_transfer_amount: Option<String>,
+    /// Frais maximum sponsorisé pour UNE transaction, en PMS. Borne
+    /// l'exposition du pool au multiplicateur de congestion. `None` = pas de
+    /// borne.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fee_per_tx_pms: Option<String>,
+    /// Si `true`, seules les adresses inscrites par l'émetteur sont
+    /// sponsorisées. Le mode le plus restrictif, pour un token dont les
+    /// utilisateurs sont connus (employés, clients enrôlés).
+    #[serde(default)]
+    pub allowlist_only: bool,
+}
+
+/// Valide le **format** des champs de sponsorisation partagés par
+/// [`TokenMetadata`] et [`SftClass`] (protocole 2.9).
+///
+/// **Source unique** : appelée par le registre token (`validate_token_metadata`)
+/// ET par l'arm consensus `SponsorPolicyUpdate`, pour que la règle ne puisse pas
+/// diverger entre création et mise à jour.
+///
+/// Ne vérifie QUE ce qui est invariant : décimales parseables, positives, au plus
+/// 8 décimales, quotas non nuls. Le **couloir gouverné** sur `gas_rate`
+/// (`[gas_rate_min, gas_rate_max]` de la `RuntimeConfig`) est vérifié séparément
+/// là où la config runtime est disponible — c'est un paramètre de gouvernance,
+/// pas un invariant de format, et il peut bouger sans invalider le registre.
+/// Précision maximale d'un montant de sponsorisation. Doit rester égale à
+/// `pms_token::Amount::DECIMALS` — la valeur est recopiée ici plutôt
+/// qu'importée pour ne pas faire dépendre le crate de types du crate monétaire ;
+/// le test `sponsor_decimals_match_amount_precision` (pms-token) verrouille
+/// l'égalité.
+pub const SPONSOR_DECIMALS: u32 = 8;
+
+/// Renvoie le `gas_rate` **déjà parsé** quand il est présent, pour que l'appelant
+/// n'ait pas à re-parser une chaîne qu'on vient de valider. C'est ce
+/// re-parsing qui avait fait diverger les deux vérifications de couloir : l'une
+/// échouait proprement, l'autre substituait `0` via `unwrap_or_default()`.
+pub fn validate_sponsor_fields(
+    gas_rate: Option<&str>,
+    sponsor_limits: Option<&SponsorLimits>,
+) -> Result<Option<rust_decimal::Decimal>, String> {
+    /// Un montant de sponsorisation : décimal, > 0, ≤ [`SPONSOR_DECIMALS`].
+    fn check_positive_decimal(field: &str, raw: &str) -> Result<rust_decimal::Decimal, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(format!("{field} cannot be empty"));
+        }
+        let d = rust_decimal::Decimal::from_str_exact(s)
+            .map_err(|e| format!("{field} is not a valid decimal: {e}"))?;
+        if d <= rust_decimal::Decimal::ZERO {
+            return Err(format!("{field} must be > 0, got {s}"));
+        }
+        if d.scale() > SPONSOR_DECIMALS {
+            return Err(format!("{field} exceeds {SPONSOR_DECIMALS} decimals, got {s}"));
+        }
+        Ok(d)
+    }
+
+    let parsed_rate = match gas_rate {
+        Some(rate) => Some(check_positive_decimal("gas_rate", rate)?),
+        None => None,
+    };
+
+    if let Some(limits) = sponsor_limits {
+        if let Some(v) = limits.daily_cap_pms.as_deref() {
+            check_positive_decimal("daily_cap_pms", v)?;
+        }
+        if let Some(v) = limits.min_transfer_amount.as_deref() {
+            check_positive_decimal("min_transfer_amount", v)?;
+        }
+        if let Some(v) = limits.max_fee_per_tx_pms.as_deref() {
+            check_positive_decimal("max_fee_per_tx_pms", v)?;
+        }
+        if limits.per_address_daily_tx == Some(0) {
+            // Un quota de 0 interdirait TOUTE sponsorisation en gardant le mode
+            // affiché comme actif — piège de configuration. `None` est la façon
+            // d'exprimer « pas de quota », `Disabled` celle de tout couper.
+            return Err("per_address_daily_tx must be > 0 (use None for no quota)".into());
+        }
+    }
+
+    Ok(parsed_rate)
+}
+
 /// Métadonnées d'un token enregistré dans le DAG.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenMetadata {
@@ -695,9 +911,46 @@ pub struct TokenMetadata {
     /// jamais être rejouée (la version aura avancé). `0` = jamais modifiée.
     #[serde(default)]
     pub royalty_version: u64,
+    /// Prix déclaré d'UNE unité de cet asset, en PMS (protocole 2.9). Sert
+    /// d'unique pont entre un montant libellé en unités du token et le frais de
+    /// protocole, qui est toujours libellé en PMS : le moteur ne connaît aucun
+    /// prix de marché.
+    ///
+    /// `None` ⇒ pas de composante proportionnelle : seul le plancher réseau
+    /// s'applique. Borné par le couloir gouverné `[gas_rate_min, gas_rate_max]`
+    /// — sous-déclarer léserait le réseau (le plancher couvre ce cas), mais
+    /// sur-déclarer ferait brûler le PMS des utilisateurs eux-mêmes en mode
+    /// `Disabled`/`Preferred`, où c'est l'utilisateur qui paie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate: Option<String>,
+    /// Qui paie le gaz des transactions portant cet asset. `None` ⇒
+    /// [`GasSponsorMode::Disabled`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_sponsor_mode: Option<GasSponsorMode>,
+    /// Garde-fous anti-vidange du pool. `None` ⇒ aucune limite — à ne PAS
+    /// laisser tel quel sur un réseau ouvert, cf. [`SponsorLimits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor_limits: Option<SponsorLimits>,
+    /// Compteur monotone **anti-replay** des changements de politique de
+    /// sponsorisation (protocole 2.9). Même mécanique que `royalty_version` :
+    /// la signature d'autorisation commit à la version COURANTE via
+    /// [`sponsor_policy_update_signing_message`], donc une signature capturée
+    /// sur-DAG est morte dès qu'un changement a atterri. Compteur **distinct**
+    /// de `royalty_version` : les deux politiques ont des autorisateurs
+    /// différents (bénéficiaire courant vs créateur) et ne doivent pas
+    /// s'invalider mutuellement.
+    #[serde(default)]
+    pub sponsor_version: u64,
 }
 
 impl TokenMetadata {
+    /// Mode de sponsorisation **effectif** : `None` ⇒ [`GasSponsorMode::Disabled`].
+    /// Source unique partagée par le chemin de facturation serveur ET le
+    /// validateur consensus.
+    pub fn effective_sponsor_mode(&self) -> GasSponsorMode {
+        self.gas_sponsor_mode.unwrap_or_default()
+    }
+
     /// Résout la politique royalty **effective** de cet asset pour un settlement
     /// marketplace : `Some((bps, beneficiary))` si `royalty_bps > 0`, sinon
     /// `None`. Le bénéficiaire est `royalty_beneficiary` s'il est non-vide, à
@@ -777,6 +1030,22 @@ pub struct SftClass {
     /// de [`TokenMetadata`]). `0` = jamais modifiée.
     #[serde(default)]
     pub royalty_version: u64,
+    /// Prix déclaré d'une unité de la classe, en PMS (cf. champ homonyme de
+    /// [`TokenMetadata`]). Une classe SFT est un asset fongible pour le moteur
+    /// UTXO : sa sponsorisation obéit exactement aux mêmes règles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate: Option<String>,
+    /// Qui paie le gaz des transactions portant cette classe. `None` ⇒
+    /// [`GasSponsorMode::Disabled`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_sponsor_mode: Option<GasSponsorMode>,
+    /// Garde-fous anti-vidange du pool (cf. [`SponsorLimits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor_limits: Option<SponsorLimits>,
+    /// Compteur monotone anti-replay des changements de politique de
+    /// sponsorisation (cf. champ homonyme de [`TokenMetadata`]).
+    #[serde(default)]
+    pub sponsor_version: u64,
 }
 
 impl SftClass {
@@ -801,6 +1070,13 @@ impl SftClass {
             royalty_bps: self.royalty_bps,
             royalty_beneficiary: self.royalty_beneficiary.clone(),
             royalty_version: self.royalty_version,
+            // La sponsorisation du gaz (2.9) est reprise telle quelle : une
+            // classe SFT est un asset fongible pour le moteur UTXO, donc son
+            // gaz se facture et se sponsorise par le MÊME chemin qu'un token.
+            gas_rate: self.gas_rate.clone(),
+            gas_sponsor_mode: self.gas_sponsor_mode,
+            sponsor_limits: self.sponsor_limits.clone(),
+            sponsor_version: self.sponsor_version,
         }
     }
 }
@@ -809,7 +1085,7 @@ impl SftClass {
 mod royalty_tests {
     use super::*;
 
-    fn base_meta() -> TokenMetadata {
+    pub(super) fn base_meta() -> TokenMetadata {
         TokenMetadata {
             asset_id: "tkn".into(),
             symbol: "TKN".into(),
@@ -825,6 +1101,10 @@ mod royalty_tests {
             royalty_bps: None,
             royalty_beneficiary: None,
             royalty_version: 0,
+            gas_rate: None,
+            gas_sponsor_mode: None,
+            sponsor_limits: None,
+            sponsor_version: 0,
         }
     }
 
@@ -944,10 +1224,200 @@ mod royalty_tests {
             royalty_bps: Some(1500),
             royalty_beneficiary: None,
             royalty_version: 0,
+            gas_rate: None,
+            gas_sponsor_mode: None,
+            sponsor_limits: None,
+            sponsor_version: 0,
         };
         let tm = class.to_token_metadata();
         println!("SFT class royalty → token_metadata: {:?}", tm.effective_royalty());
         // Beneficiary defaults to the class CREATOR (the artist), not the mint_authority.
         assert_eq!(tm.effective_royalty(), Some((1500, "pms1artist".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod sponsor_tests {
+    use super::*;
+
+    fn limits() -> SponsorLimits {
+        SponsorLimits {
+            daily_cap_pms: Some("50".into()),
+            per_address_daily_tx: Some(20),
+            min_transfer_amount: Some("0.5".into()),
+            max_fee_per_tx_pms: Some("0.01".into()),
+            allowlist_only: false,
+        }
+    }
+
+    #[test]
+    fn sponsor_policy_signing_message_golden() {
+        // Vecteurs GOLDEN pour la parité cross-implémentation (SDK TypeScript).
+        // Le SDK DOIT produire le MÊME JSON compact (ordre = déclaration, sans
+        // espaces, `None`→`null`, enum en string, champs optionnels de
+        // SponsorLimits ABSENTS si None) puis SHA-256 hex.
+        //
+        // Vecteur 1 — politique minimale. JSON attendu :
+        //   {"domain":"pms-sponsor-policy-v1","network_id":"pms-dev-v1",
+        //    "asset_id":"edenite","gas_sponsor_mode":"Required",
+        //    "gas_rate":"0.0004","sponsor_limits":null,"current_version":0}
+        let v1 = sponsor_policy_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            Some(GasSponsorMode::Required),
+            Some("0.0004"),
+            None,
+            0,
+        );
+        // Vecteur 2 — tout à None (politique effacée), version avancée.
+        let v2 = sponsor_policy_update_signing_message("pms-dev-v1", "col:cls", None, None, None, 7);
+        // Vecteur 3 — avec garde-fous complets.
+        let l = limits();
+        let v3 = sponsor_policy_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            Some(GasSponsorMode::Preferred),
+            Some("0.0004"),
+            Some(&l),
+            2,
+        );
+        println!("GOLDEN sponsor v1 = {v1}");
+        println!("GOLDEN sponsor v2 = {v2}");
+        println!("GOLDEN sponsor v3 = {v3}");
+        assert_eq!(v1, "f4aceb306cad5a4586f5974b2c75203b8ee3dd1908b74ddbd0fefac45945c529", "PIN sponsor v1");
+        assert_eq!(v2, "c86324e719556fd72d0d81210eb8cebe4692b5b53b802ce901df2fbf2d8d0154", "PIN sponsor v2");
+        assert_eq!(v3, "2e35a393dd555c3b2d79a53726e6f76bf6b7236360683f3d2f45724ab8af5003", "PIN sponsor v3");
+    }
+
+    #[test]
+    fn every_policy_field_is_bound_to_the_signature() {
+        // Si un champ n'entrait PAS dans le message signé, un intermédiaire
+        // pourrait rejouer une autorisation en le modifiant — typiquement vider
+        // les garde-fous et ouvrir le pool au spam. Chaque variation DOIT donner
+        // un hash différent.
+        let l = limits();
+        let base = sponsor_policy_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            Some(GasSponsorMode::Required),
+            Some("0.0004"),
+            Some(&l),
+            1,
+        );
+
+        let mut no_cap = limits();
+        no_cap.daily_cap_pms = None;
+        let mut allowlist = limits();
+        allowlist.allowlist_only = true;
+
+        let variants = [
+            ("mode", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Preferred), Some("0.0004"), Some(&l), 1)),
+            ("gas_rate", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0005"), Some(&l), 1)),
+            ("limits absents", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), None, 1)),
+            ("daily_cap effacé", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&no_cap), 1)),
+            ("allowlist_only", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&allowlist), 1)),
+            ("version", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 2)),
+            ("network_id", sponsor_policy_update_signing_message("pms-main-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 1)),
+            ("asset_id", sponsor_policy_update_signing_message("pms-dev-v1", "other", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 1)),
+        ];
+        println!("base            = {base}");
+        for (label, h) in &variants {
+            println!("{label:<16} = {h}");
+            assert_ne!(
+                *h, base,
+                "le champ « {label} » n'est PAS lié à la signature — rejouable"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_sponsor_fields_rejects_bad_amounts() {
+        let cases: [(&str, Option<&str>, Option<SponsorLimits>); 5] = [
+            ("gas_rate négatif", Some("-1"), None),
+            ("gas_rate zéro", Some("0"), None),
+            ("gas_rate 9 décimales", Some("0.000000001"), None),
+            ("gas_rate vide", Some("  "), None),
+            (
+                "quota à 0",
+                None,
+                Some(SponsorLimits {
+                    per_address_daily_tx: Some(0),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (label, rate, lim) in cases {
+            let err = validate_sponsor_fields(rate, lim.as_ref())
+                .expect_err(&format!("« {label} » aurait dû être rejeté"));
+            println!("{label:<22} → rejeté : {err}");
+        }
+
+        // Cas valides : rien, un taux plausible, des limites complètes.
+        let l = limits();
+        for (label, rate, lim) in [
+            ("aucune politique", None, None),
+            ("taux seul", Some("0.0004"), None),
+            ("taux + limites", Some("0.0004"), Some(&l)),
+        ] {
+            validate_sponsor_fields(rate, lim).unwrap_or_else(|e| panic!("« {label} » : {e}"));
+            println!("{label:<22} → accepté");
+        }
+    }
+
+    #[test]
+    fn sft_class_carries_sponsor_policy_into_token_metadata() {
+        // Une classe SFT est un asset fongible pour le moteur UTXO : sa politique
+        // de sponsorisation DOIT traverser la projection, sinon le chemin de
+        // facturation (qui ne voit qu'un TokenMetadata) la perdrait silencieusement.
+        let l = limits();
+        let class = SftClass {
+            asset_id: "col:cls".into(),
+            collection_id: "col".into(),
+            class_id: "cls".into(),
+            name: "Item".into(),
+            uri: None,
+            attributes: None,
+            decimals: 0,
+            max_supply: Some("10".into()),
+            demurrage_bps_per_day: None,
+            creator: "pms1artist".into(),
+            mint_authority: "pms1coord".into(),
+            royalty_bps: None,
+            royalty_beneficiary: None,
+            royalty_version: 0,
+            gas_rate: Some("0.0004".into()),
+            gas_sponsor_mode: Some(GasSponsorMode::Required),
+            sponsor_limits: Some(l.clone()),
+            sponsor_version: 5,
+        };
+        let tm = class.to_token_metadata();
+        println!("classe SFT → TokenMetadata :");
+        println!("  mode    : {:?}", tm.effective_sponsor_mode());
+        println!("  gas_rate: {:?}", tm.gas_rate);
+        println!("  limites : {:?}", tm.sponsor_limits);
+        println!("  version : {}", tm.sponsor_version);
+        assert_eq!(tm.effective_sponsor_mode(), GasSponsorMode::Required);
+        assert_eq!(tm.gas_rate.as_deref(), Some("0.0004"));
+        assert_eq!(tm.sponsor_limits, Some(l));
+        assert_eq!(tm.sponsor_version, 5, "la version doit traverser, sinon le rejeu redevient possible");
+    }
+
+    #[test]
+    fn absent_mode_means_disabled() {
+        // Le défaut DOIT être « personne ne sponsorise » : un asset créé avant
+        // 2.9 (champ absent du JSON) ne doit pas se mettre à puiser dans un pool.
+        let mut meta = super::royalty_tests::base_meta();
+        meta.gas_sponsor_mode = None;
+        println!("mode effectif sans champ : {:?}", meta.effective_sponsor_mode());
+        assert_eq!(meta.effective_sponsor_mode(), GasSponsorMode::Disabled);
+
+        // Et la désérialisation d'un JSON pré-2.9 doit donner exactement ça.
+        let legacy = r#"{"asset_id":"tkn","symbol":"TKN","name":"Token","decimals":8,
+            "creator":"pms1creator","mint_authority":"pms1creator"}"#;
+        let parsed: TokenMetadata = serde_json::from_str(legacy).expect("JSON pré-2.9 lisible");
+        println!("TokenMetadata pré-2.9 → mode {:?}, version {}", parsed.effective_sponsor_mode(), parsed.sponsor_version);
+        assert_eq!(parsed.effective_sponsor_mode(), GasSponsorMode::Disabled);
+        assert_eq!(parsed.sponsor_version, 0);
+        assert!(parsed.gas_rate.is_none());
     }
 }

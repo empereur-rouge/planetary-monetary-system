@@ -60,6 +60,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P1 — politique de sponsorisation par asset)
+
+- **feat(types)** : quatre champs additifs sur `TokenMetadata` **et** `SftClass`
+  (propagés par `to_token_metadata()`) — `gas_sponsor_mode` (`Disabled` /
+  `Preferred` / `Required`, défaut `Disabled`), `gas_rate` (prix déclaré d'une
+  unité en PMS, seul pont entre un montant en unités de token et un frais
+  libellé en PMS), `sponsor_limits` (garde-fous anti-vidange) et
+  `sponsor_version` (compteur monotone anti-rejeu, **distinct** de
+  `royalty_version` : les deux politiques ont des autorisateurs différents et ne
+  doivent pas s'invalider mutuellement). Tous `#[serde(default)]` — un registre
+  pré-2.9 se relit à l'identique et vaut `Disabled`.
+- **feat(consensus)** : nouveau `PlainPayload::SponsorPolicyUpdate`, **autorisé
+  par la signature du `creator`** et non par le token admin — la politique
+  engage l'argent du pool, qui appartient à celui qui l'approvisionne, pas à
+  celui qui a le droit d'émettre des unités. Modèle cloné de `RoyaltyUpdate` :
+  message canonique domaine-taggé lié au `network_id` et à la version courante,
+  `verify_detached_signature` + `unlock_matches_address` contre le `creator`
+  résolu du registre, écriture dans le MÊME ordre de résolution que la lecture
+  (token puis classe SFT). Vecteurs golden pinnés côté Rust pour la parité SDK.
+- **feat(api)** : `GET /v1/sponsor/policy/{asset_id}` (public — un utilisateur
+  doit pouvoir savoir avant de transiger s'il devra détenir du PMS, un auditeur
+  doit pouvoir lire les garde-fous), `POST /v1/sponsor/policy/prepare` et
+  `POST /v1/sponsor/policy` (API-key, jamais admin). Les 4 endpoints de création
+  de token / classe SFT acceptent la politique via un `SponsorPolicyInput`
+  aplati — mutualisé pour qu'aucun des quatre ne puisse dériver.
+- **feat(governance)** : `ConfigUpdate::SetGasRateCorridor` — couloir gouverné
+  `[gas_rate_min, gas_rate_max]`, palier `Operator`. Un émetteur a intérêt à
+  **sous**-déclarer son `gas_rate` (son pool se vide moins vite) et le plancher
+  de frais réseau couvre ce cas ; mais en mode `Disabled`/`Preferred` c'est
+  l'**utilisateur** qui paie, donc sur-déclarer ferait brûler le PMS de ses
+  propres utilisateurs. Le couloir ferme les deux côtés. Poser ou resserrer des
+  bornes est classé **`Tighten`** (timelock instantané) : ça réduit la latitude
+  des émetteurs. Élargir ou retirer une borne est un `Loosen` (timelock plein).
+- **feat(validation)** : `validate_sponsor_fields` — source unique partagée par
+  le registre token et l'arm consensus (montants > 0, ≤ 8 décimales, quota
+  `per_address_daily_tx` jamais à 0, qui interdirait toute sponsorisation en
+  affichant un mode actif). Le **couloir** est vérifié séparément là où la
+  `RuntimeConfig` est disponible (handler ET consensus, qui ne fait jamais
+  confiance à la couche HTTP) : c'est un paramètre de gouvernance, pas un
+  invariant de registre — le resserrer n'invalide donc pas rétroactivement des
+  tokens déjà enregistrés et légitimes.
+
+### Changed (P1)
+
+- **changed(protocol)** : `DAG_VERSION` `3.16.0 → 3.17.0` (payload additif,
+  MINOR, migration auto, pas de wipe ; `CURRENT_VER` reste 13 — aucun nouveau
+  CF). ⚠️ Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
+  `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.
+- **changed(api)** : `API_VERSION` `42 → 43`.
+
 ### Changed (P0)
 
 - **changed(api)** : `API_VERSION` `41 → 42`. `POST /v1/estimate-fee` renvoie un

@@ -70,6 +70,10 @@ pub struct CreateSftClassCustodialRequest {
     pub royalty_bps: Option<u32>,
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     /// Clé privée base64 du CRÉATEUR (custodiée). `creator = mint_authority =`
     /// l'adresse dérivée. C'est cette clé qui autorisera les mints (Q1/Q2).
     pub creator_private_key_b64: String,
@@ -85,6 +89,7 @@ pub async fn create_sft_class_custodial(
     })?;
     let creator_addr = wallet.get_address(&state.settings.address.hrp);
     let asset_id = format!("{}:{}", req.collection_id, req.class_id);
+    req.sponsor.validate(&state)?;
     // La validation (format collection:class, unicité, royalty, claim de collection
     // anti-squat) vit au consensus (`SftClassCreate` arm). Handler = thin forge.
     let class = SftClass {
@@ -102,6 +107,10 @@ pub async fn create_sft_class_custodial(
         royalty_bps: req.royalty_bps.filter(|b| *b > 0),
         royalty_beneficiary: req.royalty_beneficiary,
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
     let block_id =
         forge_persist_plain(&state, PlainPayload::SftClassCreate(class), "SftClassCreateCustodial")
@@ -141,6 +150,10 @@ pub struct CreateTokenCustodialRequest {
     pub royalty_bps: Option<u32>,
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     pub creator_private_key_b64: String,
 }
 
@@ -178,6 +191,7 @@ pub async fn create_token_custodial(
         reason: e.to_string(),
     })?;
     let creator_addr = wallet.get_address(&state.settings.address.hrp);
+    req.sponsor.validate(&state)?;
     let metadata = TokenMetadata {
         asset_id: req.asset_id.clone(),
         symbol: req.symbol,
@@ -193,6 +207,10 @@ pub async fn create_token_custodial(
         royalty_bps: req.royalty_bps.filter(|b| *b > 0),
         royalty_beneficiary: req.royalty_beneficiary,
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
     // Le registre token n'est PAS reconstruit depuis le DAG (à la différence des
     // classes SFT) → on l'enregistre directement, puis on forge un bloc TokenCreate

@@ -1166,6 +1166,15 @@ where
             ) {
                 return Ok(PutResult::Rejected(format!("sft class: {e}")));
             }
+            // sponsorisation du gaz (2.9) : format des montants + quotas non nuls.
+            // Rejeté ICI pour un message de consensus précis, ET re-vérifié par
+            // `put_sft_class` (invariant de store) — un écrivain futur qui
+            // court-circuiterait cet arm ne peut pas corrompre le registre.
+            if let Err(e) =
+                pms_types::validate_sponsor_fields(class.gas_rate.as_deref(), class.sponsor_limits.as_ref())
+            {
+                return Ok(PutResult::Rejected(format!("sft class: {e}")));
+            }
             // ANTI-SQUAT de collection (protocole 2.8, Q4) — la 1ʳᵉ classe d'une
             // `collection_id` en fixe le propriétaire (`creator`) ; toute classe
             // suivante sous la même collection DOIT porter le MÊME `creator`. Sans
@@ -1358,6 +1367,147 @@ where
                 },
                 Err(e) => {
                     return Ok(PutResult::Rejected(format!("royalty update lookup: {e}")));
+                }
+            }
+        }
+
+        // 1.sponsor) Mise à jour de la politique de sponsorisation du gaz d'un
+        // asset existant (protocole 2.9). AUTORISÉE PAR LA SIGNATURE DU
+        // `creator` (pas le coordinateur) : la politique engage l'argent du
+        // pool de sponsorisation, qui appartient à celui qui l'approvisionne.
+        // Le Coordinator forge le bloc mais ne peut ni ouvrir le pool d'un
+        // émetteur au spam, ni couper son service. Modèle exact de
+        // `RoyaltyUpdate` — dont il partage la discipline : lecture de la
+        // politique COURANTE fail-closed, signature liée à la version courante,
+        // écriture dans le MÊME ordre de résolution que la lecture.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::SponsorPolicyUpdate {
+            asset_id,
+            gas_sponsor_mode,
+            gas_rate,
+            sponsor_limits,
+            auth_pubkey_hex,
+            auth_signature_b64,
+        })) = &payload
+        {
+            // (a) Format des montants (source unique, partagée avec le registre).
+            //     Renvoie le taux DÉJÀ parsé — le couloir (c) le réutilise tel
+            //     quel, au lieu de re-parser la chaîne et de devoir inventer un
+            //     repli sur l'échec.
+            let parsed_rate =
+                match pms_types::validate_sponsor_fields(gas_rate.as_deref(), sponsor_limits.as_ref())
+                {
+                    Ok(r) => r,
+                    Err(e) => return Ok(PutResult::Rejected(format!("sponsor policy: {e}"))),
+                };
+
+            // (b) Politique COURANTE, fail-closed : un asset inconnu ou une
+            // erreur de store REJETTE, jamais un "None" silencieux.
+            let current_meta = match self.resolve_asset_metadata_strict(asset_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor policy: asset not found: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor policy lookup: {e}")));
+                }
+            };
+
+            // (c) Couloir gouverné. MÊME fonction que le handler
+            // (`RuntimeConfig::check_gas_rate_corridor`) : le consensus ne fait
+            // jamais confiance à la couche HTTP, mais les deux DOIVENT appliquer
+            // exactement la même règle. Message public volontairement vague
+            // (anti-enumeration de la config) ; le détail est loggé.
+            if parsed_rate.is_some()
+                && let Err(reason) = self
+                    .store
+                    .get_runtime_config()
+                    .unwrap_or_default()
+                    .check_gas_rate_corridor(parsed_rate)
+            {
+                tracing::warn!("sponsor policy rejected for {asset_id}: {reason}");
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor policy: gas_rate outside the governed corridor: {asset_id}"
+                )));
+            }
+
+            // (d) Signature du `creator` sur EXACTEMENT ce changement, à la
+            // version courante. `sponsor_version` est un compteur DISTINCT de
+            // `royalty_version` : les deux politiques ont des autorisateurs
+            // différents et ne doivent pas s'invalider mutuellement.
+            let consumed_version = current_meta.sponsor_version;
+            let next_version = consumed_version.saturating_add(1);
+            let msg = pms_types::sponsor_policy_update_signing_message(
+                &self.wire_meta.network_id,
+                asset_id,
+                *gas_sponsor_mode,
+                gas_rate.as_deref(),
+                sponsor_limits.as_ref(),
+                consumed_version,
+            );
+            if crate::validations::signature::verify_detached_signature(
+                msg.as_bytes(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            )
+            .is_err()
+            {
+                return Ok(PutResult::Rejected(
+                    "sponsor policy: invalid authorization signature".into(),
+                ));
+            }
+            if !crate::validations::ownership::unlock_matches_address(
+                auth_pubkey_hex,
+                &current_meta.creator,
+            ) {
+                return Ok(PutResult::Rejected(
+                    "sponsor policy: signer is not the asset creator".into(),
+                ));
+            }
+
+            // (e) Écriture registre, MÊME ordre de résolution que la lecture
+            // (token puis classe SFT) : l'entrée mutée est prouvablement celle
+            // qui a autorisé le changement.
+            match self.store.get_token(asset_id) {
+                Ok(Some(mut meta)) => {
+                    meta.gas_sponsor_mode = *gas_sponsor_mode;
+                    meta.gas_rate = gas_rate.clone();
+                    meta.sponsor_limits = sponsor_limits.clone();
+                    meta.sponsor_version = next_version; // anti-replay : monotone
+                    if let Err(e) = self.store.put_token(&meta) {
+                        return Ok(PutResult::Rejected(format!("sponsor policy store: {e}")));
+                    }
+                    tracing::info!(
+                        "⛽ Sponsor policy updated (token {}): mode={:?} rate={:?} v{} (block {})",
+                        asset_id, gas_sponsor_mode, gas_rate, next_version, wb.id
+                    );
+                }
+                Ok(None) => match self.store.get_sft_class(asset_id) {
+                    Ok(Some(mut class)) => {
+                        class.gas_sponsor_mode = *gas_sponsor_mode;
+                        class.gas_rate = gas_rate.clone();
+                        class.sponsor_limits = sponsor_limits.clone();
+                        class.sponsor_version = next_version;
+                        if let Err(e) = self.store.put_sft_class(&class) {
+                            return Ok(PutResult::Rejected(format!("sponsor policy store: {e}")));
+                        }
+                        tracing::info!(
+                            "⛽ Sponsor policy updated (SFT class {}): mode={:?} rate={:?} v{} (block {})",
+                            asset_id, gas_sponsor_mode, gas_rate, next_version, wb.id
+                        );
+                    }
+                    Ok(None) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor policy: asset not found: {asset_id}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!("sponsor policy lookup: {e}")));
+                    }
+                },
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor policy lookup: {e}")));
                 }
             }
         }

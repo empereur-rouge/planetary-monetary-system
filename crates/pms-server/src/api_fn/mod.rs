@@ -23,6 +23,7 @@ pub mod onramp;
 pub mod recipient;
 pub mod reserves;
 pub mod sft;
+pub mod sponsor;
 pub mod token_burn;
 pub mod stream_blocks;
 pub mod supply;

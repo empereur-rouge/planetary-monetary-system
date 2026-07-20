@@ -71,6 +71,10 @@ pub struct CreateTokenRequest {
     /// à chaque `MarketSettle` où ce token est l'`asset_sold`. Absent/0 = aucune.
     #[serde(default)]
     pub royalty_bps: Option<u32>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     /// Bénéficiaire de la royalty (Bech32). Absent ⇒ défaut = créateur (coordinateur).
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
@@ -136,6 +140,15 @@ pub async fn admin_create_token(
         }
     };
 
+    // Politique de sponsorisation (2.9) : format + couloir gouverné. Le registre
+    // re-valide le format ; le couloir n'existe qu'ici (config runtime).
+    if let Err(e) = req.sponsor.validate(&state) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.public_message() })),
+        );
+    }
+
     let metadata = TokenMetadata {
         asset_id: req.asset_id.clone(),
         symbol: req.symbol,
@@ -151,6 +164,10 @@ pub async fn admin_create_token(
         royalty_bps: req.royalty_bps.filter(|bps| *bps > 0),
         royalty_beneficiary: req.royalty_beneficiary.clone(),
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
 
     // Register in the token registry (RocksDB)

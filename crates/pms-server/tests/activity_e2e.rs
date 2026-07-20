@@ -973,6 +973,10 @@ async fn activity_token_create_appears() -> anyhow::Result<()> {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
 
     let wb = forge_signed_wire_block_for_test(

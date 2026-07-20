@@ -56,6 +56,10 @@ fn meta(asset_id: &str, decimals: u8, max_supply: Option<&str>) -> TokenMetadata
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     }
 }
 
@@ -68,6 +72,10 @@ fn meta_collateralized(asset_id: &str, ratio_bps: u32) -> TokenMetadata {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
         ..meta(asset_id, 8, None)
     }
 }

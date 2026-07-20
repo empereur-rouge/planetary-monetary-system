@@ -49,6 +49,10 @@ pub struct CreateSftClassRequest {
     /// Bénéficiaire de la royalty (Bech32). Absent ⇒ défaut = créateur (coordinateur).
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
 }
 
 /// Requête de mint d'une classe.
@@ -98,6 +102,7 @@ pub async fn admin_create_sft_class(
     // forge les blocs Mint, donc `mint_authority` DOIT être sa pubkey pour que la
     // validation de mint contraint (signer == mint_authority) passe.
     let coordinator_pk = state.node_wallet.encoded_public_key();
+    req.sponsor.validate(&state)?;
     let class = SftClass {
         asset_id: asset_id.clone(),
         collection_id: req.collection_id.clone(),
@@ -113,6 +118,10 @@ pub async fn admin_create_sft_class(
         royalty_bps: req.royalty_bps.filter(|bps| *bps > 0),
         royalty_beneficiary: req.royalty_beneficiary.clone(),
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
     // La validation (format, asset_id==collection:class, unicité…) vit dans persist.
     let block_id = forge_sft_block(&state, PlainPayload::SftClassCreate(class), "SftClassCreate").await?;
