@@ -2504,6 +2504,7 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "pms-config",
+ "pms-economics",
  "pms-errors",
  "pms-event",
  "pms-interface",

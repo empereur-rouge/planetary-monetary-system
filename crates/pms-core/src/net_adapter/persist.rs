@@ -155,6 +155,128 @@ where
     /// cause A : bypass compliance/time-lock/MultiSig + inflation par input
     /// dupliqué). Les deux chemins appelant cette MÊME fonction ne peuvent pas
     /// diverger.
+    /// Détermine si une transaction doit être facturée à une **réserve de
+    /// sponsorisation**, et pour combien (protocole 2.9 §6).
+    ///
+    /// Renvoie `Ok(None)` quand l'utilisateur a payé lui-même (ou qu'aucune
+    /// sponsorisation ne s'applique), `Ok(Some((asset, frais)))` quand la
+    /// réserve doit être débitée, et `Err(raison)` quand la transaction doit
+    /// être refusée.
+    ///
+    /// # Ce que le consensus re-dérive lui-même
+    ///
+    /// Tout : l'asset concerné, l'assiette en unités de token, le frais attendu.
+    /// Rien n'est lu d'un champ déclaré — un builder malveillant ne peut ni
+    /// choisir sa facture ni désigner un pool qu'il ne devrait pas vider.
+    ///
+    /// # Deux règles volontairement simples
+    ///
+    /// - **Un seul actif custom par transaction sponsorisée.** Une transaction
+    ///   qui en déplace plusieurs n'est pas sponsorisée : désigner « le » pool
+    ///   payeur parmi plusieurs demanderait une règle d'arbitrage que personne
+    ///   ne pourrait auditer de tête.
+    /// - **Ou l'utilisateur paie tout, ou la réserve paie tout.** Pas de
+    ///   partage : un frais réparti entre deux payeurs rend la comptabilité du
+    ///   pool impossible à réconcilier avec les burns on-chain.
+    ///
+    /// Le multiplicateur de congestion n'est PAS appliqué ici — cohérent avec la
+    /// validation des transferts natifs, qui est un plancher (cf.
+    /// `apply_fee_multiplier`, phase 0). Conséquence assumée : une transaction
+    /// sponsorisée ne paie pas la surcharge de congestion.
+    async fn resolve_sponsored_charge(
+        &self,
+        tx: &pms_types::Transaction,
+        policy: &crate::ValidatePolicy,
+    ) -> Result<Option<(String, rust_decimal::Decimal)>, String> {
+        use rust_decimal::Decimal;
+
+        // 1) Un seul actif custom, sinon pas de sponsorisation.
+        let mut assets = std::collections::BTreeSet::new();
+        for out in &tx.outputs {
+            if let Some(a) = out.asset_id.as_deref() {
+                assets.insert(a);
+            }
+        }
+        if assets.len() != 1 {
+            return Ok(None);
+        }
+        let asset_id = assets.iter().next().copied().unwrap_or_default().to_string();
+
+        let Some(pol) = self
+            .store
+            .resolve_asset_policy(&asset_id)
+            .map_err(|e| format!("sponsored gas policy lookup: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if pol.mode == pms_types::GasSponsorMode::Disabled {
+            return Ok(None);
+        }
+
+        // 2) Assiette : les outputs de cet asset qui NE reviennent PAS au
+        //    dépensier (le change n'est pas taxé), par identité d'adresse.
+        let spender_id = match self.utxos.get(&tx.inputs[0].out).await {
+            Some(o) => crate::validations::ownership::address_identity(&o.address),
+            None => return Err("sponsored gas: spender input vanished".into()),
+        };
+        let taxable: Decimal = tx
+            .outputs
+            .iter()
+            .filter(|o| o.asset_id.as_deref() == Some(asset_id.as_str()))
+            .filter(|o| crate::validations::ownership::address_identity(&o.address) != spender_id)
+            .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
+            .sum();
+
+        // 3) Frais attendu, avec les paramètres réseau courants.
+        let rc = self.store.get_runtime_config().unwrap_or_default();
+        let floor = Decimal::from_str_exact(&rc.base_fee).unwrap_or_default();
+        let ratio = Decimal::from(rc.fee_rate_bps) / Decimal::from(10_000);
+        // `user_can_pay = false` : le consensus ne connaît pas le solde PMS du
+        // dépensier au moment du build. Le verdict qui compte ici est « ce que
+        // l'utilisateur a RÉELLEMENT brûlé », mesuré juste après.
+        let quote = pms_economics::sponsored_gas::quote_sponsored_gas(
+            &pol,
+            taxable,
+            floor,
+            ratio,
+            Decimal::ONE,
+            false,
+        );
+
+        // 4) Ce que l'utilisateur a effectivement brûlé.
+        let mut native_in = Decimal::ZERO;
+        for inp in &tx.inputs {
+            if let Some(o) = self.utxos.get(&inp.out).await
+                && o.asset_id.is_none()
+            {
+                native_in += Decimal::from_str_exact(&o.amount).unwrap_or_default();
+            }
+        }
+        let native_out: Decimal = tx
+            .outputs
+            .iter()
+            .filter(|o| o.asset_id.is_none())
+            .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
+            .sum();
+        let burned = native_in - native_out;
+
+        if burned >= quote.fee {
+            // L'utilisateur a payé : la réserve n'est pas touchée.
+            return Ok(None);
+        }
+        if quote.payer == pms_economics::sponsored_gas::GasPayer::User {
+            // Un garde-fou de l'émetteur a écarté la sponsorisation (poussière,
+            // frais au-dessus de sa borne) ET l'utilisateur n'a pas payé.
+            return Err(format!(
+                "insufficient fees and not eligible for sponsorship: {asset_id}"
+            ));
+        }
+        // `policy` est le contexte de validation, inutilisé ici — le frais dépend
+        // de la config runtime, pas de la ValidatePolicy.
+        let _ = policy;
+        Ok(Some((asset_id, quote.fee)))
+    }
+
     pub(crate) async fn validate_plain_txutxo(
         &self,
         tx: &pms_types::Transaction,
@@ -224,6 +346,31 @@ where
         &self,
         wb: &WireBlock,
         external_delta: Option<pms_storage::UtxoDelta>,
+    ) -> Result<PutResult> {
+        self.do_persist_block_internal_with(wb, external_delta, None)
+            .await
+    }
+
+    /// Variante portant une **charge de gaz sponsorisée fournie par le handler**
+    /// (protocole 2.9).
+    ///
+    /// Nécessaire pour les payloads CHIFFRÉS : le hot-path n'en voit que le
+    /// ciphertext, donc il ne peut ni lire l'`asset_id` ni calculer l'assiette —
+    /// il ne peut pas re-dériver la charge comme il le fait pour un `TxUtxo` en
+    /// clair. Le handler est déjà l'autorité de validation sur ce chemin
+    /// (`validate_txutxo_full`, audit « cause A ») ; il l'est donc aussi pour la
+    /// facturation. Le débit reste appliqué au commit-point, sous le lock par
+    /// asset, et écrit dans le `WriteBatch` du bloc.
+    ///
+    /// ⚠️ Limite assumée : sur ce chemin la charge n'est PAS vérifiée par le
+    /// consensus. C'est la même limite que la validation elle-même, inhérente au
+    /// chiffrement du payload — et le coordinateur est de toute façon le seul à
+    /// pouvoir produire ces blocs (single-writer).
+    pub(super) async fn do_persist_block_internal_with(
+        &self,
+        wb: &WireBlock,
+        external_delta: Option<pms_storage::UtxoDelta>,
+        external_sponsor_charge: Option<(String, rust_decimal::Decimal)>,
     ) -> Result<PutResult> {
         // ============================================================
         // 0) Use cached wire metadata (network_id + protocol_version).
@@ -651,6 +798,30 @@ where
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
         let mut sponsor_deposit: Option<(String, rust_decimal::Decimal)> = None;
+        // `(asset_id, frais)` à débiter d'une réserve pour une transaction
+        // sponsorisée. Appliqué au commit-point, comme le crédit de dépôt.
+        let mut sponsor_charge: Option<(String, rust_decimal::Decimal)> = None;
+        // Payload chiffré : la charge vient du handler. Le lock par asset est
+        // pris ici, avant toute lecture de solde, et tenu jusqu'à l'apply.
+        if let Some((asset_id, fee)) = external_sponsor_charge {
+            let lock_arc = self
+                .sponsor_pool_locks
+                .entry(asset_id.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            match self.store.get_sponsor_pool(&asset_id) {
+                Ok(Some(p)) if p.available() >= fee => sponsor_charge = Some((asset_id, fee)),
+                Ok(_) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor pool exhausted for {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
+                }
+            }
+        }
         if let Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint {
             asset_id,
             outputs,
@@ -1732,6 +1903,53 @@ where
             if let Err(e) = self.validate_plain_txutxo(tx, policy, now_ms).await {
                 return Ok(PutResult::Rejected(e));
             }
+
+            // ── Gaz sponsorisé (protocole 2.9) ─────────────────────────────
+            // Une transaction qui déplace un actif custom sponsorisé et dont
+            // l'utilisateur n'a rien brûlé fait payer la RÉSERVE de l'émetteur.
+            // Le consensus re-dérive tout — asset, assiette, frais attendu — et
+            // vérifie que la réserve peut couvrir AVANT d'accepter le bloc.
+            match self.resolve_sponsored_charge(tx, policy).await {
+                Ok(Some((asset_id, fee))) => {
+                    // Lock par asset AVANT la lecture du solde, tenu jusqu'à
+                    // l'apply : sans lui, deux transactions concurrentes du même
+                    // asset liraient le même `available` et le dépenseraient
+                    // deux fois.
+                    let lock_arc = self
+                        .sponsor_pool_locks
+                        .entry(asset_id.clone())
+                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                        .clone();
+                    sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+
+                    let pool = match self.store.get_sponsor_pool(&asset_id) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            return Ok(PutResult::Rejected(format!(
+                                "sponsored gas: no reserve for {asset_id}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
+                        }
+                    };
+                    if pool.available() < fee {
+                        // Réserve épuisée : la transaction est REFUSÉE, pas
+                        // acceptée gratuitement. C'est tout l'objet de 2.9 —
+                        // remplacer le waiver silencieux par un refus net.
+                        tracing::info!(
+                            "⛽ Sponsored gas refused for {asset_id}: available={} < required={}",
+                            pool.available(), fee
+                        );
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor pool exhausted for {asset_id}"
+                        )));
+                    }
+                    sponsor_charge = Some((asset_id, fee));
+                }
+                Ok(None) => {}
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
+            }
         }
         // ─── SponsorDeposit (protocole 2.9) : approvisionnement de la réserve ───
         // Réutilise la MÊME validation UTXO que TxUtxo (signatures, ownership,
@@ -2425,6 +2643,33 @@ where
                 // Valeur ABSOLUE portée jusqu'au WriteBatch du bloc : un delta y
                 // serait écrasé si deux dépôts du même asset tombaient dans le
                 // même lot (cf. `BlockWrite`).
+                sponsor_pool_updates.push(pool);
+            }
+
+            // ── Débit de la réserve pour une transaction sponsorisée (2.9) ─
+            // Même emplacement et même raison que le crédit de dépôt ci-dessus :
+            // APRÈS la boucle de claim des inputs, sinon un rejet de
+            // double-spend laisserait la réserve débitée pour un bloc qui
+            // n'existe pas. La disponibilité a été vérifiée dans l'arm de
+            // validation, sous le MÊME `sponsor_pool_guard` toujours tenu ici —
+            // aucune transaction concurrente n'a pu vider la réserve entre-temps.
+            if let Some((asset_id, fee)) = &sponsor_charge {
+                let mut pool = match self.store.get_sponsor_pool(asset_id) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsored gas: reserve vanished for {asset_id}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
+                    }
+                };
+                pool.consumed += *fee;
+                tracing::debug!(
+                    "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} (block {})",
+                    asset_id, fee, pool.available(), pool.settleable(), wb.id
+                );
                 sponsor_pool_updates.push(pool);
             }
 

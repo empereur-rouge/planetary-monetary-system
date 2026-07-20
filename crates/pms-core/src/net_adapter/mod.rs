@@ -45,8 +45,10 @@ where
         &self,
         wb: &WireBlock,
         delta: pms_storage::UtxoDelta,
+        sponsor_charge: Option<(String, rust_decimal::Decimal)>,
     ) -> Result<PutResult> {
-        self.do_persist_block_internal(wb, Some(delta)).await
+        self.do_persist_block_internal_with(wb, Some(delta), sponsor_charge)
+            .await
     }
 
     /// Override (vs le défaut fail-closed du trait) : valide le plaintext d'un

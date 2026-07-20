@@ -39,6 +39,34 @@ pub trait SftClassStorage: Send + Sync {
     fn get_collection_owner(&self, collection_id: &str) -> Result<Option<String>>;
 }
 
+/// Résolution de la politique de sponsorisation d'un asset (protocole 2.9).
+///
+/// Trait séparé pour une raison précise : l'implémentation par défaut ci-dessous
+/// est CORRECTE mais non cachée, ce qui convient aux mocks et aux backends
+/// alternatifs ; `RocksStore` la surcharge par une version cachée et pré-parsée,
+/// sans quoi le chemin de facturation ferait un point-read + un `from_slice` du
+/// `TokenMetadata` entier + quatre parses décimaux par transaction sponsorisée.
+pub trait AssetPolicyStorage: TokenRegistryStorage + SftClassStorage {
+    /// `None` = asset inconnu. Ordre de résolution : token, puis classe SFT —
+    /// le MÊME que `resolve_asset_metadata_strict` côté consensus.
+    fn resolve_asset_policy(
+        &self,
+        asset_id: &str,
+    ) -> anyhow::Result<Option<std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>> {
+        let meta = match self.get_token(asset_id)? {
+            Some(m) => Some(m),
+            None => self.get_sft_class(asset_id)?.map(|c| c.to_token_metadata()),
+        };
+        Ok(meta.map(|m| std::sync::Arc::new(m.resolve_sponsor_policy())))
+    }
+}
+
+// Pas de blanket impl : `RocksStore` fournit une version CACHÉE
+// (`rocks_store/token_registry.rs`), et un blanket la rendrait inatteignable
+// pour les appelants génériques. Un backend alternatif implémente le trait avec
+// le corps par défaut (`impl AssetPolicyStorage for MonStore {}`), qui reste
+// correct — seulement non caché.
+
 /// Supertrait « moteur complet » : l'union des capacités de stockage que
 /// `CoreAdapter` exige. UNE seule définition de la liste — les impl blocks
 /// génériques écrivent `S: EngineStorage` au lieu de recopier (et faire
@@ -55,6 +83,7 @@ pub trait EngineStorage:
     + TokenRegistryStorage
     + SftClassStorage
     + crate::sponsor_pool_store::SponsorPoolStorage
+    + AssetPolicyStorage
     + Send
     + Sync
     + 'static
@@ -72,6 +101,7 @@ impl<T> EngineStorage for T where
         + TokenRegistryStorage
         + SftClassStorage
         + crate::sponsor_pool_store::SponsorPoolStorage
+        + AssetPolicyStorage
         + Send
         + Sync
         + 'static

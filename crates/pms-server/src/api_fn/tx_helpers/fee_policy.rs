@@ -311,13 +311,68 @@ pub fn quote_transfer_fee(
     asset_id: Option<&str>,
     amount: Decimal,
 ) -> Decimal {
+    quote_transfer_gas(store, tps_tracker, asset_id, amount, true).fee
+}
+
+/// **Devis de gaz complet : combien, et à la charge de qui** (protocole 2.9).
+///
+/// Point d'entrée des chemins qui bâtissent ou cotent une transaction.
+/// [`quote_transfer_fee`] en est le raccourci pour les appelants qui n'ont pas
+/// de notion de sponsorisation (PMS natif, bridge) — il force `user_can_pay`,
+/// donc renvoie toujours un frais à la charge de l'utilisateur.
+///
+/// # Pourquoi le montant DOIT être coté ici et pas seulement au consensus
+///
+/// Le consensus re-dérive le frais attendu depuis le registre. Si le serveur
+/// facturait autre chose — par exemple le simple plancher, comme en phase 0 —
+/// l'utilisateur brûlerait moins que ce que le consensus attend, et celui-ci
+/// conclurait que la RÉSERVE doit couvrir la différence. L'émetteur paierait
+/// pour un utilisateur qui avait de quoi payer. Les deux côtés doivent appeler
+/// la même formule avec les mêmes entrées.
+///
+/// Un asset non enregistré retombe sur le plancher : il n'a pas de politique,
+/// donc rien à sponsoriser.
+pub fn quote_transfer_gas(
+    store: &Arc<RocksStore>,
+    tps_tracker: &pms_economics::dynamic_fee::TpsTracker,
+    asset_id: Option<&str>,
+    amount: Decimal,
+    user_can_pay: bool,
+) -> pms_economics::sponsored_gas::GasQuote {
+    use pms_economics::sponsored_gas::{GasPayer, GasQuote};
+
     let rc = store.get_runtime_config().unwrap_or_default();
-    let policy = fee_policy_from_config(&rc);
-    let taxable = native_taxable_for_transfer(asset_id, amount);
-    apply_fee_multiplier(
-        compute_protocol_fee(&policy, taxable),
-        dynamic_fee_multiplier_from_config(&rc, tps_tracker),
-    )
+    let multiplier = dynamic_fee_multiplier_from_config(&rc, tps_tracker);
+
+    // PMS natif : chemin historique, jamais sponsorisé.
+    let Some(asset) = asset_id else {
+        let policy = fee_policy_from_config(&rc);
+        return GasQuote {
+            fee: apply_fee_multiplier(compute_protocol_fee(&policy, amount), multiplier),
+            payer: GasPayer::User,
+            ineligible: None,
+        };
+    };
+
+    let floor = Decimal::from_str_exact(&rc.base_fee).unwrap_or_default();
+    let ratio = Decimal::from(rc.fee_rate_bps) / Decimal::from(10_000);
+    match store.resolve_asset_policy(asset).ok().flatten() {
+        Some(pol) => pms_economics::sponsored_gas::quote_sponsored_gas(
+            &pol,
+            amount,
+            floor,
+            ratio,
+            multiplier,
+            user_can_pay,
+        ),
+        // Asset inconnu du registre : pas de politique, donc pas de
+        // proportionnel et pas de sponsorisation — seul le plancher s'applique.
+        None => GasQuote {
+            fee: apply_fee_multiplier(floor, multiplier),
+            payer: GasPayer::User,
+            ineligible: None,
+        },
+    }
 }
 
 /// Load mint fee policy.

@@ -152,6 +152,18 @@ pub enum ApiError {
     /// ledger). Public says "Operation unavailable", logs say which
     /// ledger.
     GasPoolEmpty(String),
+    /// Réserve de sponsorisation épuisée (protocole 2.9). L'émetteur du token
+    /// doit la réapprovisionner ; la transaction est REFUSÉE, pas acceptée
+    /// gratuitement — c'est précisément ce que 2.9 remplace.
+    SponsorPoolEmpty { asset_id: String },
+    /// Quota de sponsorisation atteint (par adresse, ou plafond journalier du
+    /// pool). Distinct de l'épuisement : la réserve a du fonds, mais un
+    /// garde-fou de l'émetteur s'applique.
+    SponsorQuotaExceeded { asset_id: String },
+    /// La transaction ne remplit pas les conditions d'éligibilité fixées par
+    /// l'émetteur (montant sous le minimum sponsorisable, frais au-dessus de sa
+    /// borne). L'utilisateur peut toujours payer lui-même.
+    SponsorNotEligible { asset_id: String },
     /// 5020 — Ledger subscription expired or never bought.
     SubscriptionInactive(String),
     /// 5030 — The requested native-PMS mint exceeds the remaining
@@ -209,6 +221,9 @@ impl ApiError {
             ApiError::AuthorizationSignatureInvalid { .. } => 4020,
             ApiError::RateLimited => 5001,
             ApiError::GasPoolEmpty(_) => 5010,
+            ApiError::SponsorPoolEmpty { .. } => 5011,
+            ApiError::SponsorQuotaExceeded { .. } => 5012,
+            ApiError::SponsorNotEligible { .. } => 5013,
             ApiError::SubscriptionInactive(_) => 5020,
             ApiError::EmissionBudgetExhausted { .. } => 5030,
             ApiError::MintDisabled => 5031,
@@ -228,6 +243,7 @@ impl ApiError {
             | ApiError::Forbidden { .. } => StatusCode::FORBIDDEN,
             ApiError::ReadOnly { .. }
             | ApiError::GasPoolEmpty(_)
+            | ApiError::SponsorPoolEmpty { .. }
             | ApiError::SubscriptionInactive(_)
             | ApiError::EmissionBudgetExhausted { .. }
             | ApiError::MintDisabled => StatusCode::SERVICE_UNAVAILABLE,
@@ -240,6 +256,7 @@ impl ApiError {
             ApiError::InsufficientBalance { .. }
             | ApiError::AlreadySpent { .. }
             | ApiError::ContractDisabled(_)
+            | ApiError::SponsorNotEligible { .. }
             | ApiError::AddressFrozen(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::UnknownLedger(_) | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::AlreadyExists { .. }
@@ -252,7 +269,9 @@ impl ApiError {
             ApiError::SignatureMismatch { .. }
             | ApiError::ReplayDetected { .. }
             | ApiError::AuthorizationSignatureInvalid { .. } => StatusCode::UNAUTHORIZED,
-            ApiError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::RateLimited | ApiError::SponsorQuotaExceeded { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             ApiError::StorageError { .. }
             | ApiError::ConsensusError { .. }
             | ApiError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -314,6 +333,12 @@ impl ApiError {
             // Resource / quota.
             ApiError::RateLimited => "Rate limit exceeded".into(),
             ApiError::GasPoolEmpty(_) => "Service temporarily unavailable".into(),
+            // Messages publics VAGUES : révéler « le pool de tel token est vide »
+            // ou « tu es sous le minimum sponsorisable » permettrait de sonder la
+            // politique et la trésorerie d'un émetteur sans jamais transiger.
+            ApiError::SponsorPoolEmpty { .. } => "Service temporarily unavailable".into(),
+            ApiError::SponsorQuotaExceeded { .. } => "Rate limit exceeded".into(),
+            ApiError::SponsorNotEligible { .. } => "Operation failed".into(),
             ApiError::SubscriptionInactive(_) => "Subscription required".into(),
             ApiError::EmissionBudgetExhausted { .. } => {
                 "Emission budget exhausted for this period".into()
@@ -375,6 +400,15 @@ impl ApiError {
             ApiError::AuthorizationSignatureInvalid { reason } => reason.clone(),
             ApiError::RateLimited => "rate limit exceeded".into(),
             ApiError::GasPoolEmpty(id) => format!("gas pool empty for ledger: {}", id),
+            ApiError::SponsorPoolEmpty { asset_id } => {
+                format!("sponsor pool exhausted for asset: {asset_id}")
+            }
+            ApiError::SponsorQuotaExceeded { asset_id } => {
+                format!("sponsor quota exceeded for asset: {asset_id}")
+            }
+            ApiError::SponsorNotEligible { asset_id } => {
+                format!("transaction not eligible for sponsorship: {asset_id}")
+            }
             ApiError::SubscriptionInactive(id) => format!("subscription inactive: {}", id),
             // `reason` carries voie + amounts; no descriptive prefix so it
             // shares no word with the vague public message (leak test).
@@ -548,6 +582,9 @@ mod tests {
             ApiError::AuthorizationSignatureInvalid { reason: "x".into() }.code(),
             ApiError::RateLimited.code(),
             ApiError::GasPoolEmpty("x".into()).code(),
+            ApiError::SponsorPoolEmpty { asset_id: "x".into() }.code(),
+            ApiError::SponsorQuotaExceeded { asset_id: "x".into() }.code(),
+            ApiError::SponsorNotEligible { asset_id: "x".into() }.code(),
             ApiError::SubscriptionInactive("x".into()).code(),
             ApiError::EmissionBudgetExhausted { reason: "x".into() }.code(),
             ApiError::MintDisabled.code(),

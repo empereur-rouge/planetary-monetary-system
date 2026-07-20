@@ -1,4 +1,6 @@
 use crate::api::AppState;
+use crate::api_error::ApiError;
+use pms_storage::SponsorPoolStorage;
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -577,12 +579,19 @@ pub async fn wallet_send_simple(
         })
         .collect();
 
-    // PMS inputs for fee (custom token transfers)
-    // If sender has no PMS on this ledger, gracefully skip the protocol fee.
-    // This solves the bootstrap problem on custom ledgers where PMS doesn't
-    // exist yet (chicken-and-egg: need PMS to pay fees, need fees to mint PMS).
-    // Smart contract transfer fees (in the custom asset) still apply.
+    // PMS inputs for fee (custom token transfers).
+    //
+    // ─── Le waiver a disparu (protocole 2.9) ───────────────────────────────
+    // Jusqu'en v0.32.0, un sender sans PMS voyait son frais SILENCIEUSEMENT
+    // annulé. C'était censé résoudre l'amorçage d'un ledger custom (personne
+    // n'a de PMS au jour 0), mais en pratique vider son solde PMS suffisait à
+    // transiger gratuitement à l'infini.
+    //
+    // Désormais, quand l'utilisateur ne peut pas payer, c'est la RÉSERVE de
+    // l'émetteur qui paie — si sa politique le prévoit et si elle a de quoi.
+    // Sinon la transaction est REFUSÉE. Jamais gratuite.
     let mut pms_change = Decimal::ZERO;
+    let mut sponsor_charge: Option<(String, Decimal)> = None;
     if req.asset_id.is_some() && fee_dec > Decimal::ZERO {
         match tx_helpers::select_utxos_multi(&adapter, &from_forms, fee_dec, &None).await {
             Ok((pms_selected, pms_sum)) => {
@@ -594,14 +603,66 @@ pub async fn wallet_send_simple(
                 pms_change = pms_sum - fee_dec;
             }
             Err(_) => {
-                // No PMS available — waive protocol fee for this custom-asset transfer.
-                // The smart contract transfer fee (if configured) still provides
-                // fee revenue to the ledger creator.
-                tracing::info!(
-                    "Custom asset transfer: no PMS available for protocol fee on ledger '{}', waiving fee",
-                    state.ledger_id
+                // L'utilisateur n'a pas de PMS : la réserve de l'émetteur
+                // prend-elle le relais ? On re-cote avec `user_can_pay = false`
+                // pour obtenir le verdict de payeur.
+                let asset = req.asset_id.as_deref().unwrap_or_default();
+                let quote = tx_helpers::quote_transfer_gas(
+                    &state.store,
+                    &state.tps_tracker,
+                    Some(asset),
+                    amount_dec,
+                    false,
                 );
-                fee_dec = Decimal::ZERO;
+                let err = match quote.payer {
+                    pms_economics::sponsored_gas::GasPayer::Pool => {
+                        let available = state
+                            .store
+                            .get_sponsor_pool(asset)
+                            .ok()
+                            .flatten()
+                            .map(|p| p.available())
+                            .unwrap_or(Decimal::ZERO);
+                        if available >= quote.fee {
+                            // La réserve couvre : la transaction ne brûle RIEN
+                            // côté utilisateur, et la charge est transmise au
+                            // persist (payload chiffré → le consensus ne peut
+                            // pas la re-dériver lui-même).
+                            fee_dec = Decimal::ZERO;
+                            sponsor_charge = Some((asset.to_string(), quote.fee));
+                            None
+                        } else {
+                            Some(ApiError::SponsorPoolEmpty {
+                                asset_id: asset.to_string(),
+                            })
+                        }
+                    }
+                    // Un garde-fou de l'émetteur a écarté la sponsorisation
+                    // (poussière, frais au-dessus de sa borne), ou l'asset n'est
+                    // pas sponsorisé du tout.
+                    pms_economics::sponsored_gas::GasPayer::User => {
+                        if quote.ineligible.is_some() {
+                            Some(ApiError::SponsorNotEligible {
+                                asset_id: asset.to_string(),
+                            })
+                        } else {
+                            Some(ApiError::InsufficientBalance {
+                                addr: from_address.clone(),
+                                asset_id: None,
+                                requested: fee_dec.to_string(),
+                                available: "0".into(),
+                            })
+                        }
+                    }
+                };
+                if let Some(e) = err {
+                    let (code, msg) = (e.code(), e.public_message());
+                    tracing::info!("send-simple refused: {}", e.internal_detail());
+                    return (
+                        e.http_status(),
+                        Json(json!({ "code": code, "message": msg })),
+                    );
+                }
             }
         }
     }
@@ -802,6 +863,7 @@ pub async fn wallet_send_simple(
         &wb,
         &signed_tx.inputs,
         &signed_tx.outputs,
+        sponsor_charge,
     )
     .await
     {

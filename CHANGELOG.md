@@ -60,6 +60,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Changed (P2c-2 — LE WAIVER DISPARAÎT : la réserve paie, ou la tx est refusée)
+
+- **BREAKING(fees) — le waiver silencieux est supprimé.** Jusqu'ici, un
+  expéditeur sans PMS voyait son frais de protocole annulé sans un mot : vider
+  son solde PMS suffisait à transiger gratuitement à l'infini. Désormais, sur un
+  transfert d'actif custom, soit l'utilisateur paie, soit la **réserve de
+  l'émetteur** paie si sa politique le prévoit et qu'elle a de quoi — sinon la
+  transaction est **refusée** (`5011`). ⚠️ Tout transfert d'actif custom **non
+  sponsorisé** exige désormais que l'expéditeur détienne du PMS.
+- **feat(consensus)** : `resolve_sponsored_charge` — le consensus re-dérive
+  l'asset, l'assiette et le frais attendu depuis le registre, vérifie que la
+  réserve couvre, et la débite au commit-point (après la boucle de claim des
+  inputs, sous le lock par asset). Deux règles volontairement simples : **un seul
+  actif custom** par transaction sponsorisée (arbitrer entre plusieurs pools
+  serait inauditable), et **ou l'utilisateur paie tout, ou la réserve paie tout**
+  (un frais partagé rendrait la comptabilité du pool irréconciliable avec les
+  burns on-chain).
+- **feat(fees)** : `quote_transfer_gas` — la cotation serveur devient
+  sponsor-aware. **Indispensable à la cohérence** : si le serveur facturait le
+  simple plancher pendant que le consensus attend le tarif `gas_rate`,
+  l'utilisateur brûlerait moins qu'attendu et le consensus conclurait que la
+  réserve doit couvrir la différence — l'émetteur paierait pour un utilisateur
+  solvable.
+- **feat(persist)** : `persist_block_with_delta` porte une charge sponsorisée
+  fournie par le handler. Nécessaire aux payloads **chiffrés** (`send-simple`),
+  dont le hot-path ne voit que le ciphertext et ne peut donc pas re-dériver la
+  charge. Le handler y est déjà l'autorité de validation (audit « cause A ») ;
+  il l'est donc aussi pour la facturation. Le débit reste appliqué au
+  commit-point et écrit dans le `WriteBatch` du bloc.
+- **feat(api)** : codes `5011` `SponsorPoolEmpty` (503), `5012`
+  `SponsorQuotaExceeded` (429), `5013` `SponsorNotEligible` (422). Messages
+  publics volontairement vagues : révéler « le pool de tel token est vide »
+  permettrait de sonder la trésorerie d'un émetteur sans jamais transiger.
+
 ### Added (P2c-1 — facturation sponsorisée : résolution et calcul)
 
 - **feat(types)** : `ResolvedAssetPolicy` + `TokenMetadata::resolve_sponsor_policy()`

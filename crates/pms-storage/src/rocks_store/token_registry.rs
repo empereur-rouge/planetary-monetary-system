@@ -125,8 +125,11 @@ impl RocksStore {
     /// Politique de sponsorisation **pré-parsée** d'un asset (token OU classe
     /// SFT), mise en cache. `None` = asset inconnu.
     ///
-    /// Même ordre de résolution que `resolve_asset_metadata_strict` côté
-    /// consensus — token d'abord, puis classe SFT.
+    /// Version CACHÉE de [`crate::AssetPolicyStorage::resolve_asset_policy`] —
+    /// méthode inhérente, donc prioritaire sur le default du trait pour tout
+    /// appelant qui tient un `RocksStore` concret. Le trait sert les appelants
+    /// génériques (`Arc<S: EngineStorage>`), qui passent par
+    /// `cached_asset_policy` ci-dessous.
     pub fn resolve_asset_policy(
         &self,
         asset_id: &str,
@@ -221,5 +224,19 @@ impl crate::token_store::TokenRegistryStorage for RocksStore {
     }
     fn put_token(&self, metadata: &TokenMetadata) -> Result<()> {
         RocksStore::put_token(self, metadata)
+    }
+}
+
+/// Surcharge du trait par la version cachée : un appelant générique
+/// (`Arc<S: EngineStorage>`, typiquement le consensus) doit bénéficier du cache
+/// exactement comme un appelant qui tient un `RocksStore` concret. Sans cette
+/// impl explicite, le blanket impl du trait s'appliquerait et referait un
+/// point-read + un parse complet à chaque transaction sponsorisée.
+impl crate::AssetPolicyStorage for RocksStore {
+    fn resolve_asset_policy(
+        &self,
+        asset_id: &str,
+    ) -> Result<Option<std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>> {
+        RocksStore::resolve_asset_policy(self, asset_id)
     }
 }

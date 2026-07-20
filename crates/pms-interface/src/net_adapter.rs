@@ -64,11 +64,21 @@ pub trait NetDagAdapter: Send + Sync {
     /// Production implementations MUST override this to apply the delta
     /// in the same critical section as the block insert (see
     /// `CoreAdapter::persist_block_with_delta`).
+    ///
+    /// `sponsor_charge` (protocole 2.9) : `(asset_id, frais)` que la RÉSERVE de
+    /// l'émetteur doit régler pour cette transaction. Fourni par le handler et
+    /// non re-dérivé par le consensus, pour la même raison que le delta — le
+    /// payload est CHIFFRÉ, le hot-path ne voit que du ciphertext. Le handler
+    /// est déjà l'autorité de validation sur ce chemin
+    /// (`validate_txutxo_full`) ; il l'est donc aussi pour la facturation.
+    /// `None` sur un transfert non sponsorisé.
     async fn persist_block_with_delta(
         &self,
         wb: &WireBlock,
         delta: UtxoDelta,
+        sponsor_charge: Option<(String, rust_decimal::Decimal)>,
     ) -> Result<PutResult> {
+        let _ = &sponsor_charge;
         let res = self.persist_block(wb).await?;
         if matches!(res, PutResult::Inserted) {
             for (txid, idx) in &delta.spend {

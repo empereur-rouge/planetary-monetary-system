@@ -7003,6 +7003,18 @@ async fn test_sft_lifecycle() -> Result<()> {
     assert_eq!(sandbox.get_asset_balance("main", owner, Some(asset_id)).await?, dec_sft("100"));
 
     // 6) S5 — FONGIBILITÉ : l'owner transfère 30 à B via le chemin UTXO générique.
+    //
+    // Depuis le protocole 2.9, le waiver silencieux a disparu : transférer un
+    // actif custom NON sponsorisé exige que l'expéditeur détienne du PMS pour le
+    // frais, comme n'importe quel utilisateur réel. Cette classe SFT n'a pas de
+    // politique de sponsorisation (mode `Disabled` par défaut), donc c'est bien
+    // à l'expéditeur de payer. On l'approvisionne.
+    let (s, _) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": owner, "amount": "10" }))
+        .await;
+    assert!(s.is_success(), "faucet for the transfer fee must succeed: {s}");
+    sleep(Duration::from_millis(200)).await;
+
     let bob = Wallet::from_seed(&[209u8; 32], None).unwrap().get_address("8e");
     sandbox
         .send_asset("main", &sandbox.admin_wallet.private_key_b64, &bob, "30", asset_id)
@@ -8438,5 +8450,137 @@ async fn test_sponsor_pool_is_really_backed() -> Result<()> {
     assert_eq!(st.as_u16(), 404, "asset inconnu = 404 (got {st})");
 
     println!("  ✅ réserve adossée : comptabilité == on-chain, et indépensable hors consensus");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 2) — **UN UTILISATEUR À ZÉRO PMS TRANSIGE**. C'est
+/// la feature entière : (1) un porteur qui n'a jamais touché de PMS transfère un
+/// token sponsorisé, (2) son solde PMS reste à zéro et c'est la réserve de
+/// l'émetteur qui est débitée, (3) quand la réserve ne couvre pas, la
+/// transaction est REFUSÉE — pas acceptée gratuitement comme avant 2.9.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_zero_pms_user_transacts_on_sponsored_token() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — un utilisateur sans PMS transige] ===");
+
+    // ── Émetteur : token sponsorisé + réserve approvisionnée ────────────────
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"paytok","symbol":"PAY","name":"Payroll","decimals":8,
+            "max_supply":"1000000",
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required",
+            "gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, dep) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"paytok","amount":"50",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {dep}");
+    sleep(Duration::from_millis(250)).await;
+
+    // ── L'utilisateur reçoit des tokens, et RIEN d'autre ────────────────────
+    let (st, m) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"paytok","to": user_addr, "amount":"1000",
+            "mint_authority_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed: {m}");
+    sleep(Duration::from_millis(300)).await;
+
+    let user_pms_before = sandbox.get_balance("main", &user_addr).await?;
+    let user_tok_before = sandbox.get_asset_balance("main", &user_addr, Some("paytok")).await?;
+    let (_, pool_before) = sandbox.admin_get("/v1/sponsor/pool/paytok").await;
+    println!("  utilisateur : {user_tok_before} PAY, {user_pms_before} PMS");
+    println!("  réserve     : disponible={}", pool_before["available"].as_str().unwrap());
+    assert_eq!(user_pms_before, Decimal::ZERO, "l'utilisateur n'a JAMAIS touché de PMS");
+    assert_eq!(user_tok_before, Decimal::from(1000));
+
+    // ── Il transfère. Sans 2.9 : refusé (ou gratuit via le waiver). ─────────
+    let (st, sent) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user.private_key_b64,
+            "to": payee, "amount": "200", "asset_id": "paytok",
+        }))
+        .await;
+    println!("  transfert de 200 PAY par un utilisateur à 0 PMS → {st} {sent:?}");
+    anyhow::ensure!(st.is_success(), "le transfert sponsorisé DOIT passer: {sent}");
+    sleep(Duration::from_millis(350)).await;
+
+    let user_pms_after = sandbox.get_balance("main", &user_addr).await?;
+    let payee_tok = sandbox.get_asset_balance("main", &payee, Some("paytok")).await?;
+    let (_, pool_after) = sandbox.admin_get("/v1/sponsor/pool/paytok").await;
+    let consumed: Decimal = pool_after["consumed"].as_str().unwrap().parse()?;
+    println!("  après : utilisateur {user_pms_after} PMS | destinataire {payee_tok} PAY");
+    println!("  réserve : consommé={consumed} disponible={} à_régler={}",
+             pool_after["available"].as_str().unwrap(),
+             pool_after["settleable"].as_str().unwrap());
+
+    assert_eq!(payee_tok, Decimal::from(200), "le transfert a bien eu lieu");
+    assert_eq!(user_pms_after, Decimal::ZERO, "l'utilisateur n'a toujours pas de PMS");
+    // 200 PAY × 0.001 PMS/unité × 3 % = 0.006 PMS, à la charge de la réserve.
+    assert_eq!(consumed, Decimal::from_str("0.006")?, "la réserve a payé le frais exact");
+    // Comparaison en Decimal, pas en String : `Decimal` conserve l'échelle, donc
+    // le JSON porte "0.00600" et non "0.006" — comparer les chaînes testerait le
+    // formatage, pas le montant.
+    let settleable: Decimal = pool_after["settleable"].as_str().unwrap().parse()?;
+    assert_eq!(
+        settleable, Decimal::from_str("0.006")?,
+        "cette consommation est adossée à des dépôts, donc à brûler au règlement"
+    );
+
+    // ── Réserve insuffisante → REFUS net, pas de gratuité ──────────────────
+    // Second token sponsorisé, sans le moindre dépôt.
+    let issuer2 = Wallet::generate();
+    let user2 = Wallet::generate();
+    let user2_addr = user2.get_address("8e");
+    let (st, _c2) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"drytok","symbol":"DRY","name":"Dry","decimals":8,
+            "creator_private_key_b64": issuer2.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "drytok create failed");
+    let (st, _m2) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"drytok","to": user2_addr, "amount":"1000",
+            "mint_authority_private_key_b64": issuer2.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "drytok mint failed");
+    sleep(Duration::from_millis(300)).await;
+
+    let (st, refused) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user2.private_key_b64,
+            "to": payee, "amount": "200", "asset_id": "drytok",
+        }))
+        .await;
+    println!("  transfert sur une réserve VIDE → {st} {refused:?}");
+    assert_eq!(st.as_u16(), 503, "réserve vide = 503 (got {st})");
+    assert_eq!(refused["code"].as_u64(), Some(5011), "code stable 5011: {refused:?}");
+    let payee_dry = sandbox.get_asset_balance("main", &payee, Some("drytok")).await?;
+    assert_eq!(payee_dry, Decimal::ZERO, "AUCUN transfert gratuit : le waiver a bien disparu");
+
+    println!("  ✅ zéro PMS chez l'utilisateur, la réserve paie — et refus net quand elle est vide");
     Ok(())
 }

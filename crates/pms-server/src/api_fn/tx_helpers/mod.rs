@@ -16,6 +16,7 @@ pub use fee_policy::{
     fee_policy_from_config,
     // Chemins de cotation / construction : un seul point d'entrée.
     quote_transfer_fee,
+    quote_transfer_gas,
     // Chemin de validation uniquement (pas de multiplicateur de congestion).
     native_taxable_amount,
     compute_protocol_fee,

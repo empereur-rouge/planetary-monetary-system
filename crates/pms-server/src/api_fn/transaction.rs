@@ -199,7 +199,12 @@ pub async fn wallet_send_tx(
     // (e.g. `LedgerOwnershipTransfer`) there's no UTXO delta to apply,
     // so we fall back to the delta-less path.
     let persist_result = if let PlainPayload::TxUtxo(ref tx) = plain {
-        tx_helpers::persist_and_broadcast_with_delta(&state, &wb, &tx.inputs, &tx.outputs).await
+        // `None` : sur ce chemin le client bâtit et signe sa transaction, donc
+        // il brûle son propre PMS. La sponsorisation d'une tx client-signée
+        // exigerait qu'il connaisse d'avance le verdict de payeur — cf.
+        // `pms-spec-gas-sponsorship.md` §13.
+        tx_helpers::persist_and_broadcast_with_delta(&state, &wb, &tx.inputs, &tx.outputs, None)
+            .await
     } else {
         tx_helpers::persist_and_broadcast(&state, &wb).await
     };
