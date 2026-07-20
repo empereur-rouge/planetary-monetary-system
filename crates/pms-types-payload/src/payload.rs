@@ -265,6 +265,34 @@ pub enum PlainPayload {
         /// [`sponsor_policy_update_signing_message`].
         auth_signature_b64: String,
     },
+    /// Approvisionne la **réserve de gaz** d'un asset custom (protocole 2.9).
+    ///
+    /// `tx` est une transaction UTXO **normale** : le déposant signe ses propres
+    /// inputs et `validate_transaction_full` s'applique intégralement. Le montant
+    /// crédité est la somme des outputs NATIFS adressés à
+    /// [`sponsor_pool_address`]`(asset_id)` — le consensus le re-dérive, il ne
+    /// fait jamais confiance à un montant déclaré.
+    ///
+    /// # Autorité
+    /// **Aucune signature détachée n'est requise et c'est délibéré** : les inputs
+    /// sont déjà signés par leur propriétaire, donc personne ne peut déposer
+    /// l'argent d'un tiers. N'importe qui peut en revanche abonder le pool d'un
+    /// asset dont il n'est pas le créateur — c'est un cadeau, et un cadeau que le
+    /// donateur ne peut pas reprendre (seul le `creator` retire, cf.
+    /// `SponsorWithdraw`). Sponsoriser le token d'autrui n'est pas une attaque.
+    ///
+    /// # Ce que le consensus refuse
+    /// Un output natif qui n'est ni la réserve ni le change du déposant : sans ce
+    /// garde, un `SponsorDeposit` pourrait dissimuler un transfert ordinaire et
+    /// contourner la facturation du gaz.
+    SponsorDeposit {
+        /// Asset dont la réserve est approvisionnée. DOIT être un asset
+        /// enregistré (token OU classe SFT) — résolution fail-closed.
+        asset_id: String,
+        /// Transaction UTXO signée par le déposant, dont au moins un output natif
+        /// adresse la réserve de l'asset.
+        tx: Transaction,
+    },
     /// Mint d'un asset custom (token fongible OU classe SFT) autorisé par la
     /// **signature du wallet `mint_authority`** embarquée — PAS par le token admin
     /// du DAG (protocole 2.8, provisionnement custodial). Modèle exact de
@@ -504,6 +532,10 @@ impl PlainPayload {
             // MarketSettle: the wrapped tx moves item + payment; all its outputs
             // are created UTXOs (item→buyer, royalty→beneficiary, net→seller, change).
             PlainPayload::MarketSettle { tx, .. } => Some(tx.outputs.clone()),
+            // SponsorDeposit: les outputs créent les UTXOs de la RÉSERVE (+ le
+            // change du déposant). Les omettre rendrait le solde de l'adresse de
+            // réserve invisible à l'indexeur — donc la preuve de réserve fausse.
+            PlainPayload::SponsorDeposit { tx, .. } => Some(tx.outputs.clone()),
             // No UTXO creation: Genesis, Milestone, ConfigUpdate, EncryptedReward,
             // TokenCreate, BridgeLock, Freeze, Unfreeze, ContractRegister,
             // ContractUpdate, LedgerOwnershipTransfer, CoordinatorKeyRotate, Nft.
@@ -520,7 +552,8 @@ impl PlainPayload {
         match self {
             PlainPayload::TxUtxo(tx)
             | PlainPayload::TokenBurn { tx, .. }
-            | PlainPayload::MarketSettle { tx, .. } => Some(tx),
+            | PlainPayload::MarketSettle { tx, .. }
+            | PlainPayload::SponsorDeposit { tx, .. } => Some(tx),
             _ => None,
         }
     }

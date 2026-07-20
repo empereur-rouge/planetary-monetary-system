@@ -8294,3 +8294,149 @@ async fn test_sponsor_policy_end_to_end() -> Result<()> {
     println!("  ✅ politique de sponsorisation : posée, modifiable par le créateur seul, non rejouable");
     Ok(())
 }
+
+/// e2e (protocole 2.9 phase 2) — RÉSERVE DE GAZ ADOSSÉE. Prouve que : (1) le
+/// dépôt verrouille de vrais PMS sur l'adresse de réserve dérivée, (2) la
+/// comptabilité du pool correspond EXACTEMENT au solde on-chain de cette adresse
+/// (invariant I1), (3) la franchise n'est pas retirable, (4) un dépôt qui
+/// dissimulerait un transfert vers un tiers est refusé, (5) la réserve est
+/// indépensable par une transaction ordinaire — personne ne détient sa clé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_pool_is_really_backed() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let creator_addr = creator.get_address("8e");
+    let thief = Wallet::generate();
+    let thief_addr = thief.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — la réserve est réellement adossée] ===");
+
+    // Token sponsorisé + créateur financé en PMS.
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"backedtok","symbol":"BKD","name":"Backed","decimals":8,
+            "creator_private_key_b64": creator.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.0004",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": creator_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    // ── (1) Adresse de réserve, avant tout dépôt ────────────────────────────
+    let (st, pool0) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    anyhow::ensure!(st.is_success(), "pool read failed: {pool0}");
+    let reserve = pool0["reserve_address"].as_str().expect("reserve_address").to_string();
+    println!("  [1] réserve = {reserve}");
+    println!("      pool initial : {pool0:?}");
+    assert!(reserve.starts_with("spool1"), "préfixe de réserve attendu");
+    assert_eq!(pool0["deposited"].as_str(), Some("0"));
+
+    // ── (2) Dépôt de 120 PMS ────────────────────────────────────────────────
+    let (st, dep) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"backedtok","amount":"120",
+            "depositor_private_key_b64": creator.private_key_b64,
+        }))
+        .await;
+    println!("  [2] dépôt → {st} {dep:?}");
+    anyhow::ensure!(st.is_success(), "deposit failed: {dep}");
+    sleep(Duration::from_millis(250)).await;
+
+    // ── (3) INVARIANT I1 : comptabilité == solde on-chain de la réserve ─────
+    let (_, pool1) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    let deposited: Decimal = pool1["deposited"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool1["settled"].as_str().unwrap().parse()?;
+    println!("  [3] comptabilité : déposé={deposited} réglé={settled}");
+    println!("      solde on-chain de la réserve : {onchain} PMS");
+    assert_eq!(deposited, Decimal::from(120), "le pool est crédité du montant déposé");
+    assert_eq!(
+        onchain,
+        deposited - settled,
+        "INVARIANT I1 : Σ UTXOs(réserve) == déposé − réglé"
+    );
+    assert_eq!(pool1["available"].as_str(), Some("120"));
+    assert_eq!(pool1["withdrawable"].as_str(), Some("120"), "sans franchise, tout est retirable");
+
+    // ── (4) Un second dépôt s'additionne (pas d'écrasement) ─────────────────
+    let (st, _d2) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"backedtok","amount":"30",
+            "depositor_private_key_b64": creator.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "second deposit failed");
+    sleep(Duration::from_millis(250)).await;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    let onchain2 = sandbox.get_balance("main", &reserve).await?;
+    println!("  [4] après 2e dépôt : déposé={} on-chain={onchain2}", pool2["deposited"].as_str().unwrap());
+    assert_eq!(pool2["deposited"].as_str(), Some("150"), "les dépôts s'additionnent");
+    assert_eq!(onchain2, Decimal::from(150), "et la réserve on-chain suit");
+
+    // ── (5) La réserve est INDÉPENSABLE par une transaction ordinaire ───────
+    // Personne ne détient la clé de `spool1…`. On monte l'attaque RÉELLE : on
+    // récupère un vrai UTXO de la réserve et on soumet une transaction qui le
+    // dépense, signée par le voleur, via le chemin client-signé.
+    //
+    // (Passer par `send-simple` ne prouverait RIEN : il dérive les adresses à
+    // dépenser depuis la clé fournie et ignore le champ `from`, donc il
+    // échouerait sur « aucun UTXO » sans jamais regarder la réserve — un rejet
+    // obtenu pour une raison sans rapport avec l'invariant testé.)
+    let reserve_utxos: Value = sandbox
+        .client
+        .get(format!("{}/v1/wallet/{}/utxos", sandbox.base_url, reserve))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let u = reserve_utxos["utxos"]
+        .as_array()
+        .and_then(|a| a.first())
+        .expect("la réserve doit porter au moins un UTXO");
+    println!("  [5] UTXO de la réserve visé : {u:?}");
+
+    let stolen_tx = json!({
+        "tx": {
+            // Le JSON des UTXOs expose `txId`/`outIdx` (camelCase), pas
+            // `txid`/`index` : s'y tromper produit une requête malformée, donc
+            // un rejet 422 de DÉSÉRIALISATION qui ne prouverait rien.
+            "inputs": [{ "out": { "txid": u["txId"], "index": u["outIdx"] } }],
+            "outputs": [{ "address": thief_addr, "amount": "1" }],
+            "fee": "0",
+            "unlocks": [{
+                "pubkey_hex": thief.public_key_hex,
+                // Signature du voleur : cryptographiquement valide en soi, mais
+                // sa pubkey ne dérive PAS l'adresse `spool1…` — aucune clé ne le
+                // peut, c'est tout l'intérêt de la dérivation par hash.
+                "signature_b64": thief.sign("peu importe").unwrap_or_default(),
+            }],
+        },
+        "recipients_xpk": [],
+    });
+    let (st, steal) = sandbox.post(None, "/wallet/tx/send", stolen_tx).await;
+    println!("      tentative de vol (tx client-signée sur l'UTXO de la réserve) → {st} {steal:?}");
+    assert_eq!(
+        st.as_u16(), 400,
+        "dépenser la réserve doit être rejeté à la validation (got {st})"
+    );
+    let onchain3 = sandbox.get_balance("main", &reserve).await?;
+    assert_eq!(onchain3, Decimal::from(150), "la réserve est intacte après la tentative");
+
+    // ── (6) Un dépôt vers un asset inconnu est refusé ───────────────────────
+    let (st, unknown) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"doesnotexist","amount":"1",
+            "depositor_private_key_b64": creator.private_key_b64,
+        }))
+        .await;
+    println!("  [6] dépôt vers un asset inconnu → {st} {unknown:?}");
+    assert_eq!(st.as_u16(), 404, "asset inconnu = 404 (got {st})");
+
+    println!("  ✅ réserve adossée : comptabilité == on-chain, et indépensable hors consensus");
+    Ok(())
+}

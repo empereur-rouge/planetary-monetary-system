@@ -19,8 +19,10 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use pms_storage::ConfigStorage;
+use pms_storage::{ConfigStorage, SponsorPoolStorage};
 use pms_types::{GasSponsorMode, PlainPayload, SponsorLimits, TokenMetadata};
+use pms_wallet::SignerBackend;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -242,6 +244,173 @@ pub async fn sponsor_policy_update(
             "gas_sponsor_mode": c.mode,
             "gas_rate": c.gas_rate,
             "sponsor_limits": c.limits,
+            "block_id": block_id,
+        })),
+    ))
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Réserve : dépôt et lecture (protocole 2.9 §5.1)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Requête `POST /v1/sponsor/deposit`.
+///
+/// Voie custodiale : le serveur bâtit et signe la transaction avec la clé
+/// fournie. **Aucune signature détachée n'est nécessaire** — les inputs sont
+/// signés par leur propriétaire, donc personne ne peut déposer l'argent d'un
+/// tiers, et abonder le pool d'autrui n'est pas une attaque (le donateur ne
+/// peut pas reprendre son cadeau : seul le `creator` retire).
+#[derive(Debug, Deserialize)]
+pub struct SponsorDepositRequest {
+    pub asset_id: String,
+    /// Montant en PMS à verrouiller sur la réserve.
+    pub amount: String,
+    /// Clé privée base64 du déposant (custodiée).
+    pub depositor_private_key_b64: String,
+}
+
+/// `GET /v1/sponsor/pool/{asset_id}` — état de la réserve. Public : l'invariant
+/// « somme des UTXOs de l'adresse == déposé − réglé » doit être vérifiable par
+/// n'importe qui, sans privilège.
+pub async fn get_sponsor_pool(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    // L'asset doit exister — sinon on renverrait un pool vide pour un `asset_id`
+    // inventé, ce qui donnerait à croire qu'une réserve l'attend.
+    crate::api_fn::market::resolve_meta_or_404(&state, &asset_id)?;
+    let reserve = pms_types::sponsor_pool_address(&asset_id);
+    let pool = state
+        .store
+        .get_sponsor_pool(&asset_id)
+        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
+
+    let body = match pool {
+        Some(p) => json!({
+            "asset_id": asset_id,
+            "reserve_address": reserve,
+            "deposited": p.deposited.to_string(),
+            "franchise": p.franchise.to_string(),
+            "consumed": p.consumed.to_string(),
+            "settled": p.settled.to_string(),
+            "available": p.available().to_string(),
+            "withdrawable": p.withdrawable().to_string(),
+            "settleable": p.settleable().to_string(),
+            "version": p.version,
+        }),
+        // Pas encore de pool : on renvoie quand même l'adresse de réserve, pour
+        // qu'un émetteur puisse l'approvisionner avant tout premier dépôt.
+        None => json!({
+            "asset_id": asset_id,
+            "reserve_address": reserve,
+            "deposited": "0", "franchise": "0", "consumed": "0", "settled": "0",
+            "available": "0", "withdrawable": "0", "settleable": "0", "version": 0,
+        }),
+    };
+    Ok((StatusCode::OK, Json(body)))
+}
+
+/// `POST /v1/sponsor/deposit` — verrouille du PMS sur la réserve de l'asset.
+///
+/// Le montant crédité est RE-DÉRIVÉ au consensus depuis les outputs ; ce
+/// handler ne fait que bâtir la transaction correspondante.
+pub async fn sponsor_deposit(
+    State(state): State<AppState>,
+    Json(req): Json<SponsorDepositRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use pms_types::{Transaction, TxInput, TxOutput};
+
+    crate::api_fn::market::resolve_meta_or_404(&state, &req.asset_id)?;
+
+    let amount = Decimal::from_str_exact(req.amount.trim())
+        .ok()
+        .filter(|d| *d > Decimal::ZERO)
+        .ok_or_else(|| ApiError::InvalidAmount {
+            reason: "amount must be a positive decimal".into(),
+        })?;
+
+    let wallet = crate::api_fn::wallet_factory::wallet_from_b64(&req.depositor_private_key_b64)
+        .map_err(|e| ApiError::InvalidField {
+            field: "depositor_private_key_b64",
+            reason: e.to_string(),
+        })?;
+    let hrp = &state.settings.address.hrp;
+    let depositor = wallet.get_address(hrp);
+    // Formes-propriétaire équivalentes : du PMS minté vers la pubkey hex reste
+    // dépensable pour un dépôt (fix « fonds piégés » v0.32.0).
+    let forms = pms_wallet::spend_address_forms(hrp, &wallet.public_key_hex, &wallet.x25519_pub_hex);
+
+    // Le dépôt est une transaction PMS native : elle paie son propre frais,
+    // comme n'importe quelle autre. Cotation par la MÊME fonction que les
+    // transferts, donc aucune divergence possible.
+    let fee = crate::api_fn::tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        None,
+        amount,
+    );
+
+    let adapter = state.srv.adapter_arc();
+    let (selected, selected_sum) =
+        crate::api_fn::tx_helpers::select_utxos_multi(&adapter, &forms, amount + fee, &None)
+            .await
+            .map_err(|_| ApiError::InsufficientBalance {
+                addr: depositor.clone(),
+                asset_id: None,
+                requested: (amount + fee).to_string(),
+                available: "0".into(),
+            })?;
+
+    let reserve = pms_types::sponsor_pool_address(&req.asset_id);
+    let inputs: Vec<TxInput> = selected
+        .iter()
+        .map(|(oid, _, _)| TxInput { out: oid.clone() })
+        .collect();
+    let mut outputs = vec![TxOutput::new(reserve.clone(), amount.to_string(), None)];
+    // Change au déposant sous sa forme CANONIQUE — le consensus reconnaît le
+    // change par identité d'adresse, donc les deux formes conviennent, mais on
+    // émet la canonique par principe.
+    let change = selected_sum - amount - fee;
+    if change > Decimal::ZERO {
+        outputs.push(TxOutput::new(depositor.clone(), change.to_string(), None));
+    }
+
+    let unsigned = Transaction { inputs, outputs, fee: fee.to_string(), unlocks: vec![] };
+    let msg = unsigned
+        .signing_message(&state.settings.network.network_id)
+        .map_err(|e| ApiError::Internal { reason: format!("tx hash failed: {e}") })?;
+    let sig = wallet
+        .sign(&msg)
+        .map_err(|e| ApiError::Internal { reason: format!("signing failed: {e:?}") })?;
+    let tx = Transaction {
+        unlocks: crate::api_fn::tx_helpers::replicate_unlocks(
+            &wallet.public_key_hex,
+            &sig,
+            unsigned.inputs.len(),
+        ),
+        ..unsigned
+    };
+
+    let block_id = forge_persist_plain(
+        &state,
+        PlainPayload::SponsorDeposit { asset_id: req.asset_id.clone(), tx },
+        "SponsorDeposit",
+    )
+    .await?;
+
+    // Volontairement PAS d'état du pool dans cette réponse : la CF est écrite par
+    // la tâche de persistance en arrière-plan, donc une relecture immédiate
+    // renverrait la valeur d'AVANT le dépôt (ou `null` au premier). Renvoyer un
+    // solde périmé serait pire que ne rien renvoyer — l'appelant lit
+    // `GET /v1/sponsor/pool/{asset_id}` quand il veut l'état à jour.
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "asset_id": req.asset_id,
+            "reserve_address": reserve,
+            "deposited": amount.to_string(),
+            "fee": fee.to_string(),
             "block_id": block_id,
         })),
     ))

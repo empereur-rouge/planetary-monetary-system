@@ -54,6 +54,7 @@ pub trait EngineStorage:
     + crate::coordinator_key_store::CoordinatorKeyStorage
     + TokenRegistryStorage
     + SftClassStorage
+    + crate::sponsor_pool_store::SponsorPoolStorage
     + Send
     + Sync
     + 'static
@@ -70,6 +71,7 @@ impl<T> EngineStorage for T where
         + crate::coordinator_key_store::CoordinatorKeyStorage
         + TokenRegistryStorage
         + SftClassStorage
+        + crate::sponsor_pool_store::SponsorPoolStorage
         + Send
         + Sync
         + 'static

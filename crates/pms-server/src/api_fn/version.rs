@@ -138,7 +138,12 @@ use crate::api::AppState;
 /// Les 4 endpoints de création de token / classe SFT acceptent en plus
 /// `gas_sponsor_mode`, `gas_rate` et `sponsor_limits`. Nouveau
 /// `PlainPayload::SponsorPolicyUpdate` (DAG_VERSION 3.17.0).
-pub const API_VERSION: u32 = 43;
+/// v44 (protocole 2.9 phase 2) : réserve de gaz adossée —
+/// `POST /v1/sponsor/deposit` (API-key, PAS admin : les inputs sont signés par
+/// le déposant) et `GET /v1/sponsor/pool/{asset_id}` (public, pour que
+/// l'invariant de réserve soit vérifiable par tous). Nouveau
+/// `PlainPayload::SponsorDeposit` (DAG_VERSION 3.18.0).
+pub const API_VERSION: u32 = 44;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -268,6 +273,8 @@ mod tests {
         //          POST /v1/sponsor/policy[/prepare], + champs gas_sponsor_mode /
         //          gas_rate / sponsor_limits acceptés par les 4 endpoints de
         //          création de token et de classe SFT).
-        assert_eq!(parsed.api_version, 43);
+        // v0.33.0: 43 → 44 (protocole 2.9 phase 2 : POST /v1/sponsor/deposit +
+        //          GET /v1/sponsor/pool/{asset_id} ; PlainPayload::SponsorDeposit).
+        assert_eq!(parsed.api_version, 44);
     }
 }

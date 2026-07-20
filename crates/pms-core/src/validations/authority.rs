@@ -282,6 +282,12 @@ pub fn validate_payload_authority(
         | PlainPayload::MarketSettle { .. }
         | PlainPayload::RoyaltyUpdate { .. }
         | PlainPayload::SponsorPolicyUpdate { .. }
+        // SponsorDeposit est owner-signé : les inputs de sa `tx` sont
+        // déverrouillés par le déposant lui-même (validation complète dans le
+        // hot path), donc personne ne peut déposer l'argent d'un tiers. Pas
+        // coordinator-only — sinon seul l'admin pourrait approvisionner un pool,
+        // exactement le défaut de l'ancien gas pool per-ledger.
+        | PlainPayload::SponsorDeposit { .. }
         | PlainPayload::CustodialMint { .. }
         | PlainPayload::Nft(_) => Ok(()),
     }

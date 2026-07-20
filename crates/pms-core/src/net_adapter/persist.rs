@@ -647,6 +647,10 @@ where
         // État post-mutation des pools touchés, écrit en absolu dans le
         // `WriteBatch` du bloc par le consommateur (cf. `BlockWrite`).
         let mut sponsor_pool_updates: Vec<pms_types_economics::SponsorPool> = Vec::new();
+        // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
+        // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
+        // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
+        let mut sponsor_deposit: Option<(String, rust_decimal::Decimal)> = None;
         if let Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint {
             asset_id,
             outputs,
@@ -1729,6 +1733,94 @@ where
                 return Ok(PutResult::Rejected(e));
             }
         }
+        // ─── SponsorDeposit (protocole 2.9) : approvisionnement de la réserve ───
+        // Réutilise la MÊME validation UTXO que TxUtxo (signatures, ownership,
+        // conservation, compliance) : le déposant signe ses propres inputs, donc
+        // personne ne peut déposer l'argent d'un tiers. Le montant crédité est
+        // RE-DÉRIVÉ des outputs, jamais lu d'un champ déclaré.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::SponsorDeposit { asset_id, tx })) =
+            &block.payload
+        {
+            // (a) L'asset doit exister — fail-closed : une erreur de store REJETTE,
+            //     jamais un "None" silencieux qui créerait un pool orphelin.
+            match self.resolve_asset_metadata_strict(asset_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor deposit: asset not found: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor deposit lookup: {e}")));
+                }
+            }
+
+            if let Err(e) = self.validate_plain_txutxo(tx, policy, now_ms).await {
+                return Ok(PutResult::Rejected(e));
+            }
+
+            // (b) Montant crédité = somme des outputs NATIFS vers la réserve.
+            let reserve = pms_types::sponsor_pool_address(asset_id);
+            let mut credited = rust_decimal::Decimal::ZERO;
+            for out in tx.outputs.iter().filter(|o| o.asset_id.is_none()) {
+                if out.address == reserve {
+                    match rust_decimal::Decimal::from_str_exact(&out.amount) {
+                        Ok(v) => credited += v,
+                        Err(_) => {
+                            return Ok(PutResult::Rejected(
+                                "sponsor deposit: malformed output amount".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if credited <= rust_decimal::Decimal::ZERO {
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor deposit: no native output to the reserve of {asset_id}"
+                )));
+            }
+
+            // (c) Anti-dissimulation : hors réserve, un output natif ne peut
+            //     revenir qu'au DÉPOSANT (son change). Sans ce garde, un dépôt
+            //     pourrait emballer un transfert ordinaire et lui faire éviter la
+            //     facturation du gaz — le payload serait un tunnel.
+            //     Le dépensier est identifié par IDENTITÉ d'adresse (les formes
+            //     hex et bech32m d'une même clé collapsent, cf. v0.32.0).
+            let spender_id = match self.utxos.get(&tx.inputs[0].out).await {
+                Some(o) => crate::validations::ownership::address_identity(&o.address),
+                None => {
+                    // `validate_plain_txutxo` a déjà prouvé que tous les inputs
+                    // existent ; ce bras est donc inatteignable, mais on refuse
+                    // plutôt que de supposer.
+                    return Ok(PutResult::Rejected(
+                        "sponsor deposit: spender input vanished".into(),
+                    ));
+                }
+            };
+            for out in tx.outputs.iter().filter(|o| o.asset_id.is_none()) {
+                if out.address != reserve
+                    && crate::validations::ownership::address_identity(&out.address) != spender_id
+                {
+                    return Ok(PutResult::Rejected(
+                        "sponsor deposit: native output to a third party (only reserve + change allowed)"
+                            .into(),
+                    ));
+                }
+            }
+
+            // (d) Lock par asset AVANT de lire le solde, tenu jusqu'à l'apply :
+            //     sans lui, deux dépôts concurrents du même asset liraient le
+            //     même `deposited` et l'un des deux crédits serait perdu.
+            //     `.clone()` avant `.await` — sinon on tiendrait un guard de
+            //     shard DashMap à travers un point d'await (deadlock).
+            let lock_arc = self
+                .sponsor_pool_locks
+                .entry(asset_id.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            sponsor_deposit = Some((asset_id.clone(), credited));
+        }
         // ─── MarketSettle (protocole 2.7) : règlement atomique + royalty enforced ───
         // Réutilise la MÊME validation UTXO que TxUtxo (signatures, ownership,
         // conservation par-asset, compliance) via `validate_plain_txutxo`, PUIS
@@ -2038,7 +2130,12 @@ where
             // les inputs, crée les outputs item/royalty/net/change, brûle le gas
             // `tx.fee` → part treasury). Même arme = zéro divergence de delta.
             Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx)))
-            | Some(PayloadEnvelope::Plain(PlainPayload::MarketSettle { tx, .. })) => {
+            | Some(PayloadEnvelope::Plain(PlainPayload::MarketSettle { tx, .. }))
+            // Un dépôt est une transaction PMS native comme une autre : elle
+            // dépense des UTXOs, en crée (la réserve + le change), et brûle son
+            // frais. Aucune raison de l'exonérer — le déposant détient du PMS
+            // par définition.
+            | Some(PayloadEnvelope::Plain(PlainPayload::SponsorDeposit { tx, .. })) => {
                 // Tx = spend inputs + create outputs
                 let spend = tx
                     .inputs
@@ -2300,6 +2397,37 @@ where
                     )
                 })
                 .collect();
+            // ── Crédit du pool de sponsorisation (protocole 2.9) ──────────
+            // Placé ICI, et pas dans l'arm de validation, pour une raison
+            // précise : le SEUL rollback vivant du pipeline est `unmark_spent`
+            // ci-dessus, qui défait les claims partiels quand un input est déjà
+            // dépensé. Un `SponsorDeposit` A des `spend`, donc créditer avant
+            // cette boucle ferait FUIR le crédit sur un rejet de double-spend —
+            // du PMS apparaîtrait dans un pool pour un bloc qui n'existe pas.
+            //
+            // Lu et écrit sous `sponsor_pool_guard`, pris dans l'arm de
+            // validation et relâché après `apply_diff`.
+            if let Some((asset_id, credited)) = &sponsor_deposit {
+                let mut pool = match self.store.get_sponsor_pool(asset_id) {
+                    Ok(Some(p)) => p,
+                    // Premier dépôt d'un asset créé avant 2.9, ou dont la
+                    // franchise était désactivée : le pool naît vide.
+                    Ok(None) => pms_types_economics::SponsorPool::new(asset_id.clone(), now_ms as i64),
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!("sponsor deposit pool read: {e}")));
+                    }
+                };
+                pool.deposited += *credited;
+                tracing::info!(
+                    "⛽ Sponsor pool credited: {} +{} → déposé={} disponible={} (block {})",
+                    asset_id, credited, pool.deposited, pool.available(), wb.id
+                );
+                // Valeur ABSOLUE portée jusqu'au WriteBatch du bloc : un delta y
+                // serait écrasé si deux dépôts du même asset tombaient dans le
+                // même lot (cf. `BlockWrite`).
+                sponsor_pool_updates.push(pool);
+            }
+
             self.utxos.apply_diff(&spends, &creates).await;
         }
 

@@ -169,6 +169,13 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/sponsor/policy",
             post(crate::api_fn::sponsor::sponsor_policy_update),
         )
+        // Approvisionnement de la réserve (2.9). Pas de token admin : les inputs
+        // sont signés par le déposant, donc personne ne dépose l'argent d'un
+        // tiers. Produit un bloc SponsorDeposit.
+        .route(
+            "/v1/sponsor/deposit",
+            post(crate::api_fn::sponsor::sponsor_deposit),
+        )
         // Custodial provisioning (protocole 2.8) — create + mint token/SFT
         // authorized by the CREATOR's / mint_authority's key (NO admin token).
         // creator = mint_authority = derived address; mint bounded by max_supply,
@@ -229,6 +236,12 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/sponsor/policy/{asset_id}",
             get(crate::api_fn::sponsor::get_sponsor_policy),
+        )
+        // Réserve de sponsorisation (2.9) — public : l'invariant « somme des
+        // UTXOs de l'adresse == déposé − réglé » doit être vérifiable par tous.
+        .route(
+            "/v1/sponsor/pool/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_pool),
         );
 
     let history = Router::new()

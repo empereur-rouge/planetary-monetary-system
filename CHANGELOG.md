@@ -60,6 +60,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P2b-2 — dépôt : la réserve devient réellement adossée)
+
+- **feat(consensus)** : `PlainPayload::SponsorDeposit { asset_id, tx }` —
+  verrouille du PMS sur `sponsor_pool_address(asset_id)`. **Owner-signé, pas
+  coordinator-only** : les inputs de `tx` sont déverrouillés par le déposant via
+  la même validation que `TxUtxo`, donc personne ne dépose l'argent d'un tiers,
+  et l'admin n'est plus nécessaire pour approvisionner un pool — le défaut exact
+  de l'ancien gas pool per-ledger. Le montant crédité est **re-dérivé des
+  outputs** au consensus, jamais lu d'un champ déclaré.
+- **feat(consensus)** : garde anti-dissimulation — hors réserve, un output natif
+  ne peut revenir qu'au déposant (son change, reconnu par identité d'adresse).
+  Sans lui, un `SponsorDeposit` pourrait emballer un transfert ordinaire et lui
+  faire éviter la facturation du gaz : le payload serait un tunnel.
+- **feat(api)** : `POST /v1/sponsor/deposit` (API-key) et
+  `GET /v1/sponsor/pool/{asset_id}` (public — l'invariant « Σ UTXOs(réserve) ==
+  déposé − réglé » doit être vérifiable par n'importe qui). Le dépôt paie son
+  propre frais natif, coté par la même fonction que les transferts.
+- **feat(core)** : `sponsor_pool_locks` — lock async par asset sérialisant la
+  fenêtre lecture-du-solde → apply. Sans lui, deux dépôts concurrents du même
+  asset liraient le même `deposited` et un crédit serait perdu.
+
+### Changed (P2b-2)
+
+- **changed(protocol)** : `DAG_VERSION` `3.17.0 → 3.18.0` (payload additif).
+  ⚠️ Mixed-version P2P : un nœud 3.17.x ne sait pas désérialiser un
+  `SponsorDeposit` — upgrade coordonné requis AVANT tout dépôt.
+- **changed(api)** : `API_VERSION` `43 → 44`.
+
 ### Changed (P2b-1 — plomberie d'écriture atomique du pool)
 
 - **changed(storage)** : `DagStorage::append_blocks_batch` prend désormais un

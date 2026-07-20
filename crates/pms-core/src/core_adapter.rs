@@ -188,6 +188,14 @@ pub struct CoreAdapter<
     /// par asset ; jamais purgé (un `Arc<Mutex<()>>` vide est négligeable et les
     /// assets mintés custodialement sont peu nombreux).
     pub(crate) custodial_mint_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Locks async **par asset** sérialisant la fenêtre lecture-du-solde → apply
+    /// d'un pool de sponsorisation (protocole 2.9). Sans eux, deux blocs
+    /// concurrents touchant le MÊME pool liraient le même solde : un dépôt
+    /// perdrait un crédit, une consommation dépenserait deux fois le même solde
+    /// — le bug exact que porte l'ancien `consume_gas`, dont le
+    /// read-modify-write n'est protégé par rien. Init paresseuse par asset,
+    /// jamais purgée (même politique que `custodial_mint_locks`).
+    pub(crate) sponsor_pool_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl<
@@ -261,6 +269,7 @@ impl<
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
+            sponsor_pool_locks: dashmap::DashMap::new(),
         })
     }
 
@@ -373,6 +382,7 @@ impl<
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
+            sponsor_pool_locks: dashmap::DashMap::new(),
         })
     }
 

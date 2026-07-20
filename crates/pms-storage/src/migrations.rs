@@ -123,7 +123,14 @@ pub const CURRENT_VER: i64 = 14;
 // purge au passage les soldes `gas_pools`, non adossés à du PMS réel.)
 // (Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
 // `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.)
-pub const DAG_VERSION: &str = "3.17.0";
+// 3.17.0 → 3.18.0 (protocole 2.9 phase 2, réserve de gaz) : nouveau payload
+// `PlainPayload::SponsorDeposit` — verrouille du PMS sur l'adresse de réserve
+// d'un asset, owner-signé (les inputs de sa `tx` sont déverrouillés par le
+// déposant), montant crédité RE-DÉRIVÉ des outputs au consensus. Nouveau CF
+// `sponsor_pools` → CURRENT_VER 13→14 (cf. `mig_13_to_14`). Additif → MINOR,
+// migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.17.x ne sait pas
+// désérialiser un `SponsorDeposit` — upgrade coordonné requis AVANT tout dépôt.)
+pub const DAG_VERSION: &str = "3.18.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]
