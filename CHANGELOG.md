@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.33.0] - Unreleased — Sponsorisation du gaz par l'émetteur de token (protocole 2.9)
+
+> `Cargo.toml` workspace `0.32.0 → 0.33.0` (feature MINOR). Feature livrée en
+> 6 phases — voir [`pms-spec-gas-sponsorship.md`](pms-spec-gas-sponsorship.md).
+> Objectif : l'utilisateur d'un token custom ne détient jamais de PMS ; c'est
+> l'émetteur qui provisionne une réserve, et quand elle est vide les
+> transactions de ce token sont refusées.
+
+### Fixed (P0 — assiette du frais de protocole)
+
+- **fix(fees) — le frais d'un transfert de token custom n'est plus calculé sur
+  des unités de token** : `wallet_send_tx`, `prepare_tx`, `send-simple`,
+  `market_settle` et `estimate-fee` sommaient l'assiette taxable **sans filtrer
+  l'`asset_id`**, puis exigeaient le résultat en PMS brûlé. Avec les valeurs par
+  défaut (`fee_rate_bps = 300`, `base_fee = "0.0000001"`), un transfert de
+  1 000 000 EDN exigeait un burn de **30 000,0000001 PMS**. Personne ne détenant
+  cette somme, le chemin custodial retombait sur le waiver (`fee = 0`) et le
+  chemin non-custodial échouait en `422` — donc en pratique **aucun transfert de
+  token custom n'était facturé correctement**. L'assiette est désormais
+  restreinte aux outputs natifs (`asset_id == None`) hors change, via les
+  helpers partagés `native_taxable_for_transfer` (chemins de construction) et
+  `native_taxable_amount` (chemin de validation), qui sont testés comme devant
+  rester d'accord. Un transfert purement custom ne paie plus que la `base_fee`,
+  qui joue le rôle de plancher anti-spam jusqu'à la livraison de la
+  sponsorisation (P1-P2).
+- **fix(fees) — `dynamic_fee_multiplier` était du code mort** : calculé depuis
+  v0.3.0 mais appliqué dans **aucun** chemin de transfert (zéro call site). Il
+  est désormais appliqué sur les chemins de **cotation et de construction**
+  (`prepare_tx`, `estimate-fee`, `send-simple`, `market_settle`) via
+  `apply_fee_multiplier`, avec ré-arrondi à 8 décimales. Délibérément **non**
+  appliqué sur le chemin de validation (`wallet_send_tx`), qui est un plancher :
+  l'y appliquer rejetterait une transaction honnêtement cotée quelques secondes
+  plus tôt si le TPS grimpe entre le `prepare` et le `send`. Limite assumée et
+  documentée (`pms-spec-gas-sponsorship.md` §13).
+
+- **fix(fees/token) — le fee de mint d'un token custom était calculé sur le
+  montant minté** : `admin_mint_token` faisait `mint_fee_policy.compute_fee(amount_dec)`
+  où `amount_dec` est en unités de `req.asset_id`, puis poussait l'output de fee
+  en PMS natif. Minter 1 000 000 EDN coûtait `mint_fee_ratio × 1 000 000` PMS.
+  Même correction : assiette native, donc seul le `mint_fee_base` s'applique.
+- **fix(fees/bridge) — même bug sur le transfert cross-ledger** :
+  `admin_bridge_transfer` taxait `req.amount` sans regarder `req.asset_id`, puis
+  multipliait par `cross_ledger_fee_multiplier`. Le socle passe par la même
+  cotation que les transferts ; le multiplicateur cross-ledger s'empile ensuite.
+- **fix(fees) — le change n'était pas reconnu entre formes d'adresse** :
+  l'assiette excluait le change par `eq_ignore_ascii_case` sur la string brute.
+  Or `sender_address` est dérivé du premier input (possiblement détenu en
+  pubkey-hex, forme SDK) alors que les chemins de construction émettent le
+  change en bech32m canonique — le change n'était donc pas exclu et le sender
+  payait un frais sur de l'argent qui lui revenait. La comparaison passe
+  désormais par `ownership::address_identity`, comme `validate_settlement` et
+  `validate_token_burn_async` depuis v0.32.0.
+
+### Changed (P0)
+
+- **changed(api)** : `API_VERSION` `41 → 42`. `POST /v1/estimate-fee` renvoie un
+  `fee` différent pour toute requête portant un `asset_id`, et intègre le
+  multiplicateur de congestion.
+- **changed(fees)** : point d'entrée unique `tx_helpers::quote_transfer_fee`
+  pour tous les chemins de cotation et de construction (`prepare_tx`,
+  `send-simple`, `market_settle`, `estimate-fee`, `bridge`). Il charge la
+  `RuntimeConfig` **une seule fois** et en dérive policy + multiplicateur — la
+  composition manuelle chargeait la config deux fois par transfert, soit deux
+  prises du mutex process-global du cache et deux clones complets de la
+  `RuntimeConfig` sur le chemin chaud. `load_fee_policy` ne renvoie plus le
+  ratio, qu'aucun de ses 7 appelants n'utilisait.
+
+---
+
 ## [0.32.0] - Unreleased — Adresse canonique & récupération des fonds « piégés » (hex ↔ bech32m)
 
 > `Cargo.toml` workspace `0.31.0 → 0.32.0` (feature MINOR). `DAG_VERSION`

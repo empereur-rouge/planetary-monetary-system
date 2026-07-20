@@ -246,12 +246,16 @@ pub async fn admin_bridge_transfer(
             let multiplier_f64 = state.settings.fees.cross_ledger_fee_multiplier;
             match validate_cross_ledger_multiplier(multiplier_f64) {
                 Ok(Some(multiplier_dec)) => {
-                    let (fee_policy, _ratio) =
-                        crate::api_fn::tx_helpers::load_fee_policy(&state.store);
-                    let base_fee = fee_policy
-                        .compute_fee(&req.amount)
-                        .map(|a| a.inner())
-                        .unwrap_or(Decimal::ZERO);
+                    // MÊME cotation que les transferts : assiette NATIVE, donc
+                    // un bridge d'un token custom n'est pas taxé sur ses unités
+                    // de token (le frais est brûlé en PMS). Le multiplicateur
+                    // cross-ledger s'empile ensuite sur ce socle.
+                    let base_fee = crate::api_fn::tx_helpers::quote_transfer_fee(
+                        &state.store,
+                        &state.tps_tracker,
+                        req.asset_id.as_deref(),
+                        Decimal::from_str_exact(&req.amount).unwrap_or(Decimal::ZERO),
+                    );
                     let cross_fee = base_fee
                         .checked_mul(multiplier_dec)
                         .map(|m| m.round_dp(8))

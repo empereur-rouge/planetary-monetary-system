@@ -127,7 +127,7 @@ use crate::api::AppState;
 /// le solde **unit les formes-propriétaire** (adresse interrogée + pubkey hex),
 /// levant l'asymétrie « dépensable mais invisible ». Rétro-compatible (champ
 /// absent = comportement historique, une seule forme).
-pub const API_VERSION: u32 = 41;
+pub const API_VERSION: u32 = 42;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -247,6 +247,12 @@ mod tests {
         //          POST /v1/wallet/canonical-address) puis
         //          40 → 41 (P5 : champ optionnel public_key_hex sur /v1/balance
         //          → solde unifié par forme d'adresse).
-        assert_eq!(parsed.api_version, 41);
+        // v0.33.0: 41 → 42 (protocole 2.9 phase 0 : l'assiette du frais de
+        //          protocole est restreinte aux outputs NATIFS — un transfert de
+        //          token custom ne paie plus 3 % de son montant en unités de
+        //          token converti en PMS ; POST /v1/estimate-fee renvoie donc un
+        //          `fee` différent pour une requête portant un `asset_id`. Le
+        //          multiplicateur de congestion est appliqué aux cotations).
+        assert_eq!(parsed.api_version, 42);
     }
 }

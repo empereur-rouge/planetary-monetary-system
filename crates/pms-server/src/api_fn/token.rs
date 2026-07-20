@@ -386,13 +386,15 @@ pub async fn admin_mint_token(
     }
 
     // Compute mint fee (if configured)
+    // Assiette NATIVE : le fee de mint est payé en PMS (output `asset_id: None`
+    // plus bas), or `amount_dec` est libellé en unités de `req.asset_id`. Le
+    // taxer proportionnellement reviendrait à facturer `ratio × N unités` en
+    // PMS — minter 1 000 000 EDN aurait coûté `mint_fee_ratio × 1 000 000` PMS.
+    // Même règle que les transferts, cf. `native_taxable_for_transfer`.
     let mint_fee_dec = if let Some(mint_fee_policy) =
         crate::api_fn::tx_helpers::load_mint_fee_policy(&state.store, Some(&state.effective_fees))
     {
-        mint_fee_policy
-            .compute_fee(&amount_dec.to_string())
-            .map(|a| a.inner())
-            .unwrap_or(Decimal::ZERO)
+        crate::api_fn::tx_helpers::compute_protocol_fee(&mint_fee_policy, Decimal::ZERO)
     } else {
         Decimal::ZERO
     };

@@ -222,11 +222,14 @@ pub async fn market_settle(
     let net_to_seller = price - royalty;
 
     // 4) Frais de gas (PMS, brûlé) — calculé sur le prix, comme un transfert.
-    let (fee_policy, _r) = tx_helpers::load_fee_policy(&state.store);
-    let mut gas = fee_policy
-        .compute_fee(&price.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    //    Assiette native uniquement : un prix libellé en asset custom ne peut
+    //    pas être converti en PMS par le moteur (cf. `native_taxable_for_transfer`).
+    let mut gas = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.price_asset.as_deref(),
+        price,
+    );
 
     let adapter = state.srv.adapter_arc();
     let price_asset = req.price_asset.clone();

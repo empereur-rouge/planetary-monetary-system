@@ -521,12 +521,12 @@ pub async fn wallet_send_simple(
     // ════════════════════════════════════════════════════════════════════
     let settings = &*state.settings;
 
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
-
-    let mut fee_dec = fee_policy
-        .compute_fee(&amount_dec.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    let mut fee_dec = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.asset_id.as_deref(),
+        amount_dec,
+    );
 
     // ════════════════════════════════════════════════════════════════════
     // 3.a) Évaluer les contrats de frais de transfert (smart contract fees)

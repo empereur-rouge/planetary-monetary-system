@@ -94,39 +94,22 @@ pub async fn wallet_send_tx(
     // `out ≤ in`, phase 2a). On vérifie ici qu'il couvre le minimum attendu
     // (anti-spam / revenu). `taxable` = les outputs vers d'autres que le sender
     // (le change retourne au sender et n'est pas taxé).
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
+    let fee_policy = tx_helpers::load_fee_policy(&state.store);
     let sender_address: Option<String> = input_outputs.first().map(|u| u.address.clone());
 
-    let native_in: Decimal = input_outputs
-        .iter()
-        .filter(|u| u.asset_id.is_none())
-        .filter_map(|u| Decimal::from_str_exact(&u.amount).ok())
-        .sum();
-    let native_out: Decimal = tx
-        .outputs
-        .iter()
-        .filter(|o| o.asset_id.is_none())
-        .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
-        .sum();
+    // `sender = None` ⇒ aucun output n'est exclu : on somme TOUT le natif des
+    // deux côtés pour mesurer le burn réel. Même fonction que l'assiette
+    // ci-dessous, donc le filtre « natif » ne peut pas diverger entre les deux.
+    let native_in = tx_helpers::native_taxable_amount(&input_outputs, None);
+    let native_out = tx_helpers::native_taxable_amount(&tx.outputs, None);
     // ≥ 0 garanti par la conservation (`out ≤ in` pour le PMS natif).
     let burned_fee = native_in - native_out;
 
-    let taxable_amount: Decimal = tx
-        .outputs
-        .iter()
-        .filter(|o| {
-            sender_address
-                .as_ref()
-                .map(|s| !s.eq_ignore_ascii_case(&o.address))
-                .unwrap_or(true)
-        })
-        .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
-        .sum();
-
-    let expected_fee = fee_policy
-        .compute_fee(&taxable_amount.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    // Assiette NATIVE, change du sender exclu. Le multiplicateur de congestion
+    // n'est délibérément PAS appliqué ici — c'est un plancher de validation,
+    // cf. le bloc de commentaires de `quote_transfer_fee`.
+    let taxable_amount = tx_helpers::native_taxable_amount(&tx.outputs, sender_address.as_deref());
+    let expected_fee = tx_helpers::compute_protocol_fee(&fee_policy, taxable_amount);
 
     if burned_fee < expected_fee {
         return (
@@ -365,14 +348,12 @@ pub async fn prepare_tx(
     // ════════════════════════════════════════════════════════════════════════
     // 2) Charger la policy de frais depuis la config runtime
     // ════════════════════════════════════════════════════════════════════════
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
-
-    // Calcul des frais sur le montant envoyé (taxable = amount vers destination)
-    // compute_fee() retourne un Amount arrondi à 8 décimales
-    let fee_dec = fee_policy
-        .compute_fee(&amount_dec.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    let fee_dec = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.asset_id.as_deref(),
+        amount_dec,
+    );
 
     // ════════════════════════════════════════════════════════════════════════
     // 2.a) Évaluer les contrats de frais de transfert (smart contract fees)

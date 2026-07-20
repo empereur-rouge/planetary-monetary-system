@@ -108,11 +108,15 @@ pub async fn admin_consolidate_utxos(
     // ════════════════════════════════════════════════════════════════════
     // 4) Compute fee
     // ════════════════════════════════════════════════════════════════════
-    let (fee_policy, _ratio) = tx_helpers::load_fee_policy(&state.store);
-    let fee_dec = fee_policy
-        .compute_fee(&actual_sum.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    // NOTE : la consolidation paie son frais DANS l'asset consolidé (l'output
+    // de frais ligne ~170 porte `req.asset_id`), pas en PMS natif. C'est une
+    // exception assumée au « le gas se paie en PMS » : la transaction est un
+    // self-transfert du coordinateur, la conservation per-asset tient, et
+    // prélever en PMS obligerait à sélectionner des UTXOs PMS pour une
+    // opération de maintenance interne. L'assiette est donc bien `actual_sum`
+    // dans l'asset consolidé — voir `pms-spec-gas-sponsorship.md` §13.
+    let fee_policy = tx_helpers::load_fee_policy(&state.store);
+    let fee_dec = tx_helpers::compute_protocol_fee(&fee_policy, actual_sum);
 
     if actual_sum <= fee_dec {
         return (
