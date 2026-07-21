@@ -300,6 +300,10 @@ pub fn validate_payload_authority(
         // hot path), donc personne ne peut déposer l'argent d'un tiers. Pas
         // coordinator-only — sinon seul l'admin pourrait approvisionner un pool,
         // exactement le défaut de l'ancien gas pool per-ledger.
+        // SponsorWithdraw est autorisé par la SIGNATURE du `creator` : le
+        // Coordinator forge le bloc mais ne peut PAS retirer l'argent d'un
+        // émetteur sans elle. Vérifiée au persist, comme RoyaltyUpdate.
+        | PlainPayload::SponsorWithdraw { .. }
         | PlainPayload::SponsorDeposit { .. }
         | PlainPayload::CustodialMint { .. }
         | PlainPayload::Nft(_) => Ok(()),

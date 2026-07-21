@@ -538,3 +538,177 @@ mod tests {
         assert_eq!(effective_franchise(dec("99.99"), dec("100")), Some(dec("99.99")));
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Retrait de la réserve (protocole 2.9 §5.2)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Requête `POST /v1/sponsor/withdraw[/prepare]`.
+#[derive(Debug, Deserialize)]
+pub struct SponsorWithdrawRequest {
+    pub asset_id: String,
+    /// Montant en PMS à retirer. Borné par `withdrawable` — jamais par le solde
+    /// on-chain de la réserve, qui inclut ce que les utilisateurs ont déjà
+    /// dépensé mais qui n'a pas encore été brûlé.
+    pub amount: String,
+    /// Destinataire. Absent ⇒ le `creator` lui-même.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Voie custodiale : clé privée base64 du `creator`.
+    #[serde(default)]
+    pub authorizer_private_key_b64: Option<String>,
+    /// Voie pré-signée.
+    #[serde(default)]
+    pub auth_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub auth_signature_b64: Option<String>,
+}
+
+/// Résout `(creator, destinataire, montant, message à signer)` d'un retrait.
+/// Partagé par `prepare` et `withdraw` — le message distribué ne peut donc pas
+/// diverger de celui qui sera vérifié.
+async fn resolve_withdraw(
+    state: &AppState,
+    req: &SponsorWithdrawRequest,
+) -> Result<(TokenMetadata, String, Decimal, String), ApiError> {
+    let meta = crate::api_fn::market::resolve_meta_or_404(state, &req.asset_id)?;
+    let amount = Decimal::from_str_exact(req.amount.trim())
+        .ok()
+        .filter(|d| *d > Decimal::ZERO)
+        .ok_or_else(|| ApiError::InvalidAmount {
+            reason: "amount must be a positive decimal".into(),
+        })?;
+    let pool = state
+        .store
+        .get_sponsor_pool(&req.asset_id)
+        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?
+        .ok_or_else(|| ApiError::NotFound {
+            kind: "sponsor pool",
+            id: req.asset_id.clone(),
+        })?;
+    if amount > pool.withdrawable() {
+        // Message public vague : révéler le retirable exact laisserait sonder la
+        // consommation d'un émetteur sans jamais transiger.
+        return Err(ApiError::InsufficientBalance {
+            addr: pms_types::sponsor_pool_address(&req.asset_id),
+            asset_id: None,
+            requested: amount.to_string(),
+            available: pool.withdrawable().to_string(),
+        });
+    }
+    let to = req.to.clone().unwrap_or_else(|| meta.creator.clone());
+    let msg = pms_types::sponsor_withdraw_signing_message(
+        &state.settings.network.network_id,
+        &req.asset_id,
+        &amount.to_string(),
+        &to,
+        pool.version,
+    );
+    Ok((meta, to, amount, msg))
+}
+
+/// `POST /v1/sponsor/withdraw/prepare` — message canonique à signer par le
+/// `creator`, sans rien produire.
+pub async fn sponsor_withdraw_prepare(
+    State(state): State<AppState>,
+    Json(req): Json<SponsorWithdrawRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (meta, to, amount, msg) = resolve_withdraw(&state, &req).await?;
+    let pool = state.store.get_sponsor_pool(&req.asset_id).ok().flatten();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "asset_id": req.asset_id,
+            "creator": meta.creator,
+            "to": to,
+            "amount": amount.to_string(),
+            "withdrawable": pool.as_ref().map(|p| p.withdrawable().to_string()),
+            "current_version": pool.as_ref().map(|p| p.version),
+            "message_hex": msg,
+        })),
+    ))
+}
+
+/// `POST /v1/sponsor/withdraw` — retire du PMS de la réserve, **autorisé par la
+/// signature du `creator`**. Aucun token admin. Le consensus re-vérifie tout.
+pub async fn sponsor_withdraw(
+    State(state): State<AppState>,
+    Json(req): Json<SponsorWithdrawRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    use pms_types::{TxInput, TxOutput};
+
+    let (meta, to, amount, msg) = resolve_withdraw(&state, &req).await?;
+    let (auth_pubkey_hex, auth_signature_b64) = crate::api_fn::market::resolve_authorization(
+        req.authorizer_private_key_b64.as_deref(),
+        req.auth_pubkey_hex.as_deref(),
+        req.auth_signature_b64.as_deref(),
+        &msg,
+        &meta.creator,
+        "asset creator",
+    )?;
+
+    // Sélection largest-first des UTXOs de la réserve.
+    let reserve = pms_types::sponsor_pool_address(&req.asset_id);
+    let adapter = state.srv.adapter_arc();
+    let mut utxos: Vec<_> = adapter
+        .utxos_by_address(&reserve)
+        .await
+        .into_iter()
+        .filter(|(_, o)| o.asset_id.is_none())
+        .filter_map(|(id, o)| Decimal::from_str_exact(&o.amount).ok().map(|v| (id, v)))
+        .collect();
+    utxos.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut inputs = Vec::new();
+    let mut selected = Decimal::ZERO;
+    for (id, v) in utxos {
+        inputs.push(TxInput { out: id });
+        selected += v;
+        if selected >= amount {
+            break;
+        }
+    }
+    if selected < amount {
+        // La comptabilité autorise le retrait mais la réserve on-chain ne suit
+        // pas : violation de l'invariant I1, pas un cas nominal.
+        tracing::error!(
+            "INVARIANT I1 VIOLÉ pour {} : réserve on-chain {selected} < retrait autorisé {amount}",
+            req.asset_id
+        );
+        return Err(ApiError::Internal {
+            reason: format!("reserve UTXOs ({selected}) below authorized withdrawal ({amount})"),
+        });
+    }
+
+    let mut outputs = vec![TxOutput::new(to.clone(), amount.to_string(), None)];
+    let change = selected - amount;
+    if change > Decimal::ZERO {
+        outputs.push(TxOutput::new(reserve.clone(), change.to_string(), None));
+    }
+
+    let block_id = forge_persist_plain(
+        &state,
+        PlainPayload::SponsorWithdraw {
+            asset_id: req.asset_id.clone(),
+            inputs,
+            outputs,
+            to: to.clone(),
+            amount: amount.to_string(),
+            auth_pubkey_hex,
+            auth_signature_b64,
+        },
+        "SponsorWithdraw",
+    )
+    .await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "asset_id": req.asset_id,
+            "to": to,
+            "amount": amount.to_string(),
+            "block_id": block_id,
+        })),
+    ))
+}

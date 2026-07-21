@@ -119,6 +119,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/sponsor/policy/prepare",
             post(crate::api_fn::sponsor::sponsor_policy_prepare),
         )
+        .route(
+            "/v1/sponsor/withdraw/prepare",
+            post(crate::api_fn::sponsor::sponsor_withdraw_prepare),
+        )
         // Custodial mint prepare (protocole 2.8) — returns the message + nonce the
         // mint_authority must sign (no block; non-custodial signing path).
         .route(
@@ -174,6 +178,12 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/sponsor/deposit",
             post(crate::api_fn::sponsor::sponsor_deposit),
+        )
+        // Retrait de la réserve (2.9) — autorisé par la SIGNATURE du `creator`,
+        // jamais par le token admin : c'est l'argent de celui qui a approvisionné.
+        .route(
+            "/v1/sponsor/withdraw",
+            post(crate::api_fn::sponsor::sponsor_withdraw),
         )
         // Custodial provisioning (protocole 2.8) — create + mint token/SFT
         // authorized by the CREATOR's / mint_authority's key (NO admin token).

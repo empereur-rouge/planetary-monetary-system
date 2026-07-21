@@ -156,7 +156,12 @@ use crate::api::AppState;
 /// distinct de `5011` (503, réserve vide) : « réessaie demain » n'est pas
 /// « l'émetteur n'a plus d'argent ». `GET /v1/sponsor/pool/{asset_id}` expose
 /// `window_spent` et `window_start_ms`.
-pub const API_VERSION: u32 = 47;
+/// v48 (protocole 2.9 phase 3b) : `POST /v1/sponsor/withdraw` et
+/// `/v1/sponsor/withdraw/prepare` — le `creator` récupère ses dépôts, borné par
+/// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
+/// sa signature détachée à compteur monotone. Nouveau
+/// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
+pub const API_VERSION: u32 = 48;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -297,6 +302,8 @@ mod tests {
         // v0.33.0: 46 → 47 (protocole 2.9 phase 4 : plafond journalier appliqué,
         //          code 5012 SponsorQuotaExceeded rendu au client, champs
         //          `window_spent`/`window_start_ms` sur GET /v1/sponsor/pool).
-        assert_eq!(parsed.api_version, 47);
+        // v0.33.0: 47 → 48 (protocole 2.9 phase 3b : POST /v1/sponsor/withdraw
+        //          et /withdraw/prepare, PlainPayload::SponsorWithdraw).
+        assert_eq!(parsed.api_version, 48);
     }
 }

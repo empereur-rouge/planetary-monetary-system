@@ -8700,3 +8700,169 @@ async fn test_daily_cap_bounds_an_attackers_damage() -> Result<()> {
     println!("  ✅ le plafond borne la perte à une journée de budget");
     Ok(())
 }
+
+/// e2e (protocole 2.9 phase 3b) — RETRAIT SIGNÉ PAR LE CRÉATEUR. Prouve que :
+/// (1) le créateur récupère ses dépôts, (2) **il ne peut PAS retirer ce que ses
+/// utilisateurs ont déjà consommé**, même avant que ce soit brûlé — l'invariant
+/// I3, celui qui empêche le vol du service rendu par le réseau, (3) un tiers ne
+/// peut pas retirer, (4) une signature de retrait n'est pas rejouable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_withdraw_cannot_take_back_consumed_gas() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let thief = Wallet::generate();
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+    let net = sandbox.network_id.clone();
+
+    println!("\n=== [SPONSOR 2.9 — retrait signé par le créateur] ===");
+
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"wdrtok","symbol":"WDR","name":"Withdraw","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"wdrtok","amount":"20",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    let (st, _m) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"wdrtok","to": user_addr, "amount":"100000",
+            "mint_authority_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    // ── Un utilisateur consomme du gaz sponsorisé ───────────────────────────
+    let (st, _s) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user.private_key_b64,
+            "to": payee, "amount": "50000", "asset_id": "wdrtok",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "transfert sponsorisé refusé");
+    sleep(Duration::from_millis(300)).await;
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    let deposited: Decimal = pool["deposited"].as_str().unwrap().parse()?;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool["settled"].as_str().unwrap().parse()?;
+    let withdrawable: Decimal = pool["withdrawable"].as_str().unwrap().parse()?;
+    println!("  déposé={deposited} consommé={consumed} réglé={settled} retirable={withdrawable}");
+    assert!(consumed > Decimal::ZERO, "l'utilisateur a bien consommé du gaz");
+    assert_eq!(settled, Decimal::ZERO, "rien n'a encore été brûlé");
+    assert_eq!(withdrawable, deposited - consumed, "INVARIANT I3 : retirable = déposé − CONSOMMÉ");
+
+    // ── (2) LE test : retirer `deposited − settled` doit être REFUSÉ ────────
+    // C'est le calcul naïf. Il laisserait le créateur reprendre, dans la fenêtre
+    // entre deux règlements, du PMS que ses utilisateurs ont déjà dépensé — le
+    // réseau aurait rendu le service sans être payé.
+    let naive = deposited - settled;
+    println!("  tentative de retrait naïf (déposé − réglé = {naive}) …");
+    let (st, refused) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"wdrtok","amount": naive.to_string(),
+            "authorizer_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    println!("    → {st} {refused:?}");
+    assert_eq!(st.as_u16(), 422, "le retrait naïf DOIT être refusé (got {st})");
+    assert_eq!(refused["code"].as_u64(), Some(3001), "code stable 3001");
+
+    // ── (3) Un tiers ne peut pas retirer ────────────────────────────────────
+    let (st, forbidden) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"wdrtok","amount":"1",
+            "authorizer_private_key_b64": thief.private_key_b64,
+        }))
+        .await;
+    println!("  retrait par un tiers → {st} {forbidden:?}");
+    assert_eq!(st.as_u16(), 403, "seul le créateur retire (got {st})");
+
+    // ── (4) Le retrait LÉGITIME passe ───────────────────────────────────────
+    // On retire par MOITIÉS, et on capture une signature pour la 1re moitié à la
+    // version 0. Elle servira au test de rejeu (5) : il restera alors de quoi
+    // couvrir ce montant, donc un refus ne pourra venir QUE de la version.
+    let half = (withdrawable / Decimal::from(2)).round_dp(8);
+    let issuer_before = sandbox.get_balance("main", &issuer_addr).await?;
+    let (_, prep) = sandbox
+        .post(None, "/v1/sponsor/withdraw/prepare", json!({
+            "asset_id":"wdrtok","amount": half.to_string(),
+        }))
+        .await;
+    let msg_v0 = prep["message_hex"].as_str().expect("message_hex").to_string();
+    let sig_v0 = issuer.sign(&msg_v0).expect("sign");
+    println!("  version courante du pool = {:?}, retrait par moitiés de {half}",
+             prep["current_version"]);
+
+    let (st, ok) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"wdrtok","amount": half.to_string(),
+            "auth_pubkey_hex": issuer.public_key_hex, "auth_signature_b64": sig_v0.clone(),
+        }))
+        .await;
+    println!("  1re moitié ({half}) → {st} {ok:?}");
+    anyhow::ensure!(st.is_success(), "le retrait légitime doit passer: {ok}");
+    sleep(Duration::from_millis(350)).await;
+
+    let issuer_after = sandbox.get_balance("main", &issuer_addr).await?;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    let reserve = pms_types::sponsor_pool_address("wdrtok");
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    let deposited2: Decimal = pool2["deposited"].as_str().unwrap().parse()?;
+    println!("  émetteur : {issuer_before} → {issuer_after} PMS");
+    println!("  pool : déposé={deposited2} retirable={} version={:?}",
+             pool2["withdrawable"].as_str().unwrap(), pool2["version"]);
+    println!("  réserve on-chain = {onchain}");
+    let remaining: Decimal = pool2["withdrawable"].as_str().unwrap().parse()?;
+    assert_eq!(issuer_after - issuer_before, half, "l'émetteur a récupéré la moitié");
+    assert_eq!(deposited2, deposited - half, "les dépôts ont baissé d'autant");
+    assert_eq!(pool2["version"].as_u64(), Some(1), "la version a avancé");
+    assert_eq!(onchain, deposited2 - settled, "INVARIANT I1 après retrait");
+
+    // ── (5) La signature capturée n'est PAS rejouable ───────────────────────
+    // Il reste `remaining` (≈ l'autre moitié) au retirable, donc un refus ne
+    // peut PAS venir d'un solde insuffisant : il vient forcément du compteur de
+    // version, qui a avancé et rend la signature v0 invalide. Sans cette
+    // précaution le test serait vert pour la mauvaise raison.
+    assert!(
+        remaining >= half,
+        "le fixture doit laisser de quoi couvrir un rejeu ({remaining} < {half})"
+    );
+    let (st, replay) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"wdrtok","amount": half.to_string(),
+            "auth_pubkey_hex": issuer.public_key_hex, "auth_signature_b64": sig_v0,
+        }))
+        .await;
+    println!("  REJEU de la sig v0 (retirable restant = {remaining}) → {st} {replay:?}");
+    assert_eq!(
+        st.as_u16(), 409,
+        "rejet CONSENSUS pour signature périmée = 409, pas un refus de solde (got {st})"
+    );
+    assert_eq!(replay["code"].as_u64(), Some(3070), "code stable 3070 (Conflict)");
+    let (_, pool3) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    assert_eq!(
+        pool3["deposited"].as_str().unwrap().parse::<Decimal>()?, deposited2,
+        "le rejeu n'a RIEN retiré"
+    );
+
+    println!("  ✅ le créateur récupère ses dépôts, jamais le gaz déjà consommé");
+    Ok(())
+}

@@ -138,7 +138,15 @@ pub const CURRENT_VER: i64 = 15;
 // RE-DÉRIVÉ au consensus depuis `SponsorPool::settleable()`. Additif → MINOR,
 // migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.18.x ne sait pas
 // désérialiser un `SponsorSettle` — upgrade coordonné requis.)
-pub const DAG_VERSION: &str = "3.19.0";
+// 3.19.0 → 3.20.0 (protocole 2.9 phase 3b, retrait de réserve) : nouveau payload
+// `PlainPayload::SponsorWithdraw` — rend au `creator` ce qu'il a déposé et que
+// ses utilisateurs n'ont pas consommé. Composition de deux mécanismes existants :
+// dépense SANS `unlocks` (`BridgeLock`, obligée puisque nul ne détient la clé
+// d'une adresse `spool1…`) + signature détachée à compteur monotone
+// (`RoyaltyUpdate`, qui porte l'autorité). Additif → MINOR, migration auto, pas
+// de wipe. (Mixed-version P2P : un nœud 3.19.x ne sait pas désérialiser un
+// `SponsorWithdraw` — upgrade coordonné requis avant tout retrait.)
+pub const DAG_VERSION: &str = "3.20.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -803,6 +803,8 @@ where
         let mut sponsor_charge: Option<(String, rust_decimal::Decimal)> = None;
         // `(asset_id, montant brûlé)` d'un règlement validé, appliqué au commit-point.
         let mut sponsor_settle: Option<(String, rust_decimal::Decimal)> = None;
+        // `(asset_id, montant retiré)` d'un retrait validé, appliqué au commit-point.
+        let mut sponsor_withdraw: Option<(String, rust_decimal::Decimal)> = None;
         // Payload chiffré : la charge vient du handler. Le lock par asset est
         // pris ici, avant toute lecture de solde, et tenu jusqu'à l'apply.
         if let Some((asset_id, fee)) = external_sponsor_charge {
@@ -2145,6 +2147,163 @@ where
             }
             sponsor_settle = Some((asset_id.clone(), burned));
         }
+        // ─── SponsorWithdraw (protocole 2.9) : retrait signé par le créateur ───
+        if let Some(PayloadEnvelope::Plain(PlainPayload::SponsorWithdraw {
+            asset_id,
+            inputs,
+            outputs,
+            to,
+            amount,
+            auth_pubkey_hex,
+            auth_signature_b64,
+        })) = &block.payload
+        {
+            // (a) Conditions de dépense des outputs — appel EXPLICITE : les
+            //     payloads dépensant sans `unlocks` ne passent pas par ce
+            //     contrôle dans le pipeline.
+            if let Err(e) = crate::validations::conditions::validate_output_conditions(outputs) {
+                return Ok(PutResult::Rejected(format!("sponsor withdraw: {e}")));
+            }
+
+            let meta = match self.resolve_asset_metadata_strict(asset_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor withdraw: asset not found: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor withdraw lookup: {e}")));
+                }
+            };
+
+            let withdrawn = match rust_decimal::Decimal::from_str_exact(amount.trim()) {
+                Ok(v) if v > rust_decimal::Decimal::ZERO => v,
+                _ => {
+                    return Ok(PutResult::Rejected(
+                        "sponsor withdraw: amount must be a positive decimal".into(),
+                    ));
+                }
+            };
+
+            // (b) Lock AVANT la lecture du solde, tenu jusqu'à l'apply.
+            let lock_arc = self
+                .sponsor_pool_locks
+                .entry(asset_id.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            let pool = match self.store.get_sponsor_pool(asset_id) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor withdraw: no reserve for {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor withdraw pool read: {e}")));
+                }
+            };
+
+            // (c) Signature du `creator` — PAS du `mint_authority` : c'est
+            //     l'argent de celui qui a approvisionné la réserve, pas de celui
+            //     qui a le droit d'émettre des unités. Liée à la version
+            //     COURANTE du pool, au destinataire ET au montant : sans le
+            //     destinataire un intermédiaire rejouerait vers sa propre
+            //     adresse, sans le montant il viderait la réserve.
+            let msg = pms_types::sponsor_withdraw_signing_message(
+                &self.wire_meta.network_id,
+                asset_id,
+                amount,
+                to,
+                pool.version,
+            );
+            if crate::validations::signature::verify_detached_signature(
+                msg.as_bytes(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            )
+            .is_err()
+            {
+                return Ok(PutResult::Rejected(
+                    "sponsor withdraw: invalid authorization signature".into(),
+                ));
+            }
+            if !crate::validations::ownership::unlock_matches_address(auth_pubkey_hex, &meta.creator)
+            {
+                return Ok(PutResult::Rejected(
+                    "sponsor withdraw: signer is not the asset creator".into(),
+                ));
+            }
+
+            // (d) L'INVARIANT ANTI-VOL. `withdrawable()` se calcule sur
+            //     `consumed`, jamais sur `settled` : sinon le créateur pourrait
+            //     retirer, dans la fenêtre entre deux règlements, du PMS que ses
+            //     utilisateurs ont déjà dépensé — le réseau aurait rendu le
+            //     service sans être payé. La franchise n'y entre jamais non plus.
+            if withdrawn > pool.withdrawable() {
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor withdraw: {withdrawn} exceeds withdrawable {} for {asset_id}",
+                    pool.withdrawable()
+                )));
+            }
+
+            // (e) Tous les inputs viennent de la réserve ; les outputs vont au
+            //     destinataire déclaré (pour `amount`) ou reviennent à la
+            //     réserve (change). Rien d'autre.
+            let reserve = pms_types::sponsor_pool_address(asset_id);
+            let mut in_sum = rust_decimal::Decimal::ZERO;
+            for inp in inputs {
+                match self.utxos.get(&inp.out).await {
+                    Some(o) if o.address == reserve && o.asset_id.is_none() => {
+                        in_sum += rust_decimal::Decimal::from_str_exact(&o.amount)
+                            .unwrap_or_default();
+                    }
+                    Some(_) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor withdraw: input is not a native reserve UTXO of {asset_id}"
+                        )));
+                    }
+                    None => {
+                        return Ok(PutResult::Rejected("sponsor withdraw: unknown input".into()));
+                    }
+                }
+            }
+            let mut to_recipient = rust_decimal::Decimal::ZERO;
+            let mut to_reserve = rust_decimal::Decimal::ZERO;
+            for out in outputs {
+                if out.asset_id.is_some() {
+                    return Ok(PutResult::Rejected(
+                        "sponsor withdraw: outputs must be native PMS".into(),
+                    ));
+                }
+                let v = rust_decimal::Decimal::from_str_exact(&out.amount).unwrap_or_default();
+                if out.address == reserve {
+                    to_reserve += v;
+                } else if out.address == *to {
+                    to_recipient += v;
+                } else {
+                    return Ok(PutResult::Rejected(
+                        "sponsor withdraw: output to neither the recipient nor the reserve".into(),
+                    ));
+                }
+            }
+            if to_recipient != withdrawn {
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor withdraw: recipient receives {to_recipient}, declared {withdrawn}"
+                )));
+            }
+            // Conservation stricte : un retrait ne brûle RIEN. Tout ce qui sort
+            // de la réserve va au destinataire ou y revient.
+            if in_sum != to_recipient + to_reserve {
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor withdraw: inputs {in_sum} != outputs {}",
+                    to_recipient + to_reserve
+                )));
+            }
+
+            sponsor_withdraw = Some((asset_id.clone(), withdrawn));
+        }
         // ─── MarketSettle (protocole 2.7) : règlement atomique + royalty enforced ───
         // Réutilise la MÊME validation UTXO que TxUtxo (signatures, ownership,
         // conservation par-asset, compliance) via `validate_plain_txutxo`, PUIS
@@ -2560,7 +2719,8 @@ where
 
             // SponsorSettle : dépense les UTXOs de la réserve, recrée le change.
             // La différence est brûlée — même forme qu'un frais natif.
-            Some(PayloadEnvelope::Plain(PlainPayload::SponsorSettle { inputs, outputs, .. })) => {
+            Some(PayloadEnvelope::Plain(PlainPayload::SponsorSettle { inputs, outputs, .. }))
+            | Some(PayloadEnvelope::Plain(PlainPayload::SponsorWithdraw { inputs, outputs, .. })) => {
                 let spend = inputs
                     .iter()
                     .map(|inp| (inp.out.txid.clone(), inp.out.index))
@@ -2823,6 +2983,30 @@ where
                 tracing::info!(
                     "⛽ Sponsor reserve settled: {} −{} brûlés → réglé={} dette={} (block {})",
                     asset_id, burned, pool.settled, pool.settleable(), wb.id
+                );
+                sponsor_pool_updates.push(pool);
+            }
+
+            // ── Retrait : les dépôts baissent, la version avance ──────────
+            if let Some((asset_id, withdrawn)) = &sponsor_withdraw {
+                let mut pool = match self.store.get_sponsor_pool(asset_id) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor withdraw: reserve vanished for {asset_id}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!("sponsor withdraw pool read: {e}")));
+                    }
+                };
+                pool.deposited -= *withdrawn;
+                // Compteur monotone : la signature qui vient d'être consommée
+                // devient inutilisable, même si le créateur la rejoue.
+                pool.version = pool.version.saturating_add(1);
+                tracing::info!(
+                    "⛽ Sponsor reserve withdrawn: {} −{} → déposé={} retirable={} v{} (block {})",
+                    asset_id, withdrawn, pool.deposited, pool.withdrawable(), pool.version, wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }

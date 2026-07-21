@@ -390,6 +390,7 @@ pub fn validate_block(
             | PlainPayload::SponsorPolicyUpdate { .. }
             | PlainPayload::SponsorDeposit { .. }
             | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::SponsorWithdraw { .. }
             | PlainPayload::BridgeLock { .. }
             | PlainPayload::BridgeMint { .. }
             | PlainPayload::Freeze { .. }

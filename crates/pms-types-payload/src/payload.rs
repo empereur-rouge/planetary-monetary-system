@@ -322,6 +322,50 @@ pub enum PlainPayload {
         /// dette courante.
         outputs: Vec<TxOutput>,
     },
+    /// Retire du PMS de la réserve d'un asset vers une adresse choisie par son
+    /// **`creator`** (protocole 2.9 §5.2).
+    ///
+    /// # La brique sans précédent direct — et pourquoi elle en est la composition
+    ///
+    /// Rien dans le protocole ne permettait jusqu'ici à la signature d'un tiers
+    /// d'autoriser une **dépense** d'UTXOs : `RoyaltyUpdate` et
+    /// `SponsorPolicyUpdate` mutent le registre, `CustodialMint` crée des
+    /// outputs, aucun ne dépense. Ce payload compose deux mécanismes existants :
+    ///
+    /// - la **dépense sans `unlocks`** de [`PlainPayload::BridgeLock`] — obligée
+    ///   ici, puisque personne ne détient la clé d'une adresse `spool1…` ;
+    /// - la **signature détachée à compteur monotone** de
+    ///   [`PlainPayload::RoyaltyUpdate`] — c'est elle qui porte l'autorité, le
+    ///   Coordinator ne pouvant PAS retirer l'argent d'un émetteur sans elle.
+    ///
+    /// # Autorité (consensus)
+    /// 1. `auth_signature_b64` doit être une signature valide de
+    ///    `auth_pubkey_hex` sur [`sponsor_withdraw_signing_message`], à la
+    ///    version COURANTE du pool (anti-rejeu) ;
+    /// 2. `auth_pubkey_hex` doit dériver l'adresse `creator` de l'asset — **pas**
+    ///    le `mint_authority` : c'est l'argent de celui qui a approvisionné, pas
+    ///    de celui qui a le droit d'émettre des unités ;
+    /// 3. le montant retiré ne peut excéder `SponsorPool::withdrawable()`, qui se
+    ///    calcule sur `consumed` et jamais sur `settled` — sinon le créateur
+    ///    retirerait, entre deux règlements, du PMS que ses utilisateurs ont déjà
+    ///    dépensé.
+    SponsorWithdraw {
+        /// Asset dont la réserve est ponctionnée.
+        asset_id: String,
+        /// UTXOs de la réserve consommés. Tous doivent lui appartenir.
+        inputs: Vec<TxInput>,
+        /// Sorties : le montant retiré vers l'adresse choisie, plus le change
+        /// qui DOIT retourner à la réserve.
+        outputs: Vec<TxOutput>,
+        /// Destinataire du retrait.
+        to: String,
+        /// Montant retiré (le change est déduit des `outputs`).
+        amount: String,
+        /// Clé publique secp256k1 (hex sec1) de l'AUTORISATEUR = `creator`.
+        auth_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) sur [`sponsor_withdraw_signing_message`].
+        auth_signature_b64: String,
+    },
     /// Mint d'un asset custom (token fongible OU classe SFT) autorisé par la
     /// **signature du wallet `mint_authority`** embarquée — PAS par le token admin
     /// du DAG (protocole 2.8, provisionnement custodial). Modèle exact de
@@ -569,6 +613,9 @@ impl PlainPayload {
             // l'omettre ferait disparaître le reliquat aux yeux de l'indexeur,
             // et donc de la preuve de réserve.
             PlainPayload::SponsorSettle { outputs, .. } => Some(outputs.clone()),
+            // SponsorWithdraw: les fonds rendus au créateur ET le change de la
+            // réserve sont des UTXOs créés — l'indexeur doit voir les deux.
+            PlainPayload::SponsorWithdraw { outputs, .. } => Some(outputs.clone()),
             // No UTXO creation: Genesis, Milestone, ConfigUpdate, EncryptedReward,
             // TokenCreate, BridgeLock, Freeze, Unfreeze, ContractRegister,
             // ContractUpdate, LedgerOwnershipTransfer, CoordinatorKeyRotate, Nft.
@@ -686,6 +733,46 @@ pub fn sponsor_pool_address(asset_id: &str) -> String {
     hasher.update(asset_id.as_bytes());
     let digest = hasher.finalize();
     format!("{SPONSOR_POOL_PREFIX}{}", hex::encode(&digest[..20]))
+}
+
+/// Message canonique que le `creator` d'un asset signe pour AUTORISER un
+/// **retrait de sa réserve** de sponsorisation (protocole 2.9 §5.2).
+///
+/// Même contrat que les autres messages d'autorisation : domaine dédié, bound au
+/// `network_id`, source UNIQUE partagée par le signeur et le validateur, et
+/// commit à la version COURANTE du pool — une signature capturée sur-DAG est
+/// morte dès qu'un retrait a atterri.
+///
+/// Commit au **destinataire ET au montant** : sans le destinataire, un
+/// intermédiaire rejouerait l'autorisation vers sa propre adresse ; sans le
+/// montant, il la rejouerait pour vider la réserve.
+pub fn sponsor_withdraw_signing_message(
+    network_id: &str,
+    asset_id: &str,
+    amount: &str,
+    to: &str,
+    current_version: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        asset_id: &'a str,
+        amount: &'a str,
+        to: &'a str,
+        current_version: u64,
+    }
+    let canon = Canon {
+        domain: "pms-sponsor-withdraw-v1",
+        network_id,
+        asset_id,
+        amount,
+        to,
+        current_version,
+    };
+    let bytes = serde_json::to_vec(&canon).expect("canonical withdraw message is infallible");
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Message canonique que le `creator` d'un asset signe pour AUTORISER un

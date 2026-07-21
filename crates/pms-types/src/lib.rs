@@ -1,6 +1,6 @@
 pub use pms_types_block::{Block, BlockId, BlockMetadata};
 pub use pms_types_mint::Mint;
-pub use pms_types_payload::{EncryptedPayload, GasSponsorMode, OwnershipTransferData, PayloadEnvelope, PlainPayload, ResolvedAssetPolicy, SftClass, SponsorLimits, TokenMetadata, custodial_mint_consumed_key, custodial_mint_signing_message, royalty_update_signing_message, sponsor_policy_update_signing_message, sponsor_pool_address, SPONSOR_POOL_PREFIX, validate_royalty_fields, validate_sponsor_fields};
+pub use pms_types_payload::{EncryptedPayload, GasSponsorMode, OwnershipTransferData, PayloadEnvelope, PlainPayload, ResolvedAssetPolicy, SftClass, SponsorLimits, TokenMetadata, custodial_mint_consumed_key, custodial_mint_signing_message, royalty_update_signing_message, sponsor_policy_update_signing_message, sponsor_pool_address, sponsor_withdraw_signing_message, SPONSOR_POOL_PREFIX, validate_royalty_fields, validate_sponsor_fields};
 pub use pms_types_transaction::{Cosigner, OutputId, SpendCondition, Transaction, TxInput, TxOutput, Unlock};
 
 // (Optionnel) un prelude pour des imports très courts

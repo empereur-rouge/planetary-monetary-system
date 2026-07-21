@@ -60,6 +60,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P3b — retrait : le créateur récupère ses dépôts)
+
+- **feat(consensus)** : `PlainPayload::SponsorWithdraw`. Rien dans le protocole
+  ne permettait à la signature d'un tiers d'autoriser une **dépense** d'UTXOs —
+  `RoyaltyUpdate` et `SponsorPolicyUpdate` mutent le registre, `CustodialMint`
+  crée des outputs, aucun ne dépense. Ce payload compose deux mécanismes
+  existants : la dépense **sans `unlocks`** de `BridgeLock` (obligée, puisque nul
+  ne détient la clé d'une adresse `spool1…`) et la **signature détachée à
+  compteur monotone** de `RoyaltyUpdate` (qui porte l'autorité — le Coordinator
+  ne peut pas retirer l'argent d'un émetteur sans elle).
+- **L'invariant anti-vol (I3)** : le montant est borné par
+  `SponsorPool::withdrawable()`, qui se calcule sur `consumed` et **jamais** sur
+  `settled`. Sinon le créateur reprendrait, dans la fenêtre entre deux
+  règlements, du PMS que ses utilisateurs ont déjà dépensé — le réseau aurait
+  rendu le service sans être payé. La franchise n'y entre jamais non plus.
+- Le message signé commit au **destinataire ET au montant** : sans le
+  destinataire, un intermédiaire rejouerait l'autorisation vers sa propre
+  adresse ; sans le montant, il la rejouerait pour vider la réserve. Le compteur
+  `version` avance à chaque retrait appliqué.
+- Conservation stricte : un retrait ne brûle rien, tout ce qui sort de la réserve
+  va au destinataire déclaré ou y revient en change. `validate_output_conditions`
+  appelé explicitement.
+- **feat(api)** : `POST /v1/sponsor/withdraw` et `/withdraw/prepare` (API-key,
+  jamais admin). `DAG_VERSION` `3.19.0 → 3.20.0`, `API_VERSION` `47 → 48`.
+
 ### Added (P4a — plafond journalier : la perte est bornée)
 
 - **feat(economics)** : `SponsorPool::try_charge` applique le `daily_cap_pms` de

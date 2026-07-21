@@ -56,6 +56,7 @@ pub fn compute_block_id(
                 PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
                 PlainPayload::SponsorDeposit { .. } => "SponsorDeposit",
                 PlainPayload::SponsorSettle { .. } => "SponsorSettle",
+                PlainPayload::SponsorWithdraw { .. } => "SponsorWithdraw",
                 PlainPayload::CustodialMint { .. } => "CustodialMint",
                 PlainPayload::BridgeLock { .. } => "BridgeLock",
                 PlainPayload::BridgeMint { .. } => "BridgeMint",
