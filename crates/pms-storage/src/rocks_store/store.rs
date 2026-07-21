@@ -342,6 +342,10 @@ impl RocksStore {
             // que RocksDB refuse d'ouvrir une DB dont un CF n'est pas déclaré.
             "gas_pools",
             "sponsor_pools", // Sponsor pools per asset (2.9): asset_id -> SponsorPool (JSON)
+            // Allowlist de sponsorisation (2.9 P4b) : `asset_id\0identity` -> ()
+            // L'identité est un `ownership::address_identity`, pas une adresse
+            // brute — cf. `SponsorAllowlistStorage`.
+            "sponsor_allowlist",
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",   // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
             // Coordinator key rotation history (audit item 8, v0.7.4):
@@ -511,6 +515,7 @@ impl RocksStore {
         "contracts",
         "gas_pools",
         "sponsor_pools",
+        "sponsor_allowlist",
         "ledger_subscriptions",
         "ledger_defs",
         "coordinator_key_history",

@@ -42,6 +42,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::SftClassCreate(_) => println!("Type = SftClassCreate"),
         PlainPayload::RoyaltyUpdate { .. } => println!("Type = RoyaltyUpdate"),
         PlainPayload::SponsorPolicyUpdate { .. } => println!("Type = SponsorPolicyUpdate"),
+        PlainPayload::SponsorAllowlistUpdate { .. } => println!("Type = SponsorAllowlistUpdate"),
         PlainPayload::SponsorDeposit { .. } => println!("Type = SponsorDeposit"),
         PlainPayload::SponsorSettle { .. } => println!("Type = SponsorSettle"),
         PlainPayload::SponsorWithdraw { .. } => println!("Type = SponsorWithdraw"),

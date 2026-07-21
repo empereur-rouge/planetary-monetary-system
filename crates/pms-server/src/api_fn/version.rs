@@ -161,7 +161,7 @@ use crate::api::AppState;
 /// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
 /// sa signature détachée à compteur monotone. Nouveau
 /// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
-pub const API_VERSION: u32 = 50;
+pub const API_VERSION: u32 = 51;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -304,6 +304,15 @@ mod tests {
         //          `window_spent`/`window_start_ms` sur GET /v1/sponsor/pool).
         // v0.33.0: 47 → 48 (protocole 2.9 phase 3b : POST /v1/sponsor/withdraw
         //          et /withdraw/prepare, PlainPayload::SponsorWithdraw).
-        assert_eq!(parsed.api_version, 48);
+        // v0.33.0: 48 → 49 (classification : les mouvements de réserve
+        //          apparaissent dans GET /v1/wallet/{addr}/activity).
+        // v0.33.0: 49 → 50 (le cache d'activité est désormais invalidé sur
+        //          BlockPersisted — l'activité n'est plus périmée jusqu'à 30 s).
+        // v0.33.0: 50 → 51 (protocole 2.9 P4b : allowlist de sponsorisation —
+        //          POST /v1/sponsor/allowlist{,/prepare},
+        //          GET /v1/sponsor/allowlist/{asset_id},
+        //          PlainPayload::SponsorAllowlistUpdate ; quota par adresse
+        //          appliqué, code 5012 rendu aussi pour ce motif).
+        assert_eq!(parsed.api_version, 51);
     }
 }

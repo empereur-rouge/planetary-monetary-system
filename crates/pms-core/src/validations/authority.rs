@@ -295,6 +295,10 @@ pub fn validate_payload_authority(
         | PlainPayload::MarketSettle { .. }
         | PlainPayload::RoyaltyUpdate { .. }
         | PlainPayload::SponsorPolicyUpdate { .. }
+        // SponsorAllowlistUpdate : même modèle d'autorité que SponsorPolicyUpdate
+        // — l'allowlist décide QUI dépense la réserve, donc elle appartient au
+        // `creator`, pas au coordinateur. Signature vérifiée au persist.
+        | PlainPayload::SponsorAllowlistUpdate { .. }
         // SponsorDeposit est owner-signé : les inputs de sa `tx` sont
         // déverrouillés par le déposant lui-même (validation complète dans le
         // hot path), donc personne ne peut déposer l'argent d'un tiers. Pas

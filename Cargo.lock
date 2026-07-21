@@ -2597,6 +2597,7 @@ dependencies = [
  "pms-event",
  "pms-storage",
  "pms-types",
+ "pms-types-economics",
  "pms-wire",
  "rust_decimal",
 ]

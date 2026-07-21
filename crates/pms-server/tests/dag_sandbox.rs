@@ -9024,3 +9024,273 @@ async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
     println!("  ✅ dépôts et retraits visibles des deux côtés, vidage de réserve compris");
     Ok(())
 }
+
+/// e2e (protocole 2.9 P4b) — **QUOTA PAR ADRESSE**. Le plafond journalier borne
+/// la perte TOTALE d'un émetteur ; il ne dit rien de sa RÉPARTITION. Sans quota
+/// par adresse, un attaquant seul absorbe tout le budget du jour et prive les
+/// vrais utilisateurs — le plafond transforme le vol en déni de service, le
+/// quota borne ce qu'UNE adresse peut extraire.
+///
+/// Le test prouve les deux moitiés : l'attaquant est coupé à son quota, ET un
+/// utilisateur honnête est toujours servi APRÈS — c'est cette seconde moitié qui
+/// distingue un vrai quota d'un simple plafond plus bas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_per_address_quota_isolates_an_abuser() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let abuser = Wallet::generate();
+    let abuser_addr = abuser.get_address("8e");
+    let honest = Wallet::generate();
+    let honest_addr = honest.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P4b — le quota par adresse isole l'abuseur] ===");
+
+    // Quota de 3 tx/adresse/jour. Plafond journalier LARGE (10 PMS) pour que le
+    // refus observé vienne du quota et de rien d'autre : si le plafond mordait
+    // en premier, le test passerait au vert en ne prouvant rien du quota.
+    let (st, c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"quotatok","symbol":"QTA","name":"Quota","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            "sponsor_limits": { "per_address_daily_tx": 3, "daily_cap_pms": "10" },
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed: {c}");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"quotatok","amount":"100",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+
+    // Les deux utilisateurs détiennent des tokens et ZÉRO PMS.
+    for (who, addr) in [("abuseur", &abuser_addr), ("honnête", &honest_addr)] {
+        let (st, m) = sandbox
+            .post(None, "/v1/tokens/mint", json!({
+                "asset_id":"quotatok","to": addr, "amount":"100000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }))
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {who} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+    let pms_abuser = sandbox.get_balance("main", &abuser_addr).await?;
+    println!("  solde PMS de l'abuseur : {pms_abuser} (il ne paie jamais lui-même)");
+    assert_eq!(pms_abuser, Decimal::ZERO, "l'abuseur ne détient AUCUN PMS");
+
+    // ── L'abuseur tape 8 fois : 3 passent, le reste est coupé ───────────────
+    let mut accepted = 0usize;
+    let mut last_code = 0u64;
+    for i in 0..8 {
+        let (st, body) = sandbox
+            .post(None, "/v1/wallet/send-simple", json!({
+                "private_key_b64": abuser.private_key_b64,
+                "to": sink, "amount": "10", "asset_id": "quotatok",
+            }))
+            .await;
+        if st.is_success() {
+            accepted += 1;
+        } else {
+            last_code = body["code"].as_u64().unwrap_or(0);
+            if accepted == 3 && last_code != 0 && i == 3 {
+                println!("  1er refus au transfert #{} → {st} {body:?}", i + 1);
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    println!("  abuseur : {accepted} transferts acceptés sur 8 (code de refus {last_code})");
+    assert_eq!(accepted, 3, "le quota laisse passer EXACTEMENT 3 transferts");
+    assert_eq!(
+        last_code, 5012,
+        "le refus doit porter le code STABLE 5012 (quota), pas un 400 générique"
+    );
+
+    // ── La moitié qui compte : l'honnête est toujours servi ─────────────────
+    // C'est ce que le plafond journalier seul ne garantit PAS. Si le quota
+    // n'était qu'un plafond plus bas, la réserve serait déjà close ici.
+    let (st, body) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": honest.private_key_b64,
+            "to": sink, "amount": "10", "asset_id": "quotatok",
+        }))
+        .await;
+    println!("  utilisateur honnête APRÈS l'abus → {st}");
+    anyhow::ensure!(
+        st.is_success(),
+        "l'abus d'une adresse NE DOIT PAS priver les autres — c'est tout l'objet du quota: {body}"
+    );
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/quotatok").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    println!("  réserve : consommé={consumed} disponible={}", pool["available"].as_str().unwrap());
+    // 4 transferts sponsorisés (3 abuseur + 1 honnête) × 10 × 0.001 × 3 %.
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.0012")?,
+        "seuls les 4 transferts réellement passés ont été facturés (consommé={consumed})"
+    );
+
+    println!("  ✅ l'abuseur est coupé à son quota, l'honnête reste servi");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 P4b) — **ALLOWLIST**. Le mode le plus restrictif : seules
+/// les adresses inscrites par l'émetteur dépensent sa réserve. Le test prouve
+/// les trois transitions qui comptent — refusé hors liste, servi une fois
+/// inscrit, re-refusé une fois retiré — parce qu'une allowlist qui inscrit sans
+/// pouvoir retirer est une porte qu'on ne peut plus fermer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_allowlist_gates_who_spends_the_reserve() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P4b — l'allowlist décide qui dépense la réserve] ===");
+
+    let (st, c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"allowtok","symbol":"ALW","name":"Allowed","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            "sponsor_limits": { "allowlist_only": true },
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed: {c}");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"allowtok","amount":"50",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+    let (st, m) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"allowtok","to": user_addr, "amount":"10000",
+            "mint_authority_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed: {m}");
+    sleep(Duration::from_millis(400)).await;
+
+    // ── (1) Hors liste → refusé, alors que la réserve est pleine ────────────
+    let (st1, b1) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user.private_key_b64,
+            "to": sink, "amount": "10", "asset_id": "allowtok",
+        }))
+        .await;
+    println!("  [1] hors allowlist → {st1} {b1:?}");
+    anyhow::ensure!(!st1.is_success(), "un non-inscrit NE DOIT PAS être sponsorisé");
+    assert_eq!(
+        b1["code"].as_u64(), Some(5013),
+        "refus attendu en 5013 (non éligible) — un message qui dirait « tu n'es pas \
+         sur l'allowlist » énumérerait la politique de l'émetteur"
+    );
+    let (_, pool1) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    assert_eq!(
+        pool1["consumed"].as_str(), Some("0"),
+        "un refus ne consomme RIEN de la réserve"
+    );
+
+    // ── (2) Inscription par le créateur → servi ─────────────────────────────
+    let (st, a) = sandbox
+        .post(None, "/v1/sponsor/allowlist", json!({
+            "asset_id":"allowtok",
+            "add": [user_addr.clone()],
+            "authorizer_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    println!("  [2] inscription → {st} {a:?}");
+    anyhow::ensure!(st.is_success(), "allowlist add failed: {a}");
+    sleep(Duration::from_millis(350)).await;
+
+    let (_, list) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    println!("      allowlist : {list:?}");
+    assert_eq!(list["count"].as_u64(), Some(1), "une identité inscrite");
+    assert_eq!(list["allowlist_only"].as_bool(), Some(true), "et elle est opposable");
+
+    let (st2, b2) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user.private_key_b64,
+            "to": sink, "amount": "10", "asset_id": "allowtok",
+        }))
+        .await;
+    println!("  [2] inscrit → {st2}");
+    anyhow::ensure!(st2.is_success(), "un inscrit DOIT être sponsorisé: {b2}");
+    sleep(Duration::from_millis(300)).await;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    let consumed: Decimal = pool2["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve consommée : {consumed}");
+    assert_eq!(
+        consumed, Decimal::from_str("0.0003")?,
+        "10 ALW × 0.001 PMS/unité × 3 % — la réserve a bien payé, pas l'utilisateur"
+    );
+    assert_eq!(
+        sandbox.get_balance("main", &user_addr).await?,
+        Decimal::ZERO,
+        "l'utilisateur n'a toujours AUCUN PMS : c'est tout l'objet de 2.9"
+    );
+
+    // ── (3) Retrait de la liste → re-refusé ─────────────────────────────────
+    // Une allowlist qui n'enlève pas est une porte sans serrure.
+    let (st, r) = sandbox
+        .post(None, "/v1/sponsor/allowlist", json!({
+            "asset_id":"allowtok",
+            "remove": [user_addr.clone()],
+            "authorizer_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "allowlist remove failed: {r}");
+    sleep(Duration::from_millis(350)).await;
+    let (_, list2) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    assert_eq!(list2["count"].as_u64(), Some(0), "la liste est vide après retrait");
+
+    let (st3, b3) = sandbox
+        .post(None, "/v1/wallet/send-simple", json!({
+            "private_key_b64": user.private_key_b64,
+            "to": sink, "amount": "10", "asset_id": "allowtok",
+        }))
+        .await;
+    println!("  [3] retiré de la liste → {st3} {b3:?}");
+    anyhow::ensure!(!st3.is_success(), "un retiré NE DOIT PLUS être sponsorisé");
+    assert_eq!(b3["code"].as_u64(), Some(5013), "même code qu'au départ");
+
+    // ── (4) Un tiers ne peut pas modifier l'allowlist ───────────────────────
+    let intruder = Wallet::generate();
+    let (st4, b4) = sandbox
+        .post(None, "/v1/sponsor/allowlist", json!({
+            "asset_id":"allowtok",
+            "add": [intruder.get_address("8e")],
+            "authorizer_private_key_b64": intruder.private_key_b64,
+        }))
+        .await;
+    println!("  [4] inscription par un tiers → {st4} {b4:?}");
+    anyhow::ensure!(
+        !st4.is_success(),
+        "seul le créateur autorise : sinon n'importe qui s'inscrit aux frais de l'émetteur"
+    );
+    let (_, list3) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    assert_eq!(list3["count"].as_u64(), Some(0), "et rien n'a été inscrit");
+
+    println!("  ✅ inscrire, servir, retirer, refuser — et personne d'autre que le créateur");
+    Ok(())
+}

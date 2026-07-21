@@ -1,6 +1,6 @@
 use crate::api::AppState;
 use crate::api_error::ApiError;
-use pms_storage::SponsorPoolStorage;
+use pms_storage::{SponsorAllowlistStorage, SponsorPoolStorage};
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -458,6 +458,21 @@ pub fn wallet_from_b64(priv_b64: &str) -> Result<Wallet, String> {
     Wallet::from_hex(&priv_hex)
 }
 
+/// Réponse d'un refus de sponsorisation, au format d'erreur stable du projet.
+///
+/// Factorise ce que le chemin de refus historique faisait déjà en ligne, pour
+/// que les pré-contrôles P4b (allowlist, quota par adresse) rendent exactement
+/// la même forme : `{"code": NNNN, "message": "..."}` + le statut de la
+/// variante, avec le détail interne loggé et jamais exposé.
+fn sponsor_refusal(e: ApiError) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    let (code, msg) = (e.code(), e.public_message());
+    tracing::info!("send-simple refused: {}", e.internal_detail());
+    (
+        e.http_status(),
+        Json(json!({ "code": code, "message": msg })),
+    )
+}
+
 pub async fn wallet_send_simple(
     State(state): State<AppState>,
     Json(req): Json<SendSimpleRequest>,
@@ -586,7 +601,7 @@ pub async fn wallet_send_simple(
     // l'émetteur qui paie — si sa politique le prévoit et si elle a de quoi.
     // Sinon la transaction est REFUSÉE. Jamais gratuite.
     let mut pms_change = Decimal::ZERO;
-    let mut sponsor_charge: Option<(String, Decimal)> = None;
+    let mut sponsor_charge: Option<pms_types_economics::SponsorCharge> = None;
     if req.asset_id.is_some() && fee_dec > Decimal::ZERO {
         match tx_helpers::select_utxos_multi(&adapter, &from_forms, fee_dec, &None).await {
             Ok((pms_selected, pms_sum)) => {
@@ -609,33 +624,74 @@ pub async fn wallet_send_simple(
                     amount_dec,
                     false,
                 );
+                // Identité du dépensier : sert au quota par adresse ET à
+                // l'allowlist. Normalisée comme au consensus — sinon la MÊME
+                // clé détenue en bech32m et en pubkey-hex compterait pour deux
+                // adresses, et le quota serait contournable en changeant de forme.
+                let spender_id =
+                    pms_core::validations::ownership::address_identity(&from_address);
+                let now_ms = pms_utils::ts_ms();
                 let err = match quote.payer {
                     pms_economics::sponsored_gas::GasPayer::Pool => {
+                        // Pré-contrôles des garde-fous P4b, dans le même esprit
+                        // que celui du plafond journalier : ils ne DÉCIDENT pas
+                        // (le consensus refait tout), ils rendent au client un
+                        // code stable au lieu d'un rejet consensus en 400.
+                        // Politique lue UNE fois : allowlist, quota par adresse
+                        // et plafond journalier en sortent tous les trois.
+                        let pol = state.store.resolve_asset_policy(asset).ok().flatten();
+                        let allowlist_only = pol.as_ref().is_some_and(|p| p.allowlist_only);
+                        if allowlist_only
+                            && !state
+                                .store
+                                .is_sponsor_allowed(asset, &spender_id)
+                                .unwrap_or(false)
+                        {
+                            // Message public volontairement indistinct de
+                            // « pas éligible » : révéler « tu n'es pas sur
+                            // l'allowlist » énumère la politique d'un émetteur.
+                            return sponsor_refusal(ApiError::SponsorNotEligible {
+                                asset_id: asset.to_string(),
+                            });
+                        }
+                        let quota_full = pol
+                            .as_ref()
+                            .and_then(|p| p.per_address_daily_tx)
+                            .is_some_and(|limit| {
+                                adapter.sponsor_quota_used(asset, &spender_id, now_ms) >= limit
+                            });
+                        if quota_full {
+                            return sponsor_refusal(ApiError::SponsorQuotaExceeded {
+                                asset_id: asset.to_string(),
+                            });
+                        }
                         // Pré-contrôle COMPLET sur une copie : disponibilité ET
                         // plafond journalier. Le consensus refera le même
                         // contrôle (il ne fait jamais confiance au serveur),
                         // mais le faire ici évite de forger un bloc voué au
                         // rejet et rend un code d'erreur STABLE au client — un
                         // rejet consensus remonterait en 400 générique.
-                        let cap = state
-                            .store
-                            .resolve_asset_policy(asset)
-                            .ok()
-                            .flatten()
-                            .and_then(|p| p.daily_cap_pms);
+                        let cap = pol.as_ref().and_then(|p| p.daily_cap_pms);
                         let charge = state
                             .store
                             .get_sponsor_pool(asset)
                             .ok()
                             .flatten()
-                            .map(|p| p.clone().try_charge(quote.fee, pms_utils::ts_ms() as i64, cap));
+                            .map(|p| p.clone().try_charge(quote.fee, now_ms as i64, cap));
                         if matches!(charge, Some(Ok(()))) {
                             // La réserve couvre : la transaction ne brûle RIEN
                             // côté utilisateur, et la charge est transmise au
                             // persist (payload chiffré → le consensus ne peut
                             // pas la re-dériver lui-même).
                             fee_dec = Decimal::ZERO;
-                            sponsor_charge = Some((asset.to_string(), quote.fee));
+                            // Le dépensier (déjà normalisé en identité ci-dessus)
+                            // est porté jusqu'au commit-point : c'est là que le
+                            // quota par adresse (2.9 P4b) le décompte.
+                            sponsor_charge = Some(pms_types_economics::SponsorCharge {
+                                asset_id: asset.to_string(),
+                                fee: quote.fee,
+                                spender: spender_id,
+                            });
                             None
                         } else if matches!(
                             charge,
@@ -672,12 +728,7 @@ pub async fn wallet_send_simple(
                     }
                 };
                 if let Some(e) = err {
-                    let (code, msg) = (e.code(), e.public_message());
-                    tracing::info!("send-simple refused: {}", e.internal_detail());
-                    return (
-                        e.http_status(),
-                        Json(json!({ "code": code, "message": msg })),
-                    );
+                    return sponsor_refusal(e);
                 }
             }
         }

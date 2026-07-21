@@ -151,7 +151,7 @@ pub async fn persist_and_broadcast_with_delta(
     wb: &WireBlock,
     inputs: &[TxInput],
     outputs: &[TxOutput],
-    sponsor_charge: Option<(String, rust_decimal::Decimal)>,
+    sponsor_charge: Option<pms_types_economics::SponsorCharge>,
 ) -> Result<PutResult, String> {
     let adapter = state.srv.adapter_arc();
     let delta = adapter.build_encrypted_utxo_delta(&wb.id, inputs, outputs);

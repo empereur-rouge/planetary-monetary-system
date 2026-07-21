@@ -24,6 +24,7 @@ pub mod dag;
 pub mod finality;
 pub mod forge;
 pub mod net_adapter;
+pub mod sponsor_quota;
 pub mod tips;
 pub mod utxo;
 pub mod validations;

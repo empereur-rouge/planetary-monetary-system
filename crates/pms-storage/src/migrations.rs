@@ -15,7 +15,7 @@ use thiserror::Error;
 
 /// Version logique du schéma attendu par ce binaire.
 /// Incrémentez lorsqu'une nouvelle migration est introduite.
-pub const CURRENT_VER: i64 = 15;
+pub const CURRENT_VER: i64 = 16;
 
 /// Version du protocole DAG (SemVer).
 /// - MAJOR : changement incompatible (refus de démarrer, migration manuelle requise)
@@ -146,7 +146,7 @@ pub const CURRENT_VER: i64 = 15;
 // (`RoyaltyUpdate`, qui porte l'autorité). Additif → MINOR, migration auto, pas
 // de wipe. (Mixed-version P2P : un nœud 3.19.x ne sait pas désérialiser un
 // `SponsorWithdraw` — upgrade coordonné requis avant tout retrait.)
-pub const DAG_VERSION: &str = "3.20.0";
+pub const DAG_VERSION: &str = "3.21.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

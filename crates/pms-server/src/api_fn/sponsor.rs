@@ -712,3 +712,166 @@ pub async fn sponsor_withdraw(
         })),
     ))
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Allowlist de sponsorisation (protocole 2.9 P4b, §8)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Corps de `POST /v1/sponsor/allowlist{,/prepare}`.
+#[derive(Debug, Deserialize)]
+pub struct SponsorAllowlistRequest {
+    /// Asset ciblé.
+    pub asset_id: String,
+    /// Adresses à inscrire (bech32m, pubkey hex compressée ou non).
+    #[serde(default)]
+    pub add: Vec<String>,
+    /// Adresses à retirer.
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// Voie custodiale : clé privée base64 du `creator`.
+    #[serde(default)]
+    pub authorizer_private_key_b64: Option<String>,
+    /// Voie pré-signée : pubkey sec1 hex du `creator`.
+    #[serde(default)]
+    pub auth_pubkey_hex: Option<String>,
+    /// Voie pré-signée : signature base64 sur
+    /// `sponsor_allowlist_update_signing_message`.
+    #[serde(default)]
+    pub auth_signature_b64: Option<String>,
+}
+
+/// Métadonnées + message canonique d'un changement d'allowlist.
+struct ResolvedAllowlist {
+    creator: String,
+    sponsor_version: u64,
+    message_hex: String,
+}
+
+/// Valide la requête et construit le message à signer.
+///
+/// Le rejet d'un update vide est fait ICI **et** au consensus : un bloc vide
+/// consommerait une `sponsor_version` et invaliderait les autorisations en vol
+/// pour zéro effet — un déni de service gratuit contre l'émetteur.
+fn resolve_allowlist(
+    state: &AppState,
+    req: &SponsorAllowlistRequest,
+) -> Result<ResolvedAllowlist, ApiError> {
+    if req.add.is_empty() && req.remove.is_empty() {
+        return Err(ApiError::InvalidField {
+            field: "add/remove",
+            reason: "au moins une adresse à inscrire ou à retirer".into(),
+        });
+    }
+    if req.add.iter().chain(&req.remove).any(|a| a.trim().is_empty()) {
+        return Err(ApiError::InvalidField {
+            field: "add/remove",
+            reason: "adresse vide".into(),
+        });
+    }
+    let current = crate::api_fn::market::resolve_meta_or_404(state, &req.asset_id)?;
+    let message_hex = pms_types::sponsor_allowlist_update_signing_message(
+        &state.settings.network.network_id,
+        &req.asset_id,
+        &req.add,
+        &req.remove,
+        current.sponsor_version,
+    );
+    Ok(ResolvedAllowlist {
+        creator: current.creator,
+        sponsor_version: current.sponsor_version,
+        message_hex,
+    })
+}
+
+/// `POST /v1/sponsor/allowlist/prepare` — message canonique à signer.
+pub async fn sponsor_allowlist_prepare(
+    State(state): State<AppState>,
+    Json(req): Json<SponsorAllowlistRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let r = resolve_allowlist(&state, &req)?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "asset_id": req.asset_id,
+            "creator": r.creator,
+            "current_sponsor_version": r.sponsor_version,
+            "add": req.add,
+            "remove": req.remove,
+            "message_hex": r.message_hex,
+        })),
+    ))
+}
+
+/// `POST /v1/sponsor/allowlist` — inscrit / retire des adresses, **autorisé par
+/// la signature du `creator`**. Le consensus re-vérifie tout.
+pub async fn sponsor_allowlist_update(
+    State(state): State<AppState>,
+    Json(req): Json<SponsorAllowlistRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let r = resolve_allowlist(&state, &req)?;
+    let (auth_pubkey_hex, auth_signature_b64) = crate::api_fn::market::resolve_authorization(
+        req.authorizer_private_key_b64.as_deref(),
+        req.auth_pubkey_hex.as_deref(),
+        req.auth_signature_b64.as_deref(),
+        &r.message_hex,
+        &r.creator,
+        "asset creator",
+    )?;
+
+    let block_id = forge_persist_plain(
+        &state,
+        PlainPayload::SponsorAllowlistUpdate {
+            asset_id: req.asset_id.clone(),
+            add: req.add.clone(),
+            remove: req.remove.clone(),
+            auth_pubkey_hex,
+            auth_signature_b64,
+        },
+        "SponsorAllowlistUpdate",
+    )
+    .await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "asset_id": req.asset_id,
+            "added": req.add.len(),
+            "removed": req.remove.len(),
+            "block_id": block_id,
+        })),
+    ))
+}
+
+/// `GET /v1/sponsor/allowlist/{asset_id}` — identités inscrites.
+///
+/// Public, comme la politique : un utilisateur doit pouvoir vérifier AVANT de
+/// transiger s'il sera sponsorisé ou s'il lui faudra du PMS. Ce sont des
+/// **identités** (`address_identity`), pas les adresses telles que soumises —
+/// une même clé pouvant être inscrite sous trois formes, seule l'identité est
+/// stable.
+pub async fn get_sponsor_allowlist(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    use pms_storage::SponsorAllowlistStorage;
+    let identities = state
+        .store
+        .list_sponsor_allowed(&asset_id)
+        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
+    let allowlist_only = resolve_meta(&state, &asset_id)
+        .and_then(|m| m.sponsor_limits)
+        .map(|l| l.allowlist_only)
+        .unwrap_or(false);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "asset_id": asset_id,
+            // Sans ce drapeau, une allowlist peuplée peut donner l'illusion
+            // qu'elle est opposable alors que la politique ne l'active pas.
+            "allowlist_only": allowlist_only,
+            "count": identities.len(),
+            "identities": identities,
+        })),
+    ))
+}

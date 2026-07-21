@@ -416,3 +416,21 @@ mod daily_cap_tests {
         assert_eq!(q, before_q, "un refus de plafond non plus");
     }
 }
+
+/// Débit à imputer à une réserve de sponsorisation pour UNE transaction.
+///
+/// Porte le **dépensier** en plus du montant : sans lui, le quota par adresse
+/// serait inapplicable au commit-point, qui est le seul endroit où l'on sait
+/// que le bloc va réellement être écrit. Compter au moment de la validation
+/// laisserait le compteur avancer pour des blocs finalement rejetés (double
+/// spend), et une adresse honnête se retrouverait bloquée par les tentatives
+/// ratées d'une autre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsorCharge {
+    /// Asset dont la réserve paie.
+    pub asset_id: String,
+    /// Frais en PMS à débiter.
+    pub fee: Decimal,
+    /// Identité (`address_identity`) du dépensier, pour le quota par adresse.
+    pub spender: String,
+}

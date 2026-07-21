@@ -54,6 +54,7 @@ pub fn compute_block_id(
                 PlainPayload::SftClassCreate(_) => "SftClassCreate",
                 PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
                 PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
+                PlainPayload::SponsorAllowlistUpdate { .. } => "SponsorAllowlistUpdate",
                 PlainPayload::SponsorDeposit { .. } => "SponsorDeposit",
                 PlainPayload::SponsorSettle { .. } => "SponsorSettle",
                 PlainPayload::SponsorWithdraw { .. } => "SponsorWithdraw",

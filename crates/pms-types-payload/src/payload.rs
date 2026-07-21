@@ -265,6 +265,44 @@ pub enum PlainPayload {
         /// [`sponsor_policy_update_signing_message`].
         auth_signature_b64: String,
     },
+    /// Inscrit ou retire des adresses de l'**allowlist de sponsorisation** d'un
+    /// asset (protocole 2.9 P4b). **Autorisé par la SIGNATURE du `creator`**,
+    /// comme [`PlainPayload::SponsorPolicyUpdate`].
+    ///
+    /// L'allowlist ne mord que si `sponsor_limits.allowlist_only == true` ; on
+    /// peut donc pré-inscrire une population puis basculer le drapeau en une
+    /// seule transaction, sans fenêtre pendant laquelle personne n'est éligible.
+    ///
+    /// # Pourquoi un bloc DAG et pas un simple write CF
+    /// L'allowlist décide qui dépense l'argent de la réserve. C'est une mutation
+    /// d'état persistante engageant des fonds : elle DOIT être auditable dans le
+    /// DAG (`CLAUDE.md`, traçabilité). L'ancien `gas_pools`, lui, écrivait
+    /// directement en base — c'est précisément ce que 2.9 corrige.
+    ///
+    /// # Autorité (consensus)
+    /// Signature de `auth_pubkey_hex` sur
+    /// [`sponsor_allowlist_update_signing_message`], et `auth_pubkey_hex` doit
+    /// dériver l'adresse `creator` de l'asset. Anti-replay : la signature commit
+    /// au `sponsor_version` courant, qui avance à chaque application — une
+    /// autorisation capturée sur-DAG est morte dès l'application suivante.
+    SponsorAllowlistUpdate {
+        /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
+        asset_id: String,
+        /// Adresses à INSCRIRE. Formes acceptées : bech32m, pubkey hex
+        /// compressée ou non — le consensus normalise en identité avant
+        /// d'écrire, pour qu'un utilisateur inscrit sous une forme soit reconnu
+        /// sous les autres.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<String>,
+        /// Adresses à RETIRER, mêmes formes acceptées.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<String>,
+        /// Clé publique secp256k1 (hex sec1) de l'AUTORISATEUR = `creator`.
+        auth_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) de l'autorisateur sur
+        /// [`sponsor_allowlist_update_signing_message`].
+        auth_signature_b64: String,
+    },
     /// Approvisionne la **réserve de gaz** d'un asset custom (protocole 2.9).
     ///
     /// `tx` est une transaction UTXO **normale** : le déposant signe ses propres
@@ -818,6 +856,48 @@ pub fn sponsor_policy_update_signing_message(
     // Infaillible et déterministe : champs scalaires / `&str` / struct à ordre
     // de déclaration fixe. `.expect` plutôt qu'un fail-open vers un hash
     // constant (ne jamais dégrader silencieusement un message de sécurité).
+    let bytes = serde_json::to_vec(&canon).expect("canonical sponsor message is infallible");
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Message canonique que le `creator` d'un asset signe pour AUTORISER une
+/// modification de son **allowlist de sponsorisation** (protocole 2.9 P4b).
+///
+/// Même contrat que [`sponsor_policy_update_signing_message`] : domaine dédié,
+/// bound au `network_id`, source UNIQUE partagée par le signeur et le
+/// validateur, et commit à la version COURANTE.
+///
+/// Les deux listes sont liées VERBATIM, dans l'ordre où elles sont soumises :
+/// sans ça, un intermédiaire pourrait réordonner, tronquer `remove` ou allonger
+/// `add` sur une autorisation par ailleurs valide — donc inscrire ses propres
+/// adresses aux frais de l'émetteur. Le consensus normalise les adresses en
+/// identités APRÈS avoir vérifié la signature, jamais avant : normaliser d'abord
+/// ferait signer une chose et vérifier une autre.
+pub fn sponsor_allowlist_update_signing_message(
+    network_id: &str,
+    asset_id: &str,
+    add: &[String],
+    remove: &[String],
+    current_version: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        asset_id: &'a str,
+        add: &'a [String],
+        remove: &'a [String],
+        current_version: u64,
+    }
+    let canon = Canon {
+        domain: "pms-sponsor-allowlist-v1",
+        network_id,
+        asset_id,
+        add,
+        remove,
+        current_version,
+    };
     let bytes = serde_json::to_vec(&canon).expect("canonical sponsor message is infallible");
     hex::encode(Sha256::digest(bytes))
 }

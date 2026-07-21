@@ -123,6 +123,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/sponsor/withdraw/prepare",
             post(crate::api_fn::sponsor::sponsor_withdraw_prepare),
         )
+        .route(
+            "/v1/sponsor/allowlist/prepare",
+            post(crate::api_fn::sponsor::sponsor_allowlist_prepare),
+        )
         // Custodial mint prepare (protocole 2.8) — returns the message + nonce the
         // mint_authority must sign (no block; non-custodial signing path).
         .route(
@@ -171,6 +175,11 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/sponsor/policy",
             post(crate::api_fn::sponsor::sponsor_policy_update),
+        )
+        // Forge un bloc DAG ⇒ `admin_writable`, gated read-only.
+        .route(
+            "/v1/sponsor/allowlist",
+            post(crate::api_fn::sponsor::sponsor_allowlist_update),
         )
         // Approvisionnement de la réserve (2.9). Pas de token admin : les inputs
         // sont signés par le déposant, donc personne ne dépose l'argent d'un
@@ -251,6 +260,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/sponsor/pool/{asset_id}",
             get(crate::api_fn::sponsor::get_sponsor_pool),
+        )
+        .route(
+            "/v1/sponsor/allowlist/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_allowlist),
         );
 
     let history = Router::new()

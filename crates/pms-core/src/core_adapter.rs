@@ -196,6 +196,11 @@ pub struct CoreAdapter<
     /// read-modify-write n'est protégé par rien. Init paresseuse par asset,
     /// jamais purgée (même politique que `custodial_mint_locks`).
     pub(crate) sponsor_pool_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Compteurs RAM du quota de transactions sponsorisées **par adresse**
+    /// (protocole 2.9 P4b). Consommés au commit-point, sous le
+    /// `sponsor_pool_locks` de l'asset. Cf. [`crate::sponsor_quota`] pour le
+    /// pourquoi de la RAM et ce que ça coûte.
+    pub sponsor_quota: Arc<crate::sponsor_quota::SponsorQuota>,
 }
 
 impl<
@@ -270,6 +275,7 @@ impl<
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
             sponsor_pool_locks: dashmap::DashMap::new(),
+            sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
         })
     }
 
@@ -383,6 +389,7 @@ impl<
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
             sponsor_pool_locks: dashmap::DashMap::new(),
+            sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
         })
     }
 

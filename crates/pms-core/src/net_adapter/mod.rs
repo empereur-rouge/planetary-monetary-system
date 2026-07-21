@@ -41,11 +41,15 @@ where
         self.do_persist_block_internal(wb, None).await
     }
 
+    fn sponsor_quota_used(&self, asset_id: &str, identity: &str, now_ms: u64) -> u32 {
+        self.sponsor_quota.used(asset_id, identity, now_ms)
+    }
+
     async fn persist_block_with_delta(
         &self,
         wb: &WireBlock,
         delta: pms_storage::UtxoDelta,
-        sponsor_charge: Option<(String, rust_decimal::Decimal)>,
+        sponsor_charge: Option<pms_types_economics::SponsorCharge>,
     ) -> Result<PutResult> {
         self.do_persist_block_internal_with(wb, Some(delta), sponsor_charge)
             .await

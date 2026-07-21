@@ -388,6 +388,7 @@ pub fn validate_block(
             | PlainPayload::SftClassCreate(_)
             | PlainPayload::RoyaltyUpdate { .. }
             | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
             | PlainPayload::SponsorDeposit { .. }
             | PlainPayload::SponsorSettle { .. }
             | PlainPayload::SponsorWithdraw { .. }

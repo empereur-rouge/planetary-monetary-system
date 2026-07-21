@@ -209,3 +209,57 @@ pub static PERSIST_BLOOM_HITS: Lazy<IntCounter> = Lazy::new(|| {
     )
     .unwrap()
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Sponsorisation du gaz (protocole 2.9 P4b)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Transactions dont le gaz a été réglé par une réserve d'émetteur, par asset.
+///
+/// C'est la métrique de VALEUR de la feature : elle mesure combien
+/// d'utilisateurs ont pu transiger sans détenir un seul PMS. Couplée à
+/// `pms_sponsor_refusals_total`, elle donne le taux de service d'un pool.
+pub static SPONSOR_CHARGES: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_sponsor_charges_total",
+        "Transactions whose gas was paid by an issuer's sponsor reserve",
+        &["asset_id"]
+    )
+    .unwrap()
+});
+
+/// Refus de sponsorisation, par asset ET par motif.
+///
+/// Le motif est ce qui rend cette métrique actionnable — les quatre causes
+/// appellent des réactions OPPOSÉES et les confondre mène à la mauvaise :
+///
+/// - `pool_exhausted` → l'émetteur doit ré-approvisionner ; ses utilisateurs
+///   sont à l'arrêt. C'est la seule qui justifie de réveiller quelqu'un.
+/// - `daily_cap` → le budget du jour est consommé ; soit le trafic a crû, soit
+///   une adresse abuse. À corréler avec `per_address_quota`.
+/// - `per_address_quota` → un utilisateur unique tape au plafond. Un pic ici
+///   SANS pic de `daily_cap` est le signal d'un abus correctement contenu.
+/// - `not_allowlisted` → un non-inscrit a tenté ; attendu et sain sur un token
+///   en `allowlist_only`, sauf s'il explose après un changement d'allowlist
+///   (auquel cas l'émetteur a probablement retiré les mauvaises adresses).
+pub static SPONSOR_REFUSALS: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_sponsor_refusals_total",
+        "Sponsored-gas refusals, by asset and reason",
+        &["asset_id", "reason"]
+    )
+    .unwrap()
+});
+
+/// Nombre de compteurs de quota vivants en RAM.
+///
+/// Surveille l'empreinte mémoire du quota par adresse : une croissance qui ne
+/// redescend jamais malgré la purge signale soit un flux d'adresses jetables
+/// (attaque par dilution d'identités), soit une purge qui ne tourne pas.
+pub static SPONSOR_QUOTA_ENTRIES: Lazy<prometheus::IntGauge> = Lazy::new(|| {
+    prometheus::register_int_gauge!(
+        "pms_sponsor_quota_entries",
+        "Live per-address sponsor quota counters held in RAM"
+    )
+    .unwrap()
+});

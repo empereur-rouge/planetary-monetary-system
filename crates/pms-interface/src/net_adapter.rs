@@ -65,7 +65,7 @@ pub trait NetDagAdapter: Send + Sync {
     /// in the same critical section as the block insert (see
     /// `CoreAdapter::persist_block_with_delta`).
     ///
-    /// `sponsor_charge` (protocole 2.9) : `(asset_id, frais)` que la RÉSERVE de
+    /// `sponsor_charge` (protocole 2.9) : ce que la RÉSERVE de
     /// l'émetteur doit régler pour cette transaction. Fourni par le handler et
     /// non re-dérivé par le consensus, pour la même raison que le delta — le
     /// payload est CHIFFRÉ, le hot-path ne voit que du ciphertext. Le handler
@@ -76,7 +76,7 @@ pub trait NetDagAdapter: Send + Sync {
         &self,
         wb: &WireBlock,
         delta: UtxoDelta,
-        sponsor_charge: Option<(String, rust_decimal::Decimal)>,
+        sponsor_charge: Option<pms_types_economics::SponsorCharge>,
     ) -> Result<PutResult> {
         let _ = &sponsor_charge;
         let res = self.persist_block(wb).await?;
@@ -93,6 +93,22 @@ pub trait NetDagAdapter: Send + Sync {
             }
         }
         Ok(res)
+    }
+
+    /// Transactions sponsorisées déjà décomptées pour `(asset_id, identité)`
+    /// dans la fenêtre de 24 h courante (protocole 2.9 P4b).
+    ///
+    /// Sert au **pré-contrôle** du handler, jamais à une décision d'écriture :
+    /// le gate autoritaire est consommé au commit-point, sous le lock de
+    /// l'asset. Le pré-contrôle n'existe que pour rendre au client un code
+    /// d'erreur STABLE (`5012`) au lieu d'un rejet consensus remonté en `400`
+    /// générique — c'est la même raison qui justifie le pré-contrôle du
+    /// plafond journalier.
+    ///
+    /// Défaut `0` : les mocks et adapters sans compteur ne bloquent personne.
+    fn sponsor_quota_used(&self, asset_id: &str, identity: &str, now_ms: u64) -> u32 {
+        let _ = (asset_id, identity, now_ms);
+        0
     }
 
     /// Helper: build a `UtxoDelta` from plaintext `inputs` / `outputs` of an

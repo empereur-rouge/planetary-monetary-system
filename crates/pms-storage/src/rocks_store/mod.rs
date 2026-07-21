@@ -7,6 +7,7 @@ pub mod coordinator_key_storage;
 mod emission_storage;
 mod governance_storage;
 pub mod retention;
+pub mod sponsor_allowlist_storage;
 pub mod sponsor_pool_storage;
 pub mod ledger_storage;
 mod helpers;

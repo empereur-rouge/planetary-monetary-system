@@ -74,6 +74,7 @@ impl RocksStore {
                 12 => self.mig_12_to_13().await?,
                 13 => self.mig_13_to_14().await?,
                 14 => self.mig_14_to_15().await?,
+                15 => self.mig_15_to_16().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -692,6 +693,26 @@ impl RocksStore {
             "Migration 14→15: SponsorPool porte désormais la fenêtre du plafond \
              journalier (champs additifs, relecture transparente)"
         );
+        Ok(())
+    }
+
+    /// Migration 15→16 (protocole 2.9 P4b) : ouvre le CF `sponsor_allowlist`.
+    ///
+    /// Purement additive — aucune donnée existante n'est touchée. Le vrai travail
+    /// de la 15→16 est la **déclaration** du CF dans les deux listes de
+    /// `store.rs` ; sans elle, RocksDB refuse d'ouvrir une base qui contient un
+    /// CF non déclaré (et symétriquement, `self.cf(...)` panique sur un CF
+    /// déclaré nulle part). Le touch ci-dessous ne sert qu'à prouver que le
+    /// handle est utilisable dès la migration, pas seulement au premier write.
+    async fn mig_15_to_16(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf("sponsor_allowlist");
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 15→16: CF sponsor_allowlist prêt (garde-fous 2.9 P4b)");
         Ok(())
     }
 

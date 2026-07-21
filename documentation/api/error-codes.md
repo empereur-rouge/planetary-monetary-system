@@ -114,7 +114,10 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | Code | HTTP | Variant | Message public | Détail interne |
 |------|------|---------|----------------|-----------------|
 | `5001` | 429 | `RateLimited` | `Rate limit exceeded` | `rate limit exceeded` |
-| `5010` | 503 | `GasPoolEmpty(ledger_id)` | `Service temporarily unavailable` | `gas pool empty for ledger: <id>` |
+| ~~`5010`~~ | — | ~~`GasPoolEmpty(ledger_id)`~~ | — | **RETIRÉ en v0.33.0** (protocole 2.9 P2e) avec le gas pool per-ledger, qui n'était adossé à aucun PMS. Remplacé par `5011`. Ne pas réattribuer ce numéro : d'anciens clients peuvent encore le tester. |
+| `5011` | 503 | `SponsorPoolEmpty{asset_id}` | `Service temporarily unavailable` | `sponsor reserve exhausted: <asset>` — la réserve de l'émetteur n'a plus de quoi payer. **Action client** : rien à réessayer tant que l'émetteur n'a pas ré-approvisionné. |
+| `5012` | 429 | `SponsorQuotaExceeded{asset_id}` | `Rate limit exceeded` | Deux causes distinctes, volontairement indistinctes côté public (anti-enumeration de la politique d'un émetteur) : le **plafond journalier** de la réserve (P4a) ou le **quota par adresse** (P4b). **Action client** : réessayer plus tard — contrairement au `5011`, la réserve a des fonds. Le motif exact est loggé et porté par `pms_sponsor_refusals_total{reason}`. |
+| `5013` | 422 | `SponsorNotEligible{asset_id}` | `Operation failed` | Un garde-fou de l'émetteur écarte cette transaction : montant sous `min_transfer_amount`, frais au-dessus de `max_fee_per_tx_pms`, ou dépensier absent de l'allowlist en mode `allowlist_only`. **Action client** : la transaction ne passera pas telle quelle ; détenir du PMS reste une issue si le mode est `Preferred`. |
 | `5020` | 503 | `SubscriptionInactive(ledger_id)` | `Subscription required` | `subscription inactive: <id>` |
 | `5030` | 503 | `EmissionBudgetExhausted{reason}` | `Emission budget exhausted for this period` | `voie=<v> requested=<x> remaining=<y> budget=<z>` (montants jamais publics) |
 | `5031` | 503 | `MintDisabled` | `Native mint is disabled` | `native PMS mint disabled by governance (mint_enabled=false)` — kill-switch d'émission, distinct du 5030 (épuisement, récupère à l'epoch suivant) : halt délibéré jusqu'à réactivation par la gouvernance |

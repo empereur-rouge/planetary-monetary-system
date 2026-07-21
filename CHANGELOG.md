@@ -15,6 +15,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > l'émetteur qui provisionne une réserve, et quand elle est vide les
 > transactions de ce token sont refusées.
 
+### Added (P4b — garde-fous anti-vidange : quota par adresse et allowlist)
+
+- **feat(sponsor) — quota de transactions sponsorisées par adresse** : le
+  plafond journalier (P4a) borne la perte TOTALE d'un émetteur, il ne dit rien
+  de sa RÉPARTITION — un attaquant seul peut absorber le budget du jour et
+  priver tous les vrais utilisateurs, transformant le vol en déni de service.
+  `sponsor_limits.per_address_daily_tx` borne désormais ce qu'UNE adresse peut
+  extraire. Compteurs en RAM (`pms-core/src/sponsor_quota.rs`, `DashMap`,
+  fenêtre fixe de 24 h, purge opportuniste au-delà de 10 000 entrées) : une
+  écriture RocksDB par transaction et par adresse serait une amplification
+  d'écriture inacceptable dans le chemin chaud, et l'exposition résiduelle au
+  redémarrage reste bornée par le `daily_cap_pms`, lui durable. Correct
+  uniquement parce que PMS est single-writer — documenté comme tel.
+  Le quota est **vérifié** avant le débit de la réserve mais **consommé** après
+  que celui-ci a réussi : consommer d'abord ferait qu'une réserve vide
+  grignoterait le quota d'utilisateurs honnêtes sur un bloc finalement rejeté.
+- **feat(sponsor) — allowlist par asset** (`PlainPayload::SponsorAllowlistUpdate`,
+  CF `sponsor_allowlist`, `POST /v1/sponsor/allowlist{,/prepare}`,
+  `GET /v1/sponsor/allowlist/{asset_id}`). Un **bloc DAG signé par le `creator`**,
+  pas un write CF direct : l'allowlist décide qui dépense la réserve, donc c'est
+  une mutation d'état engageant des fonds et elle doit être auditable. Les clés
+  stockées sont des **identités** (`address_identity`) — une même clé apparaît
+  sous trois formes dans le protocole, et inscrire l'une pour voir arriver
+  l'autre refuserait silencieusement de sponsoriser un inscrit. La normalisation
+  a lieu APRÈS vérification de signature : l'inverse ferait vérifier autre chose
+  que ce qui a été signé. `remove` est appliqué après `add`, donc une adresse
+  présente dans les deux listes finit retirée (repli sûr). Un update vide est
+  rejeté : il consommerait une `sponsor_version` et invaliderait les
+  autorisations en vol pour zéro effet — déni de service gratuit.
+- **feat(metrics)** : `pms_sponsor_charges_total{asset_id}`,
+  `pms_sponsor_refusals_total{asset_id,reason}` (`pool_exhausted`, `daily_cap`,
+  `per_address_quota`, `not_allowlisted` — les quatre causes appellent des
+  réactions opposées, les confondre mène à la mauvaise) et
+  `pms_sponsor_quota_entries`.
+- **feat(api)** : les pré-contrôles serveur rendent des codes STABLES (`5012`
+  quota, `5013` non éligible) au lieu d'un rejet consensus remonté en `400`
+  générique. Ils ne décident pas — le consensus refait tout et reste l'autorité.
+
+### Changed
+
+- `CURRENT_VER` 15 → 16 (`mig_15_to_16`, additive : ouvre `sponsor_allowlist`).
+- `DAG_VERSION` 3.20.0 → 3.21.0 (nouveau payload = additif ⇒ MINOR).
+- `API_VERSION` 50 → 51.
+
+### Documentation
+
+- **docs(api/error-codes)** : la grille était en retard de plusieurs phases —
+  `5010 GasPoolEmpty` y figurait encore alors qu'il a été retiré en P2e avec le
+  gas pool per-ledger, et `5011`/`5012`/`5013` n'y avaient jamais été inscrits.
+  Corrigé, avec pour chacun l'action attendue côté client (ce qui distingue
+  « réessaie demain » de « rien à réessayer »).
+
 ### Fixed (classification — les mouvements de réserve sortent de l'ombre)
 
 - **fix(activity/wallet) — les payloads de sponsorisation étaient invisibles** :

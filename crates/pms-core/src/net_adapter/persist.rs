@@ -187,7 +187,7 @@ where
         &self,
         tx: &pms_types::Transaction,
         policy: &crate::ValidatePolicy,
-    ) -> Result<Option<(String, rust_decimal::Decimal)>, String> {
+    ) -> Result<Option<pms_types_economics::SponsorCharge>, String> {
         use rust_decimal::Decimal;
 
         // 1) Un seul actif custom, sinon pas de sponsorisation.
@@ -271,10 +271,45 @@ where
                 "insufficient fees and not eligible for sponsorship: {asset_id}"
             ));
         }
+
+        // 5) Allowlist (2.9 P4b). Vérifiée ICI et pas au commit-point parce
+        //    qu'elle est purement un état de store, donc déterministe et
+        //    re-dérivable — contrairement au quota par adresse, qui vit en RAM.
+        //    Fail-closed : une erreur de lecture REFUSE la sponsorisation. Sur
+        //    un mode `allowlist_only`, l'émetteur a explicitement demandé que
+        //    seuls les inscrits dépensent son argent ; en cas de doute on ne
+        //    dépense pas.
+        if pol.allowlist_only {
+            match self.store.is_sponsor_allowed(&asset_id, &spender_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    crate::metrics::SPONSOR_REFUSALS
+                        .with_label_values(&[asset_id.as_str(), "not_allowlisted"])
+                        .inc();
+                    tracing::debug!(
+                        "⛽ Sponsorisation refusée ({asset_id}) : dépensier hors allowlist"
+                    );
+                    return Err(format!(
+                        "insufficient fees and not eligible for sponsorship: {asset_id}"
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!("sponsor allowlist lookup failed for {asset_id}: {e}");
+                    return Err(format!(
+                        "insufficient fees and not eligible for sponsorship: {asset_id}"
+                    ));
+                }
+            }
+        }
+
         // `policy` est le contexte de validation, inutilisé ici — le frais dépend
         // de la config runtime, pas de la ValidatePolicy.
         let _ = policy;
-        Ok(Some((asset_id, quote.fee)))
+        Ok(Some(pms_types_economics::SponsorCharge {
+            asset_id,
+            fee: quote.fee,
+            spender: spender_id,
+        }))
     }
 
     pub(crate) async fn validate_plain_txutxo(
@@ -370,7 +405,7 @@ where
         &self,
         wb: &WireBlock,
         external_delta: Option<pms_storage::UtxoDelta>,
-        external_sponsor_charge: Option<(String, rust_decimal::Decimal)>,
+        external_sponsor_charge: Option<pms_types_economics::SponsorCharge>,
     ) -> Result<PutResult> {
         // ============================================================
         // 0) Use cached wire metadata (network_id + protocol_version).
@@ -798,38 +833,40 @@ where
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
         let mut sponsor_deposit: Option<(String, rust_decimal::Decimal)> = None;
-        // `(asset_id, frais)` à débiter d'une réserve pour une transaction
-        // sponsorisée. Appliqué au commit-point, comme le crédit de dépôt.
-        let mut sponsor_charge: Option<(String, rust_decimal::Decimal)> = None;
+        // Débit à imputer à une réserve pour une transaction sponsorisée
+        // (asset, frais, dépensier). Appliqué au commit-point, comme le crédit
+        // de dépôt — le dépensier y sert à décompter le quota par adresse.
+        let mut sponsor_charge: Option<pms_types_economics::SponsorCharge> = None;
         // `(asset_id, montant brûlé)` d'un règlement validé, appliqué au commit-point.
         let mut sponsor_settle: Option<(String, rust_decimal::Decimal)> = None;
         // `(asset_id, montant retiré)` d'un retrait validé, appliqué au commit-point.
         let mut sponsor_withdraw: Option<(String, rust_decimal::Decimal)> = None;
         // Payload chiffré : la charge vient du handler. Le lock par asset est
         // pris ici, avant toute lecture de solde, et tenu jusqu'à l'apply.
-        if let Some((asset_id, fee)) = external_sponsor_charge {
+        if let Some(charge) = external_sponsor_charge {
             let lock_arc = self
                 .sponsor_pool_locks
-                .entry(asset_id.clone())
+                .entry(charge.asset_id.clone())
                 .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
                 .clone();
             sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            let asset_id = charge.asset_id.as_str();
             let cap = self
                 .store
-                .resolve_asset_policy(&asset_id)
+                .resolve_asset_policy(asset_id)
                 .ok()
                 .flatten()
                 .and_then(|p| p.daily_cap_pms);
-            match self.store.get_sponsor_pool(&asset_id) {
+            match self.store.get_sponsor_pool(asset_id) {
                 Ok(Some(p)) => {
                     // Pré-contrôle sur une copie (disponibilité + plafond) ; le
                     // débit réel est appliqué au commit-point, sous le même lock.
-                    if let Err(e) = p.clone().try_charge(fee, now_ms_for_signers.max(0), cap) {
+                    if let Err(e) = p.clone().try_charge(charge.fee, now_ms_for_signers.max(0), cap) {
                         return Ok(PutResult::Rejected(format!(
                             "sponsor charge refused for {asset_id}: {e:?}"
                         )));
                     }
-                    sponsor_charge = Some((asset_id, fee));
+                    sponsor_charge = Some(charge);
                 }
                 Ok(None) => {
                     return Ok(PutResult::Rejected(format!(
@@ -1715,6 +1752,139 @@ where
             }
         }
 
+        // 1.allowlist) Mise à jour de l'allowlist de sponsorisation (2.9 P4b).
+        // Même modèle d'autorité que la politique ci-dessus — l'allowlist décide
+        // QUI dépense la réserve, donc elle appartient au `creator`. Elle partage
+        // le compteur `sponsor_version` : politique et allowlist s'invalident
+        // mutuellement, ce qui est VOULU. Deux autorisations préparées en
+        // parallèle par le même émetteur ne doivent pas pouvoir s'appliquer
+        // toutes les deux — la seconde a été signée sur un état qui n'existe plus.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::SponsorAllowlistUpdate {
+            asset_id,
+            add,
+            remove,
+            auth_pubkey_hex,
+            auth_signature_b64,
+        })) = &payload
+        {
+            // (a) Rien à faire = rejet. Un bloc vide consommerait une version et
+            // invaliderait les autorisations en vol pour zéro effet : c'est un
+            // vecteur de déni de service gratuit contre l'émetteur.
+            if add.is_empty() && remove.is_empty() {
+                return Ok(PutResult::Rejected(
+                    "sponsor allowlist: empty update".into(),
+                ));
+            }
+
+            // (b) Politique COURANTE, fail-closed (même discipline que 1.sponsor).
+            let current_meta = match self.resolve_asset_metadata_strict(asset_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist: asset not found: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist lookup: {e}"
+                    )));
+                }
+            };
+
+            // (c) Signature du `creator` sur EXACTEMENT ces deux listes, à la
+            // version courante. Vérifiée sur les adresses BRUTES, avant toute
+            // normalisation : normaliser d'abord ferait vérifier autre chose que
+            // ce qui a été signé.
+            let consumed_version = current_meta.sponsor_version;
+            let next_version = consumed_version.saturating_add(1);
+            let msg = pms_types::sponsor_allowlist_update_signing_message(
+                &self.wire_meta.network_id,
+                asset_id,
+                add,
+                remove,
+                consumed_version,
+            );
+            if crate::validations::signature::verify_detached_signature(
+                msg.as_bytes(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            )
+            .is_err()
+            {
+                return Ok(PutResult::Rejected(
+                    "sponsor allowlist: invalid authorization signature".into(),
+                ));
+            }
+            if !crate::validations::ownership::unlock_matches_address(
+                auth_pubkey_hex,
+                &current_meta.creator,
+            ) {
+                return Ok(PutResult::Rejected(
+                    "sponsor allowlist: signer is not the asset creator".into(),
+                ));
+            }
+
+            // (d) Application. `remove` est traité APRÈS `add` : une adresse
+            // présente dans les deux listes finit RETIRÉE. C'est le repli sûr —
+            // en cas de requête contradictoire, on refuse de dépenser plutôt que
+            // d'ouvrir la réserve.
+            for addr in add {
+                let identity = crate::validations::ownership::address_identity(addr);
+                if let Err(e) = self.store.set_sponsor_allowed(asset_id, &identity, true) {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist store: {e}"
+                    )));
+                }
+            }
+            for addr in remove {
+                let identity = crate::validations::ownership::address_identity(addr);
+                if let Err(e) = self.store.set_sponsor_allowed(asset_id, &identity, false) {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist store: {e}"
+                    )));
+                }
+            }
+
+            // (e) Avance de version, MÊME ordre de résolution que la lecture.
+            let bumped = match self.store.get_token(asset_id) {
+                Ok(Some(mut meta)) => {
+                    meta.sponsor_version = next_version;
+                    self.store.put_token(&meta).map(|_| true)
+                }
+                Ok(None) => match self.store.get_sft_class(asset_id) {
+                    Ok(Some(mut class)) => {
+                        class.sponsor_version = next_version;
+                        self.store.put_sft_class(&class).map(|_| true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match bumped {
+                Ok(true) => {}
+                // L'asset a été résolu en (b) puis a disparu : incohérent, on
+                // rejette plutôt que de laisser une allowlist mutée avec une
+                // version non avancée (la signature resterait rejouable).
+                Ok(false) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist: asset vanished mid-apply: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor allowlist store: {e}"
+                    )));
+                }
+            }
+            tracing::info!(
+                "⛽ Sponsor allowlist updated ({asset_id}): +{} -{} v{next_version} (block {})",
+                add.len(),
+                remove.len(),
+                wb.id
+            );
+        }
+
         // 1.compliance) Apply compliance registry operations (Freeze / Unfreeze / Seize / Reverse)
         if let Some(PayloadEnvelope::Plain(PlainPayload::Freeze {
             ref address,
@@ -1929,7 +2099,9 @@ where
             // Le consensus re-dérive tout — asset, assiette, frais attendu — et
             // vérifie que la réserve peut couvrir AVANT d'accepter le bloc.
             match self.resolve_sponsored_charge(tx, policy).await {
-                Ok(Some((asset_id, fee))) => {
+                Ok(Some(charge)) => {
+                    let asset_id = charge.asset_id.clone();
+                    let fee = charge.fee;
                     // Lock par asset AVANT la lecture du solde, tenu jusqu'à
                     // l'apply : sans lui, deux transactions concurrentes du même
                     // asset liraient le même `available` et le dépenseraient
@@ -1969,7 +2141,7 @@ where
                             "sponsor charge refused for {asset_id}: {e:?}"
                         )));
                     }
-                    sponsor_charge = Some((asset_id, fee));
+                    sponsor_charge = Some(charge);
                 }
                 Ok(None) => {}
                 Err(reason) => return Ok(PutResult::Rejected(reason)),
@@ -2928,7 +3100,35 @@ where
             // n'existe pas. La disponibilité a été vérifiée dans l'arm de
             // validation, sous le MÊME `sponsor_pool_guard` toujours tenu ici —
             // aucune transaction concurrente n'a pu vider la réserve entre-temps.
-            if let Some((asset_id, fee)) = &sponsor_charge {
+            if let Some(pms_types_economics::SponsorCharge {
+                asset_id,
+                fee,
+                spender,
+            }) = &sponsor_charge
+            {
+                // Politique lue UNE fois : le quota par adresse et le plafond
+                // journalier en sortent tous les deux, et deux lectures du même
+                // registre dans le chemin de commit ne rachèteraient rien.
+                let policy = self.store.resolve_asset_policy(asset_id).ok().flatten();
+                let per_address = policy.as_ref().and_then(|p| p.per_address_daily_tx);
+                // Le quota est VÉRIFIÉ ici mais CONSOMMÉ plus bas, après que le
+                // débit de la réserve a réussi. Consommer d'abord ferait qu'une
+                // réserve vide grignoterait le quota journalier des utilisateurs
+                // honnêtes : le bloc est rejeté, mais leur unité serait partie.
+                // Une unité de quota ne doit être dépensée que par une
+                // transaction qui s'écrit réellement.
+                if self.sponsor_quota.would_exceed(asset_id, spender, per_address, now_ms) {
+                    crate::metrics::SPONSOR_REFUSALS
+                        .with_label_values(&[asset_id.as_str(), "per_address_quota"])
+                        .inc();
+                    tracing::info!(
+                        "⛽ Sponsored gas refused for {asset_id}: quota par adresse atteint"
+                    );
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor charge refused for {asset_id}: per-address daily quota reached"
+                    )));
+                }
+
                 let mut pool = match self.store.get_sponsor_pool(asset_id) {
                     Ok(Some(p)) => p,
                     Ok(None) => {
@@ -2945,13 +3145,15 @@ where
                 // unité du token viderait la réserve de son émetteur : le
                 // plafond ne l'empêche pas de nuire, il borne la perte à une
                 // journée de budget. Un refus ne mute rien.
-                let cap = self
-                    .store
-                    .resolve_asset_policy(asset_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|p| p.daily_cap_pms);
+                let cap = policy.as_ref().and_then(|p| p.daily_cap_pms);
                 if let Err(e) = pool.try_charge(*fee, now_ms as i64, cap) {
+                    let reason = match e {
+                        pms_types_economics::SponsorChargeError::PoolExhausted => "pool_exhausted",
+                        pms_types_economics::SponsorChargeError::DailyCapReached => "daily_cap",
+                    };
+                    crate::metrics::SPONSOR_REFUSALS
+                        .with_label_values(&[asset_id.as_str(), reason])
+                        .inc();
                     tracing::info!(
                         "⛽ Sponsored gas refused for {asset_id}: {e:?} (fee={fee})"
                     );
@@ -2959,6 +3161,20 @@ where
                         "sponsor charge refused for {asset_id}: {e:?}"
                     )));
                 }
+                // Le débit a réussi : le bloc s'écrit, donc l'unité de quota est
+                // due. Le `would_exceed` ci-dessus a été évalué sous le MÊME
+                // `sponsor_pool_guard`, toujours tenu ici — aucune transaction
+                // concurrente du même asset n'a pu consommer entre les deux.
+                // Complémentaire du plafond journalier : celui-ci borne la perte
+                // TOTALE de l'émetteur, le quota borne ce qu'UNE adresse peut en
+                // extraire — sans lui, un attaquant seul épuise le budget du
+                // jour et prive tous les vrais utilisateurs.
+                self.sponsor_quota
+                    .try_consume(asset_id, spender, per_address, now_ms);
+                crate::metrics::SPONSOR_CHARGES
+                    .with_label_values(&[asset_id.as_str()])
+                    .inc();
+                crate::metrics::SPONSOR_QUOTA_ENTRIES.set(self.sponsor_quota.len() as i64);
                 tracing::debug!(
                     "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} fenêtre={} (block {})",
                     asset_id, fee, pool.available(), pool.settleable(), pool.window_spent, wb.id

@@ -401,8 +401,28 @@ Persistance des compteurs :
   transaction sponsorisée et par adresse serait une amplification d'écriture
   inacceptable dans le chemin chaud.
 
-L'allowlist vit dans une CF dédiée `sponsor_allowlist` (`asset_id\0address → ()`),
-alimentée par un endpoint signé par le créateur.
+L'allowlist vit dans une CF dédiée `sponsor_allowlist` (`asset_id\0identity → ()`),
+alimentée par `PlainPayload::SponsorAllowlistUpdate` — un **bloc DAG** signé par
+le créateur, pas un write CF direct : l'allowlist décide qui dépense la réserve,
+c'est une mutation d'état engageant des fonds et elle doit être auditable
+(`CLAUDE.md`). Elle partage le compteur `sponsor_version` avec la politique, si
+bien que les deux s'invalident mutuellement — voulu : deux autorisations
+préparées en parallèle par le même émetteur ne doivent pas pouvoir s'appliquer
+toutes les deux, la seconde ayant été signée sur un état qui n'existe plus.
+
+La clé stockée est une **identité** (`address_identity`), pas l'adresse soumise :
+une même clé apparaît sous trois formes dans le protocole (bech32m, pubkey hex
+compressée, non compressée), et inscrire l'une pour voir arriver l'autre
+refuserait silencieusement de sponsoriser un utilisateur pourtant inscrit. La
+normalisation est faite par les appelants, **après** vérification de signature —
+normaliser avant ferait vérifier autre chose que ce qui a été signé.
+
+**Ordre des deux garde-fous au commit-point.** Le quota est *vérifié*
+(`would_exceed`) avant le débit de la réserve mais *consommé* seulement après
+que `try_charge` a réussi. Consommer d'abord ferait qu'une réserve vide
+grignoterait le quota journalier d'utilisateurs parfaitement honnêtes : le bloc
+est rejeté, mais leur unité serait partie. Les deux opérations sont sous le même
+`sponsor_pool_locks`, donc rien ne se glisse entre elles.
 
 ---
 
