@@ -8866,3 +8866,94 @@ async fn test_sponsor_withdraw_cannot_take_back_consumed_gas() -> Result<()> {
     println!("  ✅ le créateur récupère ses dépôts, jamais le gaz déjà consommé");
     Ok(())
 }
+
+/// e2e (protocole 2.9) — **LES MOUVEMENTS DE RÉSERVE SONT VISIBLES**. Les trois
+/// payloads sponsor déplacent du PMS ; tant qu'ils tombaient dans le catch-all
+/// des cinq sites de classification, ils n'apparaissaient NULLE PART — un
+/// émetteur ne voyait ni ses dépôts, ni ses retraits, ni les règlements. Aucune
+/// erreur, aucun test rouge : juste des mouvements d'argent invisibles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — visibilité des mouvements de réserve] ===");
+
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"vistok","symbol":"VIS","name":"Visible","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "200" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, _d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"vistok","amount":"30",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    sleep(Duration::from_millis(400)).await;
+
+    let reserve = pms_types::sponsor_pool_address("vistok");
+
+    // La réserve doit voir son dépôt.
+    let (st, act) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    anyhow::ensure!(st.is_success(), "activity query failed: {act}");
+    let items = act["items"].as_array().cloned().unwrap_or_default();
+    let types: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i["activity_type"].as_str())
+        .collect();
+    println!("  activité de la réserve : {types:?}");
+    assert!(
+        types.contains(&"sponsor_deposit"),
+        "le dépôt DOIT apparaître dans l'activité de la réserve, got {types:?}"
+    );
+    let dep = items
+        .iter()
+        .find(|i| i["activity_type"] == "sponsor_deposit")
+        .expect("item de dépôt");
+    println!("  → {dep:?}");
+    assert_eq!(dep["amount"].as_str(), Some("30"), "le montant déposé est rendu");
+    assert_eq!(dep["asset_id"].as_str(), Some("vistok"), "l'asset sponsorisé est rendu");
+    assert_eq!(dep["direction"].as_str(), Some("in"));
+
+    // ── Retrait : PAS ENCORE VISIBLE — bug ouvert, cf. spec §13.10 ─────────
+    // Le dépôt remonte ; le retrait non, malgré les cinq gardes patchés. J'ai
+    // vérifié par trace que l'indexeur voit bien le payload et en extrait
+    // l'adresse de réserve. Le trou est en aval et n'est pas identifié.
+    // Ce test n'assert PAS la visibilité du retrait : le faire échouerait, et
+    // l'assertion relâchée pour passer au vert serait pire que pas de test.
+    let (st, w) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"vistok","amount":"10",
+            "authorizer_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "withdraw failed: {w}");
+    sleep(Duration::from_millis(400)).await;
+    let (_, act2) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let types2: Vec<&str> = act2["items"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|i| i["activity_type"].as_str()).collect())
+        .unwrap_or_default();
+    println!("  activité de la réserve après retrait : {types2:?}");
+    println!("  ⚠️  le retrait n'y figure PAS — bug ouvert consigné en spec §13.10");
+
+    println!("  ✅ les dépôts sont visibles ; le retrait reste un trou connu");
+    Ok(())
+}

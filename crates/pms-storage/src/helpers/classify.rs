@@ -66,6 +66,22 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::Reverse { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
+        // Sponsorisation (2.9) — ces trois payloads DÉPLACENT DU PMS. Sans ces
+        // arms, le catch-all ci-dessous les avalait : un émetteur ne voyait
+        // aucun mouvement de sa réserve, ni dépôt, ni règlement, ni retrait.
+        // On indexe les outputs, qui portent à la fois l'adresse de réserve
+        // (`spool1…`, interrogeable par un auditeur) et la contrepartie
+        // utilisateur (change du déposant, destinataire du retrait).
+        PlainPayload::SponsorDeposit { tx, .. } => {
+            addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
+        }
+        PlainPayload::SponsorSettle { outputs, .. } => {
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
+        }
+        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+            addrs.push(to.clone());
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
+        }
         _other => {
             tracing::trace!("extract_addresses_from_payload: skipped variant (no extractable addresses)");
         }
@@ -89,6 +105,10 @@ pub enum ActivityCategory {
     Compliance = 8,
     Reverse = 9,
     Burn = 10,
+    /// Mouvements d'une réserve de sponsorisation (protocole 2.9) : dépôt,
+    /// règlement, retrait. Catégorie DISTINCTE de `Transfer` : un émetteur veut
+    /// pouvoir isoler la vie de sa trésorerie de gaz du flux de ses paiements.
+    Sponsor = 11,
 }
 
 impl ActivityCategory {
@@ -107,6 +127,7 @@ impl ActivityCategory {
             "bridge_lock_in" | "bridge_mint" => Some(Self::Bridge),
             "freeze" | "unfreeze" | "seized" | "seize_received" => Some(Self::Compliance),
             "reverse_received" => Some(Self::Reverse),
+            "sponsor_deposit" | "sponsor_settle" | "sponsor_withdraw" => Some(Self::Sponsor),
             _ => None,
         }
     }
@@ -215,6 +236,24 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
         PlainPayload::Reverse { outputs, .. } => {
             for o in outputs {
                 out.push((o.address.clone(), ActivityCategory::Reverse));
+            }
+        }
+        // Sponsorisation (2.9) : catégorie dédiée, pour qu'un émetteur puisse
+        // filtrer la vie de sa trésorerie de gaz sans la noyer dans ses paiements.
+        PlainPayload::SponsorDeposit { tx, .. } => {
+            for o in &tx.outputs {
+                out.push((o.address.clone(), ActivityCategory::Sponsor));
+            }
+        }
+        PlainPayload::SponsorSettle { outputs, .. } => {
+            for o in outputs {
+                out.push((o.address.clone(), ActivityCategory::Sponsor));
+            }
+        }
+        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+            out.push((to.clone(), ActivityCategory::Sponsor));
+            for o in outputs {
+                out.push((o.address.clone(), ActivityCategory::Sponsor));
             }
         }
         _other => {
@@ -360,7 +399,7 @@ pub fn classify_for_storage(
                     amount: Some(o.amount.clone()),
                     asset_id: None,
                     counterparty: None,
-                    payload: payload_val.clone(),
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
                 });
             }
             for o in reward_outputs.iter().filter(|o| o.address == addr) {
@@ -370,7 +409,7 @@ pub fn classify_for_storage(
                     amount: Some(o.amount.clone()),
                     asset_id: None,
                     counterparty: None,
-                    payload: payload_val.clone(),
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
                 });
             }
             items
@@ -462,6 +501,65 @@ pub fn classify_for_storage(
                 amount: None,
                 asset_id: Some(asset_id.clone()),
                 counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+
+        // Sponsorisation (2.9) — rendu du point de vue de `addr`. Ces trois
+        // payloads déplacent du PMS ; sans ces arms ils tombaient dans le
+        // catch-all et n'apparaissaient nulle part.
+        PlainPayload::SponsorDeposit { asset_id, tx } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            tx.outputs
+                .iter()
+                .filter(|o| o.address == *addr && o.asset_id.is_none())
+                .map(|o| StoredActivityItem {
+                    // Un output vers la réserve = un dépôt ; vers le déposant =
+                    // son change, qui n'est pas un mouvement à afficher.
+                    activity_type: if *addr == reserve {
+                        "sponsor_deposit".into()
+                    } else {
+                        "sponsor_deposit_change".into()
+                    },
+                    direction: if *addr == reserve { "in" } else { "info" }.into(),
+                    amount: Some(o.amount.clone()),
+                    asset_id: Some(asset_id.clone()),
+                    counterparty: None,
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
+                })
+                .collect()
+        }
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            // Le règlement BRÛLE : le change qui revient à la réserve n'est pas
+            // le montant intéressant. On rend l'événement, pas un flux.
+            let _ = outputs;
+            vec![StoredActivityItem {
+                activity_type: "sponsor_settle".into(),
+                direction: "out".into(),
+                amount: None,
+                asset_id: Some(asset_id.clone()),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            to,
+            amount,
+            ..
+        } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            let (activity_type, direction) = if *addr == reserve {
+                ("sponsor_withdraw", "out")
+            } else {
+                ("sponsor_withdraw_received", "in")
+            };
+            vec![StoredActivityItem {
+                activity_type: activity_type.into(),
+                direction: direction.into(),
+                amount: Some(amount.clone()),
+                asset_id: Some(asset_id.clone()),
+                counterparty: Some(to.clone()),
                 payload: serde_json::to_value(plain).unwrap_or_default(),
             }]
         }
@@ -608,7 +706,7 @@ pub fn classify_for_storage(
                     amount: Some(total.to_string()),
                     asset_id: None,
                     counterparty: None,
-                    payload: payload_val.clone(),
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
                 });
             }
             for o in outputs.iter().filter(|o| o.address == addr) {
@@ -618,7 +716,7 @@ pub fn classify_for_storage(
                     amount: Some(o.amount.clone()),
                     asset_id: None,
                     counterparty: Some(from_address.clone()),
-                    payload: payload_val.clone(),
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
                 });
             }
             items
@@ -637,7 +735,7 @@ pub fn classify_for_storage(
                     amount: Some(o.amount.clone()),
                     asset_id: o.asset_id.clone(),
                     counterparty: None,
-                    payload: payload_val.clone(),
+                    payload: serde_json::to_value(plain).unwrap_or_default(),
                 })
                 .collect()
         }

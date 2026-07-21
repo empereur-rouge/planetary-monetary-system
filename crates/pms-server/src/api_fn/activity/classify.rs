@@ -291,6 +291,61 @@ pub(crate) async fn classify_activity(
             }]
         }
 
+        // Sponsorisation (2.9) — mouvements de réserve, rendus du point de vue
+        // de `addr`. Sans ces arms, le catch-all les avalait : un émetteur ne
+        // voyait ni ses dépôts, ni ses retraits, ni les règlements.
+        PlainPayload::SponsorDeposit { asset_id, tx } => tx
+            .outputs
+            .iter()
+            .filter(|o| o.address == *addr && o.asset_id.is_none())
+            .map(|o| ActivityItem {
+                block_id: String::new(),
+                ts_ms: 0,
+                ledger_id: None,
+                activity_type: "sponsor_deposit".to_string(),
+                direction: "in".to_string(),
+                amount: Some(o.amount.clone()),
+                asset_id: Some(asset_id.clone()),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            })
+            .collect(),
+        PlainPayload::SponsorSettle { asset_id, .. } => vec![ActivityItem {
+            block_id: String::new(),
+            ts_ms: 0,
+            ledger_id: None,
+                activity_type: "sponsor_settle".to_string(),
+            direction: "out".to_string(),
+            amount: None,
+            asset_id: Some(asset_id.clone()),
+            counterparty: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        }],
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            to,
+            amount,
+            ..
+        } => {
+            let reserve = pms_types::sponsor_pool_address(asset_id);
+            let (activity_type, direction) = if *addr == reserve {
+                ("sponsor_withdraw", "out")
+            } else {
+                ("sponsor_withdraw_received", "in")
+            };
+            vec![ActivityItem {
+                block_id: String::new(),
+                ts_ms: 0,
+                ledger_id: None,
+                activity_type: activity_type.to_string(),
+                direction: direction.to_string(),
+                amount: Some(amount.clone()),
+                asset_id: Some(asset_id.clone()),
+                counterparty: Some(to.clone()),
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+
         PlainPayload::RoyaltyUpdate {
             asset_id,
             royalty_beneficiary,

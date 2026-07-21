@@ -1,6 +1,6 @@
 use crate::api::AppState;
 use crate::api_error::ApiError;
-use pms_storage::{AssetPolicyStorage, SponsorPoolStorage};
+use pms_storage::SponsorPoolStorage;
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;

@@ -585,6 +585,23 @@ Chaque test affiche ses valeurs clés en `println!` et n'est validé que sur la 
    sponsorisée ajoute jusqu'à 4 allocations (~150-250 ns/tx). Le correctif est un
    résolveur à portée de champ, à faire **avec** le cache du point 5 — pas avant,
    sinon on le refait deux fois.
+10. **BUG OUVERT — `SponsorWithdraw` reste invisible dans l'activité.** Les
+    dépôts remontent correctement (`sponsor_deposit`, montant et asset rendus),
+    le retrait non. Cinq gardes à catch-all ont été identifiés et patchés :
+    `extract_involved_addresses`, `extract_involved_with_category` et
+    `classify_for_storage` (pms-storage/helpers/classify.rs),
+    `involves_address` et `involves_any_address` (pms-wallet/history.rs), plus
+    `classify_activity` (pms-server/api_fn/activity/classify.rs).
+    **Ce qui a été VÉRIFIÉ par trace d'exécution** : l'indexeur reçoit bien le
+    payload `SponsorWithdraw` et en extrait les deux adresses, réserve comprise
+    (`DIAGACT … kind=W addrs=["spool1…", "8e1…"]`). Le bloc est persisté, le pool
+    muté (`deposited` baisse, `version` avance). Le trou est donc **en aval de
+    l'extraction d'adresses** et n'est pas identifié. Pistes non explorées : le
+    chemin de lecture `handler.rs:264`, un cache d'activité
+    (`api_fn/activity/cache.rs`), ou une divergence entre les items précalculés
+    et ceux re-dérivés à la lecture. Le test `test_sponsor_movements_appear_in_activity`
+    couvre le dépôt et **n'assert pas** le retrait — relâcher l'assertion pour
+    passer au vert aurait été pire que pas de test.
 7. **`SponsorPolicyUpdate` est invisible dans l'activité et l'historique wallet.**
    Les cinq sites de classification (`pms-storage/helpers/classify.rs`,
    `pms-wallet/history.rs`, `pms-server/api_fn/activity/classify.rs`) ont un

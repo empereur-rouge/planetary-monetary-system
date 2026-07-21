@@ -130,6 +130,18 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
                 addrs.push(b.clone());
             }
         }
+        // Sponsorisation (2.9) : ces trois payloads déplacent du PMS et doivent
+        // apparaître dans l'historique de l'émetteur comme du déposant.
+        PlainPayload::SponsorDeposit { tx, .. } => {
+            addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
+        }
+        PlainPayload::SponsorSettle { outputs, .. } => {
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
+        }
+        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+            addrs.push(to.clone());
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
+        }
         PlainPayload::EncryptedReward { .. } => {} // chiffré, pas d'adresses extractibles
         PlainPayload::BridgeLock { dest_address, .. } => addrs.push(dest_address.clone()),
         PlainPayload::BridgeMint { outputs, .. } => {
@@ -192,6 +204,17 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
             ..
         } => from_address == addr || outputs.iter().any(|o| o.address == addr),
         PlainPayload::Reverse { outputs, .. } => outputs.iter().any(|o| o.address == addr),
+        // Sponsorisation (2.9) — CINQUIÈME garde de la chaîne de classification.
+        // Sans lui, l'indexeur écrit bien l'adresse ET l'item, mais le handler
+        // d'activité re-filtre à la lecture et jette tout : mouvements de
+        // réserve indexés, invisibles quand même.
+        PlainPayload::SponsorDeposit { tx, .. } => tx.outputs.iter().any(|o| o.address == addr),
+        PlainPayload::SponsorSettle { outputs, .. } => {
+            outputs.iter().any(|o| o.address == addr)
+        }
+        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+            to == addr || outputs.iter().any(|o| o.address == addr)
+        }
         // Genesis, Milestone, ConfigUpdate: pas liés à une adresse wallet
         _ => false,
     }
@@ -254,6 +277,19 @@ pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool
         PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => royalty_beneficiary
             .as_ref()
             .is_some_and(|b| candidates.iter().any(|c| b.eq_ignore_ascii_case(c))),
+        PlainPayload::SponsorDeposit { tx, .. } => tx
+            .outputs
+            .iter()
+            .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
+        PlainPayload::SponsorSettle { outputs, .. } => outputs
+            .iter()
+            .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
+        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+            candidates.iter().any(|c| to.eq_ignore_ascii_case(c))
+                || outputs
+                    .iter()
+                    .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c)))
+        }
         PlainPayload::EncryptedReward { .. } => false,
         PlainPayload::BridgeLock { dest_address, .. } => candidates
             .iter()

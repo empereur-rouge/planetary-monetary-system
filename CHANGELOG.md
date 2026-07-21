@@ -15,6 +15,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > l'émetteur qui provisionne une réserve, et quand elle est vide les
 > transactions de ce token sont refusées.
 
+### Fixed (classification — les mouvements de réserve sortent de l'ombre)
+
+- **fix(activity/wallet) — les payloads de sponsorisation étaient invisibles** :
+  `SponsorDeposit`, `SponsorSettle` et `SponsorWithdraw` tombaient dans le
+  `_ => false` / `_ => None` de **cinq** gardes indépendants de la chaîne de
+  classification, si bien qu'un dépôt de 30 PMS dans une réserve n'apparaissait
+  ni dans `GET /v1/wallet/{addr}/activity`, ni dans l'historique wallet — le
+  créateur n'avait aucune trace de son propre approvisionnement. Les cinq sites
+  patchés : `extract_involved_addresses` et `classify_for_storage`
+  (`pms-storage/helpers/classify.rs`), `involves_address` et
+  `involves_any_address` (`pms-wallet/history.rs`), `classify_activity`
+  (`pms-server/api_fn/activity/classify.rs`). Nouvelle
+  `ActivityCategory::Sponsor = 11` et types d'activité `sponsor_deposit`,
+  `sponsor_settle`, `sponsor_withdraw`, `sponsor_withdraw_received`, avec le
+  montant et l'`asset_id` rendus. Couvert par
+  `test_sponsor_movements_appear_in_activity` (sandbox).
+- **known-issue(activity) — `SponsorWithdraw` reste invisible malgré le patch** :
+  les dépôts remontent, le retrait non. La trace d'exécution prouve que
+  l'indexeur reçoit le payload et en extrait bien l'adresse de réserve : le trou
+  est en aval de l'extraction et n'est **pas** identifié. Le test sandbox couvre
+  le dépôt et **n'assert pas** le retrait — relâcher l'assertion pour passer au
+  vert aurait donné une fausse confiance. Diagnostic complet et pistes non
+  explorées consignés dans `pms-spec-gas-sponsorship.md` §13.10.
+
 ### Fixed (P0 — assiette du frais de protocole)
 
 - **fix(fees) — le frais d'un transfert de token custom n'est plus calculé sur
