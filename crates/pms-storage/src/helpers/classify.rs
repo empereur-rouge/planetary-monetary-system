@@ -75,10 +75,18 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::SponsorDeposit { tx, .. } => {
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::SponsorSettle { outputs, .. } => {
+        // La réserve est TOUJOURS impliquée dans un règlement ou un retrait : ce
+        // sont SES UTXOs qui sont dépensés. Elle n'apparaît dans `outputs` que
+        // s'il reste du change — un retrait qui VIDE la réserve n'en produit
+        // aucun (`sponsor.rs`: `if change > Decimal::ZERO`), et l'adresse qui a
+        // payé l'opération serait alors la seule à ne pas la voir. On la dérive
+        // donc de l'`asset_id` plutôt que de l'espérer dans les outputs.
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.push(to.clone());
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
@@ -86,6 +94,12 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
             tracing::trace!("extract_addresses_from_payload: skipped variant (no extractable addresses)");
         }
     }
+    // `Vec::dedup` ne retire que les doublons CONSÉCUTIFS. Les arms ci-dessus
+    // produisent volontiers des doublons non consécutifs (`[réserve, to, to,
+    // réserve]` pour un retrait avec change), qui deviendraient deux écritures
+    // d'index pour la même adresse. Tri d'abord — l'ordre n'a aucun sens ici,
+    // ce sont des clés d'index.
+    addrs.sort();
     addrs.dedup();
     addrs
 }
@@ -245,12 +259,22 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
                 out.push((o.address.clone(), ActivityCategory::Sponsor));
             }
         }
-        PlainPayload::SponsorSettle { outputs, .. } => {
+        // Même raison qu'au-dessus : la réserve est dérivée, pas espérée dans
+        // les outputs (un retrait qui la vide n'émet pas de change).
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            out.push((
+                pms_types_payload::sponsor_pool_address(asset_id),
+                ActivityCategory::Sponsor,
+            ));
             for o in outputs {
                 out.push((o.address.clone(), ActivityCategory::Sponsor));
             }
         }
-        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+            out.push((
+                pms_types_payload::sponsor_pool_address(asset_id),
+                ActivityCategory::Sponsor,
+            ));
             out.push((to.clone(), ActivityCategory::Sponsor));
             for o in outputs {
                 out.push((o.address.clone(), ActivityCategory::Sponsor));

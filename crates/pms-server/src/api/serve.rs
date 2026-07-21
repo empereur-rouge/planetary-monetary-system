@@ -330,6 +330,25 @@ pub async fn serve_api(
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // ACTIVITY CACHE INVALIDATION — la clé de cache (TTL 30 s) est
+    // (adresse, filtres, pagination) et ne porte AUCUNE information de
+    // contenu. Sans cette boucle, la première réponse calculée pour une
+    // adresse masque pendant 30 s tout bloc ultérieur qui la touche, même
+    // parfaitement persisté et indexé. Reproduit en sandbox sur 2.9 —
+    // cf. `run_cache_invalidation_loop`.
+    // ═══════════════════════════════════════════════════════════════════════
+    if let Some(bus) = state.srv.adapter_arc().event_bus() {
+        let cache = state.activity_cache.clone();
+        let rx = bus.subscribe();
+        tokio::spawn(crate::api_fn::activity::run_cache_invalidation_loop(cache, rx));
+    } else {
+        tracing::warn!(
+            target: "pms_activity",
+            "pas de bus d'événements — invalidation du cache d'activité DÉSACTIVÉE (péremption jusqu'à 30 s)"
+        );
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // AUTOMATED FEE DISTRIBUTION TASK
     // ═══════════════════════════════════════════════════════════════════════
     spawn_fee_distributor_task(state.clone());

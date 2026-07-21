@@ -67,9 +67,82 @@ impl ActivityCache {
         self.entries.insert(key, (resp, std::time::Instant::now()));
     }
 
-    /// Invalidate all cache entries for a specific address.
+    /// Invalide toutes les entrées de cache d'une adresse.
+    ///
+    /// Comparaison **insensible à la casse** : la clé de cache vient de l'URL
+    /// tandis que l'adresse d'invalidation vient du payload du bloc, et les
+    /// formes hex peuvent différer de casse entre les deux. Une comparaison
+    /// stricte laisserait alors l'entrée périmée en place — c'est-à-dire
+    /// exactement le bug qu'on corrige, en plus discret.
     pub fn invalidate_address(&self, addr: &str) {
-        self.entries.retain(|k, _| k.address != addr);
+        self.entries
+            .retain(|k, _| !k.address.eq_ignore_ascii_case(addr));
+    }
+
+    /// Vide entièrement le cache.
+    ///
+    /// Utilisé quand l'invalidation ciblée n'est plus fiable : si le
+    /// subscriber prend du retard sur le bus, les adresses des blocs manqués
+    /// sont inconnues. Recalculer est toujours préférable à servir du périmé.
+    pub fn clear(&self) {
+        self.entries.clear();
+    }
+
+    /// Nombre d'entrées vivantes (tests et monitoring).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Le cache est-il vide.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Boucle d'invalidation du cache d'activité, branchée sur `BlockPersisted`.
+///
+/// # Pourquoi elle existe
+///
+/// La clé de cache est `(adresse, filtres, pagination)` — elle ne porte
+/// **aucune information de contenu**. Sans invalidation, la première réponse
+/// calculée pour une adresse gèle son activité pendant tout le TTL (30 s), et
+/// tout bloc qui touche cette adresse dans l'intervalle reste invisible bien
+/// qu'il soit correctement persisté ET correctement indexé.
+///
+/// Ce n'est pas une hypothèse : le cas a été reproduit en sandbox sur le
+/// protocole 2.9 — un `SponsorWithdraw` n'apparaissait pas dans l'activité de
+/// la réserve, alors que la même requête avec un `limit` différent (donc une
+/// clé de cache différente) le renvoyait immédiatement. Le bug n'a rien de
+/// spécifique à la sponsorisation : il frappe le SECOND appel sur n'importe
+/// quelle adresse, quel que soit le payload.
+pub async fn run_cache_invalidation_loop(
+    cache: std::sync::Arc<ActivityCache>,
+    mut rx: tokio::sync::broadcast::Receiver<pms_event::PmsEvent>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match rx.recv().await {
+            Ok(pms_event::PmsEvent::BlockPersisted {
+                involved_addresses, ..
+            }) => {
+                for a in &involved_addresses {
+                    cache.invalidate_address(a);
+                }
+            }
+            Ok(_) => {}
+            // En retard sur le bus : on ne sait pas quelles adresses ont bougé,
+            // donc on jette tout. Fail-safe assumé — un cache froid coûte des
+            // lectures, un cache périmé ment.
+            Err(RecvError::Lagged(n)) => {
+                tracing::warn!(
+                    target: "pms_activity",
+                    skipped = n,
+                    "invalidateur de cache d'activité en retard — flush complet"
+                );
+                cache.clear();
+            }
+            Err(RecvError::Closed) => break,
+        }
     }
 }
 

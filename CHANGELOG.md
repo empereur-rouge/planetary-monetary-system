@@ -31,13 +31,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sponsor_settle`, `sponsor_withdraw`, `sponsor_withdraw_received`, avec le
   montant et l'`asset_id` rendus. Couvert par
   `test_sponsor_movements_appear_in_activity` (sandbox).
-- **known-issue(activity) — `SponsorWithdraw` reste invisible malgré le patch** :
-  les dépôts remontent, le retrait non. La trace d'exécution prouve que
-  l'indexeur reçoit le payload et en extrait bien l'adresse de réserve : le trou
-  est en aval de l'extraction et n'est **pas** identifié. Le test sandbox couvre
-  le dépôt et **n'assert pas** le retrait — relâcher l'assertion pour passer au
-  vert aurait donné une fausse confiance. Diagnostic complet et pistes non
-  explorées consignés dans `pms-spec-gas-sponsorship.md` §13.10.
+- **fix(activity) — le cache d'activité n'était JAMAIS invalidé** : la clé de
+  cache (`api_fn/activity/cache.rs`, TTL 30 s) est
+  `(adresse, filtres, pagination)` et ne porte aucune information de contenu, et
+  `ActivityCache::invalidate_address` n'avait **zéro appelant** dans tout le
+  workspace. La première réponse calculée pour une adresse gelait donc son
+  activité pendant 30 s : **tout** bloc ultérieur la touchant restait invisible,
+  bien que correctement persisté et correctement indexé. Ce n'est pas un bug de
+  sponsorisation — il frappait le second appel sur n'importe quelle adresse,
+  pour n'importe quel payload ; il a simplement été découvert via un
+  `SponsorWithdraw`. Prouvé en rejouant la même requête avec un `limit`
+  différent (donc une clé de cache différente), qui renvoyait immédiatement le
+  bloc « manquant ». Corrigé par `run_cache_invalidation_loop`, branchée sur
+  `BlockPersisted` (qui porte déjà `involved_addresses`), avec flush complet sur
+  `RecvError::Lagged` — un cache froid coûte des lectures, un cache périmé ment.
+- **fix(activity) — un retrait qui VIDE la réserve était invisible pour elle** :
+  `extract_involved_addresses` et ses trois miroirs de `pms-wallet` dérivaient
+  l'adresse de réserve des `outputs` du payload. Or `sponsor_withdraw` n'émet le
+  change vers la réserve que si `change > 0` — un retrait total n'en produit
+  aucun, donc l'opération qui compte le plus pour un émetteur n'aurait pas été
+  indexée pour son propre pool. La réserve est désormais dérivée de
+  l'`asset_id`. Couvert par un test de bord dédié.
+- **fix(activity) — `addrs.dedup()` sans tri préalable** : `Vec::dedup` ne
+  retire que les doublons **consécutifs**, alors que les arms de sponsorisation
+  en produisent de non consécutifs (`[réserve, to, to, réserve]`) — chacun
+  donnait une écriture d'index redondante.
+- **fix(test) — `spawn_sponsor_settlement_task` était spawnée DEUX FOIS** dans
+  `boot_sandbox_cluster` (résidu d'une édition automatisée) : deux tâches de
+  règlement concurrentes sur les mêmes réserves.
 
 ### Fixed (P0 — assiette du frais de protocole)
 

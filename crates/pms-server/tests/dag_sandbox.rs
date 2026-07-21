@@ -656,6 +656,15 @@ async fn boot_sandbox() -> Result<Sandbox> {
 
     // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
     if let Some(bus) = main_event_bus {
+        // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
+        // Sans elle, la 2e requête d'activité sur une adresse renvoie la réponse
+        // figée de la 1re pendant 30 s — un bloc correctement indexé reste
+        // invisible. C'est exactement ce que reproduisait
+        // `test_sponsor_movements_appear_in_activity`.
+        tokio::spawn(pms_server::api_fn::activity::run_cache_invalidation_loop(
+            state.activity_cache.clone(),
+            bus.subscribe(),
+        ));
         let sink = Arc::new(FeePoolRefundSink {
             registry: fee_pool_registry.clone(),
         });
@@ -3979,8 +3988,15 @@ async fn boot_one_engine(
     if idx == 0 {
         spawn_fee_distributor_task(state.clone());
         spawn_sponsor_settlement_task(state.clone());
-    spawn_sponsor_settlement_task(state.clone());
         if let Some(bus) = main_event_bus {
+            // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
+            // Sans elle, la 2e requête d'activité sur une adresse renvoie la
+            // réponse figée de la 1re pendant 30 s — un bloc correctement
+            // indexé reste invisible.
+            tokio::spawn(pms_server::api_fn::activity::run_cache_invalidation_loop(
+                state.activity_cache.clone(),
+                bus.subscribe(),
+            ));
             let sink = Arc::new(FeePoolRefundSink {
                 registry: fee_pool_registry.clone(),
             });
@@ -8930,12 +8946,13 @@ async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
     assert_eq!(dep["asset_id"].as_str(), Some("vistok"), "l'asset sponsorisé est rendu");
     assert_eq!(dep["direction"].as_str(), Some("in"));
 
-    // ── Retrait : PAS ENCORE VISIBLE — bug ouvert, cf. spec §13.10 ─────────
-    // Le dépôt remonte ; le retrait non, malgré les cinq gardes patchés. J'ai
-    // vérifié par trace que l'indexeur voit bien le payload et en extrait
-    // l'adresse de réserve. Le trou est en aval et n'est pas identifié.
-    // Ce test n'assert PAS la visibilité du retrait : le faire échouerait, et
-    // l'assertion relâchée pour passer au vert serait pire que pas de test.
+    // ── Retrait : visible côté réserve ET côté destinataire ─────────────────
+    // Ce bloc a longtemps échoué, et la cause n'était PAS la classification :
+    // le cache d'activité (TTL 30 s, clé = adresse+filtres+pagination, aucune
+    // notion de contenu) renvoyait la réponse calculée avant le retrait. Prouvé
+    // en rejouant la même requête avec un `limit` différent — donc une clé de
+    // cache différente — qui, elle, montrait le retrait immédiatement. D'où
+    // `run_cache_invalidation_loop`, branchée sur `BlockPersisted`.
     let (st, w) = sandbox
         .post(None, "/v1/sponsor/withdraw", json!({
             "asset_id":"vistok","amount":"10",
@@ -8943,7 +8960,8 @@ async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
         }))
         .await;
     anyhow::ensure!(st.is_success(), "withdraw failed: {w}");
-    sleep(Duration::from_millis(400)).await;
+    sleep(Duration::from_millis(600)).await;
+
     let (_, act2) = sandbox
         .admin_get(&format!("/v1/wallet/{reserve}/activity"))
         .await;
@@ -8952,8 +8970,57 @@ async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
         .map(|a| a.iter().filter_map(|i| i["activity_type"].as_str()).collect())
         .unwrap_or_default();
     println!("  activité de la réserve après retrait : {types2:?}");
-    println!("  ⚠️  le retrait n'y figure PAS — bug ouvert consigné en spec §13.10");
+    anyhow::ensure!(
+        types2.contains(&"sponsor_withdraw"),
+        "le retrait DOIT apparaître côté réserve (cache invalidé sur BlockPersisted), got {types2:?}"
+    );
 
-    println!("  ✅ les dépôts sont visibles ; le retrait reste un trou connu");
+    // Côté destinataire : le créateur voit l'argent revenir.
+    let (_, act_to) = sandbox
+        .admin_get(&format!("/v1/wallet/{}/activity", issuer.get_address("8e")))
+        .await;
+    let types_to: Vec<&str> = act_to["items"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|i| i["activity_type"].as_str()).collect())
+        .unwrap_or_default();
+    println!("  activité du créateur : {types_to:?}");
+    anyhow::ensure!(
+        types_to.contains(&"sponsor_withdraw_received"),
+        "le créateur DOIT voir le retrait reçu, got {types_to:?}"
+    );
+
+    // ── Bord : un retrait qui VIDE la réserve n'émet aucun change ───────────
+    // L'adresse de réserve n'apparaît alors dans AUCUN output. Si l'indexation
+    // la cherchait dans les outputs (ce qu'elle faisait), l'opération qui vide
+    // un pool serait invisible pour le pool lui-même — le cas qui compte le
+    // plus pour un émetteur. Elle est désormais dérivée de l'`asset_id`.
+    let (_, pool_before) = sandbox.admin_get("/v1/sponsor/pool/vistok").await;
+    let rest = pool_before["withdrawable"].as_str().unwrap_or("0").to_string();
+    println!("  retirable restant : {rest}");
+    anyhow::ensure!(rest != "0", "le test de bord exige un solde retirable non nul");
+    let (st, w2) = sandbox
+        .post(None, "/v1/sponsor/withdraw", json!({
+            "asset_id":"vistok","amount": rest,
+            "authorizer_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "withdraw-all failed: {w2}");
+    sleep(Duration::from_millis(600)).await;
+
+    let (_, act4) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let n4 = act4["items"].as_array().map(|a| a.len()).unwrap_or(0);
+    let types4: Vec<&str> = act4["items"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|i| i["activity_type"].as_str()).collect())
+        .unwrap_or_default();
+    println!("  activité de la réserve après retrait TOTAL : {types4:?} ({n4} items)");
+    anyhow::ensure!(
+        types4.iter().filter(|t| **t == "sponsor_withdraw").count() >= 2,
+        "le retrait qui vide la réserve DOIT lui aussi être indexé côté réserve, got {types4:?}"
+    );
+
+    println!("  ✅ dépôts et retraits visibles des deux côtés, vidage de réserve compris");
     Ok(())
 }

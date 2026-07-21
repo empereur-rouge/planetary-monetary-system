@@ -135,10 +135,16 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::SponsorDeposit { tx, .. } => {
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::SponsorSettle { outputs, .. } => {
+        // La réserve est dérivée de l'`asset_id`, pas lue dans les outputs :
+        // un retrait qui la VIDE n'émet pas de change, donc l'adresse qui a
+        // payé l'opération n'apparaîtrait nulle part (miroir de
+        // `pms_storage::helpers::classify`, règle dual-layer).
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
+        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.push(to.clone());
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
@@ -209,11 +215,14 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
         // d'activité re-filtre à la lecture et jette tout : mouvements de
         // réserve indexés, invisibles quand même.
         PlainPayload::SponsorDeposit { tx, .. } => tx.outputs.iter().any(|o| o.address == addr),
-        PlainPayload::SponsorSettle { outputs, .. } => {
-            outputs.iter().any(|o| o.address == addr)
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            pms_types_payload::sponsor_pool_address(asset_id) == addr
+                || outputs.iter().any(|o| o.address == addr)
         }
-        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
-            to == addr || outputs.iter().any(|o| o.address == addr)
+        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+            pms_types_payload::sponsor_pool_address(asset_id) == addr
+                || to == addr
+                || outputs.iter().any(|o| o.address == addr)
         }
         // Genesis, Milestone, ConfigUpdate: pas liés à une adresse wallet
         _ => false,
@@ -281,11 +290,17 @@ pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool
             .outputs
             .iter()
             .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
-        PlainPayload::SponsorSettle { outputs, .. } => outputs
-            .iter()
-            .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
-        PlainPayload::SponsorWithdraw { outputs, to, .. } => {
-            candidates.iter().any(|c| to.eq_ignore_ascii_case(c))
+        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            candidates.iter().any(|c| reserve.eq_ignore_ascii_case(c))
+                || outputs
+                    .iter()
+                    .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c)))
+        }
+        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            candidates.iter().any(|c| reserve.eq_ignore_ascii_case(c))
+                || candidates.iter().any(|c| to.eq_ignore_ascii_case(c))
                 || outputs
                     .iter()
                     .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c)))
