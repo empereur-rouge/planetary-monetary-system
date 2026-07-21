@@ -1478,6 +1478,91 @@ mod royalty_tests {
     }
 
     #[test]
+    fn sponsor_signing_messages_golden() {
+        // Vecteurs GOLDEN pour la parité SDK (protocole 2.9). Le SDK DOIT
+        // produire le MÊME JSON compact — ordre des clés = ordre de DÉCLARATION
+        // de `Canon`, champs `Option` ABSENTS quand `None` (jamais `null`, sauf
+        // là où le champ n'est pas `skip_serializing_if`) — puis SHA-256 hex.
+        //
+        // Ces valeurs sont volontairement HARDCODÉES et non re-dérivées : un
+        // golden re-calculé avec la même formule ne prouverait rien (cf. règle
+        // anti-faux-tests n°4). Toute divergence côté SDK, ou tout changement du
+        // format de message, casse ce test — c'est exactement ce qu'on veut,
+        // parce qu'un message qui diverge rend TOUTES les signatures invalides.
+
+        // ── 1) Politique ────────────────────────────────────────────────────
+        // JSON attendu :
+        //   {"domain":"pms-sponsor-policy-v1","network_id":"pms-dev-v1",
+        //    "asset_id":"edenite","gas_sponsor_mode":"Required",
+        //    "gas_rate":"0.00040000","sponsor_limits":{"daily_cap_pms":"50",
+        //    "per_address_daily_tx":20,"allowlist_only":true},"current_version":7}
+        let limits = SponsorLimits {
+            daily_cap_pms: Some("50".into()),
+            per_address_daily_tx: Some(20),
+            min_transfer_amount: None,
+            max_fee_per_tx_pms: None,
+            allowlist_only: true,
+        };
+        let p1 = sponsor_policy_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            Some(GasSponsorMode::Required),
+            Some("0.00040000"),
+            Some(&limits),
+            7,
+        );
+        // Tout à None. ATTENTION au piège : dans `Canon`, les trois champs
+        // optionnels n'ont PAS de `skip_serializing_if`, donc ils sortent en
+        // `null` — alors qu'À L'INTÉRIEUR de `SponsorLimits` les champs absents
+        // sont OMIS et `allowlist_only` est toujours présent. Les deux règles
+        // coexistent dans le même message ; un SDK qui applique la même à tous
+        // les niveaux produit un hash différent et TOUTES ses signatures sont
+        // rejetées. JSON attendu :
+        //   {"domain":"pms-sponsor-policy-v1","network_id":"pms-dev-v1",
+        //    "asset_id":"edenite","gas_sponsor_mode":null,"gas_rate":null,
+        //    "sponsor_limits":null,"current_version":0}
+        let p2 = sponsor_policy_update_signing_message("pms-dev-v1", "edenite", None, None, None, 0);
+
+        // ── 2) Allowlist ────────────────────────────────────────────────────
+        // Les listes sont liées VERBATIM, dans l'ordre soumis : réordonner
+        // change le hash, donc un intermédiaire ne peut pas permuter les
+        // adresses d'une autorisation par ailleurs valide.
+        let a1 = sponsor_allowlist_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            &["8e1alice".to_string(), "8e1bob".to_string()],
+            &["8e1carol".to_string()],
+            3,
+        );
+        // Ordre inversé sur `add` → hash DIFFÉRENT (prouve le verbatim).
+        let a2 = sponsor_allowlist_update_signing_message(
+            "pms-dev-v1",
+            "edenite",
+            &["8e1bob".to_string(), "8e1alice".to_string()],
+            &["8e1carol".to_string()],
+            3,
+        );
+
+        // ── 3) Retrait ──────────────────────────────────────────────────────
+        let w1 = sponsor_withdraw_signing_message("pms-dev-v1", "edenite", "12.5", "8e1creator", 4);
+
+        println!("GOLDEN sponsor_policy    v1 = {p1}");
+        println!("GOLDEN sponsor_policy    v2 = {p2}");
+        println!("GOLDEN sponsor_allowlist v1 = {a1}");
+        println!("GOLDEN sponsor_allowlist v2 = {a2}  (ordre inversé)");
+        println!("GOLDEN sponsor_withdraw  v1 = {w1}");
+
+        assert_ne!(a1, a2, "l'ordre des adresses est LIÉ à la signature");
+        assert_ne!(p1, p2, "les champs de politique sont LIÉS à la signature");
+
+        assert_eq!(p1, "05cbeba7c4854e60bc6965f3e31afe87f9f9c83b0d087411128961004778edb8", "PIN politique v1");
+        assert_eq!(p2, "fa7e7bde6a450f7970349473f8e7b259d537ab4dc9e685c46c11fa43a11f878d", "PIN politique v2");
+        assert_eq!(a1, "b5a80a4ec72768fa0106703478ad2e8bccf9527ffd8481bca2113f4bce19c204", "PIN allowlist v1");
+        assert_eq!(a2, "a7f28a8b6528f9da697ff7d8e437cb4a348a4e4016a3cb3e4f8b7f25c5ad0b83", "PIN allowlist v2 (ordre inversé)");
+        assert_eq!(w1, "842dc9544adb81e85ed930adcee93360ab410fdfca4dccaca6afc8e5ea6dc7ef", "PIN retrait v1");
+    }
+
+    #[test]
     fn custodial_mint_signing_message_golden() {
         // Vecteurs GOLDEN pour la parité SDK. Le SDK DOIT produire le MÊME JSON
         // compact (ordre = déclaration, outputs sérialisés comme TxOutput, champs
