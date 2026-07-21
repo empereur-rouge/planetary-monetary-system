@@ -9291,6 +9291,348 @@ async fn test_allowlist_gates_who_spends_the_reserve() -> Result<()> {
     let (_, list3) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
     assert_eq!(list3["count"].as_u64(), Some(0), "et rien n'a été inscrit");
 
+    // ── (5) Asset inconnu → 404, pas un « 200 count:0 » trompeur ───────────
+    // Sans ça, une faute de frappe dans l'asset_id se lit comme une allowlist
+    // vide, et l'émetteur en conclut que ses inscriptions n'ont pas pris.
+    let (st5, b5) = sandbox.admin_get("/v1/sponsor/allowlist/nexistepas").await;
+    println!("  [5] allowlist d'un asset inconnu → {st5} {b5:?}");
+    assert_eq!(
+        st5.as_u16(), 404,
+        "un asset inconnu DOIT être un 404, comme GET /v1/sponsor/policy — \
+         sinon « vide » et « inexistant » sont indistinguables"
+    );
+
+    // ── (6) Les mutations de politique sont AUDITABLES sur le flux du pool ──
+    // Elles ne déplacent aucun fonds, mais elles décident qui dépense la
+    // réserve : un émetteur doit pouvoir les relire. Deux updates d'allowlist
+    // ont eu lieu ci-dessus (inscription puis retrait).
+    let (_, pool_info) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    let reserve = pool_info["reserve_address"].as_str().expect("reserve_address");
+    let (_, act) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let types: Vec<&str> = act["items"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|i| i["activity_type"].as_str()).collect())
+        .unwrap_or_default();
+    println!("  [6] activité du pool : {types:?}");
+    assert_eq!(
+        types.iter().filter(|t| **t == "sponsor_allowlist_update").count(),
+        2,
+        "les DEUX mutations d'allowlist doivent être auditables, got {types:?}"
+    );
+    let upd = act["items"]
+        .as_array()
+        .and_then(|a| a.iter().find(|i| i["activity_type"] == "sponsor_allowlist_update"))
+        .expect("un item de mutation d'allowlist");
+    println!("      item : {upd:?}");
+    assert_eq!(
+        upd["direction"].as_str(), Some("info"),
+        "une mutation de politique n'est pas un flux de fonds : direction=info"
+    );
+    assert!(upd["amount"].is_null(), "et elle ne porte aucun montant");
+
     println!("  ✅ inscrire, servir, retirer, refuser — et personne d'autre que le créateur");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 P2f) — **LE DERNIER WAIVER EST MORT**. `market_settle`
+/// annulait le frais quand l'acheteur n'avait pas de PMS : vider son solde
+/// suffisait à acheter gratuitement. Le waiver a survécu à toutes les phases
+/// précédentes parce qu'un règlement touche DEUX actifs custom (l'objet et le
+/// paiement) et que le résolveur du chemin ordinaire abandonne dès qu'il en
+/// voit deux — d'où l'arbitrage explicite de P2f.
+///
+/// Le test prouve les trois issues, dans cet ordre : une réserve paie, ou
+/// l'acheteur paie, ou la vente est REFUSÉE. Jamais gratuite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_market_settle_no_longer_gives_away_free_sales() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let seller = Wallet::generate();
+    let seller_addr = seller.get_address("8e");
+    let buyer = Wallet::generate();
+    let buyer_addr = buyer.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P2f — plus de vente gratuite sur market_settle] ===");
+
+    // Actif de PAIEMENT sponsorisé, actif VENDU non sponsorisé : la réserve du
+    // paiement doit payer (c'est son gas_rate qui convertit le prix en PMS).
+    let (st, c1) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"paycoin","symbol":"PAY","name":"PayCoin","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "paycoin create failed: {c1}");
+    let (st, c2) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"itemcoin","symbol":"ITM","name":"ItemCoin","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "itemcoin create failed: {c2}");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(250)).await;
+
+    // Vendeur : des objets. Acheteur : de la monnaie. NI L'UN NI L'AUTRE n'a de PMS.
+    for (asset, to) in [("itemcoin", &seller_addr), ("paycoin", &buyer_addr)] {
+        let (st, m) = sandbox
+            .post(None, "/v1/tokens/mint", json!({
+                "asset_id": asset, "to": to, "amount":"100000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }))
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+    let buyer_pms0 = sandbox.get_balance("main", &buyer_addr).await?;
+    println!("  PMS de l'acheteur : {buyer_pms0}");
+    assert_eq!(buyer_pms0, Decimal::ZERO, "l'acheteur n'a AUCUN PMS");
+
+    // ── (1) Réserve VIDE → la vente est REFUSÉE, pas offerte ────────────────
+    // C'est le cœur du test : avant P2f, ce même appel réussissait avec fee=0.
+    let (st1, b1) = sandbox
+        .post(None, "/v1/market/settle", json!({
+            "seller_private_key_b64": seller.private_key_b64,
+            "buyer_private_key_b64": buyer.private_key_b64,
+            "asset_sold":"itemcoin","quantity":"10",
+            "price_asset":"paycoin","price":"100",
+        }))
+        .await;
+    println!("  [1] réserve vide → {st1} {b1:?}");
+    anyhow::ensure!(
+        !st1.is_success(),
+        "AVANT P2f cette vente passait GRATUITEMENT (fee waivé). Elle doit être refusée: {b1}"
+    );
+    assert_eq!(
+        b1["code"].as_u64(), Some(5011),
+        "refus attendu en 5011 (réserve épuisée) — un code stable, pas un 400 générique"
+    );
+
+    // ── (2) Réserve approvisionnée → la vente passe, la RÉSERVE paie ────────
+    let (st, d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"paycoin","amount":"50",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+    sleep(Duration::from_millis(300)).await;
+
+    let (st2, b2) = sandbox
+        .post(None, "/v1/market/settle", json!({
+            "seller_private_key_b64": seller.private_key_b64,
+            "buyer_private_key_b64": buyer.private_key_b64,
+            "asset_sold":"itemcoin","quantity":"10",
+            "price_asset":"paycoin","price":"100",
+        }))
+        .await;
+    println!("  [2] réserve approvisionnée → {st2} {b2:?}");
+    anyhow::ensure!(st2.is_success(), "la vente doit passer une fois la réserve garnie: {b2}");
+    sleep(Duration::from_millis(400)).await;
+
+    // La transaction elle-même ne brûle rien côté acheteur…
+    assert_eq!(b2["fee"].as_str(), Some("0"), "l'acheteur ne brûle rien : c'est la réserve qui règle");
+    // …mais la réserve, elle, est bien débitée.
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/paycoin").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve consommée : {consumed} PMS");
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.003")?,
+        "100 PAY × 0.001 PMS/unité × 3 % — la vente est PAYÉE, pas offerte (consommé={consumed})"
+    );
+    assert_eq!(
+        sandbox.get_balance("main", &buyer_addr).await?,
+        Decimal::ZERO,
+        "et l'acheteur n'a toujours aucun PMS — c'est tout l'objet de 2.9"
+    );
+
+    // Les biens ont bien changé de main.
+    let buyer_item = sandbox.get_asset_balance("main", &buyer_addr, Some("itemcoin")).await?;
+    let seller_pay = sandbox.get_asset_balance("main", &seller_addr, Some("paycoin")).await?;
+    println!("      acheteur : {buyer_item} ITM · vendeur : {seller_pay} PAY");
+    assert_eq!(buyer_item, Decimal::from(10), "l'acheteur a reçu les 10 objets");
+    assert_eq!(seller_pay, Decimal::from(100), "le vendeur a reçu les 100 PAY");
+
+    // ── (3) Repli sur l'actif VENDU quand le paiement ne sponsorise pas ─────
+    // Un jeu peut sponsoriser la vente de ses objets tout en étant libellé dans
+    // une monnaie tierce qu'il ne contrôle pas.
+    let issuer2 = Wallet::generate();
+    let seller2 = Wallet::generate();
+    let buyer2 = Wallet::generate();
+    let (st, _c3) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"gameitem","symbol":"GMI","name":"GameItem","decimals":8,
+            "creator_private_key_b64": issuer2.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.002",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "gameitem create failed");
+    let (st, _c4) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"thirdusd","symbol":"TUS","name":"ThirdPartyUSD","decimals":8,
+            "creator_private_key_b64": issuer2.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "thirdusd create failed");
+    let (st, _f2) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer2.get_address("8e"), "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet2 failed");
+    sleep(Duration::from_millis(250)).await;
+    let (st, _d2) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"gameitem","amount":"50",
+            "depositor_private_key_b64": issuer2.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "gameitem deposit failed");
+    for (asset, to) in [
+        ("gameitem", seller2.get_address("8e")),
+        ("thirdusd", buyer2.get_address("8e")),
+    ] {
+        let (st, m) = sandbox
+            .post(None, "/v1/tokens/mint", json!({
+                "asset_id": asset, "to": to, "amount":"100000",
+                "mint_authority_private_key_b64": issuer2.private_key_b64,
+            }))
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+
+    let (st3, b3) = sandbox
+        .post(None, "/v1/market/settle", json!({
+            "seller_private_key_b64": seller2.private_key_b64,
+            "buyer_private_key_b64": buyer2.private_key_b64,
+            "asset_sold":"gameitem","quantity":"5",
+            "price_asset":"thirdusd","price":"200",
+        }))
+        .await;
+    println!("  [3] paiement non sponsorisé, objet sponsorisé → {st3} {b3:?}");
+    anyhow::ensure!(st3.is_success(), "l'émetteur de l'objet doit prendre le relais: {b3}");
+    sleep(Duration::from_millis(400)).await;
+    let (_, pool_game) = sandbox.admin_get("/v1/sponsor/pool/gameitem").await;
+    let consumed_game: Decimal = pool_game["consumed"].as_str().unwrap().parse()?;
+    let (_, pool_usd) = sandbox.admin_get("/v1/sponsor/pool/thirdusd").await;
+    println!("      réserve gameitem consommée : {consumed_game}");
+    println!("      réserve thirdusd : {:?}", pool_usd["consumed"].as_str());
+    // Le MONTANT vient de l'assiette du PRIX, pas du `gas_rate` de l'objet :
+    // `thirdusd` n'a déclaré aucun taux, donc le moteur ne sait pas convertir
+    // 200 TUS en PMS et seul le plancher réseau s'applique (§3). Le `gas_rate`
+    // de `gameitem` ne sert PAS ici — l'arbitrage décide QUI paie, jamais
+    // COMBIEN. C'est délibéré : si le montant dépendait du payeur, un vendeur
+    // choisirait le sponsor le moins cher et ferait baisser la recette du
+    // réseau à transaction identique.
+    assert_eq!(
+        consumed_game,
+        Decimal::from_str("0.0000001")?,
+        "la réserve de l'ACTIF VENDU règle, au plancher réseau (consommé={consumed_game})"
+    );
+    assert_eq!(
+        pool_usd["consumed"].as_str(), Some("0"),
+        "et la réserve du paiement n'est pas touchée"
+    );
+
+    // ── (4) L'allowlist de l'émetteur vaut AUSSI sur le chemin marché ──────
+    // Régression trouvée par /simplify : le chemin marché ne consultait pas
+    // l'allowlist, alors que le chemin de transfert ordinaire l'a toujours
+    // fait. Un émetteur ayant restreint sa réserve à des adresses connues la
+    // voyait vidée par n'importe quel acheteur passant par /v1/market/settle.
+    let issuer3 = Wallet::generate();
+    let seller3 = Wallet::generate();
+    let buyer3 = Wallet::generate();
+    let (st, _c5) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"gatedpay","symbol":"GTD","name":"GatedPay","decimals":8,
+            "creator_private_key_b64": issuer3.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            "sponsor_limits": { "allowlist_only": true },
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "gatedpay create failed");
+    let (st, _c6) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"gateditem","symbol":"GTI","name":"GatedItem","decimals":8,
+            "creator_private_key_b64": issuer3.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "gateditem create failed");
+    let (st, _f3) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer3.get_address("8e"), "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet3 failed");
+    sleep(Duration::from_millis(250)).await;
+    let (st, _d3) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"gatedpay","amount":"50",
+            "depositor_private_key_b64": issuer3.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "gatedpay deposit failed");
+    for (asset, to) in [
+        ("gateditem", seller3.get_address("8e")),
+        ("gatedpay", buyer3.get_address("8e")),
+    ] {
+        let (st, m) = sandbox
+            .post(None, "/v1/tokens/mint", json!({
+                "asset_id": asset, "to": to, "amount":"100000",
+                "mint_authority_private_key_b64": issuer3.private_key_b64,
+            }))
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+
+    let settle_gated = json!({
+        "seller_private_key_b64": seller3.private_key_b64,
+        "buyer_private_key_b64": buyer3.private_key_b64,
+        "asset_sold":"gateditem","quantity":"5",
+        "price_asset":"gatedpay","price":"100",
+    });
+    let (st4, b4) = sandbox.post(None, "/v1/market/settle", settle_gated.clone()).await;
+    println!("  [4] acheteur hors allowlist → {st4} {b4:?}");
+    anyhow::ensure!(
+        !st4.is_success(),
+        "une réserve en allowlist_only NE DOIT PAS payer pour un acheteur non inscrit: {b4}"
+    );
+    let (_, pool_gated) = sandbox.admin_get("/v1/sponsor/pool/gatedpay").await;
+    assert_eq!(
+        pool_gated["consumed"].as_str(), Some("0"),
+        "et rien n'a été prélevé sur la réserve"
+    );
+
+    // Inscrit → la vente passe et la réserve règle.
+    let (st, al) = sandbox
+        .post(None, "/v1/sponsor/allowlist", json!({
+            "asset_id":"gatedpay",
+            "add": [buyer3.get_address("8e")],
+            "authorizer_private_key_b64": issuer3.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "allowlist add failed: {al}");
+    sleep(Duration::from_millis(350)).await;
+    let (st5, b5) = sandbox.post(None, "/v1/market/settle", settle_gated).await;
+    println!("  [4] acheteur inscrit → {st5}");
+    anyhow::ensure!(st5.is_success(), "une fois inscrit, la vente doit passer: {b5}");
+    sleep(Duration::from_millis(400)).await;
+    let (_, pool_gated2) = sandbox.admin_get("/v1/sponsor/pool/gatedpay").await;
+    let consumed_gated: Decimal = pool_gated2["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve gatedpay consommée : {consumed_gated}");
+    assert_eq!(
+        consumed_gated,
+        Decimal::from_str("0.003")?,
+        "100 GTD × 0.001 × 3 % — la réserve règle pour un acheteur INSCRIT"
+    );
+
+    println!("  ✅ une réserve paie, ou l'acheteur paie, ou la vente est refusée — jamais gratuite");
     Ok(())
 }

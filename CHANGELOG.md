@@ -15,6 +15,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > l'émetteur qui provisionne une réserve, et quand elle est vide les
 > transactions de ce token sont refusées.
 
+### Fixed (P2f — le dernier waiver du moteur est mort)
+
+- **fix(market) — `market_settle` n'offre plus de ventes gratuites** : quand
+  l'acheteur n'avait pas de PMS, le frais était purement et simplement annulé —
+  vider son solde suffisait donc à acheter sans rien payer. C'était le DERNIER
+  waiver du moteur ; il avait survécu à toutes les phases de 2.9 parce qu'un
+  règlement touche **deux** actifs custom (l'objet et le paiement) alors que le
+  résolveur du chemin ordinaire abandonne dès qu'il en voit deux. Remplacé par
+  un arbitrage explicite (`arbitrate_market_sponsor`, source UNIQUE partagée par
+  le serveur et le consensus) : la réserve de l'actif de **paiement** paie en
+  priorité — c'est son `gas_rate` qui a converti le prix en PMS — sinon celle de
+  l'actif **vendu**, sinon l'acheteur paie, sinon la vente est **refusée**
+  (`5011`). L'arbitrage décide QUI paie, jamais COMBIEN : si le montant dépendait
+  du payeur, un vendeur choisirait le sponsor le moins cher et ferait baisser la
+  recette du réseau à transaction identique. Le consensus ne fait AUCUNE
+  confiance au serveur — il re-dérive le verdict avec la même fonction depuis le
+  registre.
+- **sec(market) — l'allowlist de l'émetteur vaut aussi sur le chemin marché** :
+  la première version de l'arbitrage ne la consultait pas (trouvée par
+  `/simplify`), si bien qu'un émetteur en `allowlist_only` voyait sa réserve
+  vidée par n'importe quel acheteur passant par `/v1/market/settle`, alors que
+  le chemin de transfert ordinaire l'a toujours vérifiée. Le contrôle porte sur
+  l'**acheteur** — c'est lui qui consomme le service — des deux côtés, avec un
+  test de non-régression e2e.
+- **fix(consensus) — résolution de politique fail-CLOSED sur le chemin marché** :
+  `resolve_asset_policy(...).ok().flatten()` transformait une erreur transitoire
+  de store en « pas de politique », donc en frais ramené au simple plancher, et
+  laissait passer un règlement sous-facturé. Aligné sur la royalty du même arm
+  (audit F5) et sur `resolve_sponsored_charge`.
+
+### Fixed (deux bugs signalés au tour précédent)
+
+- **fix(api) — `GET /v1/sponsor/allowlist/{asset_id}` répond 404 sur un asset
+  inconnu** au lieu d'un `200 {"count": 0}` : un client ne pouvait pas
+  distinguer « personne n'est inscrit » de « cet asset n'existe pas », donc une
+  faute de frappe dans l'`asset_id` se lisait comme une allowlist vide et
+  l'émetteur en concluait que ses inscriptions n'avaient pas pris. Aligné sur
+  `GET /v1/sponsor/policy/{asset_id}`.
+- **fix(activity) — `SponsorPolicyUpdate` et `SponsorAllowlistUpdate` sont
+  visibles** dans l'activité, indexés sur l'adresse de RÉSERVE
+  (`direction: "info"`, aucun montant — ce sont des entrées d'audit, pas des
+  mouvements). Pas sur l'adresse du créateur : le payload ne porte que sa pubkey
+  secp, dont son adresse bech32m ne peut pas être reconstruite (elle embarque
+  aussi sa clé x25519), et la couche de classification n'a aucun accès au
+  registre. Ces mutations apparaissent donc dans le flux du pool — celui que
+  l'émetteur surveille.
+
+### Changed
+
+- `API_VERSION` 51 → 52.
+
 ### Added (P4b — garde-fous anti-vidange : quota par adresse et allowlist)
 
 - **feat(sponsor) — quota de transactions sponsorisées par adresse** : le

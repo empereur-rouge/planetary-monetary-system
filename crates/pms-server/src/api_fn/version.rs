@@ -161,7 +161,7 @@ use crate::api::AppState;
 /// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
 /// sa signature détachée à compteur monotone. Nouveau
 /// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
-pub const API_VERSION: u32 = 51;
+pub const API_VERSION: u32 = 52;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -313,6 +313,11 @@ mod tests {
         //          GET /v1/sponsor/allowlist/{asset_id},
         //          PlainPayload::SponsorAllowlistUpdate ; quota par adresse
         //          appliqué, code 5012 rendu aussi pour ce motif).
-        assert_eq!(parsed.api_version, 51);
+        // v0.33.0: 51 → 52 (protocole 2.9 P2f : `market_settle` ne waive plus
+        //          le frais — il refuse en 5011 quand aucune réserve ne couvre ;
+        //          GET /v1/sponsor/allowlist/{asset_id} répond 404 sur un asset
+        //          inconnu au lieu d'un « 200 count:0 » ; les mutations de
+        //          politique apparaissent dans l'activité du pool).
+        assert_eq!(parsed.api_version, 52);
     }
 }

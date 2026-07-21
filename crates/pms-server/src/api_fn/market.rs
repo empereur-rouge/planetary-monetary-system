@@ -29,7 +29,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use pms_core::validations::market;
-use pms_storage::{PutResult, SftClassStorage};
+use pms_storage::{SponsorAllowlistStorage, PutResult, SftClassStorage, SponsorPoolStorage};
 use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock};
 use pms_types_payload::TokenMetadata;
 use pms_wallet::SignerBackend;
@@ -317,21 +317,106 @@ pub async fn market_settle(
                 available: "0".into(),
             })?;
 
-    // 5.c) Gas séparé en PMS pour un paiement en asset custom (waivable si l'acheteur
-    //      n'a pas de PMS sur ce ledger — parité avec send-simple).
+    // 5.c) Gas séparé en PMS pour un paiement en asset custom.
+    //
+    //      C'était le DERNIER waiver du moteur : quand l'acheteur n'avait pas de
+    //      PMS, le frais était simplement annulé — donc vider son solde PMS
+    //      suffisait à acheter gratuitement. Le protocole 2.9 l'a retiré partout
+    //      ailleurs ; ici il survivait parce qu'un règlement touche DEUX actifs
+    //      custom (l'objet et le paiement) et que le résolveur du chemin
+    //      ordinaire abandonne dès qu'il en voit deux. D'où un arbitrage
+    //      explicite : une réserve paie, ou l'acheteur paie, ou la vente est
+    //      REFUSÉE — jamais gratuite.
     let mut gas_inputs: Vec<(pms_types::OutputId, TxOutput, Decimal)> = Vec::new();
     let mut gas_change = Decimal::ZERO;
-    if !pms_native_price && gas > Decimal::ZERO {
+    // `price_asset.is_some()` EST `!pms_native_price` : le lier ici évite un
+    // `unwrap_or_else` de repli plus bas qui serait mort et laisserait croire
+    // qu'un prix natif peut atterrir dans l'arbitrage. Même forme que l'arm de
+    // consensus, qui s'ouvre sur le même `if let Some(price_a)`.
+    if let Some(price_a) = price_asset.as_deref()
+        && gas > Decimal::ZERO
+    {
         match tx_helpers::select_utxos_multi(&adapter, &buyer_forms, gas, &None).await {
             Ok((gi, gs)) => {
                 gas_change = gs - gas;
                 gas_inputs = gi;
             }
             Err(_) => {
-                tracing::info!(
-                    "market_settle: no PMS for gas on ledger '{}', waiving fee",
-                    state.ledger_id
+                // L'acheteur n'a pas de PMS : une réserve peut-elle régler ?
+                let price_pol = state.store.resolve_asset_policy(price_a).ok().flatten();
+                let sold_pol = state
+                    .store
+                    .resolve_asset_policy(&req.asset_sold)
+                    .ok()
+                    .flatten();
+                // Le verdict n'est PAS transmis au consensus : celui-ci le
+                // re-dérive avec la MÊME fonction et les mêmes entrées, toutes
+                // lisibles du payload et du registre. Un serveur menteur ne peut
+                // donc pas désigner une réserve qui n'aurait pas dû payer.
+                // L'allowlist s'oppose à l'ACHETEUR : c'est lui qui consomme
+                // le service sponsorisé. Identité normalisée, comme partout
+                // ailleurs — sinon la même clé sous une autre forme
+                // contournerait l'inscription.
+                let buyer_id = pms_core::validations::ownership::address_identity(&buyer);
+                let allowed = |asset: &str| {
+                    state.store.is_sponsor_allowed(asset, &buyer_id).unwrap_or(false)
+                };
+                use pms_economics::sponsored_gas::MarketSponsorCandidate;
+                let side = pms_economics::sponsored_gas::arbitrate_market_sponsor(
+                    MarketSponsorCandidate {
+                        policy: price_pol.as_deref(),
+                        base: price,
+                        buyer_allowed: allowed(price_a),
+                    },
+                    MarketSponsorCandidate {
+                        policy: sold_pol.as_deref(),
+                        base: quantity,
+                        buyer_allowed: allowed(&req.asset_sold),
+                    },
+                    gas,
                 );
+                let Some(side) = side else {
+                    // Aucune réserve ne couvre et l'acheteur ne peut pas payer.
+                    // Refus net, code STABLE — c'est exactement ce que 2.9 est
+                    // venu remplacer, le silence qui rendait la vente gratuite.
+                    return Err(ApiError::SponsorPoolEmpty {
+                        asset_id: price_a.to_string(),
+                    });
+                };
+                // La politique du payeur est celle qui vient d'arbitrer : la
+                // relire du registre donnerait le même objet.
+                let (payer_asset, payer_pol) = match side {
+                    pms_economics::sponsored_gas::SponsorSide::Price => {
+                        (price_a.to_string(), price_pol)
+                    }
+                    pms_economics::sponsored_gas::SponsorSide::Sold => {
+                        (req.asset_sold.clone(), sold_pol)
+                    }
+                };
+                // Pré-contrôle sur une COPIE : disponibilité + plafond
+                // journalier. Le consensus refera le contrôle et appliquera le
+                // débit réel ; celui-ci ne sert qu'à rendre un code stable.
+                let cap = payer_pol.and_then(|p| p.daily_cap_pms);
+                // `pool` est déjà une copie détachée du store : la muter ici ne
+                // persiste rien.
+                let covers = state
+                    .store
+                    .get_sponsor_pool(&payer_asset)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|mut pool| {
+                        pool.try_charge(gas, pms_utils::ts_ms() as i64, cap).is_ok()
+                    });
+                if !covers {
+                    return Err(ApiError::SponsorPoolEmpty {
+                        asset_id: payer_asset,
+                    });
+                }
+                tracing::info!(
+                    "market_settle: gaz réglé par la réserve de '{payer_asset}' ({side:?})"
+                );
+                // La transaction ne brûle RIEN côté acheteur : le frais sort de
+                // la réserve, hors de cette tx (comme un transfert sponsorisé).
                 gas = Decimal::ZERO;
             }
         }

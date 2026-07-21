@@ -634,7 +634,38 @@ Chaque test affiche ses valeurs clés en `println!` et n'est validé que sur la 
     La réserve est désormais dérivée de l'`asset_id`. Et `addrs.dedup()` était
     appelé sans tri préalable — `Vec::dedup` ne retire que les doublons
     consécutifs, alors que ces arms en produisent de non consécutifs.
-7. **`SponsorPolicyUpdate` est invisible dans l'activité et l'historique wallet.**
+11. **P2f — arbitrage `market_settle` : LIVRÉ, avec une portée à connaître.**
+    Le waiver du chemin marché (frais annulé quand l'acheteur n'a pas de PMS)
+    est supprimé. Règle : la réserve de l'actif de PAIEMENT paie en priorité —
+    c'est son `gas_rate` qui a converti le prix en PMS — sinon celle de l'actif
+    VENDU, sinon l'acheteur paie, sinon la vente est REFUSÉE (`5011`).
+    L'arbitrage décide QUI paie, jamais COMBIEN : si le montant dépendait du
+    payeur, un vendeur choisirait le sponsor le moins cher et ferait baisser la
+    recette du réseau à transaction identique.
+
+    **Ce que P2f NE ferme PAS.** Le contrôle ne s'applique qu'aux règlements
+    dont le prix est libellé dans un actif custom. Pour un prix en **PMS natif**,
+    le consensus ne vérifie aucun plancher de frais — `validate_transaction_full`
+    ne contrôle que `fee <= max_fee_per_tx`, jamais un minimum. Ce n'est pas
+    une régression de P2f : c'est vrai de **tout** transfert natif, et le moteur
+    s'en remet au serveur coordinateur, seul autorisé à produire des blocs
+    (`enforce_single_writer`). Le jour où le réseau deviendrait multi-writer,
+    ce plancher devrait être re-dérivé au consensus — pour le natif comme pour
+    le reste.
+
+    **Limite économique héritée** : un prix libellé dans un actif sans
+    `gas_rate` déclaré ne coûte que le plancher réseau, quel que soit le
+    montant (§3). Un émetteur peut donc sponsoriser des ventes à très bas coût
+    en les libellant dans un actif non coté. Propriété générale du modèle de
+    frais, pas du marché — mais elle devient visible ici.
+7. **RÉSOLU — `SponsorPolicyUpdate` / `SponsorAllowlistUpdate` sont désormais
+    visibles**, indexés sur l'adresse de RÉSERVE (`direction: "info"`, aucun
+    montant). Pas sur l'adresse du créateur : le payload ne porte que sa pubkey
+    secp, dont on ne peut pas reconstruire son adresse bech32m (elle embarque
+    aussi sa clé x25519), et la couche de classification n'a aucun accès au
+    registre. Conséquence assumée : ces mutations apparaissent dans le flux du
+    POOL — celui que l'émetteur surveille — et non dans son flux personnel.
+    Ancien libellé : `SponsorPolicyUpdate` est invisible dans l'activité.**
    Les cinq sites de classification (`pms-storage/helpers/classify.rs`,
    `pms-wallet/history.rs`, `pms-server/api_fn/activity/classify.rs`) ont un
    catch-all `_ =>`, donc le nouveau payload compile sans y apparaître : aucune

@@ -19,6 +19,20 @@ use pms_storage::{StoredBlock, UtxoDelta};
 use pms_types::{Block, PayloadEnvelope, PlainPayload};
 use pms_wire::WireBlock;
 
+/// Somme des montants **natifs** (`asset_id == None`) d'un lot d'outputs.
+///
+/// Le frais de protocole est brûlé en PMS natif : un côté du bilan `in − out`
+/// se lit toujours ainsi. Un montant illisible compte pour zéro — il ne peut
+/// pas créer de PMS, et la conservation stricte par asset l'a déjà rejeté en
+/// amont si elle était en cause.
+fn native_total(outputs: &[pms_types::TxOutput]) -> rust_decimal::Decimal {
+    outputs
+        .iter()
+        .filter(|o| o.asset_id.is_none())
+        .filter_map(|o| rust_decimal::Decimal::from_str_exact(&o.amount).ok())
+        .sum()
+}
+
 /// Single source for the BridgeMint replay reject reason, used by both the early
 /// (durable + RAM) check and the authoritative atomic claim so the reject reason
 /// can never drift by path (audit rang 3, B3).
@@ -252,13 +266,7 @@ where
                 native_in += Decimal::from_str_exact(&o.amount).unwrap_or_default();
             }
         }
-        let native_out: Decimal = tx
-            .outputs
-            .iter()
-            .filter(|o| o.asset_id.is_none())
-            .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
-            .sum();
-        let burned = native_in - native_out;
+        let burned = native_in - native_total(&tx.outputs);
 
         if burned >= quote.fee {
             // L'utilisateur a payé : la réserve n'est pas touchée.
@@ -310,6 +318,58 @@ where
             fee: quote.fee,
             spender: spender_id,
         }))
+    }
+
+    /// Verrouille la réserve d'un asset, puis vérifie qu'elle peut couvrir
+    /// `fee` — **source unique** des trois chemins qui débitent une réserve
+    /// (payload chiffré, `TxUtxo`, `MarketSettle`).
+    ///
+    /// Le lock par asset est pris AVANT la lecture du solde et rendu à
+    /// l'appelant, qui le tient jusqu'à l'apply : sans lui, deux blocs
+    /// concurrents du même asset liraient le même `available` et le
+    /// dépenseraient deux fois (le bug exact de l'ancien `consume_gas`).
+    /// `.clone()` de l'`Arc` avant le `.await` — tenir un guard de shard
+    /// DashMap à travers un point d'await est un deadlock.
+    ///
+    /// Le pré-contrôle porte sur la copie en mémoire (disponibilité +
+    /// plafond journalier) ; le débit réel est appliqué au commit-point, sous
+    /// le MÊME guard. Réserve épuisée ou plafond atteint ⇒ `Err`, donc bloc
+    /// REFUSÉ, jamais accepté gratuitement — c'est tout l'objet de 2.9.
+    ///
+    /// Trois copies manuscrites signifiaient qu'un durcissement futur (métrique
+    /// de refus, second garde-fou) atterrirait sur l'une et silencieusement pas
+    /// sur les autres, et que le lock pouvait être oublié sur le chemin ajouté.
+    async fn lock_and_precheck_sponsor_pool(
+        &self,
+        asset_id: &str,
+        fee: rust_decimal::Decimal,
+        now_ms: i64,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let lock_arc = self
+            .sponsor_pool_locks
+            .entry(asset_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let guard = lock_arc.lock_owned().await;
+        let cap = self
+            .store
+            .resolve_asset_policy(asset_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.daily_cap_pms);
+        match self.store.get_sponsor_pool(asset_id) {
+            // `pool` est déjà une copie détachée du store : la muter ici ne
+            // persiste rien, elle est jetée à la sortie de ce bloc.
+            Ok(Some(mut pool)) => match pool.try_charge(fee, now_ms, cap) {
+                Ok(()) => Ok(guard),
+                Err(e) => {
+                    tracing::info!("⛽ Sponsored gas refused for {asset_id}: {e:?}");
+                    Err(format!("sponsor charge refused for {asset_id}: {e:?}"))
+                }
+            },
+            Ok(None) => Err(format!("sponsored gas: no reserve for {asset_id}")),
+            Err(e) => Err(format!("sponsored gas pool read: {e}")),
+        }
     }
 
     pub(crate) async fn validate_plain_txutxo(
@@ -844,38 +904,19 @@ where
         // Payload chiffré : la charge vient du handler. Le lock par asset est
         // pris ici, avant toute lecture de solde, et tenu jusqu'à l'apply.
         if let Some(charge) = external_sponsor_charge {
-            let lock_arc = self
-                .sponsor_pool_locks
-                .entry(charge.asset_id.clone())
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone();
-            sponsor_pool_guard = Some(lock_arc.lock_owned().await);
-            let asset_id = charge.asset_id.as_str();
-            let cap = self
-                .store
-                .resolve_asset_policy(asset_id)
-                .ok()
-                .flatten()
-                .and_then(|p| p.daily_cap_pms);
-            match self.store.get_sponsor_pool(asset_id) {
-                Ok(Some(p)) => {
-                    // Pré-contrôle sur une copie (disponibilité + plafond) ; le
-                    // débit réel est appliqué au commit-point, sous le même lock.
-                    if let Err(e) = p.clone().try_charge(charge.fee, now_ms_for_signers.max(0), cap) {
-                        return Ok(PutResult::Rejected(format!(
-                            "sponsor charge refused for {asset_id}: {e:?}"
-                        )));
-                    }
+            match self
+                .lock_and_precheck_sponsor_pool(
+                    &charge.asset_id,
+                    charge.fee,
+                    now_ms_for_signers.max(0),
+                )
+                .await
+            {
+                Ok(guard) => {
+                    sponsor_pool_guard = Some(guard);
                     sponsor_charge = Some(charge);
                 }
-                Ok(None) => {
-                    return Ok(PutResult::Rejected(format!(
-                        "sponsored gas: no reserve for {asset_id}"
-                    )));
-                }
-                Err(e) => {
-                    return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
-                }
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
         if let Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint {
@@ -2100,48 +2141,16 @@ where
             // vérifie que la réserve peut couvrir AVANT d'accepter le bloc.
             match self.resolve_sponsored_charge(tx, policy).await {
                 Ok(Some(charge)) => {
-                    let asset_id = charge.asset_id.clone();
-                    let fee = charge.fee;
-                    // Lock par asset AVANT la lecture du solde, tenu jusqu'à
-                    // l'apply : sans lui, deux transactions concurrentes du même
-                    // asset liraient le même `available` et le dépenseraient
-                    // deux fois.
-                    let lock_arc = self
-                        .sponsor_pool_locks
-                        .entry(asset_id.clone())
-                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                        .clone();
-                    sponsor_pool_guard = Some(lock_arc.lock_owned().await);
-
-                    let pool = match self.store.get_sponsor_pool(&asset_id) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => {
-                            return Ok(PutResult::Rejected(format!(
-                                "sponsored gas: no reserve for {asset_id}"
-                            )));
+                    match self
+                        .lock_and_precheck_sponsor_pool(&charge.asset_id, charge.fee, now_ms as i64)
+                        .await
+                    {
+                        Ok(guard) => {
+                            sponsor_pool_guard = Some(guard);
+                            sponsor_charge = Some(charge);
                         }
-                        Err(e) => {
-                            return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
-                        }
-                    };
-                    // Pré-contrôle sur une COPIE : disponibilité ET plafond
-                    // journalier. Réserve épuisée ou plafond atteint → la
-                    // transaction est REFUSÉE, pas acceptée gratuitement. C'est
-                    // tout l'objet de 2.9 — remplacer le waiver silencieux par un
-                    // refus net. Le débit réel est appliqué au commit-point.
-                    let cap = self
-                        .store
-                        .resolve_asset_policy(&asset_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|p| p.daily_cap_pms);
-                    if let Err(e) = pool.clone().try_charge(fee, now_ms as i64, cap) {
-                        tracing::info!("⛽ Sponsored gas refused for {asset_id}: {e:?}");
-                        return Ok(PutResult::Rejected(format!(
-                            "sponsor charge refused for {asset_id}: {e:?}"
-                        )));
+                        Err(reason) => return Ok(PutResult::Rejected(reason)),
                     }
-                    sponsor_charge = Some(charge);
                 }
                 Ok(None) => {}
                 Err(reason) => return Ok(PutResult::Rejected(reason)),
@@ -2558,6 +2567,119 @@ where
                 );
                 return Ok(PutResult::Rejected(e));
             }
+            // 5. Gaz sponsorisé d'un règlement (protocole 2.9 P2f).
+            //
+            // Un règlement touche DEUX actifs custom, donc `resolve_sponsored_charge`
+            // — qui exige un actif unique — abandonne. C'est précisément la
+            // faille par laquelle le waiver du chemin marché avait survécu à
+            // 2.9 : quand l'acheteur n'avait pas de PMS, le frais était annulé.
+            //
+            // Le verdict n'est PAS lu du payload : il est RE-DÉRIVÉ ici avec la
+            // même fonction que le serveur, depuis le registre. Un serveur
+            // menteur ne peut donc pas désigner une réserve qui n'aurait pas dû
+            // payer, ni en faire payer une plus qu'elle ne doit.
+            if let Some(price_a) = price_asset.as_deref() {
+                use rust_decimal::Decimal;
+                let rc = self.store.get_runtime_config().unwrap_or_default();
+                let floor = Decimal::from_str_exact(&rc.base_fee).unwrap_or_default();
+                let ratio = Decimal::from(rc.fee_rate_bps) / Decimal::from(10_000);
+                // FAIL-CLOSED, comme la royalty du même arm (audit F5) : une
+                // erreur transitoire de store ne doit PAS se lire « pas de
+                // politique », ce qui ramènerait le frais attendu au simple
+                // plancher et laisserait passer un règlement sous-facturé.
+                let price_pol = match self.store.resolve_asset_policy(price_a) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "settlement: sponsored gas policy lookup: {e}"
+                        )));
+                    }
+                };
+
+                // Frais attendu, sur l'assiette du PRIX. Multiplicateur de
+                // congestion à 1, comme sur le chemin de validation ordinaire :
+                // la validation est un plancher, pas une re-cotation.
+                let expected = match price_pol.as_deref() {
+                    Some(pol) => {
+                        pms_economics::sponsored_gas::quote_sponsored_gas(
+                            pol, price_dec, floor, ratio, Decimal::ONE, false,
+                        )
+                        .fee
+                    }
+                    None => floor,
+                };
+
+                // Ce que l'acheteur a réellement brûlé (in − out en natif).
+                let burned = native_total(&input_outputs) - native_total(&tx.outputs);
+
+                if burned < expected {
+                    let sold_pol = match self.store.resolve_asset_policy(asset_sold) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Ok(PutResult::Rejected(format!(
+                                "settlement: sponsored gas policy lookup: {e}"
+                            )));
+                        }
+                    };
+                    // L'allowlist s'oppose à l'ACHETEUR, comme sur le chemin de
+                    // transfert ordinaire : c'est lui qui consomme le service.
+                    // Sans ce contrôle, un émetteur ayant restreint sa réserve
+                    // verrait n'importe quel acheteur la vider via le marché.
+                    // Fail-closed : une erreur de lecture vaut « non inscrit ».
+                    use pms_economics::sponsored_gas::MarketSponsorCandidate;
+                    use pms_storage::SponsorAllowlistStorage;
+                    let buyer_id = crate::validations::ownership::address_identity(buyer);
+                    let side = pms_economics::sponsored_gas::arbitrate_market_sponsor(
+                        MarketSponsorCandidate {
+                            policy: price_pol.as_deref(),
+                            base: price_dec,
+                            buyer_allowed: self
+                                .store
+                                .is_sponsor_allowed(price_a, &buyer_id)
+                                .unwrap_or(false),
+                        },
+                        MarketSponsorCandidate {
+                            policy: sold_pol.as_deref(),
+                            base: qty,
+                            buyer_allowed: self
+                                .store
+                                .is_sponsor_allowed(asset_sold, &buyer_id)
+                                .unwrap_or(false),
+                        },
+                        expected,
+                    );
+                    let Some(side) = side else {
+                        // Ni l'acheteur ni une réserve ne paient : REFUS. C'est
+                        // le waiver supprimé — une vente gratuite n'existe plus.
+                        return Ok(PutResult::Rejected(format!(
+                            "settlement: insufficient fees and no eligible sponsor reserve \
+                             (asset_sold={asset_sold}, price_asset={price_a})"
+                        )));
+                    };
+                    let payer_asset = match side {
+                        pms_economics::sponsored_gas::SponsorSide::Price => price_a.to_string(),
+                        pms_economics::sponsored_gas::SponsorSide::Sold => asset_sold.clone(),
+                    };
+                    // Même verrou et même pré-contrôle que le chemin TxUtxo —
+                    // sans eux deux règlements concurrents dépenseraient le
+                    // même solde.
+                    match self
+                        .lock_and_precheck_sponsor_pool(&payer_asset, expected, now_ms as i64)
+                        .await
+                    {
+                        Ok(guard) => sponsor_pool_guard = Some(guard),
+                        Err(reason) => return Ok(PutResult::Rejected(reason)),
+                    }
+                    // Le quota par adresse décompte l'ACHETEUR : c'est lui qui
+                    // consomme le service, pas le vendeur ni le bénéficiaire.
+                    sponsor_charge = Some(pms_types_economics::SponsorCharge {
+                        asset_id: payer_asset,
+                        fee: expected,
+                        spender: crate::validations::ownership::address_identity(buyer),
+                    });
+                }
+            }
+
             tracing::info!(
                 "🛒 MarketSettle OK: buyer={} qty={} of {} price={} {} (royalty {} → {}) block={}",
                 &buyer[..20.min(buyer.len())],

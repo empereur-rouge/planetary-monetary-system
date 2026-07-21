@@ -75,6 +75,19 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::SponsorDeposit { tx, .. } => {
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
         }
+        // Mutations de POLITIQUE (2.9). Elles ne déplacent aucun fonds, mais
+        // elles décident qui dépense la réserve et à quel prix — un émetteur
+        // doit pouvoir les auditer. Indexées sur l'adresse de RÉSERVE et pas
+        // sur celle du créateur : le payload ne porte que sa pubkey secp, dont
+        // on ne peut PAS reconstruire son adresse bech32m (elle embarque aussi
+        // sa clé x25519), et cette fonction n'a aucun accès au registre. La
+        // réserve, elle, se dérive de l'`asset_id` seul. Conséquence assumée :
+        // ces mutations apparaissent dans le flux du POOL — celui que
+        // l'émetteur surveille — et non dans son flux de wallet personnel.
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
+        }
         // La réserve est TOUJOURS impliquée dans un règlement ou un retrait : ce
         // sont SES UTXOs qui sont dépensés. Elle n'apparaît dans `outputs` que
         // s'il reste du change — un retrait qui VIDE la réserve n'en produit
@@ -141,7 +154,13 @@ impl ActivityCategory {
             "bridge_lock_in" | "bridge_mint" => Some(Self::Bridge),
             "freeze" | "unfreeze" | "seized" | "seize_received" => Some(Self::Compliance),
             "reverse_received" => Some(Self::Reverse),
-            "sponsor_deposit" | "sponsor_settle" | "sponsor_withdraw" => Some(Self::Sponsor),
+            "sponsor_deposit"
+            | "sponsor_settle"
+            | "sponsor_withdraw"
+            | "sponsor_withdraw_received"
+            | "sponsor_deposit_change"
+            | "sponsor_policy_update"
+            | "sponsor_allowlist_update" => Some(Self::Sponsor),
             _ => None,
         }
     }
@@ -258,6 +277,13 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
             for o in &tx.outputs {
                 out.push((o.address.clone(), ActivityCategory::Sponsor));
             }
+        }
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            out.push((
+                pms_types_payload::sponsor_pool_address(asset_id),
+                ActivityCategory::Sponsor,
+            ));
         }
         // Même raison qu'au-dessus : la réserve est dérivée, pas espérée dans
         // les outputs (un retrait qui la vide n'émet pas de change).
@@ -414,7 +440,6 @@ pub fn classify_for_storage(
             reward_outputs,
             ..
         } => {
-            let payload_val = serde_json::to_value(plain).unwrap_or_default();
             let mut items = Vec::new();
             for o in fee_outputs.iter().filter(|o| o.address == addr) {
                 items.push(StoredActivityItem {
@@ -588,6 +613,29 @@ pub fn classify_for_storage(
             }]
         }
 
+        // Mutations de politique (2.9) : aucun montant, aucune contrepartie —
+        // seul le payload porte l'information (nouveau mode, nouveau taux,
+        // adresses inscrites / retirées). C'est une entrée d'AUDIT, pas un
+        // mouvement, d'où `direction: "info"` — même convention que
+        // `RoyaltyUpdate` — plutôt qu'un "in"/"out" qui laisserait croire à un
+        // flux de fonds.
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            let activity_type = if matches!(plain, PlainPayload::SponsorPolicyUpdate { .. }) {
+                "sponsor_policy_update"
+            } else {
+                "sponsor_allowlist_update"
+            };
+            vec![StoredActivityItem {
+                activity_type: activity_type.into(),
+                direction: "info".into(),
+                amount: None,
+                asset_id: Some(asset_id.clone()),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+
         // MarketSettle (protocole 2.7): render the sale from `addr`'s perspective.
         // Buyer → "market_buy" (paid `price`); seller → "market_sell" (received
         // net); royalty beneficiary → "royalty_received". Amounts read from the
@@ -714,10 +762,9 @@ pub fn classify_for_storage(
         PlainPayload::Seize {
             from_address,
             outputs,
-            reason,
+            reason: _,
             ..
         } => {
-            let payload_val = serde_json::json!({ "reason": reason });
             let mut items = Vec::new();
             if from_address == addr {
                 let total: rust_decimal::Decimal = outputs
@@ -747,9 +794,8 @@ pub fn classify_for_storage(
         }
 
         PlainPayload::Reverse {
-            outputs, reason, ..
+            outputs, reason: _, ..
         } => {
-            let payload_val = serde_json::json!({ "reason": reason });
             outputs
                 .iter()
                 .filter(|o| o.address == addr)

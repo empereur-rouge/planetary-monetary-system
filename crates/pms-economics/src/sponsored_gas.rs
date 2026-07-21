@@ -134,6 +134,110 @@ pub fn quote_sponsored_gas(
     }
 }
 
+/// Quelle réserve règle le gaz d'un règlement de marché (protocole 2.9 P2f).
+///
+/// Un règlement touche DEUX actifs custom — l'objet vendu et l'actif de
+/// paiement — alors que le résolveur du chemin ordinaire
+/// (`resolve_sponsored_charge`) exige un actif unique et abandonne dès qu'il en
+/// voit deux. Sans arbitrage explicite, aucun pool ne paie et le chemin marché
+/// retombait sur son waiver historique : frais annulé, transaction gratuite.
+/// C'est le dernier endroit où le trou de facturation de 2.9 survivait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SponsorSide {
+    /// La réserve de l'actif de PAIEMENT règle.
+    Price,
+    /// La réserve de l'actif VENDU règle.
+    Sold,
+}
+
+/// Un candidat au règlement du gaz d'un règlement de marché.
+///
+/// Structure plutôt qu'une liste de paramètres parce qu'elle FORCE l'appelant à
+/// fournir `buyer_allowed` : un booléen oublié dans une signature à sept
+/// arguments passerait inaperçu, et il ouvrirait la réserve d'un émetteur qui a
+/// explicitement demandé une allowlist. C'est exactement le trou que cette
+/// version referme.
+#[derive(Debug, Clone, Copy)]
+pub struct MarketSponsorCandidate<'a> {
+    /// Politique de sponsorisation de l'actif, si le registre en a une.
+    pub policy: Option<&'a ResolvedAssetPolicy>,
+    /// Assiette à opposer au `min_transfer_amount` de CET actif : le prix pour
+    /// l'actif de paiement, la quantité pour l'actif vendu.
+    pub base: Decimal,
+    /// L'ACHETEUR est-il inscrit sur l'allowlist de cet actif ? Ignoré si la
+    /// politique n'est pas en `allowlist_only`. L'appelant fait le lookup —
+    /// cette couche est pure et n'a aucun accès au store.
+    pub buyer_allowed: bool,
+}
+
+/// Applique la règle d'arbitrage et renvoie le côté qui paie, s'il y en a un.
+///
+/// # La règle, et pourquoi cet ordre
+///
+/// **L'actif de paiement d'abord, l'actif vendu ensuite.** Le frais est calculé
+/// sur le PRIX, avec le `gas_rate` de l'actif de paiement : c'est lui qui
+/// convertit le montant en PMS. Faire payer en priorité une réserve dont le
+/// taux n'a servi à rien serait incohérent — l'émetteur du jeton de paiement
+/// est celui qui a déclaré ce que vaut une unité, donc celui qui a
+/// implicitement chiffré le coût.
+///
+/// L'actif vendu reste un repli utile et non théorique : un jeu qui sponsorise
+/// la vente de ses objets, libellés dans un stablecoin tiers qu'il ne contrôle
+/// pas, n'a aucune prise sur la politique du stablecoin.
+///
+/// L'arbitrage décide QUI paie, jamais COMBIEN — le montant reste celui de
+/// l'assiette du prix. Si le montant dépendait du payeur, un vendeur
+/// choisirait le sponsor le moins cher et ferait baisser la recette du réseau à
+/// transaction identique.
+///
+/// # Garde-fous
+///
+/// Chaque côté est évalué contre SA propre assiette — le prix pour l'actif de
+/// paiement, la quantité pour l'actif vendu — parce que `min_transfer_amount`
+/// est libellé dans l'actif du pool. Les comparer à la mauvaise assiette
+/// reviendrait à opposer des unités sans rapport.
+///
+/// `max_fee_per_tx_pms` est en PMS des deux côtés, donc directement opposable
+/// au frais déjà calculé. Un côté qui refuse de couvrir ce frais est écarté et
+/// l'autre est essayé : c'est un refus de payer, pas un refus de vendre.
+///
+/// `allowlist_only` s'applique à l'ACHETEUR : c'est lui qui consomme le
+/// service. Sans ce contrôle, un émetteur ayant restreint sa réserve à des
+/// adresses connues la verrait vidée par n'importe qui passant par le marché —
+/// le chemin de transfert ordinaire, lui, l'a toujours vérifié.
+///
+/// Renvoie `None` si aucune réserve n'est éligible — l'appelant fait alors
+/// payer l'acheteur, et REFUSE s'il ne peut pas. Plus jamais de waiver.
+pub fn arbitrate_market_sponsor(
+    price: MarketSponsorCandidate<'_>,
+    sold: MarketSponsorCandidate<'_>,
+    fee: Decimal,
+) -> Option<SponsorSide> {
+    let eligible = |c: &MarketSponsorCandidate<'_>| -> bool {
+        let Some(p) = c.policy else { return false };
+        if p.mode == GasSponsorMode::Disabled {
+            return false;
+        }
+        if p.allowlist_only && !c.buyer_allowed {
+            return false;
+        }
+        if p.min_transfer_amount.is_some_and(|min| c.base < min) {
+            return false;
+        }
+        if p.max_fee_per_tx_pms.is_some_and(|max| fee > max) {
+            return false;
+        }
+        true
+    };
+    if eligible(&price) {
+        return Some(SponsorSide::Price);
+    }
+    if eligible(&sold) {
+        return Some(SponsorSide::Sold);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +406,135 @@ mod tests {
         // Et le devis retombe sur le plancher, sans planter.
         let q = quote_sponsored_gas(&rp, dec!(1000), FLOOR, RATIO, Decimal::ONE, false);
         assert_eq!(q.fee, FLOOR);
+    }
+
+    // ── Arbitrage marché (P2f) ──────────────────────────────────────────────
+
+    fn pol(mode: GasSponsorMode) -> ResolvedAssetPolicy {
+        let mut p = policy(mode, Some(dec!(0.001)));
+        p.min_transfer_amount = None;
+        p.max_fee_per_tx_pms = None;
+        p
+    }
+
+    #[test]
+    fn l_actif_de_paiement_paie_en_priorite() {
+        let price = pol(GasSponsorMode::Required);
+        let sold = pol(GasSponsorMode::Required);
+        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("les deux sponsorisent → {side:?}");
+        assert_eq!(
+            side,
+            Some(SponsorSide::Price),
+            "c'est le gas_rate de l'actif de paiement qui a converti le prix en PMS"
+        );
+    }
+
+    #[test]
+    fn l_actif_vendu_est_le_repli() {
+        let sold = pol(GasSponsorMode::Required);
+        // Prix en PMS natif : aucune politique côté paiement.
+        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: None, base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("paiement non sponsorisé, objet sponsorisé → {side:?}");
+        assert_eq!(side, Some(SponsorSide::Sold), "l'émetteur de l'objet prend le relais");
+    }
+
+    #[test]
+    fn un_mode_disabled_ne_paie_jamais() {
+        let price = pol(GasSponsorMode::Disabled);
+        let sold = pol(GasSponsorMode::Disabled);
+        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("les deux en Disabled → {side:?}");
+        assert_eq!(side, None, "aucune réserve ne paie ⇒ l'acheteur paie, ou la vente est refusée");
+    }
+
+    #[test]
+    fn chaque_cote_est_juge_sur_sa_propre_assiette() {
+        // Le paiement exige un prix minimum de 1000 (non atteint : 100) ; l'objet
+        // exige une quantité minimum de 1 (atteinte). Comparer la quantité au
+        // minimum du paiement, ou l'inverse, opposerait des unités sans rapport.
+        let mut price = pol(GasSponsorMode::Required);
+        price.min_transfer_amount = Some(dec!(1000));
+        let mut sold = pol(GasSponsorMode::Required);
+        sold.min_transfer_amount = Some(dec!(1));
+        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("prix 100 < min 1000, quantité 1 >= min 1 → {side:?}");
+        assert_eq!(side, Some(SponsorSide::Sold), "le paiement est écarté par SON minimum");
+    }
+
+    #[test]
+    fn un_cote_qui_refuse_de_couvrir_le_frais_est_ecarte() {
+        let mut price = pol(GasSponsorMode::Required);
+        price.max_fee_per_tx_pms = Some(dec!(0.001)); // < frais de 0.003
+        let sold = pol(GasSponsorMode::Required);
+        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("le paiement plafonne à 0.001 pour un frais de 0.003 → {side:?}");
+        assert_eq!(
+            side,
+            Some(SponsorSide::Sold),
+            "refuser de couvrir CE frais n'est pas refuser de vendre : l'autre côté est essayé"
+        );
+        // Et si les deux refusent, personne ne paie.
+        let mut sold2 = pol(GasSponsorMode::Required);
+        sold2.max_fee_per_tx_pms = Some(dec!(0.0005));
+        let none = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold2), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        println!("les deux plafonnent sous le frais → {none:?}");
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn l_allowlist_de_l_emetteur_vaut_aussi_sur_le_marche() {
+        let mut price = pol(GasSponsorMode::Required);
+        price.allowlist_only = true;
+        let sold = pol(GasSponsorMode::Required);
+        // Acheteur NON inscrit côté paiement : sa réserve est écartée, et c'est
+        // l'objet qui règle. Sans ce contrôle, un émetteur ayant restreint sa
+        // réserve à des adresses connues la verrait vidée par n'importe qui
+        // passant par /v1/market/settle — alors que le chemin de transfert
+        // ordinaire, lui, l'a toujours vérifiée.
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: false },
+            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            dec!(0.003),
+        );
+        println!("acheteur hors allowlist du paiement → {side:?}");
+        assert_eq!(side, Some(SponsorSide::Sold), "la réserve à allowlist est protégée");
+
+        // Inscrit : elle redevient prioritaire.
+        let ok = arbitrate_market_sponsor(
+            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true },
+            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            dec!(0.003),
+        );
+        println!("acheteur inscrit → {ok:?}");
+        assert_eq!(ok, Some(SponsorSide::Price));
+
+        // Les deux en allowlist et acheteur inconnu des deux : personne ne paie.
+        let mut sold_al = pol(GasSponsorMode::Required);
+        sold_al.allowlist_only = true;
+        let none = arbitrate_market_sponsor(
+            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: false },
+            MarketSponsorCandidate { policy: Some(&sold_al), base: dec!(1), buyer_allowed: false },
+            dec!(0.003),
+        );
+        println!("inconnu des deux → {none:?}");
+        assert_eq!(none, None, "⇒ l'acheteur paie, ou la vente est refusée");
+    }
+
+    #[test]
+    fn le_plafond_du_cote_vendu_est_le_seul_reellement_opposable() {
+        // Côté PAIEMENT, `max_fee_per_tx_pms` est déjà appliqué en amont par
+        // `quote_sponsored_gas`, qui clampe le frais : le garde d'arbitrage y
+        // est donc redondant. Côté VENDU, rien n'a clampé — c'est là qu'il
+        // mord réellement, et ce test couvre ce cas-là.
+        let mut sold = pol(GasSponsorMode::Required);
+        sold.max_fee_per_tx_pms = Some(dec!(0.0001));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate { policy: None, base: dec!(100), buyer_allowed: true },
+            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            dec!(0.003),
+        );
+        println!("objet plafonné à 0.0001 pour un frais de 0.003 → {side:?}");
+        assert_eq!(side, None, "l'émetteur de l'objet refuse de couvrir CE frais");
     }
 }

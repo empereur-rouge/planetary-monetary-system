@@ -855,12 +855,22 @@ pub async fn get_sponsor_allowlist(
     Path(asset_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     use pms_storage::SponsorAllowlistStorage;
+    // 404 sur un asset inconnu, comme `GET /v1/sponsor/policy/{asset_id}`.
+    // Répondre `200 {"count": 0}` était pire qu'inélégant : un client ne
+    // pouvait pas distinguer « cet asset n'a personne d'inscrit » de « cet
+    // asset n'existe pas » — donc une faute de frappe dans l'`asset_id` se
+    // lisait comme une allowlist vide, et l'émetteur en concluait que ses
+    // inscriptions n'avaient pas pris.
+    let meta = resolve_meta(&state, &asset_id).ok_or_else(|| ApiError::NotFound {
+        kind: "asset",
+        id: asset_id.clone(),
+    })?;
     let identities = state
         .store
         .list_sponsor_allowed(&asset_id)
         .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
-    let allowlist_only = resolve_meta(&state, &asset_id)
-        .and_then(|m| m.sponsor_limits)
+    let allowlist_only = meta
+        .sponsor_limits
         .map(|l| l.allowlist_only)
         .unwrap_or(false);
     Ok((
