@@ -1,6 +1,6 @@
 use crate::api::AppState;
 use crate::api_error::ApiError;
-use pms_storage::SponsorPoolStorage;
+use pms_storage::{AssetPolicyStorage, SponsorPoolStorage};
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -611,14 +611,25 @@ pub async fn wallet_send_simple(
                 );
                 let err = match quote.payer {
                     pms_economics::sponsored_gas::GasPayer::Pool => {
-                        let available = state
+                        // Pré-contrôle COMPLET sur une copie : disponibilité ET
+                        // plafond journalier. Le consensus refera le même
+                        // contrôle (il ne fait jamais confiance au serveur),
+                        // mais le faire ici évite de forger un bloc voué au
+                        // rejet et rend un code d'erreur STABLE au client — un
+                        // rejet consensus remonterait en 400 générique.
+                        let cap = state
+                            .store
+                            .resolve_asset_policy(asset)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| p.daily_cap_pms);
+                        let charge = state
                             .store
                             .get_sponsor_pool(asset)
                             .ok()
                             .flatten()
-                            .map(|p| p.available())
-                            .unwrap_or(Decimal::ZERO);
-                        if available >= quote.fee {
+                            .map(|p| p.clone().try_charge(quote.fee, pms_utils::ts_ms() as i64, cap));
+                        if matches!(charge, Some(Ok(()))) {
                             // La réserve couvre : la transaction ne brûle RIEN
                             // côté utilisateur, et la charge est transmise au
                             // persist (payload chiffré → le consensus ne peut
@@ -626,6 +637,16 @@ pub async fn wallet_send_simple(
                             fee_dec = Decimal::ZERO;
                             sponsor_charge = Some((asset.to_string(), quote.fee));
                             None
+                        } else if matches!(
+                            charge,
+                            Some(Err(pms_types_economics::SponsorChargeError::DailyCapReached))
+                        ) {
+                            // La réserve a du fonds : c'est un garde-fou de
+                            // l'émetteur, pas un épuisement. Code distinct pour
+                            // que le client sache qu'un retry demain marchera.
+                            Some(ApiError::SponsorQuotaExceeded {
+                                asset_id: asset.to_string(),
+                            })
                         } else {
                             Some(ApiError::SponsorPoolEmpty {
                                 asset_id: asset.to_string(),

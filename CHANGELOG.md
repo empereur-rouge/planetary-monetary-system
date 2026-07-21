@@ -60,6 +60,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P4a — plafond journalier : la perte est bornée)
+
+- **feat(economics)** : `SponsorPool::try_charge` applique le `daily_cap_pms` de
+  l'émetteur sur une **fenêtre glissante de 24 h**. C'est **le** garde qui rend
+  la sponsorisation déployable sur un réseau ouvert : sans lui, un attaquant
+  détenant une seule unité d'un token sponsorisé enchaîne les transferts jusqu'à
+  vider la réserve — le problème classique des paymasters ERC-4337. Le plafond ne
+  l'empêche pas de nuire, il **borne la perte à une journée de budget**.
+- Fenêtre **durable** (`window_start_ms`, `window_spent` sur `SponsorPool`),
+  contrairement au futur quota par adresse qui vivra en RAM : le plafond borne
+  une somme d'ARGENT et ne doit pas se réinitialiser à chaque redémarrage, sinon
+  un attaquant relance le budget en provoquant un restart. Une horloge qui recule
+  repart proprement plutôt que de geler le pool 24 h. **Un refus ne mute rien.**
+- **feat(consensus)** : le plafond est vérifié au commit-point ET pré-contrôlé
+  côté serveur. Le pré-contrôle n'est pas de la défense en double pour rien : il
+  évite de forger un bloc voué au rejet et rend un **code stable** au client, là
+  où un rejet consensus remonterait en `400` générique.
+- **feat(api)** : `5012` `SponsorQuotaExceeded` (429) distingue « réessaie
+  demain » de « réserve vide » (`5011`, 503). `GET /v1/sponsor/pool/{asset_id}`
+  expose `window_spent` et `window_start_ms`.
+- **changed(storage)** : `CURRENT_VER` `14 → 15` (champs additifs, relecture
+  transparente). `API_VERSION` `46 → 47`.
+
 ### Added (P3a — règlement des réserves : l'invariant I1 se referme)
 
 - **feat(consensus)** : `PlainPayload::SponsorSettle` — brûle depuis la réserve

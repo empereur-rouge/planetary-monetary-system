@@ -73,6 +73,7 @@ impl RocksStore {
                 11 => self.mig_11_to_12().await?,
                 12 => self.mig_12_to_13().await?,
                 13 => self.mig_13_to_14().await?,
+                14 => self.mig_14_to_15().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -675,6 +676,21 @@ impl RocksStore {
 
         tracing::info!(
             "Migration 12→13: sft_collections + custodial_mint_consumed CFs ready (custodial provisioning 2.8)"
+        );
+        Ok(())
+    }
+
+    /// Migration 14→15 (protocole 2.9 phase 4, plafond journalier) : additive.
+    ///
+    /// `SponsorPool` gagne `window_start_ms` et `window_spent`, tous deux
+    /// `#[serde(default)]` — un pool sérialisé avant 2.9-P4 se relit donc à
+    /// l'identique avec une fenêtre à zéro, ce qui ouvre simplement une nouvelle
+    /// période de plafond au premier débit. Rien à transformer ; la migration
+    /// n'existe que pour matérialiser le changement de schéma dans l'historique.
+    async fn mig_14_to_15(&self) -> std::result::Result<(), MigError> {
+        tracing::info!(
+            "Migration 14→15: SponsorPool porte désormais la fenêtre du plafond \
+             journalier (champs additifs, relecture transparente)"
         );
         Ok(())
     }

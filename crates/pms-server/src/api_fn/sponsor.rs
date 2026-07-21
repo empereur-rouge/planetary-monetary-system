@@ -371,6 +371,8 @@ pub async fn get_sponsor_pool(
             "consumed": p.consumed.to_string(),
             "settled": p.settled.to_string(),
             "available": p.available().to_string(),
+            "window_spent": p.window_spent.to_string(),
+            "window_start_ms": p.window_start_ms,
             "withdrawable": p.withdrawable().to_string(),
             "settleable": p.settleable().to_string(),
             "version": p.version,
@@ -382,6 +384,7 @@ pub async fn get_sponsor_pool(
             "reserve_address": reserve,
             "deposited": "0", "franchise": "0", "consumed": "0", "settled": "0",
             "available": "0", "withdrawable": "0", "settleable": "0", "version": 0,
+            "window_spent": "0", "window_start_ms": 0,
         }),
     };
     Ok((StatusCode::OK, Json(body)))

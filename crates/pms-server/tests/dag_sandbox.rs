@@ -8549,3 +8549,154 @@ async fn test_sponsor_reserve_settlement_closes_invariant_i1() -> Result<()> {
     println!("  ✅ le burn différé referme l'invariant I1 exactement");
     Ok(())
 }
+
+/// e2e (protocole 2.9 phase 4) — **PLAFOND JOURNALIER**. C'est le garde qui rend
+/// la sponsorisation déployable sur un réseau ouvert : sans lui, un attaquant
+/// détenant une seule unité d'un token sponsorisé enchaîne les transferts
+/// jusqu'à vider la réserve de son émetteur. Le plafond ne l'empêche pas de
+/// nuire — il **borne la perte** à une journée de budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_daily_cap_bounds_an_attackers_damage() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let attacker = Wallet::generate();
+    let attacker_addr = attacker.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — le plafond journalier borne l'attaque] ===");
+
+    // Réserve GÉNÉREUSE (100 PMS) mais plafond serré (0.05 PMS/jour).
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"captok","symbol":"CAP","name":"Capped","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            "sponsor_limits": { "daily_cap_pms": "0.05" },
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"captok","amount":"100",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+
+    // L'attaquant détient des tokens et ZÉRO PMS.
+    let (st, _m) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"captok","to": attacker_addr, "amount":"100000",
+            "mint_authority_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    // Chaque transfert de 500 CAP coûte 500 × 0.001 × 3 % = 0.015 PMS.
+    // Le plafond de 0.05 en laisse donc passer 3, puis bloque.
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    let mut last_code = 0u64;
+    for i in 0..10 {
+        let (st, body) = sandbox
+            .post(None, "/v1/wallet/send-simple", json!({
+                "private_key_b64": attacker.private_key_b64,
+                "to": sink, "amount": "500", "asset_id": "captok",
+            }))
+            .await;
+        if st.is_success() {
+            accepted += 1;
+        } else {
+            refused += 1;
+            last_code = body["code"].as_u64().unwrap_or(0);
+            if refused == 1 {
+                println!("  1er refus au transfert #{} → {st} {body:?}", i + 1);
+            }
+        }
+        sleep(Duration::from_millis(220)).await;
+    }
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/captok").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    let available: Decimal = pool["available"].as_str().unwrap().parse()?;
+    let window_spent: Decimal = pool["window_spent"].as_str().unwrap().parse()?;
+    println!("  10 tentatives : {accepted} acceptées, {refused} refusées (code {last_code})");
+    println!("  réserve : consommé={consumed} dépensé_fenêtre={window_spent} disponible={available}");
+
+    assert!(refused > 0, "le plafond DOIT finir par bloquer l'attaquant");
+    assert_eq!(
+        last_code, 5012,
+        "le refus doit porter le code STABLE 5012 (quota), pas un 400 générique — \
+         un client doit pouvoir distinguer « réessaie demain » de « réserve vide »"
+    );
+    assert!(
+        consumed <= Decimal::from_str("0.05")?,
+        "la perte est bornée par le plafond, pas par la réserve (consommé={consumed})"
+    );
+    assert!(
+        available > Decimal::from_str("99")?,
+        "la réserve de 100 PMS est quasi intacte malgré 10 tentatives (dispo={available})"
+    );
+    assert_eq!(window_spent, consumed, "la fenêtre reflète la dépense du jour");
+
+    // Sans plafond, les 10 seraient passées : on le vérifie sur un token jumeau.
+    let issuer2 = Wallet::generate();
+    let attacker2 = Wallet::generate();
+    let attacker2_addr = attacker2.get_address("8e");
+    let (st, _c2) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"uncaptok","symbol":"UNC","name":"Uncapped","decimals":8,
+            "creator_private_key_b64": issuer2.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "uncapped create failed");
+    let (st, _f2) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer2.get_address("8e"), "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet2 failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d2) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"uncaptok","amount":"100",
+            "depositor_private_key_b64": issuer2.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit2 failed");
+    let (st, _m2) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"uncaptok","to": attacker2_addr, "amount":"100000",
+            "mint_authority_private_key_b64": issuer2.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint2 failed");
+    sleep(Duration::from_millis(350)).await;
+
+    let mut accepted2 = 0usize;
+    for _ in 0..10 {
+        let (st, _b) = sandbox
+            .post(None, "/v1/wallet/send-simple", json!({
+                "private_key_b64": attacker2.private_key_b64,
+                "to": sink, "amount": "500", "asset_id": "uncaptok",
+            }))
+            .await;
+        if st.is_success() {
+            accepted2 += 1;
+        }
+        sleep(Duration::from_millis(220)).await;
+    }
+    println!("  token SANS plafond : {accepted2}/10 acceptées (témoin)");
+    assert_eq!(accepted2, 10, "sans plafond, rien n'arrête l'attaquant");
+    assert!(accepted2 > accepted, "le plafond a bien changé l'issue");
+
+    println!("  ✅ le plafond borne la perte à une journée de budget");
+    Ok(())
+}

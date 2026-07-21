@@ -812,11 +812,26 @@ where
                 .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
                 .clone();
             sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            let cap = self
+                .store
+                .resolve_asset_policy(&asset_id)
+                .ok()
+                .flatten()
+                .and_then(|p| p.daily_cap_pms);
             match self.store.get_sponsor_pool(&asset_id) {
-                Ok(Some(p)) if p.available() >= fee => sponsor_charge = Some((asset_id, fee)),
-                Ok(_) => {
+                Ok(Some(p)) => {
+                    // Pré-contrôle sur une copie (disponibilité + plafond) ; le
+                    // débit réel est appliqué au commit-point, sous le même lock.
+                    if let Err(e) = p.clone().try_charge(fee, now_ms_for_signers.max(0), cap) {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor charge refused for {asset_id}: {e:?}"
+                        )));
+                    }
+                    sponsor_charge = Some((asset_id, fee));
+                }
+                Ok(None) => {
                     return Ok(PutResult::Rejected(format!(
-                        "sponsor pool exhausted for {asset_id}"
+                        "sponsored gas: no reserve for {asset_id}"
                     )));
                 }
                 Err(e) => {
@@ -1935,16 +1950,21 @@ where
                             return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
                         }
                     };
-                    if pool.available() < fee {
-                        // Réserve épuisée : la transaction est REFUSÉE, pas
-                        // acceptée gratuitement. C'est tout l'objet de 2.9 —
-                        // remplacer le waiver silencieux par un refus net.
-                        tracing::info!(
-                            "⛽ Sponsored gas refused for {asset_id}: available={} < required={}",
-                            pool.available(), fee
-                        );
+                    // Pré-contrôle sur une COPIE : disponibilité ET plafond
+                    // journalier. Réserve épuisée ou plafond atteint → la
+                    // transaction est REFUSÉE, pas acceptée gratuitement. C'est
+                    // tout l'objet de 2.9 — remplacer le waiver silencieux par un
+                    // refus net. Le débit réel est appliqué au commit-point.
+                    let cap = self
+                        .store
+                        .resolve_asset_policy(&asset_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|p| p.daily_cap_pms);
+                    if let Err(e) = pool.clone().try_charge(fee, now_ms as i64, cap) {
+                        tracing::info!("⛽ Sponsored gas refused for {asset_id}: {e:?}");
                         return Ok(PutResult::Rejected(format!(
-                            "sponsor pool exhausted for {asset_id}"
+                            "sponsor charge refused for {asset_id}: {e:?}"
                         )));
                     }
                     sponsor_charge = Some((asset_id, fee));
@@ -2760,10 +2780,28 @@ where
                         return Ok(PutResult::Rejected(format!("sponsored gas pool read: {e}")));
                     }
                 };
-                pool.consumed += *fee;
+                // `try_charge` fait respecter le PLAFOND JOURNALIER en plus de
+                // la disponibilité. Sans lui, un attaquant détenant une seule
+                // unité du token viderait la réserve de son émetteur : le
+                // plafond ne l'empêche pas de nuire, il borne la perte à une
+                // journée de budget. Un refus ne mute rien.
+                let cap = self
+                    .store
+                    .resolve_asset_policy(asset_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.daily_cap_pms);
+                if let Err(e) = pool.try_charge(*fee, now_ms as i64, cap) {
+                    tracing::info!(
+                        "⛽ Sponsored gas refused for {asset_id}: {e:?} (fee={fee})"
+                    );
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor charge refused for {asset_id}: {e:?}"
+                    )));
+                }
                 tracing::debug!(
-                    "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} (block {})",
-                    asset_id, fee, pool.available(), pool.settleable(), wb.id
+                    "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} fenêtre={} (block {})",
+                    asset_id, fee, pool.available(), pool.settleable(), pool.window_spent, wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }

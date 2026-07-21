@@ -148,7 +148,15 @@ use crate::api::AppState;
 /// renvoient 404, et le code d'erreur `5010` (GasPoolEmpty) n'existe plus. Son
 /// crédit n'était adossé à aucun PMS ; il est remplacé par la réserve PAR ASSET
 /// à contrepartie UTXO vérifiable (`GET /v1/sponsor/pool/{asset_id}`).
-pub const API_VERSION: u32 = 46;
+/// v46 (protocole 2.9 phase 3) : `PlainPayload::SponsorSettle` + tâche de
+/// règlement — `GET /v1/sponsor/pool/{asset_id}` voit désormais `settled` et
+/// `settleable` évoluer (DAG_VERSION 3.19.0).
+/// v47 (protocole 2.9 phase 4) : **plafond journalier** appliqué au consensus et
+/// pré-contrôlé côté serveur. Nouveau code `5012` `SponsorQuotaExceeded` (429),
+/// distinct de `5011` (503, réserve vide) : « réessaie demain » n'est pas
+/// « l'émetteur n'a plus d'argent ». `GET /v1/sponsor/pool/{asset_id}` expose
+/// `window_spent` et `window_start_ms`.
+pub const API_VERSION: u32 = 47;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -286,6 +294,9 @@ mod tests {
         // v0.33.0: 45 → 46 (protocole 2.9 phase 3 : PlainPayload::SponsorSettle
         //          + tâche de règlement ; GET /v1/sponsor/pool expose `settled`
         //          et `settleable` qui bougent désormais).
-        assert_eq!(parsed.api_version, 46);
+        // v0.33.0: 46 → 47 (protocole 2.9 phase 4 : plafond journalier appliqué,
+        //          code 5012 SponsorQuotaExceeded rendu au client, champs
+        //          `window_spent`/`window_start_ms` sur GET /v1/sponsor/pool).
+        assert_eq!(parsed.api_version, 47);
     }
 }
