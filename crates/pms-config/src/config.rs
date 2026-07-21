@@ -844,6 +844,12 @@ pub struct FeesSettings {
     /// Interval in seconds for automated fee distribution. Default: 600 (10 minutes).
     #[serde(default = "default_distribution_interval_sec")]
     pub distribution_interval_sec: u64,
+    /// Intervalle (s) du règlement des réserves de sponsorisation (protocole
+    /// 2.9). `0` = désactivé. Chaque tour brûle, en un bloc par asset, la dette
+    /// de gaz accumulée par ses utilisateurs — sans quoi la comptabilité du pool
+    /// s'éloignerait du solde on-chain de sa réserve (invariant I1).
+    #[serde(default = "default_sponsor_settle_interval_sec")]
+    pub sponsor_settle_interval_sec: u64,
 
     // ═══════════════════════════════════════════════════════════════════════
     // Scheduled Inflation Mint
@@ -909,6 +915,13 @@ fn default_base_fee() -> String {
 fn default_platform_fee_ratio() -> String {
     "0.45".to_string()
 }
+fn default_sponsor_settle_interval_sec() -> u64 {
+    // Même ordre de grandeur que la distribution des frais : assez fréquent pour
+    // que la dette ne s'accumule pas, assez espacé pour amortir le coût d'un
+    // bloc par asset actif.
+    600
+}
+
 fn default_distribution_interval_sec() -> u64 {
     600
 }

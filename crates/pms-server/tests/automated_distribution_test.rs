@@ -217,6 +217,7 @@ async fn test_automated_fee_distribution() {
             enforce_single_writer: false, // Tests need multi-writer flexibility
         },
         fees: FeesSettings {
+            sponsor_settle_interval_sec: 0,
             epsilon: "0.0".into(),
             ratio: "0.0".into(),
             base_fee: "0.0".into(),

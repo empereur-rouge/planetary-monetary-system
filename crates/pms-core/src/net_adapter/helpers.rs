@@ -26,6 +26,7 @@ pub(super) fn plain_payload_type_str(p: &PlainPayload) -> &'static str {
         PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
         PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
         PlainPayload::SponsorDeposit { .. } => "SponsorDeposit",
+        PlainPayload::SponsorSettle { .. } => "SponsorSettle",
         PlainPayload::CustodialMint { .. } => "CustodialMint",
         PlainPayload::BridgeLock { .. } => "BridgeLock",
         PlainPayload::BridgeMint { .. } => "BridgeMint",

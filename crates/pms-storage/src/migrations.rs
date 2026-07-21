@@ -130,7 +130,15 @@ pub const CURRENT_VER: i64 = 14;
 // `sponsor_pools` → CURRENT_VER 13→14 (cf. `mig_13_to_14`). Additif → MINOR,
 // migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.17.x ne sait pas
 // désérialiser un `SponsorDeposit` — upgrade coordonné requis AVANT tout dépôt.)
-pub const DAG_VERSION: &str = "3.18.0";
+// 3.18.0 → 3.19.0 (protocole 2.9 phase 3, règlement des réserves) : nouveau
+// payload `PlainPayload::SponsorSettle` — brûle depuis la réserve d'un asset la
+// dette de gaz que ses utilisateurs ont consommée. Coordinator-only, dépense
+// SANS `unlocks` (personne ne détient la clé d'une adresse `spool1…`, donc
+// aucune signature ne pourrait exister — même modèle que `BridgeLock`), montant
+// RE-DÉRIVÉ au consensus depuis `SponsorPool::settleable()`. Additif → MINOR,
+// migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.18.x ne sait pas
+// désérialiser un `SponsorSettle` — upgrade coordonné requis.)
+pub const DAG_VERSION: &str = "3.19.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

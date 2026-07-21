@@ -801,6 +801,8 @@ where
         // `(asset_id, frais)` à débiter d'une réserve pour une transaction
         // sponsorisée. Appliqué au commit-point, comme le crédit de dépôt.
         let mut sponsor_charge: Option<(String, rust_decimal::Decimal)> = None;
+        // `(asset_id, montant brûlé)` d'un règlement validé, appliqué au commit-point.
+        let mut sponsor_settle: Option<(String, rust_decimal::Decimal)> = None;
         // Payload chiffré : la charge vient du handler. Le lock par asset est
         // pris ici, avant toute lecture de solde, et tenu jusqu'à l'apply.
         if let Some((asset_id, fee)) = external_sponsor_charge {
@@ -2039,6 +2041,90 @@ where
             sponsor_pool_guard = Some(lock_arc.lock_owned().await);
             sponsor_deposit = Some((asset_id.clone(), credited));
         }
+        // ─── SponsorSettle (protocole 2.9) : burn de la dette de la réserve ───
+        // Coordinator-only, sans `unlocks` (personne ne détient la clé d'une
+        // adresse `spool1…`). Le consensus RE-DÉRIVE le montant à brûler depuis
+        // le compteur du pool — un montant déclaré serait un vecteur de vol.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::SponsorSettle {
+            asset_id,
+            inputs,
+            outputs,
+        })) = &block.payload
+        {
+            // (a) Les payloads coordinator-only ne passent PAS par
+            //     `validate_output_conditions` dans le pipeline (BridgeMint,
+            //     Seize, Reverse, Reward non plus). On l'appelle donc
+            //     EXPLICITEMENT : un `MultiSig` malformé écrit dans l'UTXO set
+            //     rendrait le change de la réserve définitivement indépensable.
+            if let Err(e) = crate::validations::conditions::validate_output_conditions(outputs) {
+                return Ok(PutResult::Rejected(format!("sponsor settle: {e}")));
+            }
+
+            let reserve = pms_types::sponsor_pool_address(asset_id);
+            let mut in_sum = rust_decimal::Decimal::ZERO;
+            for inp in inputs {
+                match self.utxos.get(&inp.out).await {
+                    // (b) Tous les inputs DOIVENT venir de la réserve de CET
+                    //     asset. Sans ce garde, un règlement pourrait brûler la
+                    //     réserve d'un autre émetteur — ou n'importe quel UTXO.
+                    Some(o) if o.address == reserve && o.asset_id.is_none() => {
+                        in_sum += rust_decimal::Decimal::from_str_exact(&o.amount)
+                            .unwrap_or_default();
+                    }
+                    Some(_) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor settle: input is not a native reserve UTXO of {asset_id}"
+                        )));
+                    }
+                    None => {
+                        return Ok(PutResult::Rejected(
+                            "sponsor settle: unknown input".into(),
+                        ));
+                    }
+                }
+            }
+
+            // (c) Le change ne peut retourner QUE sur la réserve : un output
+            //     ailleurs serait un détournement déguisé en règlement.
+            let mut out_sum = rust_decimal::Decimal::ZERO;
+            for out in outputs {
+                if out.address != reserve || out.asset_id.is_some() {
+                    return Ok(PutResult::Rejected(
+                        "sponsor settle: change must return to the reserve".into(),
+                    ));
+                }
+                out_sum += rust_decimal::Decimal::from_str_exact(&out.amount).unwrap_or_default();
+            }
+
+            // (d) Le brûlé DOIT être exactement la dette courante. Ni plus (on
+            //     détruirait des dépôts non consommés), ni moins (la dette ne se
+            //     refermerait jamais).
+            let lock_arc = self
+                .sponsor_pool_locks
+                .entry(asset_id.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            sponsor_pool_guard = Some(lock_arc.lock_owned().await);
+            let pool = match self.store.get_sponsor_pool(asset_id) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor settle: no reserve for {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("sponsor settle pool read: {e}")));
+                }
+            };
+            let burned = in_sum - out_sum;
+            if burned != pool.settleable() {
+                return Ok(PutResult::Rejected(format!(
+                    "sponsor settle: burn {burned} != outstanding debt {} for {asset_id}",
+                    pool.settleable()
+                )));
+            }
+            sponsor_settle = Some((asset_id.clone(), burned));
+        }
         // ─── MarketSettle (protocole 2.7) : règlement atomique + royalty enforced ───
         // Réutilise la MÊME validation UTXO que TxUtxo (signatures, ownership,
         // conservation par-asset, compliance) via `validate_plain_txutxo`, PUIS
@@ -2452,6 +2538,15 @@ where
                 }
             }
 
+            // SponsorSettle : dépense les UTXOs de la réserve, recrée le change.
+            // La différence est brûlée — même forme qu'un frais natif.
+            Some(PayloadEnvelope::Plain(PlainPayload::SponsorSettle { inputs, outputs, .. })) => {
+                let spend = inputs
+                    .iter()
+                    .map(|inp| (inp.out.txid.clone(), inp.out.index))
+                    .collect();
+                Some(UtxoDelta { spend, create: stamped_creates(outputs) })
+            }
             Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock { inputs, .. })) => {
                 // BridgeLock = spend inputs, create nothing (funds leave this ledger)
                 let spend = inputs
@@ -2669,6 +2764,27 @@ where
                 tracing::debug!(
                     "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} (block {})",
                     asset_id, fee, pool.available(), pool.settleable(), wb.id
+                );
+                sponsor_pool_updates.push(pool);
+            }
+
+            // ── Solde de la dette de la réserve (2.9) ─────────────────────
+            if let Some((asset_id, burned)) = &sponsor_settle {
+                let mut pool = match self.store.get_sponsor_pool(asset_id) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor settle: reserve vanished for {asset_id}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!("sponsor settle pool read: {e}")));
+                    }
+                };
+                pool.settled += *burned;
+                tracing::info!(
+                    "⛽ Sponsor reserve settled: {} −{} brûlés → réglé={} dette={} (block {})",
+                    asset_id, burned, pool.settled, pool.settleable(), wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }

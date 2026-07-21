@@ -25,7 +25,7 @@
 
 use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
-use pms_server::api::{AppState, FeePoolRefundSink, build_api_router, spawn_fee_distributor_task};
+use pms_server::api::{AppState, FeePoolRefundSink, build_api_router, spawn_fee_distributor_task, spawn_sponsor_settlement_task};
 use pms_server::stats::Stats;
 use pms_server::{Server, resolve_admin_token};
 // RocksMemoryConfig not needed — LedgerManager::bootstrap handles DB config
@@ -231,6 +231,24 @@ impl Sandbox {
     }
 
     /// Deposit PMS into a ledger's gas pool.
+    /// Attend que la tâche de règlement des réserves ait soldé la dette d'un
+    /// asset (intervalle 2s en sandbox). Renvoie le `settled` observé.
+    ///
+    /// On sollicite la VRAIE tâche de fond plutôt qu'une fonction interne : elle
+    /// porte le garde `read_only` qu'un appel direct court-circuiterait, et
+    /// c'est elle qui tournera en production.
+    async fn await_settlement(&self, asset_id: &str, expected: Decimal) -> Result<Decimal> {
+        for _ in 0..40 {
+            sleep(Duration::from_millis(250)).await;
+            let (_, pool) = self.admin_get(&format!("/v1/sponsor/pool/{asset_id}")).await;
+            let settled: Decimal = pool["settled"].as_str().unwrap_or("0").parse()?;
+            if settled >= expected {
+                return Ok(settled);
+            }
+        }
+        anyhow::bail!("le règlement de {asset_id} n'a pas atteint {expected} en 10s")
+    }
+
     /// No-op depuis le protocole 2.9 : le gas pool per-ledger a été retiré.
     /// Conservé pour que les tests qui l'appelaient restent lisibles — ils
     /// n'avaient besoin QUE de ne pas être bloqués par lui, et ils ne le sont
@@ -454,6 +472,13 @@ async fn boot_sandbox() -> Result<Sandbox> {
         config_bench
     };
 
+    // Règlement des réserves de sponsorisation (2.9) : 2s au lieu de 600s, pour
+    // que les tests observent le burn différé sans attendre 10 minutes.
+    let config_bench = config_bench.replace(
+        "[fees]",
+        "[fees]\nsponsor_settle_interval_sec = 2",
+    );
+
     // Add fast fee distribution interval (2s instead of 600s default)
     let config_bench = if config_bench.contains("distribution_interval_sec") {
         // Replace existing value
@@ -627,6 +652,7 @@ async fn boot_sandbox() -> Result<Sandbox> {
 
     // ── 11. Spawn fee distributor task (2s interval) ─────────────────
     spawn_fee_distributor_task(state.clone());
+    spawn_sponsor_settlement_task(state.clone());
 
     // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
     if let Some(bus) = main_event_bus {
@@ -3952,6 +3978,8 @@ async fn boot_one_engine(
     // the coordinator.
     if idx == 0 {
         spawn_fee_distributor_task(state.clone());
+        spawn_sponsor_settlement_task(state.clone());
+    spawn_sponsor_settlement_task(state.clone());
         if let Some(bus) = main_event_bus {
             let sink = Arc::new(FeePoolRefundSink {
                 registry: fee_pool_registry.clone(),
@@ -8409,5 +8437,115 @@ async fn test_zero_pms_user_transacts_on_sponsored_token() -> Result<()> {
     assert_eq!(payee_dry, Decimal::ZERO, "AUCUN transfert gratuit : le waiver a bien disparu");
 
     println!("  ✅ zéro PMS chez l'utilisateur, la réserve paie — et refus net quand elle est vide");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 3) — RÈGLEMENT DE LA RÉSERVE. La consommation n'est
+/// qu'un compteur ; sans règlement, `déposé − réglé` s'éloignerait du solde
+/// on-chain de la réserve. Ce test prouve que le burn différé referme l'écart
+/// **exactement**, et qu'il ne brûle ni plus ni moins que la dette.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_reserve_settlement_closes_invariant_i1() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — règlement de la réserve] ===");
+
+    let (st, _c) = sandbox
+        .post(None, "/v1/tokens/create", json!({
+            "asset_id":"settletok","symbol":"STL","name":"Settle","decimals":8,
+            "creator_private_key_b64": issuer.private_key_b64,
+            "gas_sponsor_mode":"Required","gas_rate":"0.001",
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": issuer_addr, "amount": "500" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, _d) = sandbox
+        .post(None, "/v1/sponsor/deposit", json!({
+            "asset_id":"settletok","amount":"40",
+            "depositor_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    let (st, _m) = sandbox
+        .post(None, "/v1/tokens/mint", json!({
+            "asset_id":"settletok","to": user_addr, "amount":"5000",
+            "mint_authority_private_key_b64": issuer.private_key_b64,
+        }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    let reserve = pms_types::sponsor_pool_address("settletok");
+    println!("  réserve = {reserve}");
+
+    // ── Trois transferts sponsorisés : la dette s'accumule ──────────────────
+    for i in 0..3 {
+        let (st, _s) = sandbox
+            .post(None, "/v1/wallet/send-simple", json!({
+                "private_key_b64": user.private_key_b64,
+                "to": payee, "amount": "100", "asset_id": "settletok",
+            }))
+            .await;
+        anyhow::ensure!(st.is_success(), "transfert {i} refusé");
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let deposited: Decimal = pool["deposited"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool["settled"].as_str().unwrap().parse()?;
+    let debt: Decimal = pool["settleable"].as_str().unwrap().parse()?;
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    println!("  avant règlement : déposé={deposited} réglé={settled} dette={debt}");
+    println!("                    réserve on-chain = {onchain}");
+    assert!(debt > Decimal::ZERO, "trois transferts ont creusé une dette");
+    assert_eq!(settled, Decimal::ZERO, "rien n'a encore été brûlé");
+    assert_eq!(onchain, deposited - settled, "I1 tient AVANT règlement");
+    // 3 × 100 STL × 0.001 PMS/unité × 3 % = 0.009 PMS
+    assert_eq!(debt, Decimal::from_str("0.009")?, "dette = somme exacte des frais");
+
+    // ── La tâche de fond solde la dette (intervalle 2s en sandbox) ─────────
+    let observed = sandbox.await_settlement("settletok", debt).await?;
+    println!("  règlement observé : réglé={observed}");
+
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let settled2: Decimal = pool2["settled"].as_str().unwrap().parse()?;
+    let debt2: Decimal = pool2["settleable"].as_str().unwrap().parse()?;
+    let onchain2 = sandbox.get_balance("main", &reserve).await?;
+    println!("  après règlement : réglé={settled2} dette={debt2}");
+    println!("                    réserve on-chain = {onchain2}");
+
+    assert_eq!(settled2, debt, "le burn est EXACTEMENT la dette, ni plus ni moins");
+    assert_eq!(debt2, Decimal::ZERO, "la dette est soldée");
+    assert_eq!(
+        onchain2, deposited - settled2,
+        "INVARIANT I1 après règlement : Σ UTXOs(réserve) == déposé − réglé"
+    );
+    assert_eq!(onchain2, onchain - debt, "le solde on-chain a baissé du montant brûlé");
+
+    // ── Les tours suivants, sans dette, ne brûlent RIEN ────────────────────
+    // On laisse passer plusieurs intervalles : si un tour à vide forgeait un
+    // bloc, `settled` continuerait de grimper et la réserve fondrait.
+    sleep(Duration::from_millis(2500)).await;
+    let (_, pool3) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let onchain3 = sandbox.get_balance("main", &reserve).await?;
+    println!("  après 2 tours à vide : réglé={} on-chain={onchain3}", pool3["settled"].as_str().unwrap());
+    assert_eq!(
+        pool3["settled"].as_str().unwrap().parse::<Decimal>()?, settled2,
+        "un tour à vide ne brûle rien"
+    );
+    assert_eq!(onchain3, onchain2, "la réserve on-chain ne bouge plus");
+
+    println!("  ✅ le burn différé referme l'invariant I1 exactement");
     Ok(())
 }

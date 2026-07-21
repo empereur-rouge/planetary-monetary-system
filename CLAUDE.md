@@ -162,6 +162,8 @@ docker inspect pms-engine-testnet --format='RestartCount: {{.RestartCount}} | OO
 **CRITICAL: Toute nouvelle background task qui produit des blocs DOIT vérifier `state.read_only.is_armed()` au début de chaque itération et `continue;` sinon.** Le middleware HTTP ne protège QUE les routes — les boucles de fond bypassent. Sans le check, le `fee_distributor` continuerait à produire des Reward blocks pendant que le moteur est en pression mémoire, exactement le scénario qu'on veut prévenir.
 
 - Pattern de référence : `spawn_fee_distributor_task` et `spawn_inflation_mint_task` dans `crates/pms-server/src/api/tasks.rs`.
+
+**CRITICAL: toute nouvelle background task doit AUSSI être spawnée dans `crates/pms-server/tests/dag_sandbox.rs`.** La sandbox ne passe pas par `serve_api()` : elle construit son `AppState` et spawne son jeu de tâches **à la main**. Une tâche ajoutée dans `serve.rs` mais pas dans la sandbox compile, se déploie… et n'est **jamais testée** — aucune erreur, aucun test rouge, juste un comportement absent. Même classe de piège que les sites de field-init d'`AppState`. Cas réel (v0.33.0, protocole 2.9) : `spawn_sponsor_settlement_task` absente de la sandbox → le test de règlement échouait sur un timeout, sans que rien n'indique que la tâche n'avait simplement pas démarré. Les deux sites à patcher : `boot_sandbox` et `boot_sandbox_cluster`.
 - Tasks qui ne produisent PAS de blocs (metrics sampler, activity retention, consolidation diagnostic) n'ont pas besoin du check.
 
 ### Bug historique : Prometheus tué par `upgrade-testnet.sh` (v0.7.6→v0.7.10, 2026-04-27)

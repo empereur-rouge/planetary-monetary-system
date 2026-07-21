@@ -1256,3 +1256,120 @@ pub fn spawn_activity_backfill_task(state: AppState) {
         }
     });
 }
+
+/// Tâche de **règlement des réserves de sponsorisation** (protocole 2.9 §5.4).
+///
+/// La consommation du gaz sponsorisé n'est qu'un compteur — la brûler par
+/// transaction ferait de l'adresse de réserve un point chaud UTXO où deux
+/// transactions concurrentes du même token se disputeraient le même output.
+/// Cette tâche solde périodiquement la dette accumulée en UN bloc par asset,
+/// exactement comme `spawn_fee_distributor_task` règle le `FeePool`.
+///
+/// Sans elle, `déposé − réglé` s'éloignerait du solde on-chain de la réserve :
+/// l'invariant I1 de la spec ne tiendrait plus.
+pub fn spawn_sponsor_settlement_task(state: AppState) {
+    let interval_sec = state.settings.fees.sponsor_settle_interval_sec;
+    if interval_sec == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        tracing::info!("⛽ Sponsor settlement service started (interval: {interval_sec}s)");
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_sec));
+        interval.tick().await; // consomme le tick immédiat
+
+        loop {
+            interval.tick().await;
+
+            // OBLIGATOIRE : cette tâche PRODUIT des blocs. Le middleware HTTP ne
+            // protège que les routes ; une boucle de fond le contournerait et
+            // continuerait à écrire pendant que le moteur est sous pression.
+            // La dette n'est pas perdue — elle sera soldée au prochain tick clair.
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "sponsor_settlement",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping sponsor settlement: engine is read-only"
+                );
+                continue;
+            }
+
+            if let Err(e) = settle_sponsor_pools(&state).await {
+                tracing::warn!(target = "sponsor_settlement", "settlement round failed: {e}");
+            }
+        }
+    });
+}
+
+/// Un tour de règlement : un bloc `SponsorSettle` par asset ayant une dette.
+async fn settle_sponsor_pools(state: &AppState) -> anyhow::Result<()> {
+    use pms_storage::SponsorPoolStorage;
+    use pms_types::{PlainPayload, TxInput, TxOutput};
+    use rust_decimal::Decimal;
+
+    let pools = state.store.list_sponsor_pools()?;
+    let adapter = state.srv.adapter_arc();
+
+    for pool in pools {
+        let debt = pool.settleable();
+        if debt <= Decimal::ZERO {
+            continue;
+        }
+        let reserve = pms_types::sponsor_pool_address(&pool.asset_id);
+        let utxos = adapter.utxos_by_address(&reserve).await;
+
+        // Sélection largest-first jusqu'à couvrir la dette.
+        let mut sorted: Vec<_> = utxos
+            .into_iter()
+            .filter(|(_, o)| o.asset_id.is_none())
+            .filter_map(|(id, o)| {
+                Decimal::from_str_exact(&o.amount).ok().map(|v| (id, v))
+            })
+            .collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut inputs = Vec::new();
+        let mut selected = Decimal::ZERO;
+        for (id, amount) in sorted {
+            inputs.push(TxInput { out: id });
+            selected += amount;
+            if selected >= debt {
+                break;
+            }
+        }
+        if selected < debt {
+            // La réserve on-chain ne couvre pas la dette comptable. C'est une
+            // VIOLATION de l'invariant I1, pas un cas nominal : on alerte fort
+            // et on passe, plutôt que de forger un bloc qui serait rejeté.
+            tracing::error!(
+                target = "sponsor_settlement",
+                asset_id = %pool.asset_id,
+                "INVARIANT I1 VIOLÉ : réserve on-chain {selected} < dette {debt}"
+            );
+            continue;
+        }
+
+        let change = selected - debt;
+        let mut outputs = Vec::new();
+        if change > Decimal::ZERO {
+            outputs.push(TxOutput::new(reserve.clone(), change.to_string(), None));
+        }
+
+        let payload = PlainPayload::SponsorSettle {
+            asset_id: pool.asset_id.clone(),
+            inputs,
+            outputs,
+        };
+        match crate::api_fn::market::forge_persist_plain(state, payload, "SponsorSettle").await {
+            Ok(block_id) => tracing::info!(
+                target = "sponsor_settlement",
+                "⛽ {} : {debt} PMS brûlés depuis la réserve (block {block_id})",
+                pool.asset_id
+            ),
+            Err(e) => tracing::warn!(
+                target = "sponsor_settlement",
+                "{} : règlement rejeté — {}", pool.asset_id, e.internal_detail()
+            ),
+        }
+    }
+    Ok(())
+}

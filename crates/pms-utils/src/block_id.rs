@@ -55,6 +55,7 @@ pub fn compute_block_id(
                 PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
                 PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
                 PlainPayload::SponsorDeposit { .. } => "SponsorDeposit",
+                PlainPayload::SponsorSettle { .. } => "SponsorSettle",
                 PlainPayload::CustodialMint { .. } => "CustodialMint",
                 PlainPayload::BridgeLock { .. } => "BridgeLock",
                 PlainPayload::BridgeMint { .. } => "BridgeMint",

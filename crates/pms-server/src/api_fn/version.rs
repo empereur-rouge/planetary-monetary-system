@@ -148,7 +148,7 @@ use crate::api::AppState;
 /// renvoient 404, et le code d'erreur `5010` (GasPoolEmpty) n'existe plus. Son
 /// crédit n'était adossé à aucun PMS ; il est remplacé par la réserve PAR ASSET
 /// à contrepartie UTXO vérifiable (`GET /v1/sponsor/pool/{asset_id}`).
-pub const API_VERSION: u32 = 45;
+pub const API_VERSION: u32 = 46;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -283,6 +283,9 @@ mod tests {
         // v0.33.0: 44 → 45 (protocole 2.9 P2e : retrait du gas pool per-ledger —
         //          POST /admin/gas-pool/{deposit,withdraw} et
         //          GET /v1/gas-pool/{ledger_id} SUPPRIMÉS, code 5010 retiré).
-        assert_eq!(parsed.api_version, 45);
+        // v0.33.0: 45 → 46 (protocole 2.9 phase 3 : PlainPayload::SponsorSettle
+        //          + tâche de règlement ; GET /v1/sponsor/pool expose `settled`
+        //          et `settleable` qui bougent désormais).
+        assert_eq!(parsed.api_version, 46);
     }
 }

@@ -60,6 +60,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   désormais par `ownership::address_identity`, comme `validate_settlement` et
   `validate_token_burn_async` depuis v0.32.0.
 
+### Added (P3a — règlement des réserves : l'invariant I1 se referme)
+
+- **feat(consensus)** : `PlainPayload::SponsorSettle` — brûle depuis la réserve
+  d'un asset la dette de gaz que ses utilisateurs ont consommée. Coordinator-only
+  et **sans `unlocks`** : personne ne détient la clé d'une adresse `spool1…`,
+  donc aucune signature ne pourrait exister — même modèle que `BridgeLock`. Le
+  montant brûlé est **re-dérivé** de `SponsorPool::settleable()`, jamais lu d'un
+  champ déclaré, et le consensus exige `Σ inputs − Σ outputs == dette` exactement :
+  ni plus (on détruirait des dépôts non consommés), ni moins (la dette ne se
+  refermerait jamais). Gardes : tous les inputs viennent de la réserve de CET
+  asset, tout le change y retourne, et `validate_output_conditions` est appelé
+  **explicitement** — les payloads coordinator-only ne passent pas par ce contrôle
+  dans le pipeline, et un `MultiSig` malformé rendrait le change indépensable.
+- **feat(tasks)** : `spawn_sponsor_settlement_task` — un bloc par asset endetté,
+  à intervalle `[fees].sponsor_settle_interval_sec` (défaut 600 s, `0` = désactivé).
+  Porte le garde `read_only.is_armed()` obligatoire. Si la réserve on-chain ne
+  couvre pas la dette comptable, la tâche **alerte en `error!` et passe** : c'est
+  une violation de l'invariant I1, pas un cas nominal.
+- **changed(protocol)** : `DAG_VERSION` `3.18.0 → 3.19.0`. `API_VERSION` `45 → 46`.
+
 ### Removed (P2e — le gas pool per-ledger disparaît)
 
 - **BREAKING(api)** : `POST /admin/gas-pool/deposit`, `POST /admin/gas-pool/withdraw`

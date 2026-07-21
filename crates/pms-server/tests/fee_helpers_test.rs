@@ -82,6 +82,7 @@ fn base_fees_settings() -> FeesSettings {
         treasury_reward_percent: 0,
         burn_percent: 0,
         distribution_interval_sec: 600,
+        sponsor_settle_interval_sec: 0,
         daily_inflation_enabled: false,
         daily_inflation_interval_sec: 86400,
         annual_ceiling_percent: 10.0,

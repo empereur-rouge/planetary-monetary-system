@@ -87,6 +87,19 @@ pub fn validate_payload_authority(
         }
         PlainPayload::TokenCreate(_) => require_coordinator(signer_pk, policy, "TokenCreate"),
         PlainPayload::SftClassCreate(_) => require_coordinator(signer_pk, policy, "SftClassCreate"),
+        // SponsorSettle brûle depuis une adresse dont PERSONNE ne détient la
+        // clé : aucun `unlocks` ne peut exister, donc la seule autorité possible
+        // est la signature du bloc par le Coordinator — même modèle que
+        // BridgeLock. Le montant brûlé est re-dérivé au consensus, pas déclaré.
+        PlainPayload::SponsorSettle { inputs, .. } => {
+            require_coordinator(signer_pk, policy, "SponsorSettle")?;
+            if inputs.is_empty() {
+                return Err(ValidationError::Other(
+                    "SponsorSettle: at least one reserve input required",
+                ));
+            }
+            Ok(())
+        }
         PlainPayload::BridgeLock {
             inputs,
             dest_ledger_id,

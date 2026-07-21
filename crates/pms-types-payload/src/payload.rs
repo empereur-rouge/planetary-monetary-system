@@ -293,6 +293,35 @@ pub enum PlainPayload {
         /// adresse la réserve de l'asset.
         tx: Transaction,
     },
+    /// Brûle depuis la réserve d'un asset ce que ses utilisateurs ont déjà
+    /// consommé en gaz sponsorisé (protocole 2.9 §5.4). **Coordinator seulement.**
+    ///
+    /// # Pourquoi un règlement différé plutôt qu'un burn par transaction
+    ///
+    /// Si chaque transaction sponsorisée dépensait un UTXO de la réserve,
+    /// l'adresse deviendrait un point chaud et deux transactions concurrentes du
+    /// même token se disputeraient le même UTXO. La consommation n'est donc
+    /// qu'un compteur ; ce payload solde périodiquement la dette accumulée en UN
+    /// bloc, exactement comme la distribution des frais règle le `FeePool`.
+    ///
+    /// # Autorité
+    /// Comme [`PlainPayload::BridgeLock`], les `inputs` sont dépensés **sans
+    /// `unlocks`** : personne ne détient la clé d'une adresse `spool1…`, donc
+    /// aucune signature ne pourrait exister. La seule autorité est que le bloc
+    /// soit signé par le Coordinator — et le consensus **re-dérive lui-même** le
+    /// montant à brûler depuis `SponsorPool::settleable()`, il ne lit aucun
+    /// montant déclaré.
+    SponsorSettle {
+        /// Asset dont la réserve est soldée.
+        asset_id: String,
+        /// UTXOs de la réserve consommés. DOIVENT tous appartenir à
+        /// `sponsor_pool_address(asset_id)`.
+        inputs: Vec<TxInput>,
+        /// Change re-créé sur la réserve. La différence `Σ inputs − Σ outputs`
+        /// est le montant BRÛLÉ, et le consensus exige qu'elle soit égale à la
+        /// dette courante.
+        outputs: Vec<TxOutput>,
+    },
     /// Mint d'un asset custom (token fongible OU classe SFT) autorisé par la
     /// **signature du wallet `mint_authority`** embarquée — PAS par le token admin
     /// du DAG (protocole 2.8, provisionnement custodial). Modèle exact de
@@ -536,6 +565,10 @@ impl PlainPayload {
             // change du déposant). Les omettre rendrait le solde de l'adresse de
             // réserve invisible à l'indexeur — donc la preuve de réserve fausse.
             PlainPayload::SponsorDeposit { tx, .. } => Some(tx.outputs.clone()),
+            // SponsorSettle: le change recréé sur la réserve EST un UTXO créé —
+            // l'omettre ferait disparaître le reliquat aux yeux de l'indexeur,
+            // et donc de la preuve de réserve.
+            PlainPayload::SponsorSettle { outputs, .. } => Some(outputs.clone()),
             // No UTXO creation: Genesis, Milestone, ConfigUpdate, EncryptedReward,
             // TokenCreate, BridgeLock, Freeze, Unfreeze, ContractRegister,
             // ContractUpdate, LedgerOwnershipTransfer, CoordinatorKeyRotate, Nft.
