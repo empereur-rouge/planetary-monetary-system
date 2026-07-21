@@ -242,8 +242,9 @@ Appliques a **toutes** les 33 CFs (pas seulement aux CFs d'index) :
 | `pms-storage` | `src/rocks_store/config_storage.rs` | `ConfigStorage` : runtime config (cached 500ms), config history |
 | `pms-storage` | `src/rocks_store/token_registry.rs` | Token registry : register, get, list tokens custom (multi-asset) |
 | `pms-storage` | `src/rocks_store/contract_storage.rs` | `ContractStorage` : CRUD contrats, recherche par trigger (scan complet, nombre faible) |
-| `pms-storage` | `src/rocks_store/gas_pool_storage.rs` | `GasPoolStorage` : deposit, withdraw, consume gas (read-modify-write atomique) |
-| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER` (8), `DAG_VERSION` ("1.2.0"), type `MigError` |
+| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER` (**16**), `DAG_VERSION` (**"3.21.0"**), type `MigError` — cf. le tableau de versions du [[../MOC\|MOC]], seule source à jour |
+| `pms-storage` | `src/sponsor_pool_store.rs` | `SponsorPoolStorage` : comptabilité des réserves de sponsorisation, CF `sponsor_pools` (v0.33.0) |
+| `pms-storage` | `src/sponsor_allowlist_store.rs` | `SponsorAllowlistStorage` : allowlist par asset, CF `sponsor_allowlist` (v0.33.0) |
 | `pms-storage` | `src/lib.rs` | `DagSemVer`, `VersionCheck`, `check_dag_compatibility()` |
 | `pms-storage` | `src/traits.rs` | Trait `DagStorage` : interface abstraite pour le stockage DAG |
 | `pms-storage` | `src/store.rs` | Enum `PutResult` : `Inserted`, `AlreadyExists`, `Rejected` |

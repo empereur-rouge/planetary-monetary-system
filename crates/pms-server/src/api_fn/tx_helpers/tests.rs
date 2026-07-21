@@ -40,8 +40,6 @@ fn test_fees_settings() -> pms_config::FeesSettings {
         emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
         burn_rate_bps: 0,
-        gas_per_tx: None,
-        gas_pool_min_balance: None,
         contract_deployment_fee: None,
         storage_fee_per_kb: None,
         dynamic_fee_enabled: false,
@@ -90,8 +88,6 @@ fn resolve_full_override() {
         treasury_fee_percent: Some(20),
         coordinator_fee_percent: Some(80),
         burn_rate_bps: Some(3000),
-        gas_per_tx: Some("0.002".into()),
-        gas_pool_min_balance: Some("20.0".into()),
         contract_deployment_fee: Some("50.0".into()),
         storage_fee_per_kb: Some("0.05".into()),
     };
@@ -114,8 +110,6 @@ fn resolve_full_override() {
     assert_eq!(eff.coordinator_fee_percent, 80);
     // Economics overrides
     assert_eq!(eff.burn_rate_bps, 3000);
-    assert_eq!(eff.gas_per_tx, Some("0.002".into()));
-    assert_eq!(eff.gas_pool_min_balance, Some("20.0".into()));
     assert_eq!(eff.contract_deployment_fee, Some("50.0".into()));
     assert_eq!(eff.storage_fee_per_kb, Some("0.05".into()));
 }

@@ -810,12 +810,6 @@ pub struct FeesSettings {
     /// Percentage of tx fees permanently burned (basis points). 3000 = 30%. Default: 0 (disabled).
     #[serde(default)]
     pub burn_rate_bps: u32,
-    /// Gas cost per transaction on custom ledgers (deducted from ledger's gas pool). Default: None (disabled).
-    #[serde(default)]
-    pub gas_per_tx: Option<String>,
-    /// Minimum gas pool balance before ledger goes read-only. Default: None.
-    #[serde(default)]
-    pub gas_pool_min_balance: Option<String>,
     /// Fee for deploying/registering a smart contract. Default: None.
     #[serde(default)]
     pub contract_deployment_fee: Option<String>,
@@ -1055,10 +1049,6 @@ pub struct LedgerFeesOverride {
     // Economics overrides
     #[serde(default)]
     pub burn_rate_bps: Option<u32>,
-    #[serde(default)]
-    pub gas_per_tx: Option<String>,
-    #[serde(default)]
-    pub gas_pool_min_balance: Option<String>,
     #[serde(default)]
     pub contract_deployment_fee: Option<String>,
     #[serde(default)]

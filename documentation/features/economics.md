@@ -1,11 +1,11 @@
 ---
 tags: [feature]
 created: 2026-03-14
-updated: 2026-03-14
-version: v0.3.0
+updated: 2026-07-21
+version: v0.33.0
 ---
 
-# Economics System (Fee Burn, Gas Pool, Dynamic Fees)
+# Economics System (Fee Burn, Dynamic Fees, Storage Fees)
 
 ## Résumé
 
@@ -13,7 +13,17 @@ Le système Economics (v0.3.0) introduit six mécanismes économiques complémen
 
 **Fee Burn** retire définitivement une fraction configurable des frais de transaction de la circulation, créant une pression déflationniste sur l'offre de PMS. Le taux est exprimé en basis points (bps) et appliqué lors de chaque distribution de fees par le Coordinator.
 
-**Gas Pool** est un mécanisme anti-spam per-ledger. Chaque [[multi-ledger|ledger]] custom (non "main") possède un pool de gas qui doit être approvisionné en PMS. Chaque transaction sur un ledger custom consomme du gas depuis son pool. Quand le pool est épuisé (ou sous le seuil minimum), le ledger devient read-only jusqu'à réapprovisionnement.
+> ⚠️ **Le Gas Pool per-ledger a été SUPPRIMÉ en v0.33.0** (protocole 2.9, phase
+> P2e) et remplacé par la [[gas-sponsorship|sponsorisation du gaz par asset]].
+> Raison : il n'était **adossé à rien**. `POST /admin/gas-pool/deposit` était un
+> `put_cf` direct — aucun PMS n'était débité de qui que ce soit, aucun bloc DAG
+> n'était forgé, ce qui violait la règle « toute mutation d'état persistante DOIT
+> être un bloc DAG ». Il était par ailleurs keyé par `ledger_id` et non par
+> asset, admin-only (le créateur d'un token ne pouvait pas l'approvisionner), et
+> son `try_consume_gas` débitait **à la tentative, pas au succès**, sans lock —
+> deux transactions concurrentes lisaient le même solde et le dépensaient deux
+> fois. La section 2 ci-dessous est conservée à titre d'**historique** ; rien de
+> ce qu'elle décrit n'existe encore dans le code.
 
 **Dynamic Fees** ajuste automatiquement les frais de transaction en fonction de la congestion du réseau. Un `TpsTracker` mesure le nombre de blocs persistés dans une fenêtre glissante de 60 secondes. Quand le TPS dépasse le `target_tps` configuré, un multiplicateur (jusqu'à `max_fee_multiplier`) est appliqué aux frais.
 
@@ -44,17 +54,19 @@ Lors de la [[fee-distribution|distribution automatique des fees]] (`perform_fee_
 - **Plafond** : 10 000 bps (100%, cap automatique si dépassé)
 - **Précision** : 8 décimales (`round_dp(8)`)
 
-### 2. Gas Pool (Anti-spam per-ledger)
+### 2. ~~Gas Pool (Anti-spam per-ledger)~~ — SUPPRIMÉ en v0.33.0
 
-Chaque ledger custom possède un `GasPool` avec :
-- `balance` : solde courant en PMS
-- `total_consumed` : cumul du gas consommé (à vie)
-- `total_deposited` : cumul des dépôts (à vie)
-- `created_at` : timestamp de création
+**Historique uniquement.** Chaque ledger custom possédait un `GasPool`
+(`balance`, `total_consumed`, `total_deposited`, `created_at`), débité à chaque
+transaction, le ledger passant read-only sous le seuil minimum.
 
-Le gas est consommé atomiquement (`read -> deduct -> write`) à chaque transaction. Si `balance - gas_per_tx < min_balance`, la transaction est rejetée avec `402 Payment Required`.
+Ce qui l'a remplacé : une **réserve par asset**, adossée à de vrais UTXOs PMS sur
+une adresse dérivée sans clé (`spool1…`), approvisionnée par l'émetteur via un
+bloc DAG signé, avec un invariant vérifiable par n'importe qui —
+`Σ UTXOs(réserve) == deposited − settled`. Voir [[gas-sponsorship]].
 
-Le pool est auto-créé avec un solde de 0 lors de la création d'un nouveau ledger (`admin_create_ledger`).
+La migration `mig_13_to_14` **purge** la CF `gas_pools` sans rien reporter : ces
+soldes n'étaient adossés à aucun PMS, les migrer aurait transformé du crédit
 
 ### 3. Dynamic Fees (Tarification par congestion)
 
@@ -96,10 +108,6 @@ Lors de l'enregistrement d'un nouveau [[smart-contracts|contrat]] (`POST /admin/
 # 0 = disabled, 3000 = 30%, 10000 = 100%
 burn_rate_bps = 3000
 
-# Gas Pool — Per-ledger anti-spam
-gas_per_tx = "0.001"            # Gas consumed per transaction on custom ledgers
-gas_pool_min_balance = "10.0"   # Minimum pool balance before ledger goes read-only
-
 # Dynamic Fees — Congestion-based multiplier
 dynamic_fee_enabled = true
 target_tps = 100                # Fees increase above this TPS
@@ -128,8 +136,6 @@ prefix = "custom"
 
 [ledgers.fees]
 burn_rate_bps = 5000              # Override: 50% burn
-gas_per_tx = "0.002"              # Override: higher gas cost
-gas_pool_min_balance = "20.0"
 contract_deployment_fee = "50.0"
 storage_fee_per_kb = "0.05"
 ```
@@ -174,25 +180,17 @@ Toutes les valeurs Economics sont modifiables à chaud via des transactions `Con
 | `pms-types-economics` | `crates/pms-types-economics/src/lib.rs` | Types partagés : `GasPool`, `FeeBurnResult`, `DynamicFeeInfo` |
 | `pms-economics` | `crates/pms-economics/src/lib.rs` | Module racine, ré-export des sous-modules |
 | `pms-economics` | `crates/pms-economics/src/fee_burn.rs` | Logique de calcul du burn (basis points) |
-| `pms-economics` | `crates/pms-economics/src/gas_pool.rs` | Logique du gas pool : `consume()`, `deposit()`, `withdraw()`, `can_consume()` |
 | `pms-economics` | `crates/pms-economics/src/dynamic_fee.rs` | `TpsTracker` : rolling window TPS + multiplicateur de congestion |
 | `pms-economics` | `crates/pms-economics/src/storage_fee.rs` | Calcul du storage fee par KB |
-| `pms-storage` | `crates/pms-storage/src/gas_pool_store.rs` | Trait `GasPoolStorage` : interface CRUD pour les gas pools |
-| `pms-storage` | `crates/pms-storage/src/rocks_store/gas_pool_storage.rs` | Implémentation RocksDB de `GasPoolStorage` |
 | `pms-storage` | `crates/pms-storage/src/rocks_store/node_rewards_storage.rs` | `increment_total_burned()` / `get_total_burned()` : persistance du cumul brûlé |
-| `pms-storage` | `crates/pms-storage/src/rocks_store/store.rs` | CFs `gas_pools` et `ledger_subscriptions` dans `CF_NAMES` et `new()` |
-| `pms-config` | `crates/pms-config/src/config.rs` | `FeesSettings` : champs `burn_rate_bps`, `gas_per_tx`, `gas_pool_min_balance`, `contract_deployment_fee`, `storage_fee_per_kb`, `dynamic_fee_enabled`, `target_tps`, `max_fee_multiplier`, `cross_ledger_fee_multiplier`, `ledger_annual_fee_pms` |
+| `pms-storage` | `crates/pms-storage/src/rocks_store/store.rs` | CFs `sponsor_pools`, `sponsor_allowlist` et `ledger_subscriptions` dans `CF_NAMES` et `new()` (`gas_pools` est conservée VIDE : RocksDB refuse d'ouvrir une base dont un CF n'est pas déclaré) |
+| `pms-config` | `crates/pms-config/src/config.rs` | `FeesSettings` : champs `burn_rate_bps`, `contract_deployment_fee`, `storage_fee_per_kb`, `dynamic_fee_enabled`, `target_tps`, `max_fee_multiplier`, `cross_ledger_fee_multiplier`, `ledger_annual_fee_pms` |
 | `pms-config` | `crates/pms-config/src/config.rs` | `LedgerFeesOverride` : overrides per-ledger pour les champs economics |
 | `pms-config` | `crates/pms-config/src/runtime.rs` | `RuntimeConfig` : champs `burn_rate_bps`, `contract_deployment_fee`, `storage_fee_per_kb`, `dynamic_fee_enabled`, `target_tps`, `max_fee_multiplier` |
 | `pms-config` | `crates/pms-config/src/runtime.rs` | `ConfigUpdate` : variantes `SetBurnRate`, `SetContractDeploymentFee`, `SetStorageFeePerKb`, `SetDynamicFee` |
 | `pms-server` | `crates/pms-server/src/fee_distribution.rs` | `perform_fee_distribution()` : intégration du burn dans la distribution des fees |
 | `pms-server` | `crates/pms-server/src/api.rs` | `AppState.tps_tracker` : instance partagée du `TpsTracker` (60s window) |
-| `pms-server` | `crates/pms-server/src/api_fn/gas_pool.rs` | Endpoints API gas pool : deposit, withdraw, get |
-| `pms-server` | `crates/pms-server/src/api_fn/tx_helpers.rs` | `try_consume_gas()`, `dynamic_fee_multiplier()`, `load_storage_fee_per_kb()`, `load_burn_rate_bps()`, `load_contract_deployment_fee()`, `EffectiveFees` |
-| `pms-server` | `crates/pms-server/src/api_fn/transaction.rs` | Intégration gas pool dans `wallet_send_tx()` |
-| `pms-server` | `crates/pms-server/src/api_fn/wallet_factory.rs` | Intégration gas pool dans `wallet_send_simple()` |
-| `pms-server` | `crates/pms-server/src/api_fn/nft.rs` | Intégration gas pool + storage fee dans `mint_nft()`, `burn_nft()`, etc. |
-| `pms-server` | `crates/pms-server/src/api_fn/blocks.rs` | Intégration gas pool dans `submit_block()` |
+| `pms-server` | `crates/pms-server/src/api_fn/tx_helpers/` | `dynamic_fee_multiplier()`, `load_storage_fee_per_kb()`, `load_burn_rate_bps()`, `load_contract_deployment_fee()`, `EffectiveFees` |
 | `pms-server` | `crates/pms-server/src/api_fn/bridge.rs` | Intégration cross-ledger fee dans `admin_bridge_transfer()` |
 | `pms-server` | `crates/pms-server/src/api_fn/contracts.rs` | Intégration contract deployment fee dans `register_contract()` |
 | `pms-server` | `crates/pms-server/src/api_fn/supply.rs` | `total_burned` exposé dans la réponse de `GET /v1/supply` |
@@ -202,24 +200,19 @@ Toutes les valeurs Economics sont modifiables à chaud via des transactions `Con
 | Fonction | Fichier | Description |
 |----------|---------|-------------|
 | `calculate_fee_burn(total_fees, burn_rate_bps)` | `crates/pms-economics/src/fee_burn.rs` | Calcule la portion brûlée vs distribuable. Retourne `FeeBurnResult { burned, distributable }`. Précision 8 décimales, cap à 10 000 bps. |
-| `can_consume(pool, gas_per_tx, min_balance)` | `crates/pms-economics/src/gas_pool.rs` | Vérifie si le pool a assez de gas pour une transaction (sans modifier l'état). |
-| `consume(pool, gas_per_tx, min_balance)` | `crates/pms-economics/src/gas_pool.rs` | Déduit le gas du pool. Retourne `Err(GasPoolError::InsufficientGas)` si insuffisant. Met à jour `balance` et `total_consumed`. |
-| `deposit(pool, amount)` | `crates/pms-economics/src/gas_pool.rs` | Ajoute du PMS au pool. Rejette les montants <= 0. Met à jour `balance` et `total_deposited`. |
-| `withdraw(pool, amount)` | `crates/pms-economics/src/gas_pool.rs` | Retire du PMS du pool. Rejette si `amount > balance`. |
 | `TpsTracker::new(window_secs)` | `crates/pms-economics/src/dynamic_fee.rs` | Crée un tracker avec fenêtre glissante (défaut 60s). |
 | `TpsTracker::record_block()` | `crates/pms-economics/src/dynamic_fee.rs` | Enregistre un timestamp de bloc (appelé après chaque `persist_block` réussi dans `persist_and_broadcast()`). |
 | `TpsTracker::current_tps()` | `crates/pms-economics/src/dynamic_fee.rs` | Calcule le TPS courant (blocs dans la fenêtre / durée fenêtre). Prune automatiquement les entrées obsolètes. |
 | `TpsTracker::fee_multiplier(target_tps, max_multiplier)` | `crates/pms-economics/src/dynamic_fee.rs` | Retourne `max(1.0, current_tps / target_tps)` plafonné à `max_multiplier`. |
 | `TpsTracker::info(target_tps, max_multiplier)` | `crates/pms-economics/src/dynamic_fee.rs` | Retourne `DynamicFeeInfo { current_tps, target_tps, multiplier }` pour diagnostics/API. |
 | `calculate_storage_fee(payload_bytes, fee_per_kb)` | `crates/pms-economics/src/storage_fee.rs` | Calcule `ceil(bytes / 1024) * fee_per_kb`. Minimum 1 KB. |
-| `try_consume_gas(state)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Wrapper d'intégration : consomme du gas pour les ledgers custom (no-op pour "main"). Appelé dans tous les tx handlers. |
-| `dynamic_fee_multiplier(store, tps_tracker)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge la RuntimeConfig, retourne le multiplicateur Decimal (1.0 si désactivé). |
-| `load_storage_fee_per_kb(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge le fee per KB (priorité RuntimeConfig > EffectiveFees). |
-| `load_burn_rate_bps(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge le taux de burn (priorité RuntimeConfig > EffectiveFees). |
-| `load_contract_deployment_fee(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge le fee de déploiement de contrat. |
-| `resolve_effective_fees(global, ledger_override)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Fusionne la config globale avec les overrides per-ledger. |
+| `dynamic_fee_multiplier(store, tps_tracker)` | `crates/pms-server/src/api_fn/tx_helpers/` | Charge la RuntimeConfig, retourne le multiplicateur Decimal (1.0 si désactivé). |
+| `load_storage_fee_per_kb(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers/` | Charge le fee per KB (priorité RuntimeConfig > EffectiveFees). |
+| `load_burn_rate_bps(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers/` | Charge le taux de burn (priorité RuntimeConfig > EffectiveFees). |
+| `load_contract_deployment_fee(store, eff)` | `crates/pms-server/src/api_fn/tx_helpers/` | Charge le fee de déploiement de contrat. |
+| `resolve_effective_fees(global, ledger_override)` | `crates/pms-server/src/api_fn/tx_helpers/` | Fusionne la config globale avec les overrides per-ledger. |
 | `perform_fee_distribution(state, parent_id)` | `crates/pms-server/src/fee_distribution.rs` | Distribution automatique des fees : calcule le burn, distribue le reste aux nodes/treasury, crée un bloc Mint. Appelle `calculate_fee_burn()` et `increment_total_burned()`. |
-| `persist_and_broadcast(state, wb)` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Persiste un bloc et appelle `tps_tracker.record_block()` pour alimenter le calcul de TPS. |
+| `persist_and_broadcast(state, wb)` | `crates/pms-server/src/api_fn/tx_helpers/` | Persiste un bloc et appelle `tps_tracker.record_block()` pour alimenter le calcul de TPS. |
 | `increment_total_burned(amount)` | `crates/pms-storage/src/rocks_store/node_rewards_storage.rs` | Incrémente atomiquement le cumul brûlé dans RocksDB (CF `node_fee_pool`, clé `total_burned`). |
 | `get_total_burned()` | `crates/pms-storage/src/rocks_store/node_rewards_storage.rs` | Lit le cumul brûlé depuis RocksDB. |
 
@@ -227,9 +220,6 @@ Toutes les valeurs Economics sont modifiables à chaud via des transactions `Con
 
 | Méthode | Path | Description |
 |---------|------|-------------|
-| `POST` | `/admin/gas-pool/deposit` | Déposer du PMS dans le gas pool d'un ledger. Body: `{ "ledger_id": "...", "amount": "50.0" }`. Requiert admin auth. Retourne `{ "status": "ok", "new_balance": "..." }`. |
-| `POST` | `/admin/gas-pool/withdraw` | Retirer du PMS du gas pool d'un ledger. Body: `{ "ledger_id": "...", "amount": "10.0" }`. Requiert admin auth. Retourne 402 si solde insuffisant. |
-| `GET` | `/v1/gas-pool/{ledger_id}` | Consulter le gas pool d'un ledger (public). Retourne `{ "ledger_id", "balance", "total_consumed", "total_deposited", "created_at" }`. Retourne 404 si pas de pool. |
 | `GET` | `/v1/supply` | Supply en circulation. Inclut le champ `total_burned` (cumul des fees brûlées). |
 | `POST` | `/admin/config` | Hot-swap de la RuntimeConfig. Supporte `SetBurnRate`, `SetContractDeploymentFee`, `SetStorageFeePerKb`, `SetDynamicFee`, et `BatchUpdate`. |
 | `GET` | `/admin/config` | Lire la RuntimeConfig courante (inclut tous les champs Economics). |
@@ -240,11 +230,11 @@ Toutes les valeurs Economics sont modifiables à chaud via des transactions `Con
 
 | Column Family | Clé | Valeur | Usage |
 |---------------|-----|--------|-------|
-| `gas_pools` | `ledger_id` (bytes) | `GasPool` (JSON) | Stockage des gas pools per-ledger. Opérations atomiques read-modify-write. |
+| ~~`gas_pools`~~ | — | — | **Vidée par `mig_13_to_14`** (v0.33.0) et plus jamais écrite. La CF reste DÉCLARÉE : RocksDB refuse d'ouvrir une base contenant un CF non déclaré, et les bases existantes la contiennent. Remplacée par `sponsor_pools` — voir [[gas-sponsorship]]. |
 | `ledger_subscriptions` | `ledger_id` (bytes) | `LedgerSubscription` (JSON) | Stockage des abonnements annuels per-ledger (réservé, pas encore implémenté dans les handlers). |
 | `node_fee_pool` | `"total_burned"` (bytes) | Decimal string (ex: `"1523.45"`) | Cumul des fees brûlées. Incrémenté atomiquement à chaque distribution. |
 
-**Note** : Les deux CFs `gas_pools` et `ledger_subscriptions` sont déclarés dans :
+**Note** : Les CFs sont déclarés dans :
 - `RocksStore::CF_NAMES` (constante statique pour `open_db_multi_prefix()`)
 - Le tableau inline dans `RocksStore::new()` (pour les ouvertures single-prefix)
 
@@ -312,8 +302,10 @@ Structure résolue qui fusionne la config globale avec les overrides per-ledger.
 pub struct EffectiveFees {
     // ... (champs pré-existants) ...
     pub burn_rate_bps: u32,
-    pub gas_per_tx: Option<String>,
-    pub gas_pool_min_balance: Option<String>,
+    // `gas_per_tx` et `gas_pool_min_balance` ont été RETIRÉS en v0.33.0 avec le
+    // gas pool per-ledger : plus aucun code de production ne les lisait, seules
+    // des fixtures de test les initialisaient. Les laisser lisibles dans un TOML
+    // aurait laissé croire à un opérateur qu'ils avaient encore un effet.
     pub contract_deployment_fee: Option<String>,
     pub storage_fee_per_kb: Option<String>,
 }
@@ -369,27 +361,22 @@ Chaque fonction `load_*` dans `tx_helpers.rs` suit cette priorité :
 - Si la valeur est non-nulle dans RuntimeConfig, l'utilise
 - Sinon, fallback sur `EffectiveFees` (qui est déjà la fusion de global + ledger override)
 
-### 3. Création de Ledger et Gas Pool
+### 3. ~~Création de Ledger et Gas Pool~~ — SUPPRIMÉ en v0.33.0
 
-Lors de la création d'un nouveau [[multi-ledger|ledger]] (`POST /admin/ledgers/create`) :
-1. Le ledger est enregistré dans le `LedgerManager`
-2. Un `GasPool` est auto-créé avec `balance: 0` via `put_gas_pool()`
-3. L'administrateur doit ensuite approvisionner le pool via `POST /admin/gas-pool/deposit`
-4. Sans gas, toutes les transactions sur ce ledger sont rejetées avec `402 Payment Required`
+Un `GasPool` n'est plus auto-créé à la création d'un ledger, et aucun
+approvisionnement admin n'est requis. La réserve est désormais **par asset** et
+créée au premier dépôt (ou dotée d'une franchise d'amorçage à la création du
+token) — voir [[gas-sponsorship]].
 
-### 4. Transaction Handlers
+### 4. ~~Transaction Handlers — `try_consume_gas()`~~ — SUPPRIMÉ en v0.33.0
 
-Tous les handlers de transaction (6 points d'entrée) appellent `try_consume_gas()` en début de traitement :
-
-| Handler | Fichier | Commentaire |
-|---------|---------|-------------|
-| `wallet_send_tx()` | `transaction.rs` | Transferts signés par le client |
-| `wallet_send_simple()` | `wallet_factory.rs` | Transferts simplifiés (clé privée en body) |
-| `submit_block()` | `blocks.rs` | Soumission de bloc générique |
-| `mint_nft()` | `nft.rs` | Mint de NFT (+ storage fee sur metadata) |
-| `burn_nft()` | `nft.rs` | Burn de NFT |
-| `burn_nft_simple()` | `nft.rs` | Burn de NFT simplifié |
-| `burn_nft_batch_simple()` | `nft.rs` | Burn de NFT par lot |
+Les six points d'entrée appelaient `try_consume_gas()` en début de traitement.
+C'était doublement faux : le gas était consommé **à la tentative, pas au succès**
+(aucun refund si la transaction échouait ensuite), et le read-modify-write
+n'était protégé par aucun lock. La facturation passe désormais par
+`quote_transfer_gas` et le débit de réserve est appliqué **au commit-point du
+bloc**, sous un lock par asset et dans le même `WriteBatch` — un rejet ne peut
+plus laisser de débit derrière lui.
 
 ### 5. TPS Tracking
 

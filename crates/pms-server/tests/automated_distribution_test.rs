@@ -249,8 +249,6 @@ async fn test_automated_fee_distribution() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,

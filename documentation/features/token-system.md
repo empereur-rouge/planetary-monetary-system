@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2025-12-28
-updated: 2026-03-14
-version: v0.3.0
+updated: 2026-07-21
+version: v0.33.0
 ---
 
 # Token System (Multi-Asset)
@@ -18,6 +18,25 @@ Le systeme repose sur :
 - Un **modele UTXO multi-asset** avec validation per-asset (conservation stricte par asset_id).
 - Des **endpoints admin** pour la creation et le minting de tokens, avec verification de la `max_supply`.
 - La **separation des frais** : les frais de transaction sont toujours payes en PMS natif, meme pour les transferts de tokens custom.
+
+## Sponsorisation du gaz (v0.33.0)
+
+`TokenMetadata` porte quatre champs qui décident **qui paie le gaz** des
+transferts de ce token :
+
+| Champ | Type | Rôle |
+|---|---|---|
+| `gas_sponsor_mode` | `Disabled` \| `Preferred` \| `Required` | qui paie (défaut `Disabled` = l'utilisateur) |
+| `gas_rate` | `Option<String>` | prix déclaré d'une unité, en PMS (8 décimales), borné par un couloir gouverné |
+| `sponsor_limits` | `Option<SponsorLimits>` | garde-fous anti-vidange du pool |
+| `sponsor_version` | `u64` | compteur monotone anti-rejeu des autorisations |
+
+Renseignables à la création (`POST /v1/tokens/create`) et modifiables ensuite via
+`POST /v1/sponsor/policy`, **autorisé par la signature du `creator`** et jamais
+par le token admin. Détail complet : [[gas-sponsorship]].
+
+Sans `gas_rate`, seul le plancher réseau s'applique — c'est le comportement par
+défaut de tout token qui n'a pas déclaré de prix.
 
 ## Configuration
 
@@ -354,3 +373,4 @@ Les UTXOs de tokens custom sont stockes de la meme maniere que les UTXOs PMS, av
 | 2026-02-16 | Renforcement du systeme de fees avec precision BPS et validation stricte |
 | 2026-02-27 | Optimisation UTXO : fix deadlock + scaling pour 3M UTXOs (impacte le cache multi-asset) |
 | 2026-03-01 | Ajout de `validate_token_metadata` pour validation exhaustive avant enregistrement |
+- [[gas-sponsorship]] — qui paie le gaz d'un transfert de ce token

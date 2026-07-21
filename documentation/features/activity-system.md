@@ -360,7 +360,19 @@ Un cas spécial : dans un `TxUtxo`, si une adresse reçoit exactement le montant
 - **Migration 3->4** (`mig_3_to_4`) : backfill du CF `addr_activity` pour tous les blocs existants.
 - **Migration 4->5** (`mig_4_to_5`) : backfill du CF `addr_type_activity` pour tous les blocs existants.
 - **Migration 5->6** (`mig_5_to_6`) : ré-indexation des TxUtxo pour corriger les fee outputs (Transfer -> Fee) et re-calcul des `activity_items`.
-- Version actuelle du schéma : `CURRENT_VER = 8` (les migrations 6->7 et 7->8 concernent d'autres fonctionnalités).
+- Version actuelle du schéma : voir le tableau de versions du [[../MOC|MOC]] —
+  **ne pas recopier la valeur ici**, c'est ce qui l'avait laissée bloquée à `8`
+  pendant huit incréments.
+- **v0.33.0** : nouvelle `ActivityCategory::Sponsor` (discriminant `11`) et les
+  types `sponsor_deposit`, `sponsor_deposit_change`, `sponsor_settle`,
+  `sponsor_withdraw`, `sponsor_withdraw_received`, `sponsor_policy_update`,
+  `sponsor_allowlist_update` — cf. [[gas-sponsorship]].
+- **v0.33.0 (correctif)** : le cache d'activité (TTL 30 s) n'était **jamais
+  invalidé** et `ActivityCache::invalidate_address` n'avait aucun appelant. La
+  première réponse calculée pour une adresse gelait son activité pendant tout le
+  TTL : n'importe quel bloc ultérieur la touchant restait invisible, bien que
+  persisté et indexé. Corrigé par `run_cache_invalidation_loop`, branchée sur
+  `BlockPersisted`.
 
 ### Avec le système admin
 

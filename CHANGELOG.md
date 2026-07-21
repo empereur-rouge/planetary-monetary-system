@@ -15,6 +15,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > l'émetteur qui provisionne une réserve, et quand elle est vide les
 > transactions de ce token sont refusées.
 
+### Documentation & Removed (phase 5 — le manuel rattrape le code)
+
+- **docs(vault) — nouvelle fiche [[gas-sponsorship]]** : modèle, formule,
+  franchise d'amorçage, réserve et invariant I1, garde-fous anti-vidange, les
+  trois signing messages, tables crates/fonctions/endpoints, les 9 séquences
+  prouvées par les tests e2e, et une section **Limites connues** explicite.
+- **docs(MOC) — le tableau de versions avait dérivé de très loin** : il annonçait
+  `Software 0.8.0`, `CURRENT_VER 10`, `DAG_VERSION 2.0.0`, `API_VERSION 12`, soit
+  respectivement 25, 6, 21 et 40 incréments de retard. Corrigé, avec une note
+  rappelant que le vérifier fait partie de la checklist de fin de conversation.
+- **docs(economics) — la fiche décrivait tout un sous-système SUPPRIMÉ** : le gas
+  pool per-ledger, ses quatre fichiers source (tous inexistants depuis P2e), ses
+  trois endpoints (tous retirés), sa CF et son `try_consume_gas`. C'est la forme
+  de doc périmée la plus dangereuse : elle décrit un système que le lecteur
+  essaierait d'utiliser. Sections marquées SUPPRIMÉ avec le pourquoi du
+  remplacement, lignes de tables pointant vers des fichiers absents retirées.
+- **docs** : `token-system` documente les quatre champs de sponsorisation ;
+  `activity-system` documente la catégorie `Sponsor`, les nouveaux types
+  d'activité et le correctif du cache ; `storage-rocksdb` cite les deux nouveaux
+  traits de stockage. Les deux fiches qui recopiaient une valeur de `CURRENT_VER`
+  renvoient désormais au MOC — c'est ce recopiage qui les avait figées.
+- **docs(api/error-codes)** : voir la section P4b — `5010` marqué retiré,
+  `5011`/`5012`/`5013` documentés avec l'action attendue côté client.
+
+### Removed
+
+- **`gas_per_tx` et `gas_pool_min_balance` retirés de la configuration**
+  (`FeesSettings`, `LedgerFeesOverride`, `EffectiveFees`). Plus aucun code de
+  production ne les lisait depuis P2e — seules des fixtures de test les
+  initialisaient à `None`. Les laisser lisibles dans un TOML laissait croire à un
+  opérateur qu'ils avaient encore un effet sur la facturation, alors qu'ils n'en
+  avaient plus aucun. Aucune config livrée ne les portait, donc pas de breaking
+  change opérationnel.
+
 ### Fixed (P2f — le dernier waiver du moteur est mort)
 
 - **fix(market) — `market_settle` n'offre plus de ventes gratuites** : quand

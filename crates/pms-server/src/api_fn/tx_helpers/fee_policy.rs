@@ -32,8 +32,6 @@ pub struct EffectiveFees {
     pub coordinator_fee_percent: u8,
     // Economics
     pub burn_rate_bps: u32,
-    pub gas_per_tx: Option<String>,
-    pub gas_pool_min_balance: Option<String>,
     pub contract_deployment_fee: Option<String>,
     pub storage_fee_per_kb: Option<String>,
 }
@@ -60,8 +58,6 @@ pub fn resolve_effective_fees(
             treasury_fee_percent: global.treasury_fee_percent,
             coordinator_fee_percent: global.coordinator_fee_percent,
             burn_rate_bps: global.burn_rate_bps,
-            gas_per_tx: global.gas_per_tx.clone(),
-            gas_pool_min_balance: global.gas_pool_min_balance.clone(),
             contract_deployment_fee: global.contract_deployment_fee.clone(),
             storage_fee_per_kb: global.storage_fee_per_kb.clone(),
         },
@@ -116,14 +112,6 @@ pub fn resolve_effective_fees(
                 .coordinator_fee_percent
                 .unwrap_or(global.coordinator_fee_percent),
             burn_rate_bps: ov.burn_rate_bps.unwrap_or(global.burn_rate_bps),
-            gas_per_tx: ov
-                .gas_per_tx
-                .clone()
-                .or_else(|| global.gas_per_tx.clone()),
-            gas_pool_min_balance: ov
-                .gas_pool_min_balance
-                .clone()
-                .or_else(|| global.gas_pool_min_balance.clone()),
             contract_deployment_fee: ov
                 .contract_deployment_fee
                 .clone()

@@ -61,7 +61,8 @@ updated: 2026-07-10
 | [[compliance]] | Gel d'adresses, saisie de fonds, inversion de transactions |
 | [[protocol-primitives]] | Time-lock UTXO, MultiSig/HashLock, mint contraint, demurrage, preuve de réserves (v0.10.0) |
 | [[smart-contracts]] | Contrats déclaratifs (triggers: NFT burn, token burn) |
-| [[economics]] | Fee burn, gas pool, dynamic fees, storage fees, cross-ledger fee |
+| [[economics]] | Fee burn, dynamic fees, storage fees, cross-ledger fee (le gas pool per-ledger est **supprimé** — voir [[gas-sponsorship]]) |
+| [[gas-sponsorship]] | Sponsorisation du gaz par l'émetteur : l'utilisateur d'un token custom ne détient jamais de PMS, l'émetteur provisionne une réserve, pool vide = refus (protocole 2.9, v0.33.0) |
 | [[budget-emission]] | Budget d'émission partagé, couloir gouverné, gate anti-double-mint (v0.12.0) |
 | [[bridge]] | Transferts cross-ledger (lock/mint) |
 | [[activity-system]] | Index par adresse/type, pré-calcul, cache LRU, SSE streaming |
@@ -115,11 +116,15 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.8.0` |
-| Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `10` |
-| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `2.0.0` |
-| P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `2` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `12` |
+| Software | `Cargo.toml` (workspace) | `0.33.0` |
+| Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `16` |
+| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.21.0` |
+| P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `52` |
+
+> Ce tableau avait dérivé de très loin (il annonçait `0.8.0` / `CURRENT_VER 10` /
+> `DAG_VERSION 2.0.0` / `API_VERSION 12`). Le vérifier fait partie de la
+> checklist de fin de conversation, au même titre que le CHANGELOG.
 
 Voir [[../../CHANGELOG|CHANGELOG.md]] pour l'historique complet des versions.
 
