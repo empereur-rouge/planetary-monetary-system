@@ -346,6 +346,22 @@ le confort. Ils sont refermés, et le protocole passe `DAG_VERSION 3.24.0 → 3.
 - ⚠️ **Mixed-version P2P** : un nœud 3.25.x REJETTE une cession que 3.26.x accepte
   → divergence de consensus. Upgrade coordonné requis avant d'émettre de tels blocs.
 
+### Infrastructure
+
+- **`scripts/deploy-{testnet,mainnet}.sh` demandent le mode restreint.** Question
+  ajoutée au bloc « Select Actions », **défaut `N` y compris sous `--yes`** :
+  fermer la boucle est un engagement que l'opérateur prend, un déploiement
+  non-interactif ne doit pas le prendre à sa place — et le lever coûte 45 jours.
+- L'activation passe par **`propose` + `enact`** après le check de connectivité,
+  pas par une écriture de config : `restricted_mode` est un paramètre gouverné,
+  l'écrire dans le TOML n'aurait aucun effet. L'enact est immédiat parce que
+  fermer est un resserrage (timelock nul).
+- Le script **ne fait pas confiance au code retour** de l'enact : il relit
+  `GET /v1/acceptors` et n'annonce le succès que si `restricted_mode == true`.
+- En cas de succès il rappelle les deux pièges d'ordonnancement : le registre
+  d'accepteurs est **vide**, donc aucun paiement à un tiers n'est possible avant
+  d'en inscrire ; et la levée coûtera 45 jours de préavis public.
+
 ### Note d'exploitation (phase 3)
 
 - **Upgrade coordonné OBLIGATOIRE avant d'activer le mode restreint** : un nœud

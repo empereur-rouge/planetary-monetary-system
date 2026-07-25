@@ -187,6 +187,20 @@ if ask_yes_no "   Initialize Coordinator (required on first deploy)?" "N"; then
     DO_INIT_COORD=true
 fi
 
+# Mode restreint « boucle fermée » (protocole 2.10).
+#
+# Ce n'est PAS un champ de config : c'est un paramètre gouverné, appliqué plus
+# bas via `propose` + `enact` une fois le moteur en ligne. L'activer est un
+# RESSERRAGE, donc son timelock est nul et l'enact est immédiat.
+#
+# Défaut N, délibérément : fermer la boucle est un engagement que l'opérateur
+# PREND. Un `--yes` ne doit jamais le prendre à sa place — et le lever coûtera
+# 45 jours de préavis public.
+DO_RESTRICTED=false
+if ask_yes_no "   Enable RESTRICTED MODE (closed loop: no custody, no P2P, no bridge)?" "N"; then
+    DO_RESTRICTED=true
+fi
+
 # -----------------------------------------------------------------------------
 # 3. Local Build
 # -----------------------------------------------------------------------------
@@ -786,6 +800,58 @@ if HTTP_STATUS=$(curl -sk -o /dev/null -w "%{http_code}" "https://$DOMAIN_NAME/l
     fi
 else
     echo -e "   ${RED}Connection failed (DNS propagating or firewall).${NC}"
+fi
+
+
+# -----------------------------------------------------------------------------
+# Mode restreint (protocole 2.10) — appliqué par la GOUVERNANCE, pas par config
+# -----------------------------------------------------------------------------
+# Activer = resserrage ⇒ timelock nul ⇒ propose puis enact immédiat. Le protocole
+# refuserait un enact anticipé sur un desserrage ; ici il n'y en a pas.
+if [ "$DO_RESTRICTED" = "true" ]; then
+    echo ""
+    echo -e "${YELLOW}Enabling RESTRICTED MODE (closed loop)...${NC}"
+
+    GOV_URL="https://$DOMAIN_NAME/admin/governance"
+    PROPOSE=$(curl -sk -X POST "$GOV_URL/propose" \
+        -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"update":{"SetRestrictedMode":{"enabled":true}},"tier":"Constitution","reason":"closed-loop commitment (deploy)"}' \
+        2>/dev/null || echo "{}")
+    PROPOSAL_ID=$(echo "$PROPOSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('proposal_id',''))" 2>/dev/null || echo "")
+
+    if [ -z "$PROPOSAL_ID" ]; then
+        echo -e "   ${RED}Proposal failed — restricted mode NOT enabled.${NC}"
+        echo -e "   Response: $PROPOSE"
+    else
+        ENACT=$(curl -sk -X POST "$GOV_URL/enact/$PROPOSAL_ID" \
+            -H "Authorization: Bearer $ADMIN_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"reason":"tighten now"}' 2>/dev/null || echo "{}")
+        # On ne fait pas confiance au code retour : on RELIT l'état public.
+        sleep 2
+        ACTIVE=$(curl -sk "https://$DOMAIN_NAME/v1/acceptors" 2>/dev/null \
+            | python3 -c "import json,sys; print(json.load(sys.stdin).get('restricted_mode'))" 2>/dev/null || echo "unknown")
+        if [ "$ACTIVE" = "True" ]; then
+            echo -e "   ${GREEN}Restricted mode ACTIVE (verified via GET /v1/acceptors).${NC}"
+            echo ""
+            echo -e "   ${YELLOW}Two things to know now:${NC}"
+            echo -e "   1. The acceptor registry is EMPTY: no third-party payment is possible"
+            echo -e "      until you register acceptors."
+            echo -e "        curl -X POST https://$DOMAIN_NAME/admin/acceptors \\"
+            echo -e "          -H 'Authorization: Bearer <admin>' -d '{\"add\":[\"8e1...\"]}'"
+            echo -e "   2. Lifting this mode costs ${BOLD}45 days${NC} of public notice"
+            echo -e "      (Constitution tier). The protocol refuses any earlier enact."
+        else
+            echo -e "   ${RED}Enact did not take effect (restricted_mode=$ACTIVE).${NC}"
+            echo -e "   Response: $ENACT"
+        fi
+    fi
+else
+    echo ""
+    echo -e "   Restricted mode: ${BOLD}OFF${NC} (open network). Enable later with:"
+    echo -e "     POST /admin/governance/propose {\"update\":{\"SetRestrictedMode\":{\"enabled\":true}},\"tier\":\"Constitution\"}"
+    echo -e "     POST /admin/governance/enact/<id>   # immediate: enabling is a tightening"
 fi
 
 # -----------------------------------------------------------------------------

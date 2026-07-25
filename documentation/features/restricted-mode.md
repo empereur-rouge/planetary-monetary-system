@@ -68,6 +68,27 @@ Défaut : `false`. Un défaut à `true` ferait basculer tout déploiement exista
 boucle fermée au premier redémarrage — le mode restreint est un engagement que
 l'opérateur **prend**, jamais un état qu'il subit.
 
+### Au déploiement
+
+`scripts/deploy-{testnet,mainnet}.sh` posent la question dans le bloc
+« Select Actions » :
+
+```
+Enable RESTRICTED MODE (closed loop: no custody, no P2P, no bridge)? [y/N]
+```
+
+**Défaut `N`, y compris sous `--yes`** — délibérément. Fermer la boucle est un
+engagement que l'opérateur *prend* ; un déploiement non-interactif ne doit jamais
+le prendre à sa place, d'autant que le lever coûtera 45 jours.
+
+Si `y`, le script applique le mode **après** le check de connectivité (le moteur
+doit répondre), par `propose` + `enact` — pas par écriture de config, qui ne
+marcherait pas. Il ne fait pas confiance au code retour de l'enact : il **relit
+`GET /v1/acceptors`** et n'annonce le succès que si `restricted_mode` vaut bien
+`true`. Puis il rappelle deux choses : le registre est vide, donc aucun paiement
+à un tiers n'est possible avant d'inscrire des accepteurs ; et la levée coûte
+45 jours.
+
 ### Registre des accepteurs
 
 ```bash
