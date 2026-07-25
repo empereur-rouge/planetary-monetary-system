@@ -745,6 +745,11 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         // secret (mnemonic / private key) in the body and echo back the
         // derived address + keys; gating them behind the operator credential
         // keeps long-term user secrets off the API-key surface.
+        // Mode restreint (2.10) : ces deux-là aussi. Elles font transiter un
+        // secret long terme d'utilisateur (mnémonique BIP39) à travers la
+        // frontière de confiance — l'argument qui ferme le bridge « même à
+        // l'opérateur » s'applique mot pour mot : c'est justement l'opérateur
+        // que l'engagement contraint. Oubli corrigé après la revue de 2.10.
         .route(
             "/admin/wallet/restore/mnemonic",
             post(wallet_restore_mnemonic),
@@ -753,6 +758,10 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
             "/admin/wallet/restore/private-key",
             post(wallet_restore_private_key),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_when_restricted,
+        ))
         // Admin Config API - lecture seule (GET). Le POST est passé en
         // admin_writable (rewire gouvernance P2c : il forge un bloc).
         .route("/admin/config", get(admin_get_config))

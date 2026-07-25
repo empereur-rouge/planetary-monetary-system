@@ -242,6 +242,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test bâti dessus passerait au vert sur n'importe quel rejet.
 - **Suite sandbox complète : 60/60 verte.**
 
+### Fixed — revue /simplify du 2.10
+
+- **fix(docs) — deux variants de `PlainPayload` avaient perdu leur doc-comment.**
+  Les blocs de doc de `AcceptorUpdate` et `AssetTransferPolicySet` avaient été
+  insérés ENTRE la doc de `SponsorAllowlistUpdate` et son item : trois docs se
+  concaténaient sur un seul variant, et deux variants se retrouvaient nus — dont
+  `SponsorAllowlistUpdate`, qui en avait une avant 2.10. **Régression introduite
+  par cette feature.** Réflexe à garder : après insertion d'un variant, vérifier
+  que le `///` précédent n'a pas été capturé.
+- **fix(restricted) — `/admin/wallet/restore/{mnemonic,private-key}` restaient
+  ouvertes en mode restreint.** Ce sont pourtant les deux endpoints qui font
+  circuler un secret long terme d'utilisateur (mnémonique BIP39) **dans les deux
+  sens** — l'argument qui ferme le bridge « même à l'opérateur » s'y applique mot
+  pour mot. La liste des routes custodiales passe de 10 à **12**, et le test avec.
+  L'oubli s'est matérialisé avant la première release, pas dans un futur
+  hypothétique : c'est la faiblesse d'une liste curée à la main.
+- **test(payload) — vecteurs golden pour `asset_transfer_policy_signing_message`.**
+  C'était la seule des six fonctions de message canonique sans couverture. Ses
+  deux appelants (le handler `prepare` et le consensus) appellent la MÊME
+  fonction : un réordonnancement des champs restait vert au consensus tout en
+  invalidant d'un coup toutes les signatures produites par un SDK. Tautologie
+  `f(x) == f(x)` interdite par le `CLAUDE.md`. Hashes calculés indépendamment.
+- **refactor — `reject_when_restricted` recopiait `AppState::is_restricted()`**,
+  dont le doc-comment dit littéralement qu'il « existe pour que la lecture ne
+  soit pas recopiée ». Le middleware ÉTAIT cette copie.
+- **refactor(test) — `submit_asset_transfer_via_raw_block` réimplémentait
+  `pms_testkit::sign_tx_inputs`** ; `post_admin` recopiait `post_json` à un header
+  près (un corps unique, deux façades nommées).
+
+### Limites connues du 2.10 — deux trous dans la promesse
+
+Trouvés par la revue, **écrits avant d'être corrigés** parce qu'ils changent ce
+qu'on peut affirmer du produit. Détail dans [[restricted-mode]] et
+[[trust-model]].
+
+- **Le préavis de 45 j ne borne pas l'élargissement du registre d'accepteurs.**
+  `AcceptorUpdate` est hors gouvernance : l'opérateur peut inscrire tous les
+  porteurs comme accepteurs instantanément, pendant que `restricted_mode` affiche
+  toujours `true`. L'engagement s'afficherait comme tenu, sa substance disparue.
+  C'est le seul point où l'écart affiché/garanti est structurel.
+- **Les transferts NFT échappent à la règle.** Le registre d'ownership NFT est
+  distinct du moteur UTXO et ne traverse pas `validate_plain_txutxo`. « Un
+  utilisateur ne peut pas payer un autre utilisateur » est vrai pour les fongibles
+  et les SFT, **faux pour les NFT**.
+
 ### Note d'exploitation (phase 3)
 
 - **Upgrade coordonné OBLIGATOIRE avant d'activer le mode restreint** : un nœud

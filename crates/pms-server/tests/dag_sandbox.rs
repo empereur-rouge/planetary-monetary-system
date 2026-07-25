@@ -11459,7 +11459,7 @@ async fn submit_asset_transfer_via_raw_block(
     asset_id: &str,
     amount: Decimal,
 ) -> Result<(bool, String)> {
-    use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock};
+    use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
 
     const FEE: Decimal = Decimal::ONE;
 
@@ -11490,7 +11490,11 @@ async fn submit_asset_transfer_via_raw_block(
     }
     let pms_change = pms_amt - FEE;
     if pms_change > Decimal::ZERO {
-        outputs.push(TxOutput::new(from_addr.to_string(), pms_change.to_string(), None));
+        outputs.push(TxOutput::new(
+            from_addr.to_string(),
+            pms_change.to_string(),
+            None,
+        ));
     }
 
     let unsigned = Transaction {
@@ -11499,16 +11503,7 @@ async fn submit_asset_transfer_via_raw_block(
         fee: FEE.to_string(),
         unlocks: vec![],
     };
-    // Les deux inputs appartiennent au MÊME wallet : une signature, dupliquée.
-    let msg = unsigned.signing_message(&sandbox.network_id).expect("signing_message");
-    let sig = from.sign(&msg).expect("sign");
-    let signed = Transaction {
-        unlocks: vec![
-            Unlock::new(from.public_key_hex.clone(), sig.clone()),
-            Unlock::new(from.public_key_hex.clone(), sig),
-        ],
-        ..unsigned
-    };
+    let signed = pms_testkit::sign_tx_inputs(from, &unsigned, &sandbox.network_id);
 
     let parents = sandbox.tips().await?;
     let wb = forge_signed_wire_block_for_test(
@@ -11592,17 +11587,30 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
     let r = sandbox
         .send_asset("main", &alice.private_key_b64, &bob_addr, "10", "loyalty")
         .await;
-    println!("\n[ouvert]    alice → bob (LOY)        : {}", if r.is_ok() { "accepté" } else { "REFUSÉ" });
-    anyhow::ensure!(r.is_ok(), "avant gravure l'actif doit circuler librement: {r:?}");
+    println!(
+        "\n[ouvert]    alice → bob (LOY)        : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
+    anyhow::ensure!(
+        r.is_ok(),
+        "avant gravure l'actif doit circuler librement: {r:?}"
+    );
     sleep(Duration::from_millis(250)).await;
 
     // ── 2. GRAVURE, par la voie non-custodiale exclusive ───────────────────
     let (st, prep) = sandbox
-        .post(None, "/v1/asset/transfer-policy/prepare", json!({ "asset_id": "loyalty" }))
+        .post(
+            None,
+            "/v1/asset/transfer-policy/prepare",
+            json!({ "asset_id": "loyalty" }),
+        )
         .await;
     println!("\n[gravure]   prepare                  → {st} {prep}");
     anyhow::ensure!(st.is_success(), "prepare failed: {prep}");
-    anyhow::ensure!(prep["irreversible"] == json!(true), "le prepare doit annoncer l'irréversibilité");
+    anyhow::ensure!(
+        prep["irreversible"] == json!(true),
+        "le prepare doit annoncer l'irréversibilité"
+    );
     let msg = prep["message_hex"].as_str().context("message_hex")?;
 
     // (a) Un TIERS ne peut pas graver l'actif d'un autre.
@@ -11619,7 +11627,10 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
         )
         .await;
     println!("[gravure]   par un tiers             → {st} {body}");
-    anyhow::ensure!(!st.is_success(), "un tiers ne doit pas pouvoir graver l'actif d'autrui");
+    anyhow::ensure!(
+        !st.is_success(),
+        "un tiers ne doit pas pouvoir graver l'actif d'autrui"
+    );
 
     // (b) Le CRÉATEUR grave.
     let sig = creator.sign(msg).expect("sign");
@@ -11640,14 +11651,22 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
 
     // ── 3. APRÈS GRAVURE, MODE GLOBAL TOUJOURS ÉTEINT ──────────────────────
     let (_, acc) = sandbox.public_get("/v1/acceptors").await;
-    println!("\n[contrôle]  restricted_mode global   = {}", acc["restricted_mode"]);
+    println!(
+        "\n[contrôle]  restricted_mode global   = {}",
+        acc["restricted_mode"]
+    );
     anyhow::ensure!(
         acc["restricted_mode"] == json!(false),
         "le mode GLOBAL doit rester éteint : c'est tout l'intérêt du test"
     );
 
     let (ok, reason) = submit_asset_transfer_via_raw_block(
-        &sandbox, &alice, &alice_addr, &bob_addr, "loyalty", Decimal::from(10),
+        &sandbox,
+        &alice,
+        &alice_addr,
+        &bob_addr,
+        "loyalty",
+        Decimal::from(10),
     )
     .await?;
     println!("[gravé]     alice → bob (LOY)        : ok={ok} {reason:?}");
@@ -11664,7 +11683,10 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
     let r = sandbox
         .send_simple(None, &alice.private_key_b64, &bob_addr, "5")
         .await;
-    println!("[gravé]     alice → bob (PMS natif)  : {}", if r.is_ok() { "accepté" } else { "REFUSÉ" });
+    println!(
+        "[gravé]     alice → bob (PMS natif)  : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
     anyhow::ensure!(
         r.is_ok(),
         "graver LOY ne doit pas contraindre le PMS natif — la politique est PAR ACTIF: {r:?}"
@@ -11681,20 +11703,35 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
     let r = sandbox
         .send_asset("main", &alice.private_key_b64, &shop_addr, "20", "loyalty")
         .await;
-    println!("\n[gravé]     alice → shop (accepteur) : {}", if r.is_ok() { "accepté" } else { "REFUSÉ" });
-    anyhow::ensure!(r.is_ok(), "un paiement vers un accepteur doit passer: {r:?}");
+    println!(
+        "\n[gravé]     alice → shop (accepteur) : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
+    anyhow::ensure!(
+        r.is_ok(),
+        "un paiement vers un accepteur doit passer: {r:?}"
+    );
     sleep(Duration::from_millis(250)).await;
-    let shop_bal = sandbox.get_asset_balance("main", &shop_addr, Some("loyalty")).await?;
+    let shop_bal = sandbox
+        .get_asset_balance("main", &shop_addr, Some("loyalty"))
+        .await?;
     println!("            balance shop (LOY)       = {shop_bal}");
     anyhow::ensure!(shop_bal == Decimal::from(20), "shop doit avoir reçu 20 LOY");
 
     // ── 5. IRRÉVERSIBILITÉ ─────────────────────────────────────────────────
     // (a) Le prepare refuse de re-préparer un actif gravé.
     let (st, body) = sandbox
-        .post(None, "/v1/asset/transfer-policy/prepare", json!({ "asset_id": "loyalty" }))
+        .post(
+            None,
+            "/v1/asset/transfer-policy/prepare",
+            json!({ "asset_id": "loyalty" }),
+        )
         .await;
     println!("\n[immuable]  re-prepare               → {st} {body}");
-    anyhow::ensure!(!st.is_success(), "re-préparer un actif gravé doit être refusé");
+    anyhow::ensure!(
+        !st.is_success(),
+        "re-préparer un actif gravé doit être refusé"
+    );
 
     // (b) Et le CONSENSUS refuse aussi, même en rejouant la signature valide du
     //     créateur — c'est ce qui rend la gravure définitive et non « défendue
@@ -11711,9 +11748,14 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
         )
         .await;
     println!("[immuable]  rejeu de la signature     → {st} {body}");
-    anyhow::ensure!(!st.is_success(), "le consensus doit refuser une seconde gravure");
+    anyhow::ensure!(
+        !st.is_success(),
+        "le consensus doit refuser une seconde gravure"
+    );
 
-    println!("\n✅ politique PAR ACTIF : contraint mode global éteint, et la gravure est définitive");
+    println!(
+        "\n✅ politique PAR ACTIF : contraint mode global éteint, et la gravure est définitive"
+    );
     println!("   créateur = {creator_addr}");
     Ok(())
 }

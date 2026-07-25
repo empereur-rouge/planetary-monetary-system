@@ -265,51 +265,6 @@ pub enum PlainPayload {
         /// [`sponsor_policy_update_signing_message`].
         auth_signature_b64: String,
     },
-    /// Inscrit ou retire des adresses de l'**allowlist de sponsorisation** d'un
-    /// asset (protocole 2.9 P4b). **Autorisé par la SIGNATURE du `creator`**,
-    /// comme [`PlainPayload::SponsorPolicyUpdate`].
-    ///
-    /// L'allowlist ne mord que si `sponsor_limits.allowlist_only == true` ; on
-    /// peut donc pré-inscrire une population puis basculer le drapeau en une
-    /// seule transaction, sans fenêtre pendant laquelle personne n'est éligible.
-    ///
-    /// # Pourquoi un bloc DAG et pas un simple write CF
-    /// L'allowlist décide qui dépense l'argent de la réserve. C'est une mutation
-    /// d'état persistante engageant des fonds : elle DOIT être auditable dans le
-    /// DAG (`CLAUDE.md`, traçabilité). L'ancien `gas_pools`, lui, écrivait
-    /// directement en base — c'est précisément ce que 2.9 corrige.
-    ///
-    /// # Autorité (consensus)
-    /// Signature de `auth_pubkey_hex` sur
-    /// [`sponsor_allowlist_update_signing_message`], et `auth_pubkey_hex` doit
-    /// dériver l'adresse `creator` de l'asset. Anti-replay : la signature commit
-    /// au `sponsor_version` courant, qui avance à chaque application — une
-    /// autorisation capturée sur-DAG est morte dès l'application suivante.
-    /// Inscrit ou retire des **accepteurs du réseau** (protocole 2.10 P3).
-    ///
-    /// En [mode restreint](pms_config::RuntimeConfig::restricted_mode), un
-    /// transfert ne peut aller que vers une adresse inscrite ici : c'est la règle
-    /// qui distingue une monnaie de boucle fermée d'un moyen de paiement
-    /// librement transmissible.
-    ///
-    /// # Autorité (consensus)
-    ///
-    /// **Coordinator-only**, comme `Freeze`/`Seize`/`ConfigUpdate`. C'est
-    /// l'opérateur qui contracte avec ses accepteurs : il n'existe pas de tiers
-    /// dont la signature aurait un sens ici. Le contrôle vit dans
-    /// `validate_payload_authority`.
-    ///
-    /// # Pourquoi pas de timelock de gouvernance
-    ///
-    /// Inscrire un accepteur sous contrat est un acte d'exploitation courant —
-    /// imposer 45 jours rendrait le produit inutilisable. Ce qui est gouverné,
-    /// c'est **l'existence de la règle** (`restricted_mode`), pas la composition
-    /// de la liste. L'auditabilité est assurée autrement : chaque mouvement est un
-    /// bloc DAG signé et horodaté, donc la composition du réseau à toute date
-    /// passée est reconstructible, et une expansion massive est visible.
-    ///
-    /// Les deux champs sont appliqués `remove` **après** `add` : une même identité
-    /// présente dans les deux listes finit retirée (choix fail-closed).
     /// Grave la politique de transfert **restreinte** d'un actif (protocole
     /// 2.10 P4) — opération à sens unique, une seule fois par actif.
     ///
@@ -339,6 +294,31 @@ pub enum PlainPayload {
         auth_signature_b64: String,
     },
 
+    /// Inscrit ou retire des **accepteurs du réseau** (protocole 2.10 P3).
+    ///
+    /// En [mode restreint](pms_config::RuntimeConfig::restricted_mode), un
+    /// transfert ne peut aller que vers une adresse inscrite ici : c'est la règle
+    /// qui distingue une monnaie de boucle fermée d'un moyen de paiement
+    /// librement transmissible.
+    ///
+    /// # Autorité (consensus)
+    ///
+    /// **Coordinator-only**, comme `Freeze`/`Seize`/`ConfigUpdate`. C'est
+    /// l'opérateur qui contracte avec ses accepteurs : il n'existe pas de tiers
+    /// dont la signature aurait un sens ici. Le contrôle vit dans
+    /// `validate_payload_authority`.
+    ///
+    /// # Pourquoi pas de timelock de gouvernance
+    ///
+    /// Inscrire un accepteur sous contrat est un acte d'exploitation courant —
+    /// imposer 45 jours rendrait le produit inutilisable. Ce qui est gouverné,
+    /// c'est **l'existence de la règle** (`restricted_mode`), pas la composition
+    /// de la liste. L'auditabilité est assurée autrement : chaque mouvement est un
+    /// bloc DAG signé et horodaté, donc la composition du réseau à toute date
+    /// passée est reconstructible, et une expansion massive est visible.
+    ///
+    /// Les deux champs sont appliqués `remove` **après** `add` : une même identité
+    /// présente dans les deux listes finit retirée (choix fail-closed).
     AcceptorUpdate {
         /// Adresses à INSCRIRE. Formes acceptées : bech32m, pubkey hex compressée
         /// ou non — le consensus normalise en identité avant d'écrire, pour qu'un
@@ -350,6 +330,26 @@ pub enum PlainPayload {
         remove: Vec<String>,
     },
 
+    /// Inscrit ou retire des adresses de l'**allowlist de sponsorisation** d'un
+    /// asset (protocole 2.9 P4b). **Autorisé par la SIGNATURE du `creator`**,
+    /// comme [`PlainPayload::SponsorPolicyUpdate`].
+    ///
+    /// L'allowlist ne mord que si `sponsor_limits.allowlist_only == true` ; on
+    /// peut donc pré-inscrire une population puis basculer le drapeau en une
+    /// seule transaction, sans fenêtre pendant laquelle personne n'est éligible.
+    ///
+    /// # Pourquoi un bloc DAG et pas un simple write CF
+    /// L'allowlist décide qui dépense l'argent de la réserve. C'est une mutation
+    /// d'état persistante engageant des fonds : elle DOIT être auditable dans le
+    /// DAG (`CLAUDE.md`, traçabilité). L'ancien `gas_pools`, lui, écrivait
+    /// directement en base — c'est précisément ce que 2.9 corrige.
+    ///
+    /// # Autorité (consensus)
+    /// Signature de `auth_pubkey_hex` sur
+    /// [`sponsor_allowlist_update_signing_message`], et `auth_pubkey_hex` doit
+    /// dériver l'adresse `creator` de l'asset. Anti-replay : la signature commit
+    /// au `sponsor_version` courant, qui avance à chaque application — une
+    /// autorisation capturée sur-DAG est morte dès l'application suivante.
     SponsorAllowlistUpdate {
         /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
         asset_id: String,
@@ -1614,6 +1614,57 @@ mod royalty_tests {
             sponsor_limits: None,
             sponsor_version: 0,
         }
+    }
+
+    #[test]
+    /// Vecteurs GOLDEN de [`asset_transfer_policy_signing_message`] (2.10 P4).
+    ///
+    /// **Pourquoi des valeurs en dur et pas un re-calcul.** Les deux seuls
+    /// appelants de cette fonction sont du code de production : le handler
+    /// `prepare` qui émet le message, et le consensus qui le recalcule. Ils
+    /// appellent la MÊME fonction — donc un réordonnancement des champs de
+    /// `Canon`, ou un changement de la valeur `policy`, resterait vert au
+    /// consensus tout en invalidant d'un coup toutes les signatures déjà
+    /// produites par un SDK. C'est la tautologie `f(x) == f(x)` que le
+    /// `CLAUDE.md` interdit. Les hashes ci-dessous ont été calculés
+    /// indépendamment (JSON compact, ordre de déclaration, SHA-256 hex).
+    #[test]
+    fn asset_transfer_policy_signing_message_golden() {
+        // JSON attendu (vecteur 1) :
+        //   {"domain":"pms-asset-transfer-policy-v1","network_id":"pms-dev-v1",
+        //    "asset_id":"loyalty","policy":"AcceptorsOnly"}
+        let token = asset_transfer_policy_signing_message("pms-dev-v1", "loyalty");
+        println!("token  → {token}");
+        assert_eq!(
+            token, "b9f736867cf842ab7549b0b6d0160f4e8170b5c5bc348314d95436e06cb8036c",
+            "le message canonique a changé : TOUTE signature déjà émise devient invalide"
+        );
+
+        // Une classe SFT (`collection:class`) est un `asset_id` comme un autre.
+        let sft = asset_transfer_policy_signing_message("pms-dev-v1", "studio:ticket");
+        println!("sft    → {sft}");
+        assert_eq!(
+            sft,
+            "5bf6e9ef194abf5888223f6b7311952c3533c0ca7f9873106b8c3588783014d5"
+        );
+
+        // Séparation de domaine : le network_id ET l'asset_id entrent dans le
+        // hash, donc un message signé pour un réseau ou un actif ne vaut pas
+        // pour un autre.
+        assert_ne!(
+            token,
+            asset_transfer_policy_signing_message("pms-mainnet-v1", "loyalty"),
+            "le network_id doit séparer les domaines"
+        );
+        assert_ne!(token, sft, "l'asset_id doit séparer les domaines");
+
+        // Et le domaine diffère de celui de la royalty : une signature de
+        // royalty ne peut pas être détournée pour graver un actif.
+        assert_ne!(
+            token,
+            royalty_update_signing_message("pms-dev-v1", "loyalty", None, None, 0),
+            "domaines de signature distincts"
+        );
     }
 
     #[test]

@@ -179,6 +179,56 @@ leur voie non-custodiale, qui est justement celle qu'on veut.
 
 ## Limites connues
 
+> Les deux premières sont des **trous dans la promesse**, pas des imperfections
+> de confort. Elles ont été trouvées par la revue de la phase 5 et sont écrites
+> ici avant d'être corrigées, parce qu'un lecteur qui déploie doit les connaître.
+
+### 🔴 Le registre d'accepteurs contourne l'asymétrie de coût
+
+Toute la feature repose sur : fermer = instantané, **ouvrir = 45 jours de préavis
+public**. Or `AcceptorUpdate` est coordinator-only et **hors gouvernance** : pas
+de palier, pas de timelock, pas de plafond.
+
+Un opérateur qui veut annuler l'effet de la boucle fermée n'a donc **pas besoin
+d'attendre 45 jours** — il inscrit tous les porteurs comme accepteurs en un seul
+bloc, instantanément, et `restricted_mode` continue d'afficher `true` dans
+`/v1/config`. **L'engagement s'affiche comme tenu pendant que sa substance a
+disparu.**
+
+C'est le seul point où l'écart entre ce que le protocole *affiche* et ce qu'il
+*garantit* est structurel. Atténuation réelle mais partielle : tout est on-DAG,
+donc `GET /v1/acceptors` expose le `count` et un auditeur peut suivre la dérive
+dans le temps. Ce n'est pas une garantie protocolaire, c'est une traçabilité.
+
+Correctif à la bonne altitude (non fait) : router `AcceptorUpdate` par la
+gouvernance **quand `restricted_mode == true`**, avec `add` classé `Loosen` et
+`remove` classé `Tighten`. Un palier `Policy` (15 j) plutôt que `Constitution` —
+la question n'est plus « lève-t-on l'engagement » mais « élargit-on la boucle ».
+Un plafond `max_acceptors` serait le mauvais correctif : le nombre n'est pas la
+propriété qui compte (100 commerçants ≠ 100 porteurs déguisés en commerçants).
+
+### 🔴 Les transferts NFT échappent à la règle
+
+`enforce_transfer_policy` vit dans `validate_plain_txutxo`, qui couvre les
+payloads à **UTXO** (`TxUtxo`, `MarketSettle`, `SponsorDeposit`). Les NFT ont un
+registre d'ownership distinct : `PlainPayload::Nft(NftAction::Transfer)` →
+`validate_nft_action` → `set_owner`. Ce chemin **ne passe jamais** par la règle.
+
+Donc, en mode restreint : **une cession de NFT vers un non-accepteur passe.**
+C'est littéralement le pair-à-pair que la feature existe pour fermer. L'affirmation
+« un utilisateur ne peut pas payer un autre utilisateur » est vraie pour les
+fongibles et les SFT, **fausse pour les NFT**.
+
+Correctif (non fait) : un second point d'application dans la branche NFT — la
+règle vivra alors à deux endroits, **un par registre d'ownership**, et la doc
+devra le dire, sinon le prochain lecteur croira à une source unique qui n'en est
+pas une. Déplacer la règle sur le `UtxoDelta` pour tout unifier ne marche pas :
+`Mint`, `Reward`, `BridgeMint`, `Seize` créent des sorties légitimement destinées
+à des non-accepteurs, il faudrait une liste d'exemptions par payload — le même
+problème déplacé.
+
+### Autres limites
+
 - **45 jours ≠ immuabilité.** Le mode réseau reste levable. Seule la gravure par
   actif est définitive — et elle ne couvre que les actifs custom : le **PMS natif**
   n'a pas de `TokenMetadata`, donc aucune politique par actif ne s'y applique. Il

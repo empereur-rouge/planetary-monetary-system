@@ -49,6 +49,9 @@ fn custodial_routes() -> Vec<&'static str> {
         "/v1/tokens/create",
         "/v1/nft/burn-simple",
         "/v1/nft/burn-batch-simple",
+        // Font circuler un secret long terme dans les DEUX sens.
+        "/admin/wallet/restore/mnemonic",
+        "/admin/wallet/restore/private-key",
     ]
 }
 

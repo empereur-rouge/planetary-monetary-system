@@ -255,23 +255,16 @@ pub(super) async fn require_writable(
 /// validation (phase 3), parce que `/submit/block` et l'ingestion P2P ne
 /// traversent aucun middleware Axum.
 ///
-/// Lecture de config cachée (TTL 500 ms côté `get_runtime_config`) : le coût
-/// par requête est une lecture de cache, pas un accès RocksDB. Config illisible
-/// ⇒ `unwrap_or_default()` ⇒ `restricted_mode = false` : on ne ferme pas la
-/// surface sur une erreur de lecture transitoire, on la ferme sur une décision
-/// de gouvernance.
+/// La lecture passe par [`AppState::is_restricted`] — source unique, y compris
+/// pour son coût (cache TTL 500 ms) et sa politique de repli sur config
+/// illisible. La recopier ici rouvrirait l'écart que ce helper existe pour
+/// fermer.
 pub(super) async fn reject_when_restricted(
     State(state): State<AppState>,
     request: axum::extract::Request,
     next: Next,
 ) -> impl IntoResponse {
-    use pms_storage::ConfigStorage;
-    if state
-        .store
-        .get_runtime_config()
-        .unwrap_or_default()
-        .restricted_mode
-    {
+    if state.is_restricted() {
         return ApiError::RestrictedMode {
             surface: "custodial",
         }

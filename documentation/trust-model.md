@@ -127,6 +127,27 @@ Deux autres restrictions viennent avec, et elles ne portent pas sur la custody :
 - **Bridge fermé, y compris à l'opérateur** — sortir de la boucle est ce que le
   mode interdit, et c'est justement l'opérateur qu'il contraint.
 
+### Ce que le mode restreint promet mais ne garantit pas encore
+
+Deux écarts connus entre l'engagement affiché et ce que le protocole applique.
+Ils sont écrits ici parce que **ce document est la déclaration opposable** : les
+taire reproduirait exactement le défaut corrigé le 2026-07-25.
+
+- **Le préavis de 45 jours ne borne PAS l'élargissement du registre
+  d'accepteurs.** `AcceptorUpdate` est coordinator-only et hors gouvernance :
+  l'opérateur peut inscrire tous les porteurs comme accepteurs instantanément,
+  en un bloc, pendant que `restricted_mode` continue d'afficher `true`.
+  L'engagement s'afficherait comme tenu alors que sa substance aurait disparu.
+  Atténuation : tout est on-DAG, donc `GET /v1/acceptors` permet à un tiers de
+  suivre la dérive — c'est une traçabilité, pas une garantie.
+- **Les transferts NFT échappent à la règle des accepteurs.** Le registre
+  d'ownership NFT est distinct du moteur UTXO et ne traverse pas
+  `validate_plain_txutxo`. En mode restreint, une cession de NFT vers un
+  non-accepteur passe. « Un utilisateur ne peut pas payer un autre utilisateur »
+  est donc vrai pour les fongibles et les SFT, **faux pour les NFT**.
+
+Correctifs identifiés, non livrés — cf. [[restricted-mode]] § Limites connues.
+
 ### Ce que le mode restreint ne change PAS
 
 `Seize`, `Freeze`, `Reverse` et le `Mint` arbitraire **restent intacts**. Le mode
