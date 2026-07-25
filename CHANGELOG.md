@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)
+
+> `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
+> `DAG_VERSION 3.21.0 → 3.22.0`, `API_VERSION 52 → 53`.
+> **`CURRENT_VER` reste 16** — aucune migration RocksDB (champ `#[serde(default)]`).
+> Feature livrée en 4 phases. Objectif : permettre au réseau de se comporter comme
+> une **boucle fermée** (pas de custody, pas de pair-à-pair, pas de bridge), et
+> rendre cet engagement **coûteux à révoquer** plutôt que révocable à volonté.
+
+### Added (phase 1 — le paramètre gouverné)
+
+- **`RuntimeConfig::restricted_mode: bool`** (défaut `false`) et
+  **`ConfigUpdate::SetRestrictedMode { enabled }`**. Le drapeau ne décrit pas un
+  réglage d'exploitation mais **ce que les porteurs ont le droit de faire de leurs
+  avoirs** — d'où son traitement en gouvernance.
+- **Palier `Constitution`** dans `governance_policy::min_tier` — la classe
+  inviolable, au même rang que le couloir d'émission. `validate_tier` refuse toute
+  proposition déclarée en `Operator` ou `Policy`.
+- **Asymétrie tighten-now / loosen-later** câblée dans `governance_policy::direction` :
+  - **fermer** la boucle (`enabled: true`) = resserrage ⇒ **timelock 0**, effet
+    immédiat. On n'attend pas 45 jours pour tenir un engagement de restriction.
+  - **l'ouvrir** (`enabled: false`) = desserrage ⇒ **3 888 000 000 ms = 45 jours**
+    de préavis public, ancré dans le DAG, que `persist_block` refuse d'abréger.
+    C'est le desserrage le plus lourd du moteur : il rend négociables des avoirs
+    qui ne l'étaient pas, pour tous les porteurs, sans leur accord — le préavis
+    leur ouvre un droit de sortie.
+- **Défaut ouvert, délibérément** : un défaut à `true` basculerait en boucle fermée
+  tout déploiement existant au premier redémarrage. Le mode restreint est un
+  engagement que l'opérateur **prend**, jamais un état qu'il subit.
+
+### Tests (phase 1)
+
+- `restricted_mode_is_constitution_and_asymmetric` — palier, direction, et
+  **valeurs golden hardcodées** du timelock (`0` / `3_888_000_000`), plus le refus
+  nommé (`requires at least tier constitution`) sur les deux paliers courts.
+- `lifting_the_restriction_cannot_hide_in_a_batch` — scénario d'attaque : un
+  `BatchUpdate([couper le mint (tighten), lever le mode (loosen)])` ne doit pas
+  hériter du passe-droit instantané. Le batch reste `Loosen`, palier `Constitution`,
+  45 j. Le batch tout-resserrage reste bien instantané (pas de faux positif).
+- `restricted_mode_defaults_open_and_round_trips` — défaut ouvert, aller-retour
+  `true`/`false`, et non-régression du reste de la config.
+- `legacy_config_without_the_field_deserializes_open` — une config JSON écrite
+  avant 2.10 se relit en mode ouvert. C'est ce test qui **justifie de ne pas
+  bumper `CURRENT_VER`**.
+- `restricted_mode_description_is_explicit` — la description alimente l'historique
+  de config et les blocs de gouvernance publics ; elle doit nommer le paramètre et
+  son sens.
+
+### Limites connues (phase 1)
+
+- Le drapeau est **posé mais pas encore appliqué** : les phases 2 à 4 lui donnent
+  ses effets (fermeture de la surface custodiale et du bridge ; allowlist des
+  accepteurs au chokepoint de validation ; `TransferPolicy` immuable par actif).
+- 45 jours d'engagement public **ne valent pas de l'immuabilité**. Pour qu'un actif
+  soit définitivement en boucle fermée, la restriction doit être portée par l'actif
+  et gravée à son enregistrement — c'est la phase 4, sur le modèle de `royalty_bps`.
+
+---
+
 ## [0.33.0] - Unreleased — Sponsorisation du gaz par l'émetteur de token (protocole 2.9)
 
 > `Cargo.toml` workspace `0.32.0 → 0.33.0` (feature MINOR). Feature livrée en

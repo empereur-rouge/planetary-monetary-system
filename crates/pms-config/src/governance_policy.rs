@@ -43,6 +43,12 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
     match update {
         // ── Constitution : le couloir d'émission (la classe « inviolable ») ──
         ConfigUpdate::SetEmissionCorridor { .. } => GovernanceTier::Constitution,
+        // Le mode restreint décrit les DROITS DES PORTEURS sur leurs avoirs
+        // (boucle fermée : pas de pair-à-pair, pas de bridge, pas de custody),
+        // pas un calibrage d'exploitation. Le lever élargit unilatéralement ce
+        // que les avoirs déjà émis permettent de faire — c'est la classe
+        // inviolable, au même titre que le couloir d'émission. 45 jours.
+        ConfigUpdate::SetRestrictedMode { .. } => GovernanceTier::Constitution,
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -95,6 +101,19 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
                 Direction::Loosen
             } else {
                 Direction::Tighten
+            }
+        }
+        // Fermer la boucle resserre (les porteurs perdent le pair-à-pair, le
+        // bridge et la voie custodiale) ⇒ instantané : on n'attend pas 45 jours
+        // pour tenir un engagement de restriction. L'ouvrir desserre, et c'est
+        // le desserrage le plus lourd du moteur : il rend négociables des avoirs
+        // qui ne l'étaient pas, pour TOUS les porteurs, sans leur accord. Le
+        // préavis de 45 j leur ouvre un droit de sortie avant que ça n'arrive.
+        ConfigUpdate::SetRestrictedMode { enabled } => {
+            if *enabled {
+                Direction::Tighten
+            } else {
+                Direction::Loosen
             }
         }
         // Baisser le plafond par bloc resserre ; le hausser desserre.
@@ -259,6 +278,102 @@ mod tests {
         assert!(fresh.emission_ceiling_bps.is_none());
         assert_eq!(direction(&corridor(500, 100), &fresh), Direction::Loosen, "first governance set = loosen");
         println!("corridor: min_tier=Constitution; lower=Tighten, raise=Loosen, first-set=Loosen ✓");
+    }
+
+    /// Le mode restreint (protocole 2.10) : palier Constitution + asymétrie.
+    ///
+    /// C'est le test qui porte la promesse réglementaire : **fermer la boucle est
+    /// instantané, l'ouvrir coûte 45 jours de préavis public**. Si cette
+    /// assertion tombe, l'engagement « le porteur ne peut utiliser ses avoirs que
+    /// dans le réseau limité » n'en est plus un.
+    #[test]
+    fn restricted_mode_is_constitution_and_asymmetric() {
+        const DAY_MS: u64 = 86_400_000;
+        let on = ConfigUpdate::SetRestrictedMode { enabled: true };
+        let off = ConfigUpdate::SetRestrictedMode { enabled: false };
+        let c = cfg();
+
+        // Palier : la classe inviolable, comme le couloir d'émission.
+        assert_eq!(min_tier(&on), GovernanceTier::Constitution);
+        assert_eq!(min_tier(&off), GovernanceTier::Constitution);
+
+        // Direction : fermer resserre, ouvrir desserre.
+        assert_eq!(direction(&on, &c), Direction::Tighten, "fermer la boucle = resserrage");
+        assert_eq!(direction(&off, &c), Direction::Loosen, "ouvrir la boucle = desserrage");
+
+        // Timelock, valeurs golden hardcodées (anti-tautologie : 45 j en ms).
+        assert_eq!(
+            required_timelock_ms(&on, &c, GovernanceTier::Constitution),
+            0,
+            "activer le mode restreint doit être instantané"
+        );
+        assert_eq!(
+            required_timelock_ms(&off, &c, GovernanceTier::Constitution),
+            3_888_000_000,
+            "lever le mode restreint doit coûter 45 jours pleins"
+        );
+        assert_eq!(3_888_000_000u64, 45 * DAY_MS, "le golden doit bien valoir 45 jours");
+
+        // On ne peut pas déclasser la levée en palier court.
+        for weak in [GovernanceTier::Operator, GovernanceTier::Policy] {
+            let err = validate_tier(&off, weak).unwrap_err();
+            println!("validate_tier(lever, {}) → Err: {err}", weak.as_str());
+            assert!(
+                err.contains("requires at least tier constitution"),
+                "le refus doit nommer le palier exigé: {err}"
+            );
+        }
+        assert!(validate_tier(&off, GovernanceTier::Constitution).is_ok());
+
+        println!(
+            "restricted_mode: min_tier=Constitution ; activer=0ms (instant) ; lever={} ms (45 j) ✓",
+            required_timelock_ms(&off, &c, GovernanceTier::Constitution)
+        );
+    }
+
+    /// Un desserrage ne doit pas pouvoir se cacher dans un batch de resserrages.
+    ///
+    /// Scénario d'attaque : proposer `[couper le mint (tighten), lever le mode
+    /// restreint (loosen)]` en espérant que le batch hérite du passe-droit
+    /// instantané. Le batch doit rester `Loosen`, et son palier minimum doit
+    /// monter à Constitution.
+    #[test]
+    fn lifting_the_restriction_cannot_hide_in_a_batch() {
+        const DAY_MS: u64 = 86_400_000;
+        let c = cfg();
+        let sneaky = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetMintEnabled { enabled: false }, // tighten, instantané seul
+            ConfigUpdate::SetRestrictedMode { enabled: false }, // loosen, 45 j
+        ]);
+
+        assert_eq!(
+            min_tier(&sneaky),
+            GovernanceTier::Constitution,
+            "le batch hérite du palier le plus élevé de ses composants"
+        );
+        assert_eq!(
+            direction(&sneaky, &c),
+            Direction::Loosen,
+            "un seul composant desserrant suffit à retirer le passe-droit"
+        );
+        assert_eq!(
+            required_timelock_ms(&sneaky, &c, GovernanceTier::Constitution),
+            3_888_000_000,
+            "le batch doit coûter les 45 jours pleins"
+        );
+
+        // Et le batch tout-resserrage reste bien instantané (pas de faux positif).
+        let honest = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetMintEnabled { enabled: false },
+            ConfigUpdate::SetRestrictedMode { enabled: true },
+        ]);
+        assert_eq!(direction(&honest, &c), Direction::Tighten);
+        assert_eq!(required_timelock_ms(&honest, &c, GovernanceTier::Constitution), 0);
+
+        println!(
+            "batch [mint_off + lever] → Loosen, {} ms (45 j) ; batch [mint_off + fermer] → Tighten, 0 ms ✓",
+            45 * DAY_MS
+        );
     }
 
     #[test]

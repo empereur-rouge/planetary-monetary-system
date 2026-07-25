@@ -146,7 +146,16 @@ pub const CURRENT_VER: i64 = 16;
 // (`RoyaltyUpdate`, qui porte l'autorité). Additif → MINOR, migration auto, pas
 // de wipe. (Mixed-version P2P : un nœud 3.19.x ne sait pas désérialiser un
 // `SponsorWithdraw` — upgrade coordonné requis avant tout retrait.)
-pub const DAG_VERSION: &str = "3.21.0";
+// 3.21.0 → 3.22.0 (protocole 2.10 phase 1, mode restreint) : nouvelle variante
+// `ConfigUpdate::SetRestrictedMode { enabled }`, transportée par les payloads de
+// gouvernance existants (`GovernanceProposal`/`Enact`) — aucun nouveau payload,
+// aucun nouveau CF. Le champ `RuntimeConfig::restricted_mode` est `#[serde(default)]`
+// : une config persistée avant 2.10 se relit en mode OUVERT (prouvé par
+// `legacy_config_without_the_field_deserializes_open`), donc **CURRENT_VER reste
+// 16** — pas de migration RocksDB. Additif → MINOR, migration auto, pas de wipe.
+// (Mixed-version P2P : un nœud 3.21.x ne sait pas désérialiser un
+// `SetRestrictedMode` — upgrade coordonné requis AVANT toute proposition.)
+pub const DAG_VERSION: &str = "3.22.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

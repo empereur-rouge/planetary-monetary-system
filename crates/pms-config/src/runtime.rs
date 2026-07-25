@@ -210,6 +210,43 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_franchise_pms: Option<String>,
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // Mode restreint — « boucle fermée » (protocole 2.10)
+    // ═══════════════════════════════════════════════════════════════════════
+    /// Mode restreint : le réseau se comporte comme une **boucle fermée**.
+    ///
+    /// Trois effets, chacun ajouté par une phase du protocole 2.10 :
+    /// 1. la surface API **custodiale** est fermée (aucun endpoint n'accepte de
+    ///    clé privée dans un corps de requête) ;
+    /// 2. un transfert ne peut aller que vers une **adresse d'accepteur
+    ///    enregistrée** — pas de pair-à-pair ;
+    /// 3. le **bridge** est désactivé (sortir vers une chaîne tierce ferait
+    ///    quitter la boucle).
+    ///
+    /// # Pourquoi ce paramètre est gouverné en palier `Constitution`
+    ///
+    /// Ce drapeau n'est pas un réglage opérationnel : il décrit ce que les
+    /// **porteurs** ont le droit de faire de leurs avoirs. Un opérateur qui
+    /// pourrait le lever à volonté n'aurait jamais réellement restreint quoi que
+    /// ce soit — il aurait accordé une permission révocable. C'est exactement ce
+    /// que les régimes d'exclusion regardent (réseau limité, actif en boucle
+    /// fermée) : le **droit du porteur**, pas l'état d'un serveur à un instant t.
+    ///
+    /// D'où l'asymétrie, câblée dans [`crate::governance_policy`] :
+    /// - **activer** le mode restreint = resserrage ⇒ **instantané** ;
+    /// - **le lever** = desserrage ⇒ palier `Constitution`, soit **45 jours**
+    ///   de préavis public, ancré dans le DAG, que le protocole refuse
+    ///   d'abréger (`persist_block` rejette tout `enact` anticipé).
+    ///
+    /// Limite connue, à ne pas surestimer : 45 jours d'engagement public ne
+    /// valent pas de l'immuabilité. Pour qu'un actif soit *définitivement* en
+    /// boucle fermée, la restriction doit être portée par l'actif lui-même et
+    /// gravée à son enregistrement — c'est la `TransferPolicy` par actif de la
+    /// phase 4, sur le modèle de `royalty_bps` (immuable, ré-dérivée du
+    /// registre par le validateur, jamais lue depuis le bloc).
+    #[serde(default)]
+    pub restricted_mode: bool,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -283,6 +320,11 @@ impl Default for RuntimeConfig {
             gas_rate_min: None,
             gas_rate_max: None,
             gas_franchise_pms: None,
+            // Défaut ouvert : le mode restreint est un engagement que l'opérateur
+            // PREND (activation instantanée), jamais un état dans lequel il se
+            // retrouve sans l'avoir décidé. Un défaut à `true` ferait basculer en
+            // boucle fermée tout déploiement existant au premier redémarrage.
+            restricted_mode: false,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -349,6 +391,9 @@ impl RuntimeConfig {
             }
             ConfigUpdate::SetMintEnabled { enabled } => {
                 new_config.mint_enabled = *enabled;
+            }
+            ConfigUpdate::SetRestrictedMode { enabled } => {
+                new_config.restricted_mode = *enabled;
             }
             ConfigUpdate::SetEmissionCorridor {
                 ceiling_bps,
@@ -492,6 +537,15 @@ pub enum ConfigUpdate {
     /// Activer/désactiver le minting
     SetMintEnabled { enabled: bool },
 
+    /// Activer/lever le **mode restreint** (boucle fermée, protocole 2.10).
+    ///
+    /// Palier `Constitution`. Asymétrique par construction :
+    /// - `enabled: true` (activer) = resserrage ⇒ **instantané** ;
+    /// - `enabled: false` (lever) = desserrage ⇒ **45 jours** de préavis public.
+    ///
+    /// Voir [`RuntimeConfig::restricted_mode`] pour le raisonnement complet.
+    SetRestrictedMode { enabled: bool },
+
     /// Définir un barème de fees par paliers (remplace fee_rate_bps si non vide)
     SetFeeTiers { tiers: Vec<FeeTier> },
 
@@ -581,6 +635,7 @@ impl ConfigUpdate {
             Self::SetMinPow { bits } => format!("SetMinPow({}bits)", bits),
             Self::SetMaxMint { amount } => format!("SetMaxMint({})", amount),
             Self::SetMintEnabled { enabled } => format!("SetMintEnabled({})", enabled),
+            Self::SetRestrictedMode { enabled } => format!("SetRestrictedMode({})", enabled),
             Self::SetFeeTiers { tiers } => format!("SetFeeTiers({} tiers)", tiers.len()),
             Self::ClearFeeTiers => "ClearFeeTiers".to_string(),
             Self::SetFeeDistribution { beneficiaries } => {
@@ -643,6 +698,83 @@ pub struct ConfigHistoryEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le mode restreint part **ouvert** et se ferme par un update explicite.
+    ///
+    /// Le défaut compte : un défaut à `true` basculerait en boucle fermée tout
+    /// déploiement existant au premier redémarrage, sans décision de l'opérateur.
+    #[test]
+    fn restricted_mode_defaults_open_and_round_trips() {
+        let base = RuntimeConfig::default();
+        println!("défaut restricted_mode = {}", base.restricted_mode);
+        assert!(!base.restricted_mode, "le défaut doit être ouvert");
+
+        let closed = base
+            .apply_update(
+                &ConfigUpdate::SetRestrictedMode { enabled: true },
+                "block-restricted-on",
+                1_700_000_000_000,
+            )
+            .unwrap();
+        println!(
+            "après SetRestrictedMode(true) → restricted_mode={} updated_at_block={}",
+            closed.restricted_mode, closed.updated_at_block
+        );
+        assert!(closed.restricted_mode);
+        assert_eq!(closed.updated_at_block, "block-restricted-on");
+
+        let reopened = closed
+            .apply_update(
+                &ConfigUpdate::SetRestrictedMode { enabled: false },
+                "block-restricted-off",
+                1_700_000_001_000,
+            )
+            .unwrap();
+        println!("après SetRestrictedMode(false) → restricted_mode={}", reopened.restricted_mode);
+        assert!(!reopened.restricted_mode);
+
+        // Le reste de la config n'est pas touché par le drapeau.
+        assert_eq!(reopened.fee_rate_bps, base.fee_rate_bps);
+        assert_eq!(reopened.mint_enabled, base.mint_enabled);
+    }
+
+    /// La description alimente l'historique de config et les blocs de
+    /// gouvernance publics : elle doit nommer le paramètre ET son sens.
+    #[test]
+    fn restricted_mode_description_is_explicit() {
+        let on = ConfigUpdate::SetRestrictedMode { enabled: true }.description();
+        let off = ConfigUpdate::SetRestrictedMode { enabled: false }.description();
+        println!("description(on)  = {on}");
+        println!("description(off) = {off}");
+        assert_eq!(on, "SetRestrictedMode(true)");
+        assert_eq!(off, "SetRestrictedMode(false)");
+    }
+
+    /// Un `restricted_mode` absent du JSON persisté (config écrite avant 2.10)
+    /// se relit en mode **ouvert** — pas d'échec de désérialisation, pas de
+    /// bascule silencieuse en boucle fermée.
+    #[test]
+    fn legacy_config_without_the_field_deserializes_open() {
+        let legacy = serde_json::json!({
+            "fee_rate_bps": 300,
+            "base_fee": "0.0000001",
+            "coordinator_fee_bps": 6700,
+            "treasury_fee_bps": 3300,
+            "min_pow_bits": 8,
+            "max_mint_per_block": 1_000_000,
+            "mint_enabled": true,
+            "burn_rate_bps": 0,
+            "dynamic_fee_enabled": false,
+            "target_tps": 100,
+            "max_fee_multiplier": 5.0,
+            "updated_at_block": "",
+            "updated_at_timestamp": 0
+        });
+        let parsed: RuntimeConfig = serde_json::from_value(legacy).expect("config legacy lisible");
+        println!("config pré-2.10 relue → restricted_mode={}", parsed.restricted_mode);
+        assert!(!parsed.restricted_mode);
+        assert_eq!(parsed.fee_rate_bps, 300);
+    }
 
     #[test]
     fn test_apply_single_update() {
