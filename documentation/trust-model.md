@@ -1,8 +1,8 @@
 ---
 tags: [security, governance, trust-model]
 created: 2026-04-25
-updated: 2026-07-09
-version: v0.30.1
+updated: 2026-07-25
+version: v0.33.0
 ---
 
 # Trust Model — PMS Engine
@@ -11,6 +11,11 @@ version: v0.30.1
 > aujourd'hui. Il est destiné aux opérateurs, aux utilisateurs finaux, et aux
 > régulateurs. Il répond à une seule question : **à qui dois-tu faire confiance,
 > et pour quoi exactement ?**
+>
+> **Règle d'entretien** : ce document est une déclaration opposable, pas une
+> intention. Toute affirmation ici DOIT être vérifiable dans le code à la
+> ligne près. Une affirmation qui ne l'est plus est un défaut de sévérité
+> maximale — cf. l'historique ci-dessous.
 
 ---
 
@@ -19,7 +24,94 @@ version: v0.30.1
 PMS est un **moteur monétaire centralisé sur un seul opérateur (le Coordinator)**
 dont les actes sont **publiquement vérifiables** dans un DAG signé. Ce n'est pas
 une blockchain décentralisée : le Coordinator peut faire défaut, mais il ne peut
-pas mentir sans laisser de trace.
+pas mentir sans laisser de trace. **La majorité de la surface API est
+custodiale** : le client y transmet sa clé privée et le serveur signe pour lui
+(section suivante).
+
+---
+
+## Custody — la surface API est majoritairement custodiale
+
+> **Correctif d'audit du 2026-07-25.** Jusqu'à cette date, ce document affirmait
+> que « le Coordinator ne peut pas signer à la place de l'utilisateur ». C'était
+> **faux** : 73 champs `private_key_b64` / `private_key_hex` traversent 6 fichiers
+> de handlers de production, et le SDK exporte activement la clé du wallet pour
+> la placer dans le corps HTTP. L'affirmation a été supprimée. Cette section la
+> remplace.
+
+Le point décisif n'est pas « qui produit le bloc » mais **qui détient le moyen
+d'accès aux fonds**. Sur PMS, il faut distinguer trois familles de chemins.
+
+### Famille 1 — Custodiale obligatoire (la clé privée est un champ requis)
+
+L'appel est **impossible sans transmettre la clé privée** au serveur. Le champ
+est un `String`, pas un `Option<String>` : il n'existe aucune voie alternative.
+
+| Endpoint | Struct de requête | Champ |
+|---|---|---|
+| `POST /v1/wallet/send-simple` | `SendSimpleRequest` ([wallet_factory.rs:288](../crates/pms-server/src/api_fn/wallet_factory.rs#L288)) | `private_key_b64` |
+| `POST /v1/wallet/token/burn` | [token_burn.rs:47](../crates/pms-server/src/api_fn/token_burn.rs#L47) | `private_key_b64` |
+| `POST /v1/nft/burn-simple` | `BurnNftSimpleRequest` ([nft.rs:923](../crates/pms-server/src/api_fn/nft.rs#L923)) | `private_key_b64` |
+| `POST /v1/nft/burn-batch-simple` | `BurnNftBatchSimpleRequest` ([nft.rs:932](../crates/pms-server/src/api_fn/nft.rs#L932)) | `private_key_b64` |
+| `POST /v1/market/settle` | [market.rs:44-46](../crates/pms-server/src/api_fn/market.rs#L44-L46) | `seller_private_key_b64` **ET** `buyer_private_key_b64` — les deux parties |
+| `POST /v1/sft/classes`, `POST /v1/tokens/create` | [custodial.rs:79](../crates/pms-server/src/api_fn/custodial.rs#L79), [:161](../crates/pms-server/src/api_fn/custodial.rs#L161) | `creator_private_key_b64` |
+| `POST /v1/sponsor/deposit` | [sponsor.rs:346](../crates/pms-server/src/api_fn/sponsor.rs#L346) | `depositor_private_key_b64` |
+| `POST /v1/wallet/canonical-address` | `CanonicalAddressRequest` ([wallet_factory.rs:109](../crates/pms-server/src/api_fn/wallet_factory.rs#L109)) | `private_key_b64` **ou** `private_key_hex` (l'un des deux requis) |
+
+Deux endpoints vont plus loin et font **circuler le secret dans les deux sens** :
+
+| Endpoint | Comportement |
+|---|---|
+| `POST /v1/wallet/create` | Le **serveur génère** la clé privée de l'utilisateur et la renvoie dans la réponse (`WalletCreateResponse`, [wallet_factory.rs:33](../crates/pms-server/src/api_fn/wallet_factory.rs#L33)) |
+| `POST /admin/wallet/restore/mnemonic` | Le client transmet sa **mnémonique BIP39** (secret long terme) ; le serveur la renvoie avec les clés dérivées (`RestoreMnemonicRequest/Response`, [wallet_factory.rs:177](../crates/pms-server/src/api_fn/wallet_factory.rs#L177)). Admin-gated (audit H-5). |
+
+### Famille 2 — Duale (clé custodiée **ou** signature détachée)
+
+Le champ est un `Option<String>`. L'appelant choisit : soit il confie sa clé au
+serveur, soit il fournit une signature qu'il a calculée lui-même, et **le
+Coordinator ne voit jamais la clé**. Source unique :
+[`resolve_authorization`](../crates/pms-server/src/api_fn/market.rs#L147).
+
+- `POST /v1/sponsor/policy` ([sponsor.rs:191](../crates/pms-server/src/api_fn/sponsor.rs#L191))
+- `POST /v1/sponsor/withdraw` ([sponsor.rs:559](../crates/pms-server/src/api_fn/sponsor.rs#L559))
+- `POST /v1/sponsor/allowlist` ([sponsor.rs:733](../crates/pms-server/src/api_fn/sponsor.rs#L733))
+- Mutation de royalty ([market.rs:554](../crates/pms-server/src/api_fn/market.rs#L554))
+- `POST /v1/sft/mint`, `POST /v1/tokens/mint` ([custodial.rs:265](../crates/pms-server/src/api_fn/custodial.rs#L265))
+
+### Famille 3 — Non-custodiale (le secret ne quitte jamais le client)
+
+Les endpoints `*/prepare` renvoient un `message_hex` que le client signe hors du
+serveur : `/v1/sponsor/{policy,withdraw,allowlist}/prepare`,
+`/v1/{sft,tokens}/mint/prepare`. C'est la seule famille où l'affirmation
+« le Coordinator ne peut pas signer à ta place » est vraie.
+
+### Ce que cela implique, sans euphémisme
+
+- Sur les familles 1 et 2-en-mode-custodial, **le Coordinator peut signer
+  n'importe quelle transaction au nom de l'utilisateur**, pour le montant et le
+  destinataire de son choix, pendant toute la durée où il détient la clé.
+- Une clé privée transmise une fois doit être considérée comme **compromise de
+  façon permanente** : rien dans le protocole ne la périme, il n'existe ni
+  portée, ni plafond, ni expiration attachés à cette transmission.
+- Le SDK TypeScript **exporte délibérément** la clé pour la placer dans le corps
+  HTTP (`toBase64(fromHex(wallet.exportPrivateKey()))`) — ce n'est pas un usage
+  détourné, c'est le chemin nominal documenté.
+- **Conséquence réglementaire** : détenir le moyen d'accès aux crypto-actifs
+  d'un tiers correspond à la définition de la conservation pour compte de tiers
+  (MiCA art. 3(1)(17)). Ce document ne tranche pas la qualification, mais il ne
+  doit plus servir à soutenir l'inverse.
+
+### Atténuations réellement en place
+
+- Les corps de requête portant un secret ne sont **jamais loggés** (garde
+  documentée au-dessus de chaque struct concernée).
+- La famille 2 offre une **sortie non-custodiale** à qui la demande, et le
+  consensus **re-vérifie** la signature dans tous les cas (défense en profondeur).
+- `/admin/wallet/restore/*` est derrière `require_local_or_admin`, pas exposé
+  aux porteurs de clé API.
+
+Aucune de ces atténuations ne change la famille 1 : là, la custody est le
+protocole, pas un mode dégradé.
 
 ---
 
@@ -75,12 +167,19 @@ DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
 
 ## Ce que le Coordinator **ne peut pas** faire
 
-Même avec la clé privée, certaines invariants sont **mathématiquement** hors de
-portée du Coordinator :
+Même avec la clé de signature des blocs, certains invariants sont
+**mathématiquement** hors de portée du Coordinator. **Attention à la portée
+exacte** : ces garanties valent tant que le Coordinator n'a pas la clé de
+l'utilisateur — ce qui n'est vrai que sur la **famille 3** ci-dessus, et sur la
+famille 2 en mode pré-signé.
 
-- **Forger une signature utilisateur**. Un wallet utilisateur signe ses tx avec
-  sa propre clé secp256k1. Le Coordinator ne peut pas signer à sa place — il
-  peut juste refuser d'inclure ses tx.
+- **Forger une signature utilisateur *sans détenir la clé correspondante***. La
+  clé de bloc du Coordinator ne lui donne aucun pouvoir sur les UTXOs d'un
+  tiers : chaque dépense est signature-bound à l'owner. Sur les chemins
+  non-custodiaux, il ne peut donc que refuser d'inclure une tx.
+  ⚠️ **Cette garantie ne s'applique pas aux endpoints de la famille 1**, où la
+  clé lui est transmise par construction : là, il signe légitimement au nom de
+  l'utilisateur, et rien ne borne ce pouvoir dans le temps.
 - **Déchiffrer un payload chiffré sans la bonne clé X25519**. Les payloads
   `LedgerOwnershipTransfer`, les transferts NFT avec re-encryption, et les
   transactions encryptées utilisent une clé éphémère + DEK ; seul le destinataire
@@ -188,6 +287,7 @@ capable de continuer la chaîne signée.
 | **Tolérance aux pannes** | 0 (single writer) | Byzantine Fault Tolerance |
 | **Censure** | Possible par le Coordinator | Coûteuse (faut posséder la majorité) |
 | **Mint arbitraire** | Possible par le Coordinator | Impossible (règle de consensus) |
+| **Clés utilisateur** | **Transmises au serveur** sur la majorité des endpoints (familles 1 et 2) | Ne quittent jamais le wallet |
 | **Auditabilité** | Tout le DAG signé est public | Toute la chaîne est publique |
 | **Compliance (freeze/seize)** | Native, signée par le Coordinator | Pas dans le protocole (USDC le fait au niveau du contrat) |
 | **Frais transactions** | Configurables, distribués/burnés selon politique | Marché libre (gas / mempool) |
@@ -203,6 +303,12 @@ Le DAG sert à rendre les actes du Coordinator **vérifiables a posteriori**, pa
 
 ## Pour l'utilisateur final (résumé pour CGV)
 
+> ⚠️ **Avant réutilisation dans des CGV** : ce paragraphe engage juridiquement
+> l'éditeur. Il doit être relu à chaque changement de la surface API, et validé
+> par un conseil avant publication. La version antérieure au 2026-07-25 omettait
+> la transmission des clés privées — la republier en l'état exposerait à une
+> qualification de pratique commerciale trompeuse (art. L.121-2 C. conso.).
+
 > Le réseau PMS est opéré par un **opérateur unique** (l'éditeur du jeu, ci-après
 > « le Coordinator »). Le Coordinator détient l'autorité de créer des EDN, de
 > distribuer les frais, de geler ou saisir des comptes en cas de fraude
@@ -210,6 +316,18 @@ Le DAG sert à rendre les actes du Coordinator **vérifiables a posteriori**, pa
 > enregistrés dans un journal cryptographique (le DAG) public et signé : un
 > utilisateur peut donc à tout moment **vérifier** ce qui a été fait sur son
 > compte, mais doit **faire confiance** au Coordinator pour ne pas en abuser.
+>
+> **Détention de vos clés.** Sur la plupart des opérations (envoi de fonds,
+> destruction de jetons ou de NFT, achat et revente sur la marketplace,
+> approvisionnement d'une réserve de gaz), l'application **transmet votre clé
+> privée aux serveurs du Coordinator**, qui signe l'opération à votre place.
+> Pendant et après cette transmission, le Coordinator dispose techniquement du
+> moyen d'accès à l'intégralité des fonds de l'adresse concernée, sans limite de
+> montant ni de durée. Vos avoirs ne sont donc **pas** sous votre contrôle
+> exclusif : ils s'apparentent à un solde tenu par l'opérateur, et non à des
+> actifs que vous seriez seul à pouvoir déplacer. Certaines opérations avancées
+> offrent une voie alternative où votre clé ne quitte pas votre appareil ; elles
+> sont identifiées dans la documentation technique.
 >
 > Si le Coordinator perd l'accès à ses serveurs, **les transactions cessent**
 > jusqu'à restauration. Si le Coordinator perd sa clé secrète, **le réseau
@@ -232,6 +350,13 @@ Ces évolutions sont **possibles mais non implémentées** au moment de v0.7.4
   N sous-adresses dérivées HKDF pour borner l'accumulation d'UTXOs et
   garder le throughput plat sous charge sustainée. Voir section dédiée
   ci-dessus.
+- **Sortie de la custody sur la famille 1** (ouvert le 2026-07-25, non planifié) :
+  généraliser le motif `*/prepare` + signature détachée déjà en place sur la
+  famille 3, retirer les champs `private_key_*` des corps de requête, et déplacer
+  la signature dans le SDK (qui sait déjà signer). C'est le seul changement qui
+  modifie la **nature** du service plutôt que son degré de fiabilité — les autres
+  items de cette liste réduisent le risque opérationnel, celui-ci change qui
+  détient les fonds.
 - **HSM** (YubiHSM / AWS KMS) : la clé ne quitte jamais le matériel sécurisé,
   même le process serveur ne la voit pas en clair.
 - **Secondaire en lecture** : un VPS qui se synchronise sur le DAG en mode
@@ -362,8 +487,12 @@ interface publique ; il siège derrière un proxy de confiance (Caddy/gateway) q
 le joint via le réseau Docker (IP non-loopback → token requis). Invariant de
 déploiement à préserver.
 
-**Surfaces vérifiées saines** (audit v0.30.1) : custody (chaque dépense est
-signature-bound à l'owner de l'UTXO), bridge (anti-replay durable +
+**Surfaces vérifiées saines** (audit v0.30.1) : custody — au sens **consensus**
+uniquement : chaque dépense est signature-bound à l'owner de l'UTXO, et aucun
+tiers ne peut dépenser sans la clé. ⚠️ Cela ne dit **rien** de la question de
+savoir *qui détient la clé* : sur la famille 1 (cf. « Custody » en tête de
+document), c'est le serveur. Les deux énoncés sont compatibles et il ne faut pas
+citer celui-ci pour répondre à celui-là. Autres surfaces : bridge (anti-replay durable +
 réconciliation cross-ledger), compliance (admin + coordinateur), royalty
 (signature du bénéficiaire courant + version monotone anti-replay), market
 settle (égalités de comptes exactes), token/SFT mint authority

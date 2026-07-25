@@ -15,6 +15,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > l'émetteur qui provisionne une réserve, et quand elle est vide les
 > transactions de ce token sont refusées.
 
+### Fixed — le trust model affirmait le contraire du code (audit custody 2026-07-25)
+
+- **fix(docs/trust-model) — l'affirmation la plus dangereuse du vault était fausse** :
+  `documentation/trust-model.md` déclarait, dans « Ce que le Coordinator **ne peut
+  pas** faire », que « le Coordinator ne peut pas signer à sa place ». Le code dit
+  l'inverse sur la majeure partie de sa surface : **73 champs `private_key_b64` /
+  `private_key_hex` répartis sur 6 fichiers de handlers de production**, et un SDK
+  qui exporte délibérément la clé du wallet pour la placer dans le corps HTTP
+  (`toBase64(fromHex(wallet.exportPrivateKey()))`). Le document se présente lui-même
+  comme destiné « aux utilisateurs finaux et aux régulateurs » et sert de source au
+  « résumé pour CGV » — le publier en l'état exposait à une qualification de pratique
+  commerciale trompeuse (art. L.121-2 C. conso.), en plus de ruiner la crédibilité
+  du dossier en cas de dialogue avec un régulateur.
+- **docs(trust-model) — nouvelle section « Custody »** en tête de document, qui
+  classe la surface API en **trois familles** vérifiables à la ligne près :
+  **(1) custodiale obligatoire** — le champ clé privée est un `String` requis, aucune
+  voie alternative : `/v1/wallet/send-simple`, `/v1/wallet/token/burn`,
+  `/v1/nft/burn-simple`, `/v1/nft/burn-batch-simple`, `/v1/market/settle` (les **deux**
+  parties), `/v1/sft/classes`, `/v1/tokens/create`, `/v1/sponsor/deposit`,
+  `/v1/wallet/canonical-address` ; plus `/v1/wallet/create` (le serveur **génère** la
+  clé et la renvoie) et `/admin/wallet/restore/mnemonic` (le secret circule dans les
+  deux sens) ; **(2) duale** — `Option<String>` : clé custodiée **ou** signature
+  détachée pré-calculée, via `resolve_authorization` (`market.rs:147`) ;
+  **(3) non-custodiale** — les `*/prepare` renvoient un `message_hex` signé côté client.
+- **docs(trust-model) — portée de la garantie « pas de forge de signature » corrigée** :
+  elle est vraie *sans détention de la clé*, donc sur la famille 3 et sur la famille 2
+  en mode pré-signé — jamais sur la famille 1. Même correction sur « surfaces vérifiées
+  saines : custody », qui parlait du **consensus** (chaque dépense est signature-bound
+  à l'owner) et se lisait comme une réponse à *qui détient la clé* : les deux énoncés
+  sont compatibles, la note interdit désormais de citer l'un pour l'autre.
+- **docs(trust-model) — résumé CGV** : ajout d'un paragraphe « Détention de vos clés »
+  qui énonce que l'application transmet la clé privée aux serveurs, que l'opérateur
+  dispose alors du moyen d'accès à l'intégralité des fonds de l'adresse *sans limite de
+  montant ni de durée*, et que les avoirs ne sont donc pas sous contrôle exclusif de
+  l'utilisateur. Avertissement de relecture juridique ajouté en tête du bloc.
+- **docs(trust-model)** : ligne « Clés utilisateur » ajoutée au tableau comparatif
+  Bitcoin/Ethereum ; item de roadmap « Sortie de la custody sur la famille 1 » (le seul
+  qui change la **nature** du service et non son degré de fiabilité) ; règle d'entretien
+  en tête du document — toute affirmation doit être vérifiable dans le code à la ligne
+  près. `MOC` mis à jour.
+
 ### Documentation & Removed (phase 5 — le manuel rattrape le code)
 
 - **docs(vault) — nouvelle fiche [[gas-sponsorship]]** : modèle, formule,
