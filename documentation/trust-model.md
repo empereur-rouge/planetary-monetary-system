@@ -144,14 +144,20 @@ vérifier.
   point d'application dans la branche `NftAction::Transfer`. La règle vit donc à
   **deux endroits, un par registre d'ownership**.
 
-### Limite connue, non refermée
+### Correctif « fonds piégés » NFT (v3.26.0)
 
-`validate_nft_action` compare le signataire au propriétaire **en chaîne brute**,
+`validate_nft_action` comparait le signataire au propriétaire **en chaîne brute**,
 pas par identité d'adresse — contrairement au market settle et au token burn
-depuis v3.16.0. Un NFT minté vers la forme bech32m n'est donc pas transférable
-par son propre propriétaire s'il signe depuis la forme pubkey-hex (celle que
-produit le SDK). C'est la classe « fonds piégés » déjà corrigée ailleurs, encore
-ouverte ici. Sans rapport avec le mode restreint, mais rencontrée en l'écrivant.
+depuis v3.16.0. Un NFT minté vers la forme bech32m était donc **définitivement
+immobile** si son propriétaire signait depuis la forme pubkey-hex, celle que
+produit le SDK. Classe « fonds piégés », corrigée ailleurs, encore ouverte ici :
+trouvée en écrivant les tests du mode restreint.
+
+Les 8 comparaisons de propriété (Mint, Transfer, Use, Burn, BatchBurn) passent par
+`address_identity` / `unlock_matches_address`. Desserrage **pur** : tout ce qui
+était accepté l'est encore, et un tiers reste refusé — le test le vérifie
+explicitement, sans quoi « accepter plus de formes » aurait pu vouloir dire
+« accepter n'importe qui ».
 
 ### Ce que le mode restreint ne change PAS
 

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)
 
 > `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
-> `DAG_VERSION 3.21.0 → 3.25.0`, `API_VERSION 52 → 56`, `CURRENT_VER 16 → 17`
+> `DAG_VERSION 3.21.0 → 3.26.0`, `API_VERSION 52 → 56`, `CURRENT_VER 16 → 17`
 > (un seul CF ajouté en phase 3 ; les champs de config et de métadonnées sont
 > `#[serde(default)]`, donc relus sans migration).
 > Feature livrée en 5 phases. Objectif : permettre au réseau de se comporter comme
@@ -322,14 +322,29 @@ le confort. Ils sont refermés, et le protocole passe `DAG_VERSION 3.24.0 → 3.
   partielle n'a eu lieu.
 - **Suite sandbox : 61/61 verte.**
 
-### Limite connue découverte en chemin (hors 2.10, non corrigée)
+### Fixed — « fonds piégés » NFT (hors 2.10, `DAG_VERSION 3.25.0 → 3.26.0`)
 
-`validate_nft_action` compare le signataire au propriétaire **en chaîne brute**,
-pas par identité d'adresse — contrairement au market settle et au token burn
-depuis v3.16.0. Un NFT minté vers la forme bech32m n'est donc pas transférable par
-son propre propriétaire s'il signe depuis la forme pubkey-hex (celle que produit
-le SDK). C'est la classe « fonds piégés » déjà corrigée ailleurs, encore ouverte
-ici.
+- **`validate_nft_action` attribuait la propriété par chaîne brute.** Une même clé
+  a trois formes dans le protocole (bech32m canonique, pubkey hex compressée, non
+  compressée). Comparer les chaînes rendait un NFT **définitivement immobile** dès
+  que le mint et la cession n'employaient pas la même forme : minté en bech32m, il
+  ne pouvait plus bouger si le propriétaire signait en pubkey-hex — ce que fait le
+  SDK. C'est la classe « fonds piégés » corrigée pour le market settle et le token
+  burn en **v3.16.0** ; ce fichier avait été oublié. Trouvé en écrivant les tests
+  du mode restreint, pas par une revue.
+- **8 comparaisons** corrigées (Mint, Transfer, Use, Burn, BatchBurn) : identité
+  d'adresse via `ownership::{address_identity, unlock_matches_address}`. Les 5
+  comparaisons restantes sont pubkey↔pubkey (coordinateur) et sont légitimes.
+- **Desserrage pur** : `eq_ignore_ascii_case(a,b)` vrai implique
+  `address_identity(a) == address_identity(b)` — pour les pubkeys, les bech32m et
+  les formes inconnues (keyées `nonkey:…`). Aucun bloc existant ne devient
+  invalide, `CURRENT_VER` reste 17.
+- **`test_nft_transfer_accepts_equivalent_address_forms`** (sandbox, `--ignored`) —
+  les deux sens (bech32m→pubkey-hex et l'inverse) ET, surtout, qu'**un tiers reste
+  refusé**. Sans cette troisième assertion, « accepter plus de formes » aurait pu
+  vouloir dire « accepter n'importe qui ».
+- ⚠️ **Mixed-version P2P** : un nœud 3.25.x REJETTE une cession que 3.26.x accepte
+  → divergence de consensus. Upgrade coordonné requis avant d'émettre de tels blocs.
 
 ### Note d'exploitation (phase 3)
 

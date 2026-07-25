@@ -9,9 +9,27 @@
 //! - **Use** : Le token doit exister, le signer doit être le owner
 //! - **Burn** : Le token doit exister, le signer doit être le owner
 
+use crate::validations::ownership::{address_identity, unlock_matches_address};
 use anyhow::{Result, anyhow};
 use pms_storage::NftStorage;
 use pms_types_nft::NftAction;
+
+/// Deux **adresses** désignent-elles la même clé ?
+///
+/// Une même clé apparaît sous trois formes dans le protocole : bech32m canonique,
+/// pubkey hex compressée, pubkey hex non compressée. Comparer les chaînes brutes
+/// — ce que ce module faisait jusqu'à v3.26.0 — rendait un NFT **intransférable
+/// par son propre propriétaire** dès que le mint et la cession n'employaient pas
+/// la même forme : un NFT minté en bech32m ne pouvait plus bouger si le SDK
+/// signait en pubkey-hex. Classe « fonds piégés », corrigée pour le market settle
+/// et le token burn en v3.16.0 ; ce fichier avait été oublié.
+///
+/// `address_identity` collapse les formes équivalentes et keye les formes
+/// inconnues sur elles-mêmes (`nonkey:…`) — donc tout ce qui était accepté avant
+/// l'est encore : c'est un **desserrage pur**.
+fn same_identity(a: &str, b: &str) -> bool {
+    address_identity(a) == address_identity(b)
+}
 
 /// Erreurs de validation NFT.
 #[derive(Debug, Clone)]
@@ -110,7 +128,7 @@ pub fn validate_nft_action<S: NftStorage>(
             // Pour l'instant on garde la logique précédente : creator == signer
             // Sauf si on veut permettre au coord de minter POUR un user.
             // Dans le doute, on enforce que le creator déclaré soit le signer (donc le coord).
-            if !creator.eq_ignore_ascii_case(signer_pk_hex) {
+            if !unlock_matches_address(signer_pk_hex, creator) {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: creator.clone(),
@@ -133,7 +151,7 @@ pub fn validate_nft_action<S: NftStorage>(
             })?;
 
             // 2. `from` doit être le owner actuel
-            if !owner.eq_ignore_ascii_case(from) {
+            if !same_identity(&owner, from) {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: owner,
@@ -146,7 +164,7 @@ pub fn validate_nft_action<S: NftStorage>(
                 .map(|coord| signer_pk_hex.eq_ignore_ascii_case(coord))
                 .unwrap_or(false);
 
-            if !from.eq_ignore_ascii_case(signer_pk_hex) && !is_coordinator {
+            if !unlock_matches_address(signer_pk_hex, from) && !is_coordinator {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: from.clone(),
@@ -169,7 +187,7 @@ pub fn validate_nft_action<S: NftStorage>(
             })?;
 
             // 2. `user` doit être le owner
-            if !owner.eq_ignore_ascii_case(user) {
+            if !same_identity(&owner, user) {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: owner,
@@ -182,7 +200,7 @@ pub fn validate_nft_action<S: NftStorage>(
                 .map(|coord| signer_pk_hex.eq_ignore_ascii_case(coord))
                 .unwrap_or(false);
 
-            if !user.eq_ignore_ascii_case(signer_pk_hex) && !is_coordinator {
+            if !unlock_matches_address(signer_pk_hex, user) && !is_coordinator {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: user.clone(),
@@ -205,7 +223,7 @@ pub fn validate_nft_action<S: NftStorage>(
             })?;
 
             // 2. `burner` doit être le owner
-            if !owner.eq_ignore_ascii_case(burner) {
+            if !same_identity(&owner, burner) {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: owner,
@@ -218,7 +236,7 @@ pub fn validate_nft_action<S: NftStorage>(
                 .map(|coord| signer_pk_hex.eq_ignore_ascii_case(coord))
                 .unwrap_or(false);
 
-            if !burner.eq_ignore_ascii_case(signer_pk_hex) && !is_coordinator {
+            if !unlock_matches_address(signer_pk_hex, burner) && !is_coordinator {
                 return Err(anyhow!(NftValidationError::Unauthorized {
                     token_id: token_id.clone(),
                     expected: burner.clone(),
@@ -238,7 +256,7 @@ pub fn validate_nft_action<S: NftStorage>(
                 .map(|coord| signer_pk_hex.eq_ignore_ascii_case(coord))
                 .unwrap_or(false);
 
-            if !burner.eq_ignore_ascii_case(signer_pk_hex) && !is_coordinator {
+            if !unlock_matches_address(signer_pk_hex, burner) && !is_coordinator {
                 // On peut prendre le premier token pour l'erreur ou un placeholder
                 let tid = token_ids.first().cloned().unwrap_or_default();
                 return Err(anyhow!(NftValidationError::Unauthorized {
@@ -257,7 +275,7 @@ pub fn validate_nft_action<S: NftStorage>(
                 })?;
 
                 // 2. `burner` doit être le owner
-                if !owner.eq_ignore_ascii_case(burner) {
+                if !same_identity(&owner, burner) {
                     return Err(anyhow!(NftValidationError::Unauthorized {
                         token_id: token_id.clone(),
                         expected: owner,

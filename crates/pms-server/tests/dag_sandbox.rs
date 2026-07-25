@@ -11792,11 +11792,11 @@ async fn test_restricted_mode_closes_nft_and_caps_acceptors() -> Result<()> {
         .mint_nft(
             "main",
             &token_id,
-            // Forme pubkey-hex : `validate_nft_action` compare le signataire au
-            // propriétaire en chaîne BRUTE (pas par identité, contrairement au
-            // market/burn depuis v3.16.0). Minter en bech32m rendrait le NFT
-            // intransférable par son propre owner.
-            &alice.public_key_hex,
+            // Forme bech32m canonique. Le SDK signera en pubkey-hex : depuis
+            // v3.26.0 les deux formes collapsent sur la même identité, donc le
+            // NFT reste transférable par son propriétaire. Avant ce correctif,
+            // minter ainsi le rendait définitivement immobile.
+            &alice_addr,
             &alice.x25519_pub_hex,
             json!({ "kind": "cube" }),
         )
@@ -11944,5 +11944,136 @@ async fn test_restricted_mode_closes_nft_and_caps_acceptors() -> Result<()> {
     );
 
     println!("\n✅ NFT sous la règle des accepteurs + plafond gouverné opposable");
+    Ok(())
+}
+
+/// **Non-régression « fonds piégés » NFT** (v3.26.0).
+///
+/// `validate_nft_action` comparait le signataire au propriétaire en **chaîne
+/// brute**. Or une même clé a trois formes dans le protocole : bech32m canonique,
+/// pubkey hex compressée, non compressée. Un NFT minté vers une forme devenait
+/// donc **intransférable par son propre propriétaire** dès que celui-ci signait
+/// depuis une autre — et le SDK signe en pubkey-hex.
+///
+/// Le market settle et le token burn avaient été corrigés en v3.16.0 ; ce
+/// fichier avait été oublié. Ce test verrouille les deux sens.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_nft_transfer_accepts_equivalent_address_forms -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_nft_transfer_accepts_equivalent_address_forms() -> Result<()> {
+    use pms_types::{PayloadEnvelope, PlainPayload};
+
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate();
+    let intruder = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+
+    println!("\n=== [NFT — équivalence des formes d'adresse] ===");
+    println!("  alice bech32m  = {alice_addr}");
+    println!("  alice pubkey   = {}", alice.public_key_hex);
+
+    // Helper : cession signée par `signer`, avec `from` dans la forme demandée.
+    let cede = |token: String, from: String, to: String, signer: &Wallet| {
+        let sandbox = &sandbox;
+        let signer = signer.clone();
+        async move {
+            let action = pms_types_nft::NftAction::Transfer {
+                token_id: token,
+                from,
+                to,
+                new_owner_x25519_pubkey: None,
+                encrypted_metadata: None,
+            };
+            let parents = sandbox.tips().await.expect("tips");
+            let wb = forge_signed_wire_block_for_test(
+                parents,
+                &sandbox.wire_meta,
+                &signer,
+                0,
+                Some(PayloadEnvelope::Plain(PlainPayload::Nft(action))),
+            );
+            let resp = sandbox
+                .client
+                .post(format!("{}/submit/block", sandbox.base_url))
+                .json(&wb)
+                .send()
+                .await
+                .expect("submit");
+            let ok = resp.status().is_success();
+            (ok, resp.text().await.unwrap_or_default())
+        }
+    };
+
+    // Les trois NFT sont mintés d'abord : mêler mints et cessions rend l'ordre
+    // des blocs significatif alors qu'il ne devrait pas l'être ici.
+    let t1 = format!("{:064x}", 0x3260u64);
+    let t2 = format!("{:064x}", 0x3261u64);
+    let t3 = format!("{:064x}", 0x3262u64);
+    sandbox
+        .mint_nft(
+            "main",
+            &t1,
+            &alice_addr,
+            &alice.x25519_pub_hex,
+            json!({ "n": 1 }),
+        )
+        .await?;
+    sandbox
+        .mint_nft(
+            "main",
+            &t2,
+            &alice.public_key_hex,
+            &alice.x25519_pub_hex,
+            json!({ "n": 2 }),
+        )
+        .await?;
+    sandbox
+        .mint_nft(
+            "main",
+            &t3,
+            &alice_addr,
+            &alice.x25519_pub_hex,
+            json!({ "n": 3 }),
+        )
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+
+    // ── 1. Minté en BECH32M, cédé en signant depuis la PUBKEY-HEX ──────────
+    // C'est LE scénario qui piégeait le NFT : le mint utilise la forme
+    // canonique, le SDK signe avec la clé brute.
+    let (ok, reason) = cede(t1, alice.public_key_hex.clone(), bob_addr.clone(), &alice).await;
+    println!("\n[bech32m → pubkey-hex] cession : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        ok,
+        "un NFT minté en bech32m doit rester cessible par son owner: {reason}"
+    );
+
+    // ── 2. Le sens inverse : minté en PUBKEY-HEX, `from` en BECH32M ────────
+    let (ok, reason) = cede(t2, alice_addr.clone(), bob_addr.clone(), &alice).await;
+    println!("[pubkey-hex → bech32m] cession : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "l'équivalence doit valoir dans les deux sens: {reason}");
+
+    // ── 3. Le desserrage n'ouvre RIEN : un tiers reste refusé ─────────────
+    // Sans cette assertion, « accepter plus de formes » pourrait signifier
+    // « accepter n'importe qui » — c'est la contrepartie à prouver.
+    let (ok, reason) = cede(
+        t3,
+        intruder.public_key_hex.clone(),
+        bob_addr.clone(),
+        &intruder,
+    )
+    .await;
+    println!("[tiers]                cession : ok={ok} {reason:?}");
+    anyhow::ensure!(!ok, "un tiers ne doit JAMAIS pouvoir céder le NFT d'autrui");
+    anyhow::ensure!(
+        reason.to_lowercase().contains("unauthorized"),
+        "le rejet doit venir de l'autorisation : {reason:?}"
+    );
+
+    println!("\n✅ formes équivalentes acceptées, tiers toujours refusé");
     Ok(())
 }

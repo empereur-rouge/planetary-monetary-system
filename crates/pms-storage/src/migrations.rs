@@ -178,7 +178,7 @@ pub const CURRENT_VER: i64 = 17;
 // alors que le mode réseau, lui, se lève en 45 jours. Additif → MINOR, migration
 // auto, pas de wipe. (Mixed-version P2P : un nœud 3.23.x n'applique pas la
 // politique par actif — upgrade coordonné requis AVANT toute gravure.)
-pub const DAG_VERSION: &str = "3.25.0";
+pub const DAG_VERSION: &str = "3.26.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]
