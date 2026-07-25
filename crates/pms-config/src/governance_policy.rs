@@ -49,6 +49,10 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // que les avoirs déjà émis permettent de faire — c'est la classe
         // inviolable, au même titre que le couloir d'émission. 45 jours.
         ConfigUpdate::SetRestrictedMode { .. } => GovernanceTier::Constitution,
+        // Hausser le plafond d'accepteurs, c'est élargir la boucle — donc
+        // matériellement le même acte que lever le mode. Même palier, sinon le
+        // plafond deviendrait la porte de sortie à bas coût qu'on vient de fermer.
+        ConfigUpdate::SetMaxAcceptors { .. } => GovernanceTier::Constitution,
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -116,6 +120,16 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
                 Direction::Loosen
             }
         }
+        // Poser un plafond là où il n'y en avait aucun, ou l'abaisser, RESSERRE
+        // (moins d'accepteurs possibles) ⇒ instantané. Le hausser ou le retirer
+        // DESSERRE ⇒ timelock plein. Le défaut `None` vaut « aucune limite »,
+        // donc poser la première borne est bien un resserrage — à l'inverse du
+        // couloir d'émission, dont le défaut est plus restrictif que l'absence.
+        ConfigUpdate::SetMaxAcceptors { max } => match (current.max_acceptors, *max) {
+            (Some(cur), Some(new)) if new <= cur => Direction::Tighten,
+            (None, Some(_)) => Direction::Tighten,
+            _ => Direction::Loosen,
+        },
         // Baisser le plafond par bloc resserre ; le hausser desserre.
         ConfigUpdate::SetMaxMint { amount } => {
             if *amount < current.max_mint_per_block {
@@ -421,6 +435,84 @@ mod tests {
 
         println!(
             "batch [mint_off + lever] → Loosen, {} ms (45 j) ; batch [mint_off + fermer] → Tighten, 0 ms ✓",
+            45 * DAY_MS
+        );
+    }
+
+    /// Le plafond d'accepteurs referme la porte de sortie à bas coût.
+    ///
+    /// Sans lui, l'opérateur annulait l'effet de la boucle fermée en inscrivant
+    /// tout le monde comme accepteur — instantanément, pendant que
+    /// `restricted_mode` affichait toujours `true`. Le plafond ne prouve pas
+    /// qu'un réseau est limité ; il rend la nullification **coûteuse et
+    /// publique** au lieu de silencieuse. D'où le même palier que la levée du
+    /// mode : sinon le plafond deviendrait lui-même la sortie à bas coût.
+    #[test]
+    fn acceptor_cap_closes_the_cheap_exit() {
+        const DAY_MS: u64 = 86_400_000;
+        let mut c = cfg();
+
+        // Même palier que `SetRestrictedMode` : élargir la boucle == la lever.
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetMaxAcceptors { max: Some(200) }),
+            GovernanceTier::Constitution
+        );
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetMaxAcceptors { max: None }),
+            GovernanceTier::Constitution
+        );
+
+        // Poser la PREMIÈRE borne resserre (le défaut `None` = aucune limite).
+        assert!(c.max_acceptors.is_none());
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxAcceptors { max: Some(200) }, &c),
+            Direction::Tighten,
+            "poser une borne là où il n'y en avait aucune = resserrage"
+        );
+
+        // Avec une borne en place : baisser resserre, hausser desserre.
+        c.max_acceptors = Some(200);
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxAcceptors { max: Some(50) }, &c),
+            Direction::Tighten
+        );
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxAcceptors { max: Some(200) }, &c),
+            Direction::Tighten,
+            "égal n'élargit pas"
+        );
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxAcceptors { max: Some(10_000) }, &c),
+            Direction::Loosen
+        );
+        // RETIRER la borne est le desserrage maximal — il rouvre l'illimité.
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxAcceptors { max: None }, &c),
+            Direction::Loosen,
+            "retirer le plafond rouvre la nullification silencieuse"
+        );
+
+        // Coût : hausser ou retirer = 45 jours pleins, comme lever le mode.
+        assert_eq!(
+            required_timelock_ms(
+                &ConfigUpdate::SetMaxAcceptors { max: None },
+                &c,
+                GovernanceTier::Constitution
+            ),
+            3_888_000_000
+        );
+        assert_eq!(
+            required_timelock_ms(
+                &ConfigUpdate::SetMaxAcceptors { max: Some(10) },
+                &c,
+                GovernanceTier::Constitution
+            ),
+            0,
+            "resserrer le plafond doit rester instantané"
+        );
+
+        println!(
+            "max_acceptors: min_tier=Constitution ; poser/baisser=0ms ; hausser/retirer={} ms (45 j) ✓",
             45 * DAY_MS
         );
     }

@@ -10,10 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)
 
 > `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
-> `DAG_VERSION 3.21.0 → 3.24.0`, `API_VERSION 52 → 55`, `CURRENT_VER 16 → 17`
+> `DAG_VERSION 3.21.0 → 3.25.0`, `API_VERSION 52 → 56`, `CURRENT_VER 16 → 17`
 > (un seul CF ajouté en phase 3 ; les champs de config et de métadonnées sont
 > `#[serde(default)]`, donc relus sans migration).
-> Feature livrée en 4 phases. Objectif : permettre au réseau de se comporter comme
+> Feature livrée en 5 phases. Objectif : permettre au réseau de se comporter comme
 > une **boucle fermée** (pas de custody, pas de pair-à-pair, pas de bridge), et
 > rendre cet engagement **coûteux à révoquer** plutôt que révocable à volonté.
 
@@ -271,21 +271,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pms_testkit::sign_tx_inputs`** ; `post_admin` recopiait `post_json` à un header
   près (un corps unique, deux façades nommées).
 
-### Limites connues du 2.10 — deux trous dans la promesse
+### Added (phase 5 — les deux écarts refermés)
 
-Trouvés par la revue, **écrits avant d'être corrigés** parce qu'ils changent ce
-qu'on peut affirmer du produit. Détail dans [[restricted-mode]] et
-[[trust-model]].
+La revue `/simplify` avait mis au jour deux trous **dans la promesse**, pas dans
+le confort. Ils sont refermés, et le protocole passe `DAG_VERSION 3.24.0 → 3.25.0`,
+`API_VERSION 55 → 56` (`CURRENT_VER` reste 17).
 
-- **Le préavis de 45 j ne borne pas l'élargissement du registre d'accepteurs.**
-  `AcceptorUpdate` est hors gouvernance : l'opérateur peut inscrire tous les
-  porteurs comme accepteurs instantanément, pendant que `restricted_mode` affiche
-  toujours `true`. L'engagement s'afficherait comme tenu, sa substance disparue.
-  C'est le seul point où l'écart affiché/garanti est structurel.
-- **Les transferts NFT échappent à la règle.** Le registre d'ownership NFT est
-  distinct du moteur UTXO et ne traverse pas `validate_plain_txutxo`. « Un
-  utilisateur ne peut pas payer un autre utilisateur » est vrai pour les fongibles
-  et les SFT, **faux pour les NFT**.
+- **`ConfigUpdate::SetMaxAcceptors { max: Option<u32> }`** — plafond **gouverné**
+  du registre d'accepteurs, palier `Constitution`. `None` = illimité (défaut,
+  rétrocompatible).
+  `AcceptorUpdate` reste hors gouvernance — inscrire un commerçant sous contrat
+  est un acte d'exploitation, 45 jours le rendraient inutilisable. Mais **sans
+  borne, l'opérateur annulait l'effet de la boucle fermée instantanément** en
+  inscrivant tous les porteurs comme accepteurs, pendant que `restricted_mode`
+  affichait toujours `true` : l'engagement se serait affiché comme tenu, sa
+  substance disparue. C'était le seul point où l'écart affiché/garanti était
+  structurel.
+  Le plafond ne *prouve* pas qu'un réseau est limité (200 accepteurs peuvent être
+  200 porteurs déguisés) — il **borne** l'abus, et le relever exige 45 jours de
+  préavis public. La nullification silencieuse devient impossible. Même palier que
+  la levée du mode, sinon le plafond serait lui-même la sortie à bas coût.
+  Asymétrie : **poser ou baisser** = instantané ; **hausser ou retirer** = 45 j
+  (retirer est le desserrage maximal, il rouvre l'illimité).
+  Vérifié **avant toute écriture**, sur l'ensemble résultant : un bloc refusé ne
+  laisse pas le registre partiellement muté — contrairement aux autres arms de
+  `persist.rs` qui écrivent puis rejettent. Fail-closed : registre illisible ⇒
+  refus d'élargir.
+- **Règle des accepteurs appliquée aux transferts NFT.** Les NFT ont un registre
+  d'ownership **distinct** du moteur UTXO : leur cession ne traverse pas
+  `validate_plain_txutxo`, donc le pair-à-pair NFT — précisément ce que le mode
+  ferme — restait ouvert. Second point d'application dans la branche
+  `NftAction::Transfer`.
+  **Invariant à tenir** : la règle vit désormais à **deux endroits, un par
+  registre d'ownership**. Ce n'est pas une source unique et il ne faut pas le
+  croire — un troisième registre exigerait un troisième point. Seul le mode
+  **global** s'y applique (un NFT n'a pas de `TokenMetadata`, même situation que
+  le PMS natif), et pas d'exception « rendu de monnaie » : un NFT est indivisible.
+
+### Tests (phase 5)
+
+- `acceptor_cap_closes_the_cheap_exit` — palier `Constitution` ; poser la première
+  borne est un **resserrage** (le défaut `None` vaut « aucune limite ») ; baisser
+  et « égal » resserrent ; hausser et **retirer** desserrent ; goldens `0` /
+  `3_888_000_000`.
+- `test_restricted_mode_closes_nft_and_caps_acceptors` (sandbox, `--ignored`) —
+  cession NFT via bloc brut **signé par le propriétaire** : passe en mode ouvert,
+  rejetée en mode restreint avec sa raison exacte, repasse une fois le
+  destinataire inscrit. Côté plafond : `+2` accepteurs (= max) accepté, `+1`
+  refusé, et `GET /v1/acceptors` reste à **2** — preuve qu'aucune écriture
+  partielle n'a eu lieu.
+- **Suite sandbox : 61/61 verte.**
+
+### Limite connue découverte en chemin (hors 2.10, non corrigée)
+
+`validate_nft_action` compare le signataire au propriétaire **en chaîne brute**,
+pas par identité d'adresse — contrairement au market settle et au token burn
+depuis v3.16.0. Un NFT minté vers la forme bech32m n'est donc pas transférable par
+son propre propriétaire s'il signe depuis la forme pubkey-hex (celle que produit
+le SDK). C'est la classe « fonds piégés » déjà corrigée ailleurs, encore ouverte
+ici.
 
 ### Note d'exploitation (phase 3)
 

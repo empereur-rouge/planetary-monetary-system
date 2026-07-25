@@ -1232,6 +1232,43 @@ where
                 return Ok(PutResult::Rejected(format!("NFT validation: {}", e)));
             }
 
+            // ── Mode restreint (2.10) : le SECOND registre d'ownership ─────
+            //
+            // Les NFT ne passent PAS par `validate_plain_txutxo` : leur propriété
+            // vit dans un registre distinct du moteur UTXO. La règle des
+            // accepteurs doit donc être appliquée ici AUSSI, sans quoi la
+            // cession pair-à-pair — précisément ce que le mode ferme — reste
+            // ouverte pour les NFT.
+            //
+            // **Invariant à tenir** : la règle vit à DEUX endroits, un par
+            // registre d'ownership (`enforce_transfer_policy` pour les UTXO,
+            // ici pour les NFT). Ce n'est pas une source unique, et il ne faut
+            // pas le croire — un troisième registre d'ownership exigerait un
+            // troisième point d'application.
+            //
+            // Seul le mode GLOBAL s'applique : un NFT n'a pas de
+            // `TokenMetadata`, donc aucune `TransferPolicy` par actif ne peut le
+            // viser (même situation que le PMS natif).
+            if let pms_types_nft::NftAction::Transfer { to, .. } = action {
+                if self
+                    .store
+                    .get_runtime_config()
+                    .map(|c| c.restricted_mode)
+                    .unwrap_or(false)
+                {
+                    use pms_storage::AcceptorStorage;
+                    let identity = crate::validations::ownership::address_identity(to);
+                    // Pas d'exception « rendu de monnaie » ici : un NFT est
+                    // indivisible, un transfert vers soi-même est un no-op et non
+                    // une contrainte du modèle UTXO.
+                    if !self.store.is_acceptor(&identity).unwrap_or(false) {
+                        return Ok(PutResult::Rejected(format!(
+                            "restricted mode: NFT recipient is not a registered acceptor: {to}"
+                        )));
+                    }
+                }
+            }
+
             // Applique l'action (modifie ownership)
             // Privacy: Pour Mint, on utilise apply_mint avec block_id
             // Privacy: Pour Transfer avec re-encryption, on utilise apply_transfer
@@ -2073,6 +2110,46 @@ where
             ref remove,
         })) = payload
         {
+            // ── Plafond gouverné (2.10 P5) ─────────────────────────────────
+            // Calculé sur l'ensemble RÉSULTANT, et **avant toute écriture** :
+            // rejeter après avoir écrit laisserait le registre muté par un bloc
+            // refusé. C'est la différence avec les autres arms de ce fichier,
+            // qui écrivent puis rejettent — ici l'ordre compte, parce que le
+            // plafond est précisément la garantie qu'on ne veut pas voir
+            // contournée par un échec partiel.
+            //
+            // Le plafond ne mord qu'en mode restreint : hors boucle fermée, le
+            // registre ne contraint rien, donc le borner n'aurait aucun sens.
+            let cfg = self.store.get_runtime_config().unwrap_or_default();
+            if cfg.restricted_mode {
+                if let Some(max) = cfg.max_acceptors {
+                    use pms_storage::AcceptorStorage;
+                    let mut resulting: std::collections::HashSet<String> =
+                        match self.store.list_acceptors() {
+                            Ok(v) => v.into_iter().collect(),
+                            // Fail-closed : sans pouvoir compter, on refuse d'élargir.
+                            Err(e) => {
+                                return Ok(PutResult::Rejected(format!(
+                                    "acceptor cap: registry read failed: {e}"
+                                )));
+                            }
+                        };
+                    for addr in add {
+                        resulting.insert(crate::validations::ownership::address_identity(addr));
+                    }
+                    for addr in remove {
+                        resulting.remove(&crate::validations::ownership::address_identity(addr));
+                    }
+                    if resulting.len() as u64 > u64::from(max) {
+                        return Ok(PutResult::Rejected(format!(
+                            "acceptor cap exceeded: {} acceptors would exceed max_acceptors={max} \
+                             (raising the cap is a Constitution-tier governance change)",
+                            resulting.len()
+                        )));
+                    }
+                }
+            }
+
             // `remove` APRÈS `add` : une identité présente dans les deux listes
             // finit RETIRÉE. Repli fail-closed — face à une demande
             // contradictoire, on préfère un accepteur en moins qu'en trop.

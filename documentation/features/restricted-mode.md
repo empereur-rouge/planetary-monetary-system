@@ -20,7 +20,7 @@ Trois effets, chacun à sa couche :
 | Effet | Où il vit | Pourquoi là |
 |---|---|---|
 | La surface **custodiale** est fermée | `route_layer` HTTP | Une route ajoutée au groupe hérite du refus |
-| Un transfert ne peut viser qu'un **accepteur inscrit** | **Consensus** (`validate_plain_txutxo`) | `/submit/block` et l'ingestion P2P ne traversent aucun middleware |
+| Un transfert ne peut viser qu'un **accepteur inscrit** | **Consensus**, à DEUX endroits : `validate_plain_txutxo` (UTXO) et la branche `NftAction::Transfer` (NFT) | `/submit/block` et l'ingestion P2P ne traversent aucun middleware — et les NFT ont leur propre registre d'ownership |
 | Le **bridge** est fermé, opérateur compris | Handler | Sortir de la boucle est ce que le mode interdit |
 
 ### Les deux niveaux, et pourquoi il en faut deux
@@ -62,6 +62,7 @@ curl -X POST /admin/governance/enact/<proposal_id> -d '{"reason":"tighten now"}'
 | Paramètre | Palier | Fermer | Lever |
 |---|---|---|---|
 | `restricted_mode` | `Constitution` | **0 ms** (instantané) | **3 888 000 000 ms** = 45 j |
+| `max_acceptors` | `Constitution` | poser/baisser : **0 ms** | hausser/retirer : **45 j** |
 
 Défaut : `false`. Un défaut à `true` ferait basculer tout déploiement existant en
 boucle fermée au premier redémarrage — le mode restreint est un engagement que
@@ -179,53 +180,40 @@ leur voie non-custodiale, qui est justement celle qu'on veut.
 
 ## Limites connues
 
-> Les deux premières sont des **trous dans la promesse**, pas des imperfections
-> de confort. Elles ont été trouvées par la revue de la phase 5 et sont écrites
-> ici avant d'être corrigées, parce qu'un lecteur qui déploie doit les connaître.
+### Le registre d'accepteurs est plafonné (fermé en P5)
 
-### 🔴 Le registre d'accepteurs contourne l'asymétrie de coût
+`AcceptorUpdate` reste hors gouvernance — inscrire un commerçant sous contrat est
+un acte d'exploitation, imposer 45 jours rendrait le produit inutilisable. Mais
+sans borne, un opérateur pouvait **annuler l'effet de la boucle fermée
+instantanément** en inscrivant tous les porteurs comme accepteurs, pendant que
+`restricted_mode` continuait d'afficher `true`.
 
-Toute la feature repose sur : fermer = instantané, **ouvrir = 45 jours de préavis
-public**. Or `AcceptorUpdate` est coordinator-only et **hors gouvernance** : pas
-de palier, pas de timelock, pas de plafond.
+`max_acceptors` (gouverné, palier `Constitution`) referme cette sortie. Le
+plafond ne *prouve* pas qu'un réseau est limité — 200 accepteurs peuvent être 200
+porteurs déguisés — mais il **borne** l'abus, et le relever exige un préavis
+public de 45 jours. La nullification silencieuse devient impossible.
 
-Un opérateur qui veut annuler l'effet de la boucle fermée n'a donc **pas besoin
-d'attendre 45 jours** — il inscrit tous les porteurs comme accepteurs en un seul
-bloc, instantanément, et `restricted_mode` continue d'afficher `true` dans
-`/v1/config`. **L'engagement s'affiche comme tenu pendant que sa substance a
-disparu.**
+Asymétrie habituelle : **poser ou baisser** le plafond est instantané, le
+**hausser ou le retirer** coûte le timelock plein. Le retirer est le desserrage
+maximal : il rouvre l'illimité.
 
-C'est le seul point où l'écart entre ce que le protocole *affiche* et ce qu'il
-*garantit* est structurel. Atténuation réelle mais partielle : tout est on-DAG,
-donc `GET /v1/acceptors` expose le `count` et un auditeur peut suivre la dérive
-dans le temps. Ce n'est pas une garantie protocolaire, c'est une traçabilité.
+Vérifié **avant toute écriture** sur l'ensemble résultant — un bloc refusé ne
+laisse pas le registre partiellement muté. Fail-closed : registre illisible ⇒
+refus d'élargir.
 
-Correctif à la bonne altitude (non fait) : router `AcceptorUpdate` par la
-gouvernance **quand `restricted_mode == true`**, avec `add` classé `Loosen` et
-`remove` classé `Tighten`. Un palier `Policy` (15 j) plutôt que `Constitution` —
-la question n'est plus « lève-t-on l'engagement » mais « élargit-on la boucle ».
-Un plafond `max_acceptors` serait le mauvais correctif : le nombre n'est pas la
-propriété qui compte (100 commerçants ≠ 100 porteurs déguisés en commerçants).
+### Les transferts NFT sont couverts (fermé en P5)
 
-### 🔴 Les transferts NFT échappent à la règle
+Les NFT ont un registre d'ownership **distinct** du moteur UTXO : leur cession ne
+traverse pas `validate_plain_txutxo`. La règle des accepteurs est donc appliquée
+**une seconde fois**, dans la branche `NftAction::Transfer` du persist.
 
-`enforce_transfer_policy` vit dans `validate_plain_txutxo`, qui couvre les
-payloads à **UTXO** (`TxUtxo`, `MarketSettle`, `SponsorDeposit`). Les NFT ont un
-registre d'ownership distinct : `PlainPayload::Nft(NftAction::Transfer)` →
-`validate_nft_action` → `set_owner`. Ce chemin **ne passe jamais** par la règle.
+> **Invariant à tenir** : la règle vit à **deux endroits, un par registre
+> d'ownership**. Ce n'est pas une source unique et il ne faut pas le croire — un
+> troisième registre d'ownership exigerait un troisième point d'application.
 
-Donc, en mode restreint : **une cession de NFT vers un non-accepteur passe.**
-C'est littéralement le pair-à-pair que la feature existe pour fermer. L'affirmation
-« un utilisateur ne peut pas payer un autre utilisateur » est vraie pour les
-fongibles et les SFT, **fausse pour les NFT**.
-
-Correctif (non fait) : un second point d'application dans la branche NFT — la
-règle vivra alors à deux endroits, **un par registre d'ownership**, et la doc
-devra le dire, sinon le prochain lecteur croira à une source unique qui n'en est
-pas une. Déplacer la règle sur le `UtxoDelta` pour tout unifier ne marche pas :
-`Mint`, `Reward`, `BridgeMint`, `Seize` créent des sorties légitimement destinées
-à des non-accepteurs, il faudrait une liste d'exemptions par payload — le même
-problème déplacé.
+Seul le mode **global** s'y applique : un NFT n'a pas de `TokenMetadata`, donc
+aucune `TransferPolicy` par actif ne peut le viser (même situation que le PMS
+natif). Pas d'exception « rendu de monnaie » non plus : un NFT est indivisible.
 
 ### Autres limites
 

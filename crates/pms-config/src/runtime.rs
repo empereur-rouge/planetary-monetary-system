@@ -247,6 +247,29 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub restricted_mode: bool,
 
+    /// Nombre MAXIMUM d'accepteurs inscrits, quand le mode restreint est actif
+    /// (protocole 2.10 P5). `None` = illimité (défaut, rétrocompatible).
+    ///
+    /// # Le trou que ce plafond referme
+    ///
+    /// Toute la feature repose sur une asymétrie de coût : fermer la boucle est
+    /// instantané, l'ouvrir coûte 45 jours de préavis public. Mais
+    /// `AcceptorUpdate` est un acte d'exploitation, hors gouvernance — donc sans
+    /// plafond, un opérateur pouvait **annuler l'effet de la boucle fermée
+    /// instantanément** en inscrivant tous les porteurs comme accepteurs,
+    /// pendant que `restricted_mode` continuait d'afficher `true`. L'engagement
+    /// s'affichait comme tenu alors que sa substance avait disparu.
+    ///
+    /// Le plafond ne prouve pas qu'un réseau est « limité » — 200 accepteurs
+    /// peuvent être 200 porteurs déguisés. Mais il **borne** l'abus, et le
+    /// relever passe par la gouvernance : la nullification silencieuse devient
+    /// impossible, elle exige un préavis public.
+    ///
+    /// Asymétrie, comme partout : **poser ou baisser** le plafond est instantané
+    /// (resserrage), le **hausser ou le retirer** coûte le timelock plein.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_acceptors: Option<u32>,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -329,6 +352,7 @@ impl Default for RuntimeConfig {
             // retrouve sans l'avoir décidé. Un défaut à `true` ferait basculer en
             // boucle fermée tout déploiement existant au premier redémarrage.
             restricted_mode: false,
+            max_acceptors: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -398,6 +422,9 @@ impl RuntimeConfig {
             }
             ConfigUpdate::SetRestrictedMode { enabled } => {
                 new_config.restricted_mode = *enabled;
+            }
+            ConfigUpdate::SetMaxAcceptors { max } => {
+                new_config.max_acceptors = *max;
             }
             ConfigUpdate::SetEmissionCorridor {
                 ceiling_bps,
@@ -552,6 +579,11 @@ pub enum ConfigUpdate {
     /// Voir [`RuntimeConfig::restricted_mode`] pour le raisonnement complet.
     SetRestrictedMode { enabled: bool },
 
+    /// Plafonner le nombre d'accepteurs inscrits (protocole 2.10 P5).
+    /// `None` = illimité. Palier `Constitution` : hausser ce plafond, c'est
+    /// élargir la boucle — matériellement le même acte que lever le mode.
+    SetMaxAcceptors { max: Option<u32> },
+
     /// Définir un barème de fees par paliers (remplace fee_rate_bps si non vide)
     SetFeeTiers { tiers: Vec<FeeTier> },
 
@@ -642,6 +674,10 @@ impl ConfigUpdate {
             Self::SetMaxMint { amount } => format!("SetMaxMint({})", amount),
             Self::SetMintEnabled { enabled } => format!("SetMintEnabled({})", enabled),
             Self::SetRestrictedMode { enabled } => format!("SetRestrictedMode({})", enabled),
+            Self::SetMaxAcceptors { max } => match max {
+                Some(n) => format!("SetMaxAcceptors({n})"),
+                None => "SetMaxAcceptors(unlimited)".to_string(),
+            },
             Self::SetFeeTiers { tiers } => format!("SetFeeTiers({} tiers)", tiers.len()),
             Self::ClearFeeTiers => "ClearFeeTiers".to_string(),
             Self::SetFeeDistribution { beneficiaries } => {

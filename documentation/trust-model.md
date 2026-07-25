@@ -109,7 +109,7 @@ Depuis v0.34.0, le réseau peut être basculé en **boucle fermée** — cf.
 
 | Famille | Mode OUVERT (défaut) | Mode RESTREINT |
 |---|---|---|
-| **1 — custodiale obligatoire** | 10 endpoints acceptent la clé privée | **Fermés** : `403` + code `3072`. Remplacés par `/v1/tx/prepare` + `/wallet/tx/send` |
+| **1 — custodiale obligatoire** | **12** endpoints acceptent la clé privée (dont les deux `/admin/wallet/restore/*`) | **Fermés** : `403` + code `3072`. Remplacés par `/v1/tx/prepare` + `/wallet/tx/send` |
 | **2 — duale** | Clé privée **ou** signature détachée | Route ouverte, **branche clé privée refusée** — seule la voie pré-signée subsiste |
 | **3 — non-custodiale** | Inchangée | Inchangée — c'est la voie de remplacement |
 
@@ -127,26 +127,31 @@ Deux autres restrictions viennent avec, et elles ne portent pas sur la custody :
 - **Bridge fermé, y compris à l'opérateur** — sortir de la boucle est ce que le
   mode interdit, et c'est justement l'opérateur qu'il contraint.
 
-### Ce que le mode restreint promet mais ne garantit pas encore
+### Deux écarts trouvés par la revue, refermés en P5
 
-Deux écarts connus entre l'engagement affiché et ce que le protocole applique.
-Ils sont écrits ici parce que **ce document est la déclaration opposable** : les
-taire reproduirait exactement le défaut corrigé le 2026-07-25.
+Ils sont conservés ici parce que **ce document est la déclaration opposable** :
+savoir ce qui a été corrigé et pourquoi fait partie de ce qu'un tiers doit pouvoir
+vérifier.
 
-- **Le préavis de 45 jours ne borne PAS l'élargissement du registre
-  d'accepteurs.** `AcceptorUpdate` est coordinator-only et hors gouvernance :
-  l'opérateur peut inscrire tous les porteurs comme accepteurs instantanément,
-  en un bloc, pendant que `restricted_mode` continue d'afficher `true`.
-  L'engagement s'afficherait comme tenu alors que sa substance aurait disparu.
-  Atténuation : tout est on-DAG, donc `GET /v1/acceptors` permet à un tiers de
-  suivre la dérive — c'est une traçabilité, pas une garantie.
-- **Les transferts NFT échappent à la règle des accepteurs.** Le registre
-  d'ownership NFT est distinct du moteur UTXO et ne traverse pas
-  `validate_plain_txutxo`. En mode restreint, une cession de NFT vers un
-  non-accepteur passe. « Un utilisateur ne peut pas payer un autre utilisateur »
-  est donc vrai pour les fongibles et les SFT, **faux pour les NFT**.
+- **Le préavis de 45 j ne bornait PAS l'élargissement du registre d'accepteurs.**
+  `AcceptorUpdate` étant hors gouvernance, l'opérateur pouvait inscrire tous les
+  porteurs instantanément pendant que `restricted_mode` affichait toujours `true`
+  — l'engagement se serait affiché comme tenu, sa substance disparue. Refermé par
+  `max_acceptors`, plafond **gouverné au palier `Constitution`** : le hausser ou
+  le retirer coûte 45 jours de préavis public.
+- **Les transferts NFT échappaient à la règle des accepteurs.** Leur registre
+  d'ownership ne traverse pas `validate_plain_txutxo`. Refermé par un second
+  point d'application dans la branche `NftAction::Transfer`. La règle vit donc à
+  **deux endroits, un par registre d'ownership**.
 
-Correctifs identifiés, non livrés — cf. [[restricted-mode]] § Limites connues.
+### Limite connue, non refermée
+
+`validate_nft_action` compare le signataire au propriétaire **en chaîne brute**,
+pas par identité d'adresse — contrairement au market settle et au token burn
+depuis v3.16.0. Un NFT minté vers la forme bech32m n'est donc pas transférable
+par son propre propriétaire s'il signe depuis la forme pubkey-hex (celle que
+produit le SDK). C'est la classe « fonds piégés » déjà corrigée ailleurs, encore
+ouverte ici. Sans rapport avec le mode restreint, mais rencontrée en l'écrivant.
 
 ### Ce que le mode restreint ne change PAS
 

@@ -11759,3 +11759,190 @@ async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
     println!("   créateur = {creator_addr}");
     Ok(())
 }
+
+/// **Phase 5** — les deux trous trouvés par la revue sont refermés.
+///
+/// 1. **NFT** : leur propriété vit dans un registre distinct du moteur UTXO,
+///    donc `enforce_transfer_policy` ne les voyait pas. La cession pair-à-pair
+///    d'un NFT restait ouverte en mode restreint — précisément ce que le mode
+///    existe pour fermer.
+/// 2. **Plafond d'accepteurs** : sans lui, l'opérateur annulait l'effet de la
+///    boucle fermée en inscrivant tout le monde comme accepteur, instantanément,
+///    pendant que `restricted_mode` affichait toujours `true`.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_restricted_mode_closes_nft_and_caps_acceptors -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_restricted_mode_closes_nft_and_caps_acceptors() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate(); // pair — jamais accepteur
+    let shop = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    let shop_addr = shop.get_address("8e");
+
+    println!("\n=== [2.10 P5 — NFT + plafond d'accepteurs] ===");
+
+    sandbox.faucet_mint(None, &alice_addr, "1000").await?;
+    let token_id = format!("{:064x}", 0x2105u64);
+    let token_id2 = format!("{:064x}", 0x2106u64);
+    sandbox
+        .mint_nft(
+            "main",
+            &token_id,
+            // Forme pubkey-hex : `validate_nft_action` compare le signataire au
+            // propriétaire en chaîne BRUTE (pas par identité, contrairement au
+            // market/burn depuis v3.16.0). Minter en bech32m rendrait le NFT
+            // intransférable par son propre owner.
+            &alice.public_key_hex,
+            &alice.x25519_pub_hex,
+            json!({ "kind": "cube" }),
+        )
+        .await?;
+    // Second NFT : le premier change de propriétaire au contrôle « mode ouvert »,
+    // donc alice ne pourrait plus le céder ensuite.
+    sandbox
+        .mint_nft(
+            "main",
+            &token_id2,
+            &alice.public_key_hex,
+            &alice.x25519_pub_hex,
+            json!({ "kind": "cube" }),
+        )
+        .await?;
+    sleep(Duration::from_millis(250)).await;
+    println!("  NFT minté à alice : {token_id}");
+
+    // Helper : transfert NFT via bloc brut (le chemin qu'aucun handler ne protège).
+    let transfer_nft = |token: String, to: String| {
+        let sandbox = &sandbox;
+        let alice = &alice;
+        async move {
+            use pms_types::{PayloadEnvelope, PlainPayload};
+            let action = pms_types_nft::NftAction::Transfer {
+                token_id: token,
+                from: alice.public_key_hex.clone(),
+                to,
+                new_owner_x25519_pubkey: None,
+                encrypted_metadata: None,
+            };
+            // Le bloc est signé par ALICE : `validate_nft_action` compare le
+            // signataire au propriétaire courant. Un transfert NFT est
+            // owner-signé, pas coordinator-signé.
+            let parents = sandbox.tips().await.expect("tips");
+            let wb = forge_signed_wire_block_for_test(
+                parents,
+                &sandbox.wire_meta,
+                alice,
+                0,
+                Some(PayloadEnvelope::Plain(PlainPayload::Nft(action))),
+            );
+            let resp = sandbox
+                .client
+                .post(format!("{}/submit/block", sandbox.base_url))
+                .json(&wb)
+                .send()
+                .await
+                .expect("submit");
+            let ok = resp.status().is_success();
+            (ok, resp.text().await.unwrap_or_default())
+        }
+    };
+
+    // ── 1. MODE OUVERT : la cession NFT pair-à-pair passe ──────────────────
+    let (ok, reason) = transfer_nft(token_id.clone(), bob_addr.clone()).await;
+    println!("\n[ouvert]    NFT alice → bob          : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "en mode ouvert la cession NFT doit passer: {reason}");
+    sleep(Duration::from_millis(200)).await;
+
+    // ── 2. FERMETURE + plafond posé (resserrage : instantané) ──────────────
+    enable_restricted_mode(&sandbox).await?;
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/governance/propose",
+            json!({ "update": { "SetMaxAcceptors": { "max": 2 } },
+                    "tier": "Constitution", "reason": "cap the loop (test)" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "propose cap: {body}");
+    anyhow::ensure!(
+        body["enact_after_ms"] == body["announced_at_ms"],
+        "POSER un plafond est un resserrage : timelock nul attendu, obtenu {body}"
+    );
+    let pid = body["proposal_id"].as_str().context("pid")?.to_string();
+    let (s, body) = sandbox
+        .admin_post(
+            &format!("/admin/governance/enact/{pid}"),
+            json!({ "reason": "now" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "enact cap: {body}");
+    sleep(Duration::from_millis(250)).await;
+    println!("\n[bascule]   mode restreint + max_acceptors=2");
+
+    // ── 3. LE PAIR-À-PAIR NFT EST REFUSÉ, AU CONSENSUS ─────────────────────
+    // C'est le trou #2 de la revue.
+    let (ok, reason) = transfer_nft(token_id2.clone(), bob_addr.clone()).await;
+    println!("[restreint] NFT alice → bob          : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok,
+        "la cession NFT vers un non-accepteur doit être refusée"
+    );
+    anyhow::ensure!(
+        reason.contains("NFT recipient is not a registered acceptor"),
+        "le rejet doit nommer SA raison : {reason:?}"
+    );
+
+    // ── 4. LE PLAFOND BORNE L'ÉLARGISSEMENT ────────────────────────────────
+    // C'est le trou #1 : sans plafond, l'opérateur inscrivait tout le monde.
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/acceptors",
+            json!({ "add": [shop_addr.clone(), bob_addr.clone()] }),
+        )
+        .await;
+    println!("\n[registre]  +2 accepteurs (= max)    → {s} {body}");
+    anyhow::ensure!(
+        s.is_success(),
+        "2 accepteurs doivent tenir sous le plafond: {body}"
+    );
+    sleep(Duration::from_millis(250)).await;
+
+    let third = Wallet::generate().get_address("8e");
+    let (s, body) = sandbox
+        .admin_post("/admin/acceptors", json!({ "add": [third] }))
+        .await;
+    println!("[registre]  +1 de plus (dépasse)     → {s} {body}");
+    anyhow::ensure!(
+        !s.is_success(),
+        "dépasser le plafond doit être REFUSÉ au consensus"
+    );
+    let txt = body.to_string();
+    anyhow::ensure!(
+        txt.contains("acceptor cap") || txt.to_lowercase().contains("conflict"),
+        "le refus doit venir du plafond : {body}"
+    );
+
+    let (_, listed) = sandbox.public_get("/v1/acceptors").await;
+    println!(
+        "            GET /v1/acceptors        = count {}",
+        listed["count"]
+    );
+    anyhow::ensure!(
+        listed["count"].as_u64() == Some(2),
+        "le registre doit rester à 2 — aucune écriture partielle: {listed}"
+    );
+
+    // ── 5. bob EST accepteur : la cession NFT repasse ──────────────────────
+    let (ok, reason) = transfer_nft(token_id2.clone(), bob_addr.clone()).await;
+    println!("\n[restreint] NFT alice → bob (inscrit): ok={ok} {reason:?}");
+    anyhow::ensure!(
+        ok,
+        "vers un accepteur inscrit la cession doit passer: {reason}"
+    );
+
+    println!("\n✅ NFT sous la règle des accepteurs + plafond gouverné opposable");
+    Ok(())
+}

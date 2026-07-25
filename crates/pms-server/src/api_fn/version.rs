@@ -161,7 +161,7 @@ use crate::api::AppState;
 /// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
 /// sa signature détachée à compteur monotone. Nouveau
 /// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
-pub const API_VERSION: u32 = 55;
+pub const API_VERSION: u32 = 56;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
