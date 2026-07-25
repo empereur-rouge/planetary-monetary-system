@@ -307,6 +307,16 @@ pub async fn custodial_mint(
     // Autorisation → (auth_pubkey_hex, auth_signature_b64, mint_nonce).
     let (auth_pubkey_hex, auth_signature_b64, mint_nonce) =
         if let Some(pk_b64) = &req.mint_authority_private_key_b64 {
+            // Mode restreint (2.10) : la branche custodiale est fermée, la voie
+            // pré-signée reste ouverte. Ce mint n'utilise PAS
+            // `resolve_authorization` (il porte en plus un `mint_nonce`), donc le
+            // garde-fou est recopié ici — c'est le seul site dans ce cas, et le
+            // test `restricted_mode_closes_every_custodial_branch` couvre les deux.
+            if state.is_restricted() {
+                return Err(ApiError::RestrictedMode {
+                    surface: "custodial",
+                });
+            }
             // Voie custodiale : reconstruit le wallet, vérifie qu'il EST le
             // mint_authority (403 sinon), génère le nonce si absent, signe.
             let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {

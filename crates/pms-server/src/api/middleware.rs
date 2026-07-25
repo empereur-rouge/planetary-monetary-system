@@ -242,6 +242,39 @@ pub(super) async fn require_writable(
     next.run(request).await
 }
 
+/// Refuse la **surface custodiale** quand le mode restreint est actif
+/// (protocole 2.10, [`pms_config::RuntimeConfig::restricted_mode`]).
+///
+/// Posé en `layer` sur le groupe de routes custodial, jamais endpoint par
+/// endpoint : une route ajoutée au groupe hérite du refus, alors qu'un test
+/// recopié dans chaque handler s'oublie à la première route suivante. C'est le
+/// même raisonnement que `require_writable` pour le read-only mode.
+///
+/// **Ce middleware ne protège que le HTTP.** Le mode restreint interdit aussi
+/// les transferts vers un non-accepteur ; cette règle-là vit au chokepoint de
+/// validation (phase 3), parce que `/submit/block` et l'ingestion P2P ne
+/// traversent aucun middleware Axum.
+///
+/// Lecture de config cachée (TTL 500 ms côté `get_runtime_config`) : le coût
+/// par requête est une lecture de cache, pas un accès RocksDB. Config illisible
+/// ⇒ `unwrap_or_default()` ⇒ `restricted_mode = false` : on ne ferme pas la
+/// surface sur une erreur de lecture transitoire, on la ferme sur une décision
+/// de gouvernance.
+pub(super) async fn reject_when_restricted(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> impl IntoResponse {
+    use pms_storage::ConfigStorage;
+    if state.store.get_runtime_config().unwrap_or_default().restricted_mode {
+        return ApiError::RestrictedMode {
+            surface: "custodial",
+        }
+        .into_response();
+    }
+    next.run(request).await
+}
+
 /// Middleware to record API request latency as a Prometheus histogram.
 ///
 /// Uses `MatchedPath` to get the route template (e.g. `/v1/wallet/{addr}/balance`)

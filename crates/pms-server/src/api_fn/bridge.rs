@@ -206,6 +206,16 @@ pub async fn admin_bridge_transfer(
             .into_response();
     }
 
+    // Mode restreint (2.10) : le bridge est fermé, y compris à l'opérateur.
+    // Un transfert cross-ledger fait SORTIR l'actif de la boucle ; l'autoriser
+    // parce que « c'est l'admin » viderait l'engagement de son sens — c'est
+    // justement l'opérateur que l'engagement contraint. Refus AVANT la
+    // vérification d'activation du bridge, pour que le message soit celui du
+    // mode restreint et non « multi-ledger not enabled ».
+    if state.is_restricted() {
+        return crate::api_error::ApiError::RestrictedMode { surface: "bridge" }.into_response();
+    }
+
     let Some(engine) = bridge_engine(&state) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

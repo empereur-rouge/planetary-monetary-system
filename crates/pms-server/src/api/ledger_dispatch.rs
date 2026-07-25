@@ -69,7 +69,7 @@ pub(super) async fn dynamic_ledger_handler(
     // 503 with `error: read_only` when the resource guard has armed read-only
     // mode (cgroup memory / disk / RocksDB pressure). Read routes keep
     // serving normally on custom ledgers — same semantics as the main ledger.
-    let (public_routes, auth_read_routes, auth_write_routes) = build_ledger_scoped_routes();
+    let (public_routes, auth_read_routes, auth_write_routes) = build_ledger_scoped_routes(&ledger_state);
     let auth_read_routes = auth_read_routes.route_layer(middleware::from_fn_with_state(
         ledger_state.clone(),
         require_api_key,

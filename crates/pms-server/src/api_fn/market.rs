@@ -144,6 +144,16 @@ pub(crate) async fn forge_persist_plain(
 ///
 /// `role` n'apparaît QUE dans la raison interne loggée — le message public d'un
 /// 403 reste volontairement vague (anti-enumeration).
+///
+/// # Mode restreint (protocole 2.10)
+///
+/// `restricted` ferme la branche « clé privée » sans toucher à la voie
+/// pré-signée : les six surfaces duales restent utilisables, mais uniquement
+/// par `auth_pubkey_hex` + `auth_signature_b64`. C'est volontairement un
+/// **paramètre** et non une lecture de config interne — la fonction reste pure
+/// et testable, et le compilateur force chaque appelant à se prononcer. Un
+/// futur appelant ne peut pas « oublier » le mode restreint : il ne compile pas
+/// sans passer la valeur.
 pub(crate) fn resolve_authorization(
     private_key_b64: Option<&str>,
     auth_pubkey_hex: Option<&str>,
@@ -151,7 +161,13 @@ pub(crate) fn resolve_authorization(
     msg: &str,
     expected_authorizer: &str,
     role: &'static str,
+    restricted: bool,
 ) -> Result<(String, String), ApiError> {
+    if restricted && private_key_b64.is_some() {
+        return Err(ApiError::RestrictedMode {
+            surface: "custodial",
+        });
+    }
     if let Some(pk_b64) = private_key_b64 {
         let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
             field: "authorizer_private_key_b64",
@@ -679,6 +695,7 @@ pub async fn royalty_update(
         &msg,
         &authorizer,
         "current royalty beneficiary",
+        state.is_restricted(),
     )?;
 
     let payload = PlainPayload::RoyaltyUpdate {

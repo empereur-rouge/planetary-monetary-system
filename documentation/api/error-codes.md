@@ -83,6 +83,22 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3060` | 422 | `AddressFrozen(addr)` | `Operation forbidden` | `address frozen: <addr>` |
 | `3070` | 409 | `Conflict(reason)` | `Operation conflict` | (reason) |
 | `3071` | 409 | `GovernanceRejected { reason }` | (reason, **surfacée**) | (reason) |
+| `3072` | **403** | `RestrictedMode { surface }` | `{surface} surface is disabled: the network runs in restricted mode (closed loop)` (+ la voie de remplacement pour `custodial`) | `{surface} surface refused: restricted_mode=true` |
+
+> **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
+> autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une
+> propriété **publique et permanente** du réseau : n'importe qui la lit dans
+> `GET /v1/config` et la voit changer dans `/v1/governance/history`. Vaguer le
+> message ne protégerait rien et rendrait le refus indébuggable. Et **403, pas
+> 404** : l'endpoint existe, il est refusé par une politique — un 404 enverrait
+> un intégrateur chercher une faute de route.
+>
+> **Action attendue côté client** : sur `surface = "custodial"`, basculer sur
+> `POST /v1/tx/prepare` puis signer localement et `POST /wallet/tx/send` (le SDK
+> le fait déjà dans `client.send()`). Sur `surface = "bridge"`, il n'y a **pas**
+> de contournement : sortir de la boucle est ce que le mode interdit.
+> Le mode ne se lève que par la gouvernance, palier `Constitution` — 45 jours de
+> préavis public. Inutile de retenter.
 
 > **Pourquoi `3071 GovernanceRejected` surface sa raison** (contrairement aux
 > autres `3xxx` vagues) : l'enact/cancel de gouvernance est une surface

@@ -1,7 +1,10 @@
 // pms-server/src/api/routes — Router construction (ledger-scoped, admin, full API).
 
 use super::ledger_dispatch::dynamic_ledger_handler;
-use super::middleware::{require_admin_token, require_api_key, require_local_or_admin, require_writable, track_latency};
+use super::middleware::{
+    reject_when_restricted, require_admin_token, require_api_key, require_local_or_admin,
+    require_writable, track_latency,
+};
 use super::state::{sync_all_dag_size_metrics, sync_dag_size_metric, sync_dag_size_metric_for, AppState};
 use crate::admin::{
     admin_compact, admin_get_config, admin_ping, admin_purge_activity,
@@ -90,7 +93,24 @@ use tower_http::{
 ///   - **auth_write** — endpoints qui produisent des blocs (submit/block, tx/send, send-simple,
 ///     nft/mint, nft/burn*). Gated derrière `require_writable` en plus de l'API key, donc ils
 ///     renvoient 503 quand le resource guard a armé le read-only mode.
-pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState>, Router<AppState>) {
+///
+/// **Mode restreint (protocole 2.10)** : les routes qui exigent une clé privée
+/// dans le corps de requête sont regroupées dans `custodial_read` /
+/// `custodial_write` et portent le layer [`reject_when_restricted`]. Le layer est
+/// posé ICI, une seule fois, plutôt que par chaque appelant — deux applications
+/// manuscrites finiraient par diverger, et c'est précisément la classe de bug
+/// dont le durcissement v0.30.1 a déjà tiré les leçons (`/v1/register` anonyme,
+/// `/internal/*` mergé dans le routeur public). D'où le paramètre `state`.
+///
+/// Les routes à autorisation **duale** (clé privée OU signature détachée —
+/// `/v1/royalty/update`, `/v1/sponsor/{policy,allowlist,withdraw}`,
+/// `/v1/{sft,tokens}/mint`) restent OUVERTES : les fermer casserait leur voie
+/// non-custodiale, qui est justement celle qu'on veut. C'est
+/// `resolve_authorization` qui y refuse la branche « clé privée » en mode
+/// restreint — un chokepoint unique pour les six.
+pub(super) fn build_ledger_scoped_routes(
+    state: &AppState,
+) -> (Router<AppState>, Router<AppState>, Router<AppState>) {
     // Endpoint: /submit/block (Main ingestion) — produces blocks, write-gated
     let submit = Router::new().route("/submit/block", post(submit_block));
 
@@ -136,7 +156,14 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/tokens/mint/prepare",
             post(crate::api_fn::custodial::custodial_mint_prepare),
-        )
+        );
+
+    // ── Surface CUSTODIALE en lecture (protocole 2.10) ──────────────────────
+    // Ces deux routes ne produisent pas de bloc, mais font transiter un secret :
+    // `create` GÉNÈRE la clé privée et la renvoie ; `canonical-address` en reçoit
+    // une. Elles restent donc dans le bucket read (pas de gating read-only, elles
+    // n'écrivent rien) mais tombent en mode restreint.
+    let custodial_read = Router::new()
         .route("/v1/wallet/create", post(wallet_create))
         // Canonical bech32m address from a private key (no secret in response).
         // Lets a client mint toward the exact form the node's spend paths derive,
@@ -148,21 +175,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
 
     // Write-producing wallet endpoints — gated.
     let wallet_write = Router::new()
+        // NON-custodial : la tx arrive DÉJÀ SIGNÉE (`unlocks` remplis), aucune
+        // clé ne transite. C'est le chemin nominal du SDK (`client.send()`) et
+        // il reste ouvert en mode restreint.
         .route("/wallet/tx/send", post(wallet_send_tx))
-        .route("/v1/wallet/send-simple", post(wallet_send_simple))
-        // Token burn (plan §3.1, voie B) — destroys tokens, reduces supply,
-        // fires OnTokenBurn contracts.
-        .route(
-            "/v1/wallet/token/burn",
-            post(crate::api_fn::token_burn::wallet_burn_token),
-        )
-        // Marketplace settlement (protocole 2.7) — atomic sale/resale with
-        // consensus-enforced resale royalty (any token, any ledger, royalty in
-        // the payment asset). Produces one Coordinator-signed MarketSettle block.
-        .route(
-            "/v1/market/settle",
-            post(crate::api_fn::market::market_settle),
-        )
         // Royalty change (protocole 2.7) — authorized by the CURRENT beneficiary's
         // co-signature (no admin token). Produces a RoyaltyUpdate block.
         .route(
@@ -181,23 +197,51 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/sponsor/allowlist",
             post(crate::api_fn::sponsor::sponsor_allowlist_update),
         )
-        // Approvisionnement de la réserve (2.9). Pas de token admin : les inputs
-        // sont signés par le déposant, donc personne ne dépose l'argent d'un
-        // tiers. Produit un bloc SponsorDeposit.
-        .route(
-            "/v1/sponsor/deposit",
-            post(crate::api_fn::sponsor::sponsor_deposit),
-        )
         // Retrait de la réserve (2.9) — autorisé par la SIGNATURE du `creator`,
         // jamais par le token admin : c'est l'argent de celui qui a approvisionné.
         .route(
             "/v1/sponsor/withdraw",
             post(crate::api_fn::sponsor::sponsor_withdraw),
         )
-        // Custodial provisioning (protocole 2.8) — create + mint token/SFT
-        // authorized by the CREATOR's / mint_authority's key (NO admin token).
-        // creator = mint_authority = derived address; mint bounded by max_supply,
-        // signature + cap + anti-replay re-verified at consensus.
+        // Mint custodial (protocole 2.8) — autorisation DUALE : clé du
+        // `mint_authority` OU signature détachée (`resolve_authorization`). La
+        // route reste ouverte en mode restreint ; c'est la branche « clé privée »
+        // qui y est refusée, pour ne pas casser la voie non-custodiale.
+        .route("/v1/sft/mint", post(crate::api_fn::custodial::custodial_mint))
+        .route(
+            "/v1/tokens/mint",
+            post(crate::api_fn::custodial::custodial_mint),
+        );
+
+    // ── Surface CUSTODIALE en écriture (protocole 2.10) ─────────────────────
+    // Chacune de ces routes exige une clé privée dans le corps : le champ est un
+    // `String`, pas un `Option<String>`, donc il n'existe AUCUNE voie alternative
+    // (cf. [[trust-model]] « famille 1 »). Les fermer ne retire donc aucune
+    // fonctionnalité qui ne soit pas déjà atteignable autrement — `send-simple`
+    // se remplace par `/v1/tx/prepare` + `/wallet/tx/send`, déjà implémenté
+    // côté SDK.
+    let custodial_write = Router::new()
+        .route("/v1/wallet/send-simple", post(wallet_send_simple))
+        // Token burn (plan §3.1, voie B) — destroys tokens, reduces supply,
+        // fires OnTokenBurn contracts.
+        .route(
+            "/v1/wallet/token/burn",
+            post(crate::api_fn::token_burn::wallet_burn_token),
+        )
+        // Marketplace settlement (protocole 2.7) — exige les DEUX clés privées
+        // (vendeur ET acheteur) dans la même requête.
+        .route(
+            "/v1/market/settle",
+            post(crate::api_fn::market::market_settle),
+        )
+        // Approvisionnement de la réserve (2.9) — `depositor_private_key_b64`
+        // obligatoire.
+        .route(
+            "/v1/sponsor/deposit",
+            post(crate::api_fn::sponsor::sponsor_deposit),
+        )
+        // Custodial provisioning (protocole 2.8) — `creator_private_key_b64`
+        // obligatoire à la CRÉATION (le mint, lui, est dual : cf. wallet_write).
         .route(
             "/v1/sft/classes",
             post(crate::api_fn::custodial::create_sft_class_custodial),
@@ -206,11 +250,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/tokens/create",
             post(crate::api_fn::custodial::create_token_custodial),
         )
-        .route("/v1/sft/mint", post(crate::api_fn::custodial::custodial_mint))
-        .route(
-            "/v1/tokens/mint",
-            post(crate::api_fn::custodial::custodial_mint),
-        );
+        // NFT burn « simple » — `private_key_b64` obligatoire. `/v1/nft/burn`
+        // (non-simple) reste ouvert.
+        .route("/v1/nft/burn-simple", post(burn_nft_simple))
+        .route("/v1/nft/burn-batch-simple", post(burn_nft_batch_simple));
 
     let blocks = Router::new().route("/blocks/stream", get(stream_blocks));
 
@@ -292,9 +335,7 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
     // NFT write endpoints — produce blocks, gated.
     let nft_write = Router::new()
         .route("/v1/nft/mint", post(mint_nft))
-        .route("/v1/nft/burn", post(burn_nft))
-        .route("/v1/nft/burn-simple", post(burn_nft_simple))
-        .route("/v1/nft/burn-batch-simple", post(burn_nft_batch_simple));
+        .route("/v1/nft/burn", post(burn_nft));
 
     let coordinator_routes = Router::new().route("/v1/coordinator/info", get(get_coordinator_info));
 
@@ -322,6 +363,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         // Authenticated read-only routes (require API key, NOT write-gated)
         Router::new()
             .merge(wallet_read)
+            .merge(custodial_read.route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                reject_when_restricted,
+            )))
             .merge(blocks)
             .merge(history)
             .merge(nft_read)
@@ -330,6 +375,10 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         Router::new()
             .merge(submit)
             .merge(wallet_write)
+            .merge(custodial_write.route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                reject_when_restricted,
+            )))
             .merge(nft_write),
     )
 }
@@ -792,7 +841,7 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     //                       wallet send, NFT mint/burn). 503 with `error: read_only`
     //                       when the resource guard has armed read-only mode.
     let (public_ledger_routes, auth_ledger_read_routes, auth_ledger_write_routes) =
-        build_ledger_scoped_routes();
+        build_ledger_scoped_routes(&state);
     let auth_ledger_read_routes = auth_ledger_read_routes.route_layer(
         middleware::from_fn_with_state(state.clone(), require_api_key),
     );

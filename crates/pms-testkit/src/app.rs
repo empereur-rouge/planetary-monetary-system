@@ -57,6 +57,25 @@ async fn build_test_router(
     Ok(build_api_router(state, &settings))
 }
 
+/// Router complet **+ le store**, pour les tests qui doivent muter la config
+/// runtime et observer l'effet sur le routeur en vol.
+///
+/// Cas d'usage : `restricted_mode` (protocole 2.10). Le layer
+/// `reject_when_restricted` relit la config à CHAQUE requête, et
+/// `set_runtime_config` est write-through — un `apply_config_update` prend donc
+/// effet immédiatement, sans attendre le TTL du cache. Le test peut ainsi
+/// exercer le MÊME routeur avant et après la bascule, ce qui prouve que c'est
+/// bien la config qui décide et non deux constructions différentes.
+/// `admin_token` : `Some(t)` équipe le routeur d'un token opérateur, nécessaire
+/// pour atteindre un handler `/admin/*` (ex. le bridge) et vérifier qu'il refuse
+/// **malgré** une autorisation valide.
+pub async fn make_test_app_with_store(
+    admin_token: Option<String>,
+) -> anyhow::Result<(axum::Router, Arc<RocksStore>)> {
+    let (state, store, _meta, settings) = build_app_state(admin_token, vec![]).await?;
+    Ok((build_api_router(state, &settings), store))
+}
+
 /// Expose un `AppState` complet (+ store + meta) pour tester des handlers
 /// DIRECTEMENT via `State(state)` sans passer par le router HTTP. Évite que
 /// chaque test de handler ré-écrive le literal `AppState` à 30 champs (cf.

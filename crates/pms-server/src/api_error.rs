@@ -128,6 +128,19 @@ pub enum ApiError {
     /// financial secrets (only timestamps + status names), so an operator must
     /// be able to see WHY their action was refused.
     GovernanceRejected { reason: String },
+    /// 3072 — Surface refusée parce que le **mode restreint** est actif
+    /// (protocole 2.10, `RuntimeConfig::restricted_mode`).
+    ///
+    /// Le message public est **explicite et non-sensible** : contrairement aux
+    /// autres 3xxx, il ne s'agit pas d'un état financier à ne pas divulguer mais
+    /// d'une propriété **publique et permanente** du réseau — n'importe qui peut
+    /// la lire dans `GET /v1/config` et la voir changer dans l'historique de
+    /// gouvernance. Vaguer le message ne protégerait rien et rendrait le refus
+    /// indébuggable pour un intégrateur.
+    ///
+    /// `surface` nomme la famille refusée (`"custodial"`, `"bridge"`) — pas
+    /// l'endpoint exact, pour que le message reste stable si une route bouge.
+    RestrictedMode { surface: &'static str },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -214,6 +227,7 @@ impl ApiError {
             ApiError::AddressFrozen(_) => 3060,
             ApiError::Conflict(_) => 3070,
             ApiError::GovernanceRejected { .. } => 3071,
+            ApiError::RestrictedMode { .. } => 3072,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -259,6 +273,10 @@ impl ApiError {
             ApiError::AlreadyExists { .. }
             | ApiError::Conflict(_)
             | ApiError::GovernanceRejected { .. } => StatusCode::CONFLICT,
+            // 403 et pas 404 : l'endpoint EXISTE, il est refusé par une politique
+            // du réseau. Un 404 laisserait un intégrateur croire à une faute de
+            // route et chercher au mauvais endroit.
+            ApiError::RestrictedMode { .. } => StatusCode::FORBIDDEN,
             // Crypto failures map to 401 instead of 400 to make timing
             // attacks against signature verification harder — same
             // status as a missing auth header so an attacker can't tell
@@ -320,6 +338,24 @@ impl ApiError {
             ApiError::Conflict(_) => "Operation conflict".into(),
             // Operator-facing, non-sensitive reason — surfaced verbatim (cf. variant doc).
             ApiError::GovernanceRejected { reason } => reason.clone(),
+            // Propriété PUBLIQUE du réseau (lisible dans /v1/config et dans
+            // l'historique de gouvernance) : vaguer ne protégerait rien et
+            // rendrait le refus indébuggable. Message actionnable, cf. doc variant.
+            ApiError::RestrictedMode { surface } => {
+                let base = format!(
+                    "{surface} surface is disabled: the network runs in restricted mode (closed loop)"
+                );
+                match *surface {
+                    // Seule la surface custodiale a un remplaçant à indiquer. Le
+                    // bridge n'en a pas : sortir de la boucle est précisément ce
+                    // que le mode interdit, pointer vers un contournement serait
+                    // faux.
+                    "custodial" => format!(
+                        "{base}. Use the non-custodial path: POST /v1/tx/prepare then POST /wallet/tx/send."
+                    ),
+                    _ => format!("{base}."),
+                }
+            }
 
             // Crypto / security — always vague.
             ApiError::SignatureMismatch { .. } => "Authentication failed".into(),
@@ -390,6 +426,9 @@ impl ApiError {
             ApiError::AddressFrozen(addr) => format!("address frozen: {}", addr),
             ApiError::Conflict(reason) => reason.clone(),
             ApiError::GovernanceRejected { reason } => reason.clone(),
+            ApiError::RestrictedMode { surface } => {
+                format!("{surface} surface refused: restricted_mode=true")
+            }
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -571,6 +610,7 @@ mod tests {
             ApiError::AddressFrozen("x".into()).code(),
             ApiError::Conflict("x".into()).code(),
             ApiError::GovernanceRejected { reason: "x".into() }.code(),
+            ApiError::RestrictedMode { surface: "custodial" }.code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),

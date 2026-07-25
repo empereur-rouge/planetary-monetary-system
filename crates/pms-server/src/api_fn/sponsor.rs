@@ -302,6 +302,7 @@ pub async fn sponsor_policy_update(
         &c.message_hex,
         &c.current.creator,
         "asset creator",
+        state.is_restricted(),
     )?;
 
     let payload = PlainPayload::SponsorPolicyUpdate {
@@ -645,6 +646,7 @@ pub async fn sponsor_withdraw(
         &msg,
         &meta.creator,
         "asset creator",
+        state.is_restricted(),
     )?;
 
     // Sélection largest-first des UTXOs de la réserve.
@@ -816,6 +818,7 @@ pub async fn sponsor_allowlist_update(
         &r.message_hex,
         &r.creator,
         "asset creator",
+        state.is_restricted(),
     )?;
 
     let block_id = forge_persist_plain(

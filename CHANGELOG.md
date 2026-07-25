@@ -55,6 +55,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   de config et les blocs de gouvernance publics ; elle doit nommer le paramètre et
   son sens.
 
+### Added (phase 2 — la surface custodiale se ferme)
+
+- **Code d'erreur stable `3072` `RestrictedMode { surface }`** (HTTP **403**).
+  Explicite et non-vague, contrairement aux autres `3xxx` : le mode restreint est
+  une propriété **publique** du réseau (lisible dans `GET /v1/config` et
+  `/v1/governance/history`), donc vaguer ne protégerait rien et rendrait le refus
+  indébuggable. **403 et non 404** : l'endpoint existe, il est refusé par une
+  politique. Documenté dans [`api/error-codes.md`](documentation/api/error-codes.md)
+  avec l'action attendue côté client.
+- **Groupes `custodial_read` / `custodial_write`** dans `build_ledger_scoped_routes`,
+  portant le layer `reject_when_restricted`. **10 routes** fermées en mode
+  restreint : `/v1/wallet/{create,canonical-address,send-simple,token/burn}`,
+  `/v1/market/settle`, `/v1/sponsor/deposit`, `/v1/sft/classes`,
+  `/v1/tokens/create`, `/v1/nft/burn-{simple,batch-simple}`. Ce sont exactement
+  celles dont le champ clé privée est un `String` requis — les fermer ne retire
+  aucune capacité qui ne soit atteignable autrement.
+- **Le layer est posé à UN seul endroit** (d'où le nouveau paramètre `state` de
+  `build_ledger_scoped_routes`), pas dans chacun des deux appelants : deux
+  applications manuscrites finiraient par diverger, exactement la classe de bug
+  dont le durcissement v0.30.1 a tiré les leçons.
+- **Surfaces duales préservées** : `/v1/royalty/update`,
+  `/v1/sponsor/{policy,allowlist,withdraw}`, `/v1/{sft,tokens}/mint` restent
+  OUVERTES. Les fermer casserait leur voie non-custodiale, qui est justement celle
+  qu'on veut. C'est `resolve_authorization` — chokepoint unique des six — qui y
+  refuse la branche « clé privée » via un nouveau paramètre `restricted` ; le
+  compilateur force chaque appelant à se prononcer, donc un futur appelant ne peut
+  pas l'oublier. `custodial_mint` porte le même garde-fou en propre (il n'utilise
+  pas `resolve_authorization`, à cause de son `mint_nonce`).
+- **Bridge fermé, y compris à l'opérateur** (`surface = "bridge"`). Un transfert
+  cross-ledger fait sortir l'actif de la boucle ; l'autoriser « parce que c'est
+  l'admin » viderait l'engagement de son sens — c'est justement l'opérateur qu'il
+  contraint. Le message de `3072` n'indique alors **aucune** voie de remplacement :
+  il n'y en a pas, et en suggérer une serait faux.
+- **`AppState::is_restricted()`** — source unique de lecture du drapeau, pour que
+  la lecture ne soit pas recopiée dans chaque handler. Config illisible ⇒ mode
+  **ouvert** : on ferme la boucle sur une décision de gouvernance, jamais sur une
+  erreur de lecture transitoire.
+- **`pms_testkit::make_test_app_with_store(admin_token)`** — routeur + store, pour
+  les tests qui doivent muter la config runtime et observer l'effet **sur le même
+  routeur** (`set_runtime_config` est write-through, donc pas de TTL à attendre).
+
+### Tests (phase 2)
+
+- `restricted_mode_closes_the_custodial_surface_and_keeps_the_rest` — exerce le
+  MÊME routeur avant/après bascule, ce qui prouve que c'est la config qui décide
+  et non deux constructions différentes. Vérifie les trois propriétés : en mode
+  ouvert aucune route ne renvoie 3072 (la bascule ne « marche » pas parce que tout
+  serait cassé) ; en mode restreint les 10 routes renvoient 403 + 3072 + un message
+  qui nomme la voie de remplacement ; `/v1/tx/prepare` et `/wallet/tx/send` ne sont
+  **jamais** refusés — sans quoi on n'aurait pas restreint le réseau, on l'aurait
+  éteint. Puis retour en arrière sur le même routeur.
+- `restricted_mode_closes_the_bridge_even_for_authorized_callers` — avec un token
+  opérateur **valide** et un corps bien formé (un `{}` partirait en 422 sur
+  l'extracteur `Json` sans jamais atteindre le contrôle : le test vérifierait la
+  désérialisation, pas la restriction).
+- Testé par le **routeur** et non par les handlers : le refus vient d'un
+  `route_layer`, donc un test de handler passerait au vert avec le layer retiré.
+
 ### Limites connues (phase 1)
 
 - Le drapeau est **posé mais pas encore appliqué** : les phases 2 à 4 lui donnent

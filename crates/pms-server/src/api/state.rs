@@ -142,6 +142,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Le réseau tourne-t-il en **mode restreint** (boucle fermée, protocole 2.10) ?
+    ///
+    /// Source unique de vérité pour les handlers : `get_runtime_config` est caché
+    /// (TTL 500 ms), donc l'appel coûte une lecture de cache et non un accès
+    /// RocksDB. Une config illisible retombe sur `unwrap_or_default()` ⇒ mode
+    /// **ouvert** : on ferme la boucle sur une décision de gouvernance, jamais
+    /// sur une erreur de lecture transitoire.
+    ///
+    /// Existe pour que la lecture ne soit pas recopiée dans chaque handler —
+    /// une copie manuscrite oubliée rouvrirait silencieusement une surface.
+    pub fn is_restricted(&self) -> bool {
+        use pms_storage::ConfigStorage;
+        self.store
+            .get_runtime_config()
+            .unwrap_or_default()
+            .restricted_mode
+    }
+
     /// Pick the next coordinator-side address that should receive a
     /// transaction-fee output. Returns the appropriate shard address
     /// when sharding is configured, otherwise falls back to the legacy
