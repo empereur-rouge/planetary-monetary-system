@@ -108,7 +108,9 @@ pub async fn do_propose(
     let current_cfg = state
         .store
         .get_runtime_config()
-        .map_err(|e| ApiError::Internal { reason: format!("runtime config: {e}") })?;
+        .map_err(|e| ApiError::Internal {
+            reason: format!("runtime config: {e}"),
+        })?;
     let timelock_ms = pms_config::required_timelock_ms(&update, &current_cfg, tier);
     let enact_after_ms = announced_at_ms.saturating_add(timelock_ms);
 

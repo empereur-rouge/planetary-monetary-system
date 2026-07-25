@@ -406,7 +406,11 @@ impl RocksStore {
 
             tracing::info!(
                 "[rocks] background maintenance started (flush={:?}, compact={:?}, stats={:?}, checkpoint={:?}, backup_root={})",
-                flush_every, compact_every, stats_every, checkpoint_every, backup_root,
+                flush_every,
+                compact_every,
+                stats_every,
+                checkpoint_every,
+                backup_root,
             );
 
             loop {
@@ -523,10 +527,9 @@ mod trim_tips_tests {
         store.inject_tip_for_test("zombie-recent", 500, 3).unwrap();
         store.inject_tip_for_test("zombie-older", 50, 7).unwrap();
 
-        store.tip_count_estimate.store(
-            count_tips(&store),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        store
+            .tip_count_estimate
+            .store(count_tips(&store), std::sync::atomic::Ordering::Relaxed);
 
         println!("before trim_tips:");
         println!("  count = {}", count_tips(&store));
@@ -639,9 +642,7 @@ mod trim_tips_tests {
         println!("before rebuild: tips = {:?}", before);
         assert!(!before.contains(&"missing-tip".to_string()));
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(0)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(0).expect("rebuild");
         println!("rebuild stats: scanned={scanned} added={added}");
 
         let after = tip_ids(&store);
@@ -660,9 +661,7 @@ mod trim_tips_tests {
             .inject_block_without_tip_entry_for_test("non-tip", 500, 3)
             .unwrap();
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(0)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(0).expect("rebuild");
         println!("scanned={scanned} added={added}");
 
         let after = tip_ids(&store);
@@ -701,16 +700,19 @@ mod trim_tips_tests {
 
         // 5 missing tips, oldest first. With scan_limit=2 the rebuild
         // walks newest-to-oldest and stops after 2 entries.
-        for (i, ts) in [("blk-1", 100), ("blk-2", 200), ("blk-3", 300), ("blk-4", 400), ("blk-5", 500)]
-        {
+        for (i, ts) in [
+            ("blk-1", 100),
+            ("blk-2", 200),
+            ("blk-3", 300),
+            ("blk-4", 400),
+            ("blk-5", 500),
+        ] {
             store
                 .inject_block_without_tip_entry_for_test(i, ts, 0)
                 .unwrap();
         }
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(2)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(2).expect("rebuild");
         println!("scanned={scanned} added={added} tips={:?}", tip_ids(&store));
 
         assert_eq!(scanned, 2);

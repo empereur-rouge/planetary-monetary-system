@@ -516,7 +516,11 @@ pub async fn admin_reverse(
     }
 
     for ((address, asset_id), amount) in &refund_amounts {
-        reverse_outputs.push(TxOutput::new(address.clone(), amount.to_string(), asset_id.clone()));
+        reverse_outputs.push(TxOutput::new(
+            address.clone(),
+            amount.to_string(),
+            asset_id.clone(),
+        ));
     }
 
     let payload = PayloadEnvelope::Plain(PlainPayload::Reverse {

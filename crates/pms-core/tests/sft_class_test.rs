@@ -21,8 +21,9 @@ use pms_wire::WireMeta;
 
 type DagRef = Arc<ConcurrentDag>;
 
-async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)>
-{
+async fn setup(
+    tag: &str,
+) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join(format!("rocks-sft-{tag}"));
     let store = Arc::new(
@@ -38,13 +39,16 @@ async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc
     std::mem::forget(dir);
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
-    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
+    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
     let adapter: Arc<dyn NetDagAdapter> = CoreAdapter::new(dag.clone(), store.clone(), 0, None);
     Ok((dag, adapter, store, meta))
 }
 
 fn valid_class() -> SftClass {
     SftClass {
+        transfer_policy: Default::default(),
         asset_id: "edenite-game:iron-sword".into(),
         collection_id: "edenite-game".into(),
         class_id: "iron-sword".into(),
@@ -95,8 +99,13 @@ async fn sft_class_create_validation_and_uniqueness() -> anyhow::Result<()> {
     // 1) Classe valide → Inserted + enregistrée.
     let r = persist_class(&adapter, &meta, &wallet, genesis.clone(), 1, valid_class()).await?;
     println!("valid class persist → {r:?}");
-    assert!(matches!(r, PutResult::Inserted), "valid class must be inserted, got {r:?}");
-    let stored = store.get_sft_class("edenite-game:iron-sword")?.expect("class registered");
+    assert!(
+        matches!(r, PutResult::Inserted),
+        "valid class must be inserted, got {r:?}"
+    );
+    let stored = store
+        .get_sft_class("edenite-game:iron-sword")?
+        .expect("class registered");
     assert_eq!(stored.name, "Épée de fer");
     assert_eq!(stored.max_supply.as_deref(), Some("500"));
 
@@ -170,7 +179,10 @@ async fn sft_class_create_validation_and_uniqueness() -> anyhow::Result<()> {
         "duplicate asset_id must be Rejected, got {r:?}"
     );
     let still = store.get_sft_class("edenite-game:iron-sword")?.unwrap();
-    assert_eq!(still.name, "Épée de fer", "le doublon ne doit PAS écraser la classe d'origine");
+    assert_eq!(
+        still.name, "Épée de fer",
+        "le doublon ne doit PAS écraser la classe d'origine"
+    );
 
     println!("\n   S2 PASSED: validation (asset_id/decimals/segment) + unicité OK, record intact.");
     Ok(())
@@ -186,8 +198,15 @@ async fn sft_to_token_metadata_carries_demurrage() {
     let mut c = valid_class();
     c.demurrage_bps_per_day = Some(250); // 2.5%/jour
     let tm = c.to_token_metadata();
-    println!("SftClass.demurrage=Some(250) → TokenMetadata.demurrage={:?}", tm.demurrage_bps_per_day);
-    assert_eq!(tm.demurrage_bps_per_day, Some(250), "le demurrage de la classe doit passer dans la vue TokenMetadata");
+    println!(
+        "SftClass.demurrage=Some(250) → TokenMetadata.demurrage={:?}",
+        tm.demurrage_bps_per_day
+    );
+    assert_eq!(
+        tm.demurrage_bps_per_day,
+        Some(250),
+        "le demurrage de la classe doit passer dans la vue TokenMetadata"
+    );
     // sanity : asset_id + cap aussi reportés (même vue utilisée par la validation de mint).
     assert_eq!(tm.asset_id, c.asset_id);
     assert_eq!(tm.max_supply, c.max_supply);

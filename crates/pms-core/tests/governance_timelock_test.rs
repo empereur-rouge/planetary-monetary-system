@@ -44,8 +44,9 @@ const DAY_MS: u64 = 86_400_000;
 /// coordinateur configuré → autorité skip ; `enforce_parent_existence = false`).
 /// Renvoie aussi le `store` (Arc partagé avec l'adapter) pour inspecter l'état
 /// APRÈS persist (runtime config + statut de proposition).
-async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)>
-{
+async fn setup(
+    tag: &str,
+) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join(format!("rocks-gov-{tag}"));
     let store = Arc::new(
@@ -61,9 +62,10 @@ async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc
     std::mem::forget(dir); // garde le tempdir vivant le temps du test
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
-    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
-    let adapter: Arc<dyn NetDagAdapter> =
-        CoreAdapter::new(dag.clone(), store.clone(), 0, None);
+    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
+    let adapter: Arc<dyn NetDagAdapter> = CoreAdapter::new(dag.clone(), store.clone(), 0, None);
     Ok((dag, adapter, store, meta))
 }
 
@@ -81,7 +83,10 @@ async fn governance_tighten_enacts_instantly_and_applies() -> anyhow::Result<()>
     let genesis_id = Block::genesis(compute_block_id).id;
 
     let before = store.get_runtime_config()?.max_mint_per_block;
-    assert_eq!(before, 1_000_000, "baseline max_mint_per_block (dev default)");
+    assert_eq!(
+        before, 1_000_000,
+        "baseline max_mint_per_block (dev default)"
+    );
     println!("   baseline max_mint_per_block = {before}");
 
     // Tighten : enact_after = announced_at (timelock 0). announced_at = now (ancré).
@@ -95,32 +100,68 @@ async fn governance_tighten_enacts_instantly_and_applies() -> anyhow::Result<()>
         announced_at_ms: now,
         enact_after_ms: now, // tighten ⇒ instantané
     };
-    let wb_prop =
-        forge_signed_wire_block_for_test(vec![genesis_id], &meta, &wallet, 1, Some(PayloadEnvelope::Plain(proposal)));
+    let wb_prop = forge_signed_wire_block_for_test(
+        vec![genesis_id],
+        &meta,
+        &wallet,
+        1,
+        Some(PayloadEnvelope::Plain(proposal)),
+    );
     let r_prop = adapter.persist_block(&wb_prop).await?;
     println!("   proposal persist → {r_prop:?}");
-    assert!(matches!(r_prop, PutResult::Inserted), "proposal must be inserted, got {r_prop:?}");
-    let rec = store.get_governance_proposal(&proposal_id)?.expect("stored");
-    assert_eq!(rec.enact_after_ms, rec.announced_at_ms, "tighten ⇒ enact_after == announced_at (instant)");
+    assert!(
+        matches!(r_prop, PutResult::Inserted),
+        "proposal must be inserted, got {r_prop:?}"
+    );
+    let rec = store
+        .get_governance_proposal(&proposal_id)?
+        .expect("stored");
+    assert_eq!(
+        rec.enact_after_ms, rec.announced_at_ms,
+        "tighten ⇒ enact_after == announced_at (instant)"
+    );
 
     // Enact immédiat → applique (now ≥ enact_after, légitime).
     let enact = PlainPayload::GovernanceEnact {
         proposal_id: proposal_id.clone(),
         reason: "enact tighten".to_string(),
     };
-    let wb_enact =
-        forge_signed_wire_block_for_test(vec![wb_prop.id.clone()], &meta, &wallet, 2, Some(PayloadEnvelope::Plain(enact)));
+    let wb_enact = forge_signed_wire_block_for_test(
+        vec![wb_prop.id.clone()],
+        &meta,
+        &wallet,
+        2,
+        Some(PayloadEnvelope::Plain(enact)),
+    );
     let r_enact = adapter.persist_block(&wb_enact).await?;
     println!("   enact persist → {r_enact:?}");
-    assert!(matches!(r_enact, PutResult::Inserted), "instant tighten enact must be inserted, got {r_enact:?}");
+    assert!(
+        matches!(r_enact, PutResult::Inserted),
+        "instant tighten enact must be inserted, got {r_enact:?}"
+    );
 
     let after = store.get_runtime_config()?.max_mint_per_block;
-    let status = store.get_governance_proposal(&proposal_id)?.expect("proposal").status;
-    println!("   after enact: max_mint_per_block = {after}, status = {}", status.as_str());
-    assert_eq!(after, 1, "G3/G5: tighten enact MUST apply the ConfigUpdate (max_mint_per_block)");
-    assert_eq!(status, GovernanceStatus::Enacted, "G3: proposal status MUST become Enacted");
+    let status = store
+        .get_governance_proposal(&proposal_id)?
+        .expect("proposal")
+        .status;
+    println!(
+        "   after enact: max_mint_per_block = {after}, status = {}",
+        status.as_str()
+    );
+    assert_eq!(
+        after, 1,
+        "G3/G5: tighten enact MUST apply the ConfigUpdate (max_mint_per_block)"
+    );
+    assert_eq!(
+        status,
+        GovernanceStatus::Enacted,
+        "G3: proposal status MUST become Enacted"
+    );
 
-    println!("\n   G3/G5 PASSED: tighten enacté instantanément applique le ConfigUpdate + Enacted.");
+    println!(
+        "\n   G3/G5 PASSED: tighten enacté instantanément applique le ConfigUpdate + Enacted."
+    );
     Ok(())
 }
 
@@ -149,16 +190,29 @@ async fn governance_loosen_enact_before_timelock_rejected() -> anyhow::Result<()
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS, // loosen Operator ⇒ 7 j
     };
-    let wb_prop =
-        forge_signed_wire_block_for_test(vec![genesis_id], &meta, &wallet, 1, Some(PayloadEnvelope::Plain(proposal)));
-    assert!(matches!(adapter.persist_block(&wb_prop).await?, PutResult::Inserted));
+    let wb_prop = forge_signed_wire_block_for_test(
+        vec![genesis_id],
+        &meta,
+        &wallet,
+        1,
+        Some(PayloadEnvelope::Plain(proposal)),
+    );
+    assert!(matches!(
+        adapter.persist_block(&wb_prop).await?,
+        PutResult::Inserted
+    ));
 
     let enact = PlainPayload::GovernanceEnact {
         proposal_id: proposal_id.clone(),
         reason: "enact too early".to_string(),
     };
-    let wb_enact =
-        forge_signed_wire_block_for_test(vec![wb_prop.id.clone()], &meta, &wallet, 2, Some(PayloadEnvelope::Plain(enact)));
+    let wb_enact = forge_signed_wire_block_for_test(
+        vec![wb_prop.id.clone()],
+        &meta,
+        &wallet,
+        2,
+        Some(PayloadEnvelope::Plain(enact)),
+    );
     let r_enact = adapter.persist_block(&wb_enact).await?;
     println!("   early enact persist → {r_enact:?}");
     match r_enact {
@@ -170,10 +224,23 @@ async fn governance_loosen_enact_before_timelock_rejected() -> anyhow::Result<()
     }
 
     let after = store.get_runtime_config()?.fee_rate_bps;
-    let status = store.get_governance_proposal(&proposal_id)?.expect("proposal").status;
-    println!("   after rejected enact: fee_rate_bps = {after}, status = {}", status.as_str());
-    assert_eq!(after, before, "G2: a rejected enact MUST NOT change the parameter");
-    assert_eq!(status, GovernanceStatus::Pending, "G2: a rejected enact leaves the proposal Pending");
+    let status = store
+        .get_governance_proposal(&proposal_id)?
+        .expect("proposal")
+        .status;
+    println!(
+        "   after rejected enact: fee_rate_bps = {after}, status = {}",
+        status.as_str()
+    );
+    assert_eq!(
+        after, before,
+        "G2: a rejected enact MUST NOT change the parameter"
+    );
+    assert_eq!(
+        status,
+        GovernanceStatus::Pending,
+        "G2: a rejected enact leaves the proposal Pending"
+    );
 
     println!("\n   G2 PASSED: loosen enact avant expiration REJETÉ (timelock), config inchangée.");
     Ok(())
@@ -197,13 +264,20 @@ async fn governance_tier_below_minimum_rejected() -> anyhow::Result<()> {
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS,
     };
-    let wb =
-        forge_signed_wire_block_for_test(vec![genesis_id], &meta, &wallet, 1, Some(PayloadEnvelope::Plain(proposal)));
+    let wb = forge_signed_wire_block_for_test(
+        vec![genesis_id],
+        &meta,
+        &wallet,
+        1,
+        Some(PayloadEnvelope::Plain(proposal)),
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("   under-tier proposal persist → {r:?}");
     match r {
         PutResult::Rejected(reason) => assert!(
-            reason.to_lowercase().contains("requires at least tier policy"),
+            reason
+                .to_lowercase()
+                .contains("requires at least tier policy"),
             "G4: must be rejected for the min-tier, naming the required tier, got: {reason}"
         ),
         other => panic!("G4: a Policy param proposed as Operator MUST be Rejected, got {other:?}"),
@@ -231,9 +305,17 @@ async fn governance_duplicate_proposal_id_rejected_no_overwrite() -> anyhow::Res
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS,
     };
-    let wb1 =
-        forge_signed_wire_block_for_test(vec![genesis_id.clone()], &meta, &wallet, 1, Some(PayloadEnvelope::Plain(p1)));
-    assert!(matches!(adapter.persist_block(&wb1).await?, PutResult::Inserted));
+    let wb1 = forge_signed_wire_block_for_test(
+        vec![genesis_id.clone()],
+        &meta,
+        &wallet,
+        1,
+        Some(PayloadEnvelope::Plain(p1)),
+    );
+    assert!(matches!(
+        adapter.persist_block(&wb1).await?,
+        PutResult::Inserted
+    ));
 
     // Doublon : MÊME proposal_id, contenu différent → REJETÉ.
     let now2 = pms_utils::ts_ms();
@@ -245,8 +327,13 @@ async fn governance_duplicate_proposal_id_rejected_no_overwrite() -> anyhow::Res
         announced_at_ms: now2,
         enact_after_ms: now2 + 7 * DAY_MS,
     };
-    let wb2 =
-        forge_signed_wire_block_for_test(vec![wb1.id.clone()], &meta, &wallet, 2, Some(PayloadEnvelope::Plain(p2)));
+    let wb2 = forge_signed_wire_block_for_test(
+        vec![wb1.id.clone()],
+        &meta,
+        &wallet,
+        2,
+        Some(PayloadEnvelope::Plain(p2)),
+    );
     let r2 = adapter.persist_block(&wb2).await?;
     println!("   duplicate proposal persist → {r2:?}");
     match r2 {
@@ -257,9 +344,14 @@ async fn governance_duplicate_proposal_id_rejected_no_overwrite() -> anyhow::Res
         other => panic!("duplicate proposal_id MUST be Rejected, got {other:?}"),
     }
 
-    let rec = store.get_governance_proposal(&proposal_id)?.expect("original record");
+    let rec = store
+        .get_governance_proposal(&proposal_id)?
+        .expect("original record");
     println!("   original record after dup: reason={:?}", rec.reason);
-    assert_eq!(rec.reason, "original", "the original proposal must NOT be overwritten");
+    assert_eq!(
+        rec.reason, "original",
+        "the original proposal must NOT be overwritten"
+    );
     assert_eq!(rec.status, GovernanceStatus::Pending);
 
     println!("\n   DUP PASSED: doublon de proposal_id rejeté, record d'origine intact.");

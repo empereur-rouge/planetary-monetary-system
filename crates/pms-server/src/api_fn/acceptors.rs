@@ -87,3 +87,81 @@ pub async fn list_acceptors(State(state): State<AppState>) -> Result<impl IntoRe
         "restricted_mode": state.is_restricted(),
     })))
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Politique de transfert par actif (protocole 2.10 P4)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Corps de `POST /v1/asset/transfer-policy/prepare`.
+#[derive(Debug, Deserialize)]
+pub struct TransferPolicyPrepareRequest {
+    /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
+    pub asset_id: String,
+}
+
+/// `POST /v1/asset/transfer-policy/prepare` — renvoie le message canonique que
+/// le `creator` doit signer pour graver la politique restreinte.
+///
+/// Voie **non-custodiale** : le créateur signe hors serveur, le coordinateur ne
+/// voit jamais sa clé. C'est la seule voie offerte — graver la nature d'un actif
+/// de façon irréversible ne doit pas pouvoir se faire en confiant une clé.
+pub async fn transfer_policy_prepare(
+    State(state): State<AppState>,
+    Json(req): Json<TransferPolicyPrepareRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let meta =
+        crate::api_fn::market::resolve_meta(&state, &req.asset_id).ok_or(ApiError::NotFound {
+            kind: "asset",
+            id: req.asset_id.clone(),
+        })?;
+    if meta.transfer_policy.is_acceptors_only() {
+        return Err(ApiError::Conflict(format!(
+            "asset {} is already engraved AcceptorsOnly (irreversible)",
+            req.asset_id
+        )));
+    }
+    let message_hex = pms_types::asset_transfer_policy_signing_message(
+        &state.settings.network.network_id,
+        &req.asset_id,
+    );
+    Ok(Json(json!({
+        "asset_id": req.asset_id,
+        "creator": meta.creator,
+        "target_policy": "AcceptorsOnly",
+        "message_hex": message_hex,
+        "irreversible": true,
+    })))
+}
+
+/// Corps de `POST /v1/asset/transfer-policy`.
+#[derive(Debug, Deserialize)]
+pub struct TransferPolicySetRequest {
+    pub asset_id: String,
+    /// Clé publique secp256k1 (hex sec1) du `creator`.
+    pub auth_pubkey_hex: String,
+    /// Signature ECDSA (base64 DER) du `creator` sur `message_hex`.
+    pub auth_signature_b64: String,
+}
+
+/// `POST /v1/asset/transfer-policy` — **grave** la politique restreinte.
+///
+/// Opération à sens unique : aucun endpoint ne revient à `Open`. Le consensus
+/// re-vérifie la signature ET refuse un actif déjà gravé (défense en profondeur).
+pub async fn set_transfer_policy(
+    State(state): State<AppState>,
+    Json(req): Json<TransferPolicySetRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let payload = PlainPayload::AssetTransferPolicySet {
+        asset_id: req.asset_id.clone(),
+        auth_pubkey_hex: req.auth_pubkey_hex,
+        auth_signature_b64: req.auth_signature_b64,
+    };
+    let block_id = forge_persist_plain(&state, payload, "AssetTransferPolicySet").await?;
+    Ok(Json(json!({
+        "status": "engraved",
+        "asset_id": req.asset_id,
+        "transfer_policy": "AcceptorsOnly",
+        "irreversible": true,
+        "block_id": block_id,
+    })))
+}

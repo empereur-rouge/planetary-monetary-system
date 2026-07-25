@@ -80,8 +80,7 @@ pub async fn make_test_app_with_store(
 /// DIRECTEMENT via `State(state)` sans passer par le router HTTP. Évite que
 /// chaque test de handler ré-écrive le literal `AppState` à 30 champs (cf.
 /// CLAUDE.md « AppState field additions — audit de tous les call sites »).
-pub async fn make_test_state()
--> anyhow::Result<(AppState, Arc<RocksStore>, pms_wire::WireMeta)> {
+pub async fn make_test_state() -> anyhow::Result<(AppState, Arc<RocksStore>, pms_wire::WireMeta)> {
     let (state, store, meta, _settings) = build_app_state(None, vec![]).await?;
     Ok((state, store, meta))
 }
@@ -93,7 +92,12 @@ pub async fn make_test_state()
 async fn build_app_state(
     admin_token: Option<String>,
     allowed_networks: Vec<ipnetwork::IpNetwork>,
-) -> anyhow::Result<(AppState, Arc<RocksStore>, pms_wire::WireMeta, pms_config::Settings)> {
+) -> anyhow::Result<(
+    AppState,
+    Arc<RocksStore>,
+    pms_wire::WireMeta,
+    pms_config::Settings,
+)> {
     let settings = load_config()?;
     let meta = pms_wire::WireMeta::from(&settings);
 
@@ -125,7 +129,8 @@ async fn build_app_state(
     let dag = Arc::new(dag_loaded);
 
     // 4) Adapter
-    let adapter: Arc<dyn NetDagAdapter> = pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
+    let adapter: Arc<dyn NetDagAdapter> =
+        pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
 
     // 5) Wallet de node pour les tests (en mémoire, pas de fichier)
     let node_wallet =
@@ -237,7 +242,8 @@ pub async fn make_test_ctx() -> anyhow::Result<TestCtx> {
     let dag = Arc::new(dag_loaded);
 
     // 4) Adapter
-    let adapter: Arc<dyn NetDagAdapter> = pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
+    let adapter: Arc<dyn NetDagAdapter> =
+        pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
 
     // 5) Wallet node (en mémoire)
     let node_wallet = Arc::new(Wallet::from_seed(&[7u8; 32], None).unwrap());
@@ -375,7 +381,8 @@ pub async fn make_test_ctx_with_admin_sharded(
     let dag = Arc::new(dag_loaded);
 
     // 4) Adapter
-    let adapter: Arc<dyn NetDagAdapter> = pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
+    let adapter: Arc<dyn NetDagAdapter> =
+        pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
 
     // 5) Wallet node (en mémoire) - use same seed as make_test_ctx
     let node_wallet = Arc::new(Wallet::from_seed(&[7u8; 32], None).unwrap());

@@ -40,10 +40,7 @@ impl SpentTrackingStore {
     }
 
     fn record_spent(&self, txid: &str, index: u32) {
-        self.spent
-            .lock()
-            .unwrap()
-            .insert((txid.to_string(), index));
+        self.spent.lock().unwrap().insert((txid.to_string(), index));
     }
 }
 

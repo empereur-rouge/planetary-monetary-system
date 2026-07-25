@@ -22,8 +22,9 @@ impl ConfigStorage for RocksStore {
         // Cache miss: read from RocksDB
         let cf = self.cf("runtime_config");
         let config = match self.db.get_cf(&cf, b"current")? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .context("Failed to deserialize RuntimeConfig")?,
+            Some(bytes) => {
+                serde_json::from_slice(&bytes).context("Failed to deserialize RuntimeConfig")?
+            }
             None => RuntimeConfig::default(),
         };
 

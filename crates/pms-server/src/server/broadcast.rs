@@ -1,8 +1,8 @@
 //! Broadcast and unicast message delivery for P2P peers.
 
 use super::Server;
-use pms_network::messages::NetMsg;
 use crate::limits::SEEN_CAPACITY;
+use pms_network::messages::NetMsg;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

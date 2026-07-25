@@ -76,11 +76,7 @@ fn unsigned_spend(utxo_id: &OutputId, dest: &str, amount: &str) -> Transaction {
 /// Signe le message canonique de `tx` avec chaque wallet de `signers` et
 /// construit UN unlock (premier signataire en principal, les autres en
 /// cosigners), optionnellement avec un préimage.
-fn sign_with(
-    tx: &Transaction,
-    signers: &[&Wallet],
-    preimage_hex: Option<String>,
-) -> Transaction {
+fn sign_with(tx: &Transaction, signers: &[&Wallet], preimage_hex: Option<String>) -> Transaction {
     let msg = tx.signing_message(NETWORK_ID).expect("signing_message");
     let mut sigs: Vec<(String, String)> = signers
         .iter()
@@ -118,13 +114,23 @@ async fn multisig_2of3_with_two_signers_accepted() {
 
     let utxos = ShardedUtxoSet::new(0, None);
     utxos
-        .add(out_id("msig-fund", 0), multisig_output("100.0", 2, &[&a, &b, &c]))
+        .add(
+            out_id("msig-fund", 0),
+            multisig_output("100.0", 2, &[&a, &b, &c]),
+        )
         .await;
 
     let tx = unsigned_spend(&out_id("msig-fund", 0), &dest, "100.0");
     let signed = sign_with(&tx, &[&a, &c], None); // 2 des 3 clés
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG 2-of-3 (signers a+c) → {result:?}");
     assert!(result.is_ok(), "quorum 2/3 atteint doit passer: {result:?}");
 }
@@ -136,15 +142,28 @@ async fn multisig_2of3_with_single_signer_rejected() {
 
     let utxos = ShardedUtxoSet::new(0, None);
     utxos
-        .add(out_id("msig-fund2", 0), multisig_output("50.0", 2, &[&a, &b, &c]))
+        .add(
+            out_id("msig-fund2", 0),
+            multisig_output("50.0", 2, &[&a, &b, &c]),
+        )
         .await;
 
     let tx = unsigned_spend(&out_id("msig-fund2", 0), &dest, "50.0");
     let signed = sign_with(&tx, &[&b], None); // 1 seule signature
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG 2-of-3 (1 signer) → {result:?}");
-    let err = format!("{:?}", result.expect_err("quorum non atteint DOIT être rejeté"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("quorum non atteint DOIT être rejeté")
+    );
     assert!(err.contains("SpendConditionNotMet"), "got: {err}");
 }
 
@@ -162,7 +181,14 @@ async fn multisig_duplicate_cosigner_does_not_fake_quorum() {
     let tx = unsigned_spend(&out_id("msig-dup", 0), &dest, "10.0");
     let signed = sign_with(&tx, &[&a, &a], None);
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG quorum-stuffing (a+a pour m=2) → {result:?}");
     let err = format!("{:?}", result.expect_err("doublon ne doit pas compter 2x"));
     assert!(err.contains("SpendConditionNotMet"), "got: {err}");
@@ -182,7 +208,14 @@ async fn multisig_outsider_signature_does_not_count() {
     let tx = unsigned_spend(&out_id("msig-out", 0), &dest, "10.0");
     let signed = sign_with(&tx, &[&a, &outsider], None);
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG outsider cosigner → {result:?}");
     let err = format!("{:?}", result.expect_err("clé hors set ne compte pas"));
     assert!(err.contains("SpendConditionNotMet"), "got: {err}");
@@ -195,7 +228,10 @@ async fn multisig_invalid_cosignature_rejected_by_crypto_check() {
 
     let utxos = ShardedUtxoSet::new(0, None);
     utxos
-        .add(out_id("msig-badsig", 0), multisig_output("10.0", 2, &[&a, &b]))
+        .add(
+            out_id("msig-badsig", 0),
+            multisig_output("10.0", 2, &[&a, &b]),
+        )
         .await;
 
     // b « cosigne » avec une signature forgée (signature de a recopiée).
@@ -217,9 +253,19 @@ async fn multisig_invalid_cosignature_rejected_by_crypto_check() {
         }],
     };
 
-    let result = validate_transaction_full(&utxos, &forged, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &forged,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG forged cosignature → {result:?}");
-    let err = format!("{:?}", result.expect_err("cosignature forgée DOIT être rejetée"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("cosignature forgée DOIT être rejetée")
+    );
     assert!(err.contains("InvalidSignature"), "got: {err}");
 }
 
@@ -232,7 +278,10 @@ async fn multisig_output_with_wrong_address_rejected_at_creation() {
     // l'adresse N'EST PAS l'adresse canonique de la policy.
     let utxos = ShardedUtxoSet::new(0, None);
     utxos
-        .add(out_id("fund-owner", 0), TxOutput::new(&owner_addr, "10.0", None))
+        .add(
+            out_id("fund-owner", 0),
+            TxOutput::new(&owner_addr, "10.0", None),
+        )
         .await;
 
     let pubkeys = vec![a.public_key_hex.clone(), b.public_key_hex.clone()];
@@ -254,7 +303,14 @@ async fn multisig_output_with_wrong_address_rejected_at_creation() {
     };
     let signed = sign_with(&tx, &[&owner], None);
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MULTISIG wrong-address output → {result:?}");
     let err = format!("{:?}", result.expect_err("adresse non canonique rejetée"));
     assert!(err.contains("InvalidSpendCondition"), "got: {err}");
@@ -270,7 +326,10 @@ async fn multisig_full_lifecycle_fund_then_spend() {
 
     let utxos = ShardedUtxoSet::new(0, None);
     utxos
-        .add(out_id("fund-src", 0), TxOutput::new(&owner_addr, "25.0", None))
+        .add(
+            out_id("fund-src", 0),
+            TxOutput::new(&owner_addr, "25.0", None),
+        )
         .await;
 
     // 1) owner → multisig 2-of-2 (adresse canonique)
@@ -285,17 +344,36 @@ async fn multisig_full_lifecycle_fund_then_spend() {
         unlocks: vec![],
     };
     let fund_signed = sign_with(&fund, &[&owner], None);
-    let r1 = validate_transaction_full(&utxos, &fund_signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let r1 = validate_transaction_full(
+        &utxos,
+        &fund_signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("FUND multisig (addr={msig_addr}) → {r1:?}");
     assert!(r1.is_ok(), "funding tx must pass: {r1:?}");
 
     // Applique le funding (simule le persist)
-    utxos.apply_diff(&[out_id("fund-src", 0)], &[(out_id("fund-tx", 0), msig_out)]).await;
+    utxos
+        .apply_diff(
+            &[out_id("fund-src", 0)],
+            &[(out_id("fund-tx", 0), msig_out)],
+        )
+        .await;
 
     // 2) a+b dépensent le multisig
     let spend = unsigned_spend(&out_id("fund-tx", 0), &dest, "25.0");
     let spend_signed = sign_with(&spend, &[&a, &b], None);
-    let r2 = validate_transaction_full(&utxos, &spend_signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let r2 = validate_transaction_full(
+        &utxos,
+        &spend_signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("SPEND multisig 2-of-2 → {r2:?}");
     assert!(r2.is_ok(), "quorum spend must pass: {r2:?}");
 }
@@ -321,7 +399,14 @@ async fn hashlock_correct_preimage_accepted() {
     let tx = unsigned_spend(&out_id("hl-fund", 0), &dest, "15.0");
     let signed = sign_with(&tx, &[&spender], Some(hex::encode(preimage)));
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("HASHLOCK correct preimage → {result:?}");
     assert!(result.is_ok(), "preimage correct doit passer: {result:?}");
 }
@@ -342,7 +427,14 @@ async fn hashlock_wrong_preimage_rejected() {
     let tx = unsigned_spend(&out_id("hl-fund2", 0), &dest, "15.0");
     let signed = sign_with(&tx, &[&spender], Some(hex::encode(b"wrong-guess")));
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("HASHLOCK wrong preimage → {result:?}");
     let err = format!("{:?}", result.expect_err("mauvais preimage rejeté"));
     assert!(err.contains("SpendConditionNotMet"), "got: {err}");
@@ -364,7 +456,14 @@ async fn hashlock_missing_preimage_rejected() {
     let tx = unsigned_spend(&out_id("hl-fund3", 0), &dest, "15.0");
     let signed = sign_with(&tx, &[&spender], None); // pas de preimage
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("HASHLOCK missing preimage → {result:?}");
     let err = format!("{:?}", result.expect_err("preimage absent rejeté"));
     assert!(err.contains("SpendConditionNotMet"), "got: {err}");
@@ -400,7 +499,14 @@ async fn hashlock_output_with_malformed_hash_rejected_at_creation() {
     };
     let signed = sign_with(&tx, &[&owner], None);
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("HASHLOCK malformed hash at creation → {result:?}");
     let err = format!("{:?}", result.expect_err("hash mal formé rejeté"));
     assert!(err.contains("InvalidSpendCondition"), "got: {err}");
@@ -458,5 +564,8 @@ async fn spend_condition_survives_utxo_cache_roundtrip() {
     utxos.add(out_id("cond-rt", 1), out).await;
     let fetched = utxos.get(&out_id("cond-rt", 1)).await.expect("utxo");
     println!("cache round-trip condition: {:?}", fetched.spend_condition);
-    assert_eq!(fetched.spend_condition, expected_cond, "condition lost in cache!");
+    assert_eq!(
+        fetched.spend_condition, expected_cond,
+        "condition lost in cache!"
+    );
 }

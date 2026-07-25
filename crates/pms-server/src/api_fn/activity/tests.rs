@@ -1,5 +1,7 @@
+use super::classify::{
+    classify_activity, classify_activity_sync, is_fee_output_only, parse_type_filter,
+};
 use super::*;
-use super::classify::{classify_activity, classify_activity_sync, is_fee_output_only, parse_type_filter};
 use pms_types::{OutputId, Transaction, TxInput, TxOutput};
 use pms_types_nft::NftAction;
 use pms_types_payload::{PlainPayload, TokenMetadata};
@@ -252,6 +254,7 @@ fn classify_nft_use() {
 #[test]
 fn classify_token_create() {
     let plain = PlainPayload::TokenCreate(TokenMetadata {
+        transfer_policy: Default::default(),
         asset_id: "edenite".into(),
         symbol: "EDEN".into(),
         name: "Edenite".into(),
@@ -281,6 +284,7 @@ fn classify_token_create() {
 #[test]
 fn classify_token_create_not_creator() {
     let plain = PlainPayload::TokenCreate(TokenMetadata {
+        transfer_policy: Default::default(),
         asset_id: "edenite".into(),
         symbol: "EDEN".into(),
         name: "Edenite".into(),
@@ -456,9 +460,22 @@ fn fee_output_only_detects_fee_collector() {
         fee: "1".into(),
         unlocks: vec![],
     };
-    println!("tx.fee={}, outputs={:?}", tx.fee, tx.outputs.iter().map(|o| (&o.address, &o.amount)).collect::<Vec<_>>());
-    println!("is_fee_output_only(tx, 'fee_collector') = {}", is_fee_output_only(&tx, "fee_collector"));
-    println!("is_fee_output_only(tx, 'receiver') = {}", is_fee_output_only(&tx, "receiver"));
+    println!(
+        "tx.fee={}, outputs={:?}",
+        tx.fee,
+        tx.outputs
+            .iter()
+            .map(|o| (&o.address, &o.amount))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "is_fee_output_only(tx, 'fee_collector') = {}",
+        is_fee_output_only(&tx, "fee_collector")
+    );
+    println!(
+        "is_fee_output_only(tx, 'receiver') = {}",
+        is_fee_output_only(&tx, "receiver")
+    );
 
     assert!(is_fee_output_only(&tx, "fee_collector"));
     assert!(!is_fee_output_only(&tx, "receiver"));
@@ -472,7 +489,11 @@ fn fee_output_only_false_when_zero_fee() {
         fee: "0".into(),
         unlocks: vec![],
     };
-    println!("tx.fee={}, is_fee_output_only='alice': {}", tx.fee, is_fee_output_only(&tx, "alice"));
+    println!(
+        "tx.fee={}, is_fee_output_only='alice': {}",
+        tx.fee,
+        is_fee_output_only(&tx, "alice")
+    );
     assert!(!is_fee_output_only(&tx, "alice"));
 }
 
@@ -485,7 +506,11 @@ fn fee_output_only_false_when_amount_differs() {
         fee: "1".into(),
         unlocks: vec![],
     };
-    println!("tx.fee={}, fee_collector.amount=2, result={}", tx.fee, is_fee_output_only(&tx, "fee_collector"));
+    println!(
+        "tx.fee={}, fee_collector.amount=2, result={}",
+        tx.fee,
+        is_fee_output_only(&tx, "fee_collector")
+    );
     assert!(!is_fee_output_only(&tx, "fee_collector"));
 }
 
@@ -498,7 +523,11 @@ fn fee_output_only_with_decimal_amounts() {
         fee: "0.0003001".into(),
         unlocks: vec![],
     };
-    println!("tx.fee={}, admin.amount=0.0003001, result={}", tx.fee, is_fee_output_only(&tx, "admin"));
+    println!(
+        "tx.fee={}, admin.amount=0.0003001, result={}",
+        tx.fee,
+        is_fee_output_only(&tx, "admin")
+    );
     println!("bob result={}", is_fee_output_only(&tx, "bob"));
     assert!(is_fee_output_only(&tx, "admin"));
     assert!(!is_fee_output_only(&tx, "bob"));
@@ -517,8 +546,10 @@ fn fee_output_only_multiple_outputs_same_addr() {
         fee: "1".into(),
         unlocks: vec![],
     };
-    println!("tx.fee=1, fee_collector has 2 outputs (0.5+0.5=1.0), result={}",
-        is_fee_output_only(&tx, "fee_collector"));
+    println!(
+        "tx.fee=1, fee_collector has 2 outputs (0.5+0.5=1.0), result={}",
+        is_fee_output_only(&tx, "fee_collector")
+    );
     assert!(is_fee_output_only(&tx, "fee_collector"));
 }
 
@@ -531,7 +562,10 @@ fn fee_output_only_addr_receives_fee_plus_transfer() {
         fee: "1".into(),
         unlocks: vec![],
     };
-    println!("tx.fee=1, alice total=51, result={}", is_fee_output_only(&tx, "alice"));
+    println!(
+        "tx.fee=1, alice total=51, result={}",
+        is_fee_output_only(&tx, "alice")
+    );
     assert!(!is_fee_output_only(&tx, "alice"));
 }
 
@@ -547,7 +581,13 @@ fn classify_tx_fee_receiver_as_fee_received() {
         unlocks: vec![],
     };
     let items = classify_activity_sync(&PlainPayload::TxUtxo(tx), "admin");
-    println!("items for admin: {:?}", items.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "items for admin: {:?}",
+        items
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].activity_type, "fee_received");
     assert_eq!(items[0].direction, "in");
@@ -564,7 +604,13 @@ fn classify_tx_regular_receiver_not_fee() {
         unlocks: vec![],
     };
     let items = classify_activity_sync(&PlainPayload::TxUtxo(tx), "bob");
-    println!("items for bob: {:?}", items.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "items for bob: {:?}",
+        items
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].activity_type, "transfer_in");
     assert_eq!(items[0].amount.as_deref(), Some("99"));
@@ -575,17 +621,26 @@ fn classify_tx_fee_received_with_real_amounts() {
     // Simulates the real scenario: 160 nodes each getting micro-fees
     let tx = Transaction {
         inputs: vec![],
-        outputs: vec![
-            out("receiver", "9.9996999"),
-            out("treasury", "0.0003001"),
-        ],
+        outputs: vec![out("receiver", "9.9996999"), out("treasury", "0.0003001")],
         fee: "0.0003001".into(),
         unlocks: vec![],
     };
     let items_treasury = classify_activity_sync(&PlainPayload::TxUtxo(tx.clone()), "treasury");
     let items_receiver = classify_activity_sync(&PlainPayload::TxUtxo(tx), "receiver");
-    println!("treasury: {:?}", items_treasury.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
-    println!("receiver: {:?}", items_receiver.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "treasury: {:?}",
+        items_treasury
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "receiver: {:?}",
+        items_receiver
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items_treasury[0].activity_type, "fee_received");
     assert_eq!(items_receiver[0].activity_type, "transfer_in");
 }
@@ -601,28 +656,77 @@ async fn classify_tx_fee_received_async() {
 
     #[async_trait]
     impl NetDagAdapter for MockAdapter {
-        async fn have_block(&self, _id: &str) -> bool { false }
-        async fn persist_block(&self, _wb: &pms_wire::WireBlock) -> anyhow::Result<pms_storage::PutResult> { Ok(pms_storage::PutResult::Inserted) }
-        async fn broadcast_block(&self, _b: &pms_wire::WireBlock) -> anyhow::Result<()> { Ok(()) }
-        async fn top_tips(&self, _limit: usize) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
-        async fn get_block(&self, _id: &str) -> anyhow::Result<Option<pms_wire::WireBlock>> { Ok(None) }
-        async fn recent_ids(&self, _limit: usize) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
-        async fn get_blocks_by_ids(&self, _ids: &[String]) -> anyhow::Result<Vec<pms_wire::WireBlock>> { Ok(vec![]) }
-        fn min_pow_leading_zero_bits(&self) -> u8 { 0 }
-        async fn circulating_supply(&self) -> (rust_decimal::Decimal, u64) { (rust_decimal::Decimal::ZERO, 0) }
-        async fn circulating_supply_by_asset(&self, _asset_id: Option<&str>) -> (rust_decimal::Decimal, u64) { (rust_decimal::Decimal::ZERO, 0) }
-        async fn balance_by_address(&self, _address: &str) -> rust_decimal::Decimal { rust_decimal::Decimal::ZERO }
-        async fn balance_by_address_and_asset(&self, _address: &str, _asset_id: Option<&str>) -> rust_decimal::Decimal { rust_decimal::Decimal::ZERO }
-        async fn utxos_by_address(&self, _address: &str) -> Vec<(pms_types::OutputId, pms_types::TxOutput)> { vec![] }
+        async fn have_block(&self, _id: &str) -> bool {
+            false
+        }
+        async fn persist_block(
+            &self,
+            _wb: &pms_wire::WireBlock,
+        ) -> anyhow::Result<pms_storage::PutResult> {
+            Ok(pms_storage::PutResult::Inserted)
+        }
+        async fn broadcast_block(&self, _b: &pms_wire::WireBlock) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn top_tips(&self, _limit: usize) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_block(&self, _id: &str) -> anyhow::Result<Option<pms_wire::WireBlock>> {
+            Ok(None)
+        }
+        async fn recent_ids(&self, _limit: usize) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_blocks_by_ids(
+            &self,
+            _ids: &[String],
+        ) -> anyhow::Result<Vec<pms_wire::WireBlock>> {
+            Ok(vec![])
+        }
+        fn min_pow_leading_zero_bits(&self) -> u8 {
+            0
+        }
+        async fn circulating_supply(&self) -> (rust_decimal::Decimal, u64) {
+            (rust_decimal::Decimal::ZERO, 0)
+        }
+        async fn circulating_supply_by_asset(
+            &self,
+            _asset_id: Option<&str>,
+        ) -> (rust_decimal::Decimal, u64) {
+            (rust_decimal::Decimal::ZERO, 0)
+        }
+        async fn balance_by_address(&self, _address: &str) -> rust_decimal::Decimal {
+            rust_decimal::Decimal::ZERO
+        }
+        async fn balance_by_address_and_asset(
+            &self,
+            _address: &str,
+            _asset_id: Option<&str>,
+        ) -> rust_decimal::Decimal {
+            rust_decimal::Decimal::ZERO
+        }
+        async fn utxos_by_address(
+            &self,
+            _address: &str,
+        ) -> Vec<(pms_types::OutputId, pms_types::TxOutput)> {
+            vec![]
+        }
         async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {}
-        async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool { false }
+        async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool {
+            false
+        }
         async fn get_utxo(&self, _output_id: &pms_types::OutputId) -> Option<pms_types::TxOutput> {
             Some(pms_types::TxOutput::new("sender", "100", None))
         }
     }
 
     let tx = Transaction {
-        inputs: vec![TxInput { out: OutputId { txid: "tx1".into(), index: 0 } }],
+        inputs: vec![TxInput {
+            out: OutputId {
+                txid: "tx1".into(),
+                index: 0,
+            },
+        }],
         outputs: vec![out("receiver", "99"), out("admin", "1")],
         fee: "1".into(),
         unlocks: vec![],
@@ -632,13 +736,25 @@ async fn classify_tx_fee_received_async() {
 
     // admin receives exactly the fee → fee_received
     let items_admin = classify_activity(&PlainPayload::TxUtxo(tx.clone()), "admin", &adapter).await;
-    println!("async admin: {:?}", items_admin.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "async admin: {:?}",
+        items_admin
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items_admin.len(), 1);
     assert_eq!(items_admin[0].activity_type, "fee_received");
 
     // receiver gets 99 ≠ fee(1) → transfer_in
     let items_recv = classify_activity(&PlainPayload::TxUtxo(tx), "receiver", &adapter).await;
-    println!("async receiver: {:?}", items_recv.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "async receiver: {:?}",
+        items_recv
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items_recv.len(), 1);
     assert_eq!(items_recv[0].activity_type, "transfer_in");
 }
@@ -718,15 +834,11 @@ async fn classify_tx_transfer_in_async() {
         ) -> Vec<(pms_types::OutputId, pms_types::TxOutput)> {
             vec![]
         }
-        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {
-        }
+        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {}
         async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool {
             false
         }
-        async fn get_utxo(
-            &self,
-            _output_id: &pms_types::OutputId,
-        ) -> Option<pms_types::TxOutput> {
+        async fn get_utxo(&self, _output_id: &pms_types::OutputId) -> Option<pms_types::TxOutput> {
             // Return a UTXO for the sender to test sender resolution
             Some(pms_types::TxOutput::new("sender_addr", "100", None))
         }
@@ -817,15 +929,11 @@ async fn classify_tx_transfer_out_async() {
         ) -> Vec<(pms_types::OutputId, pms_types::TxOutput)> {
             vec![]
         }
-        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {
-        }
+        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {}
         async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool {
             false
         }
-        async fn get_utxo(
-            &self,
-            _output_id: &pms_types::OutputId,
-        ) -> Option<pms_types::TxOutput> {
+        async fn get_utxo(&self, _output_id: &pms_types::OutputId) -> Option<pms_types::TxOutput> {
             Some(pms_types::TxOutput::new("sender_addr", "100", None))
         }
     }
@@ -915,15 +1023,11 @@ async fn classify_tx_transfer_self_async() {
         ) -> Vec<(pms_types::OutputId, pms_types::TxOutput)> {
             vec![]
         }
-        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {
-        }
+        async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {}
         async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool {
             false
         }
-        async fn get_utxo(
-            &self,
-            _output_id: &pms_types::OutputId,
-        ) -> Option<pms_types::TxOutput> {
+        async fn get_utxo(&self, _output_id: &pms_types::OutputId) -> Option<pms_types::TxOutput> {
             Some(pms_types::TxOutput::new("alice", "100", None))
         }
     }

@@ -207,7 +207,10 @@ async fn restricted_mode_closes_the_custodial_surface_and_keeps_the_rest() {
         )
         .expect("lift restricted mode");
     let (_, json) = post_empty(&app, "/v1/wallet/send-simple").await;
-    println!("\n=== après levée → /v1/wallet/send-simple code={:?}", code_of(&json));
+    println!(
+        "\n=== après levée → /v1/wallet/send-simple code={:?}",
+        code_of(&json)
+    );
     assert_ne!(
         code_of(&json),
         Some(RESTRICTED_CODE),
@@ -241,7 +244,10 @@ async fn restricted_mode_closes_the_bridge_even_for_authorized_callers() {
 
     // ── Mode ouvert : la requête n'est PAS refusée pour cause de restriction.
     let (open_status, open_json) = post_admin(&app, "/admin/bridge/transfer", &body).await;
-    println!("bridge, mode OUVERT     → {open_status} code={:?}", code_of(&open_json));
+    println!(
+        "bridge, mode OUVERT     → {open_status} code={:?}",
+        code_of(&open_json)
+    );
     assert_ne!(
         code_of(&open_json),
         Some(RESTRICTED_CODE),

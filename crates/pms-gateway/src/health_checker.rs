@@ -100,10 +100,7 @@ fn parse_monitored_services() -> Vec<MonitoredService> {
 }
 
 /// Check a single service and return its status.
-async fn check_service(
-    client: &reqwest::Client,
-    svc: &MonitoredService,
-) -> ServiceStatus {
+async fn check_service(client: &reqwest::Client, svc: &MonitoredService) -> ServiceStatus {
     let start = Instant::now();
     match client.get(&svc.url).send().await {
         Ok(resp) => {

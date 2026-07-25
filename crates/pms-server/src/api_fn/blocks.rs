@@ -52,7 +52,6 @@ pub async fn submit_block(
         }
     }
 
-
     // 0c) Coordinator Filter: Reject regular TXs if configured (force use of Worker Nodes)
     if st.settings.validation.coordinator_tx_only {
         let is_privileged = wb

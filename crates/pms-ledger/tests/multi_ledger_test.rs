@@ -120,8 +120,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
         },
         // Tous les champs de HealthSettings ont un default serde — un objet
         // vide produit la config permissive par défaut.
-        health: serde_json::from_value(serde_json::json!({}))
-            .expect("default HealthSettings"),
+        health: serde_json::from_value(serde_json::json!({})).expect("default HealthSettings"),
         reserves: Default::default(),
         p2p: pms_config::P2pConfig {
             known_peers: String::new(),

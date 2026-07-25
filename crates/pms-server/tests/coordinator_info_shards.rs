@@ -35,17 +35,19 @@ async fn coordinator_info_default_has_no_shards() {
     );
     let resp = app.oneshot(req).await.unwrap();
     assert!(resp.status().is_success());
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 16384).await.unwrap(),
-    )
-    .unwrap();
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16384).await.unwrap())
+            .unwrap();
     println!("body:\n{}", serde_json::to_string_pretty(&body).unwrap());
 
     // Default test config has coord_shard_count = 0 (sharding off),
     // so the response shouldn't contain a non-empty shards array. The
     // field uses #[serde(skip_serializing_if = "Vec::is_empty")] so
     // it may be absent OR present-but-empty.
-    let count = body.get("coord_shard_count").and_then(|v| v.as_u64()).unwrap_or(99);
+    let count = body
+        .get("coord_shard_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(99);
     assert_eq!(count, 0);
     let shards = body.get("shards");
     match shards {

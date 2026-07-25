@@ -303,6 +303,11 @@ pub fn validate_payload_authority(
         | PlainPayload::TokenBurn { .. }
         | PlainPayload::MarketSettle { .. }
         | PlainPayload::RoyaltyUpdate { .. }
+        // AssetTransferPolicySet (2.10 P4) : même modèle que RoyaltyUpdate —
+        // la politique appartient au `creator` de l'actif, pas au coordinateur.
+        // La signature est vérifiée au persist, qui refuse en plus tout actif
+        // déjà gravé.
+        | PlainPayload::AssetTransferPolicySet { .. }
         | PlainPayload::SponsorPolicyUpdate { .. }
         // SponsorAllowlistUpdate : même modèle d'autorité que SponsorPolicyUpdate
         // — l'allowlist décide QUI dépense la réserve, donc elle appartient au

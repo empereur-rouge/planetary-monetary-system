@@ -41,10 +41,7 @@ pub fn unlock_matches_address(pubkey_hex: &str, address: &str) -> bool {
     let addr = address.trim();
 
     // Forme 1 : adresse = pubkey hex brute.
-    if addr
-        .trim_start_matches("0x")
-        .eq_ignore_ascii_case(pk_norm)
-    {
+    if addr.trim_start_matches("0x").eq_ignore_ascii_case(pk_norm) {
         return true;
     }
 
@@ -105,7 +102,10 @@ pub fn address_identity(addr: &str) -> String {
     // Forme pubkey secp brute (0x/0X optionnel) : identité = sha256(pubkey)[..20].
     // La contrainte de longueur (33 compressé / 65 non-compressé) évite de hasher
     // par erreur un hex arbitraire qui ne serait pas une clé.
-    let stripped = a.strip_prefix("0x").or_else(|| a.strip_prefix("0X")).unwrap_or(a);
+    let stripped = a
+        .strip_prefix("0x")
+        .or_else(|| a.strip_prefix("0X"))
+        .unwrap_or(a);
     if let Ok(pk) = hex::decode(stripped) {
         if pk.len() == 33 || pk.len() == 65 {
             // Même dérivation pubkey→hash20 que make_address / get_address.
@@ -176,7 +176,10 @@ mod tests {
     fn garbage_address_never_matches() {
         let wallet = Wallet::from_seed(&[6u8; 32], None).expect("wallet");
         assert!(!unlock_matches_address(&wallet.public_key_hex, ""));
-        assert!(!unlock_matches_address(&wallet.public_key_hex, "not-an-address"));
+        assert!(!unlock_matches_address(
+            &wallet.public_key_hex,
+            "not-an-address"
+        ));
         assert!(!unlock_matches_address("zz-not-hex", "8e1qqqq"));
     }
 }

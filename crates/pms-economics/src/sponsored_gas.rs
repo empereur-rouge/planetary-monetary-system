@@ -286,8 +286,15 @@ mod tests {
         for amount in cases {
             let raw = amount * dec!(0.0004) * RATIO;
             let q = quote_sponsored_gas(&p, amount, FLOOR, RATIO, Decimal::ONE, false);
-            let mode = if q.fee == FLOOR { "plancher" } else { "proportionnel" };
-            println!("  {amount:>8} EDN → brut {raw:.10} → facturé {} PMS ({mode})", q.fee);
+            let mode = if q.fee == FLOOR {
+                "plancher"
+            } else {
+                "proportionnel"
+            };
+            println!(
+                "  {amount:>8} EDN → brut {raw:.10} → facturé {} PMS ({mode})",
+                q.fee
+            );
             assert!(q.fee >= FLOOR, "jamais sous le plancher réseau");
             assert!(q.fee <= last, "le frais décroît avec le montant");
             last = q.fee;
@@ -317,18 +324,34 @@ mod tests {
         p.max_fee_per_tx_pms = Some(dec!(0.5));
         let big = quote_sponsored_gas(&p, dec!(100000), FLOOR, RATIO, Decimal::ONE, false);
         println!("--- borne de l'émetteur à 0.5 PMS ---");
-        println!("  frais brut 1.2 → facturé {} PMS, inéligible={:?}, payeur={:?}",
-                 big.fee, big.ineligible, big.payer);
-        assert_eq!(big.fee, dec!(0.5), "borné à ce que l'émetteur accepte de couvrir");
+        println!(
+            "  frais brut 1.2 → facturé {} PMS, inéligible={:?}, payeur={:?}",
+            big.fee, big.ineligible, big.payer
+        );
+        assert_eq!(
+            big.fee,
+            dec!(0.5),
+            "borné à ce que l'émetteur accepte de couvrir"
+        );
         assert_eq!(big.ineligible, Some(Ineligible::AboveMaxFee));
-        assert_eq!(big.payer, GasPayer::User, "au-delà de sa borne, l'émetteur ne paie pas");
+        assert_eq!(
+            big.payer,
+            GasPayer::User,
+            "au-delà de sa borne, l'émetteur ne paie pas"
+        );
 
         // Une borne SOUS le plancher réseau ne peut pas faire descendre le frais.
         let mut sneaky = policy(GasSponsorMode::Required, Some(dec!(0.0004)));
         sneaky.max_fee_per_tx_pms = Some(dec!(0.00000001));
         let q = quote_sponsored_gas(&sneaky, dec!(100000), FLOOR, RATIO, Decimal::ONE, false);
-        println!("  borne 0.00000001 (sous le plancher) → frais {} PMS", q.fee);
-        assert_eq!(q.fee, FLOOR, "un émetteur ne peut pas sous-coter le coût anti-spam du réseau");
+        println!(
+            "  borne 0.00000001 (sous le plancher) → frais {} PMS",
+            q.fee
+        );
+        assert_eq!(
+            q.fee, FLOOR,
+            "un émetteur ne peut pas sous-coter le coût anti-spam du réseau"
+        );
     }
 
     #[test]
@@ -340,9 +363,16 @@ mod tests {
         let dust = quote_sponsored_gas(&p, dec!(0.0001), FLOOR, RATIO, Decimal::ONE, false);
         let real = quote_sponsored_gas(&p, dec!(50), FLOOR, RATIO, Decimal::ONE, false);
         println!("--- minimum sponsorisable = 1 EDN ---");
-        println!("  0.0001 EDN → payeur {:?} ({:?})", dust.payer, dust.ineligible);
+        println!(
+            "  0.0001 EDN → payeur {:?} ({:?})",
+            dust.payer, dust.ineligible
+        );
         println!("  50 EDN     → payeur {:?}", real.payer);
-        assert_eq!(dust.payer, GasPayer::User, "la poussière n'est PAS sponsorisée");
+        assert_eq!(
+            dust.payer,
+            GasPayer::User,
+            "la poussière n'est PAS sponsorisée"
+        );
         assert_eq!(dust.ineligible, Some(Ineligible::BelowMinTransfer));
         assert_eq!(real.payer, GasPayer::Pool);
     }
@@ -355,7 +385,11 @@ mod tests {
         println!("--- mode Preferred ---");
         println!("  utilisateur avec PMS  → {:?}", rich.payer);
         println!("  utilisateur sans PMS  → {:?}", broke.payer);
-        assert_eq!(rich.payer, GasPayer::User, "l'argent de l'émetteur est préservé");
+        assert_eq!(
+            rich.payer,
+            GasPayer::User,
+            "l'argent de l'émetteur est préservé"
+        );
         assert_eq!(broke.payer, GasPayer::Pool);
         assert_eq!(rich.fee, broke.fee, "le montant ne dépend pas du payeur");
     }
@@ -366,7 +400,11 @@ mod tests {
         for can_pay in [true, false] {
             let q = quote_sponsored_gas(&p, dec!(50), FLOOR, RATIO, Decimal::ONE, can_pay);
             println!("  Disabled, user_can_pay={can_pay} → {:?}", q.payer);
-            assert_eq!(q.payer, GasPayer::User, "un asset non sponsorisé ne touche jamais un pool");
+            assert_eq!(
+                q.payer,
+                GasPayer::User,
+                "un asset non sponsorisé ne touche jamais un pool"
+            );
         }
     }
 
@@ -386,11 +424,21 @@ mod tests {
         // une base corrompue. Le repli SÛR est « limite absente », jamais « zéro »
         // (qui bloquerait tout) ni « infini » (qui ouvrirait le pool).
         let meta = pms_types_payload::TokenMetadata {
-            asset_id: "x".into(), symbol: "X".into(), name: "X".into(), decimals: 8,
-            max_supply: None, creator: "c".into(), mint_authority: "c".into(),
-            demurrage_bps_per_day: None, collateral_address: None,
-            collateral_asset_id: None, collateral_ratio_bps: None,
-            royalty_bps: None, royalty_beneficiary: None, royalty_version: 0,
+            transfer_policy: Default::default(),
+            asset_id: "x".into(),
+            symbol: "X".into(),
+            name: "X".into(),
+            decimals: 8,
+            max_supply: None,
+            creator: "c".into(),
+            mint_authority: "c".into(),
+            demurrage_bps_per_day: None,
+            collateral_address: None,
+            collateral_asset_id: None,
+            collateral_ratio_bps: None,
+            royalty_bps: None,
+            royalty_beneficiary: None,
+            royalty_version: 0,
             gas_rate: Some("pas-un-nombre".into()),
             gas_sponsor_mode: Some(GasSponsorMode::Required),
             sponsor_limits: Some(SponsorLimits {
@@ -400,7 +448,10 @@ mod tests {
             sponsor_version: 0,
         };
         let rp = meta.resolve_sponsor_policy();
-        println!("  gas_rate corrompu → {:?}, max_fee corrompu → {:?}", rp.gas_rate, rp.max_fee_per_tx_pms);
+        println!(
+            "  gas_rate corrompu → {:?}, max_fee corrompu → {:?}",
+            rp.gas_rate, rp.max_fee_per_tx_pms
+        );
         assert!(rp.gas_rate.is_none());
         assert!(rp.max_fee_per_tx_pms.is_none());
         // Et le devis retombe sur le plancher, sans planter.
@@ -421,7 +472,19 @@ mod tests {
     fn l_actif_de_paiement_paie_en_priorite() {
         let price = pol(GasSponsorMode::Required);
         let sold = pol(GasSponsorMode::Required);
-        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("les deux sponsorisent → {side:?}");
         assert_eq!(
             side,
@@ -434,18 +497,49 @@ mod tests {
     fn l_actif_vendu_est_le_repli() {
         let sold = pol(GasSponsorMode::Required);
         // Prix en PMS natif : aucune politique côté paiement.
-        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: None, base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: None,
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("paiement non sponsorisé, objet sponsorisé → {side:?}");
-        assert_eq!(side, Some(SponsorSide::Sold), "l'émetteur de l'objet prend le relais");
+        assert_eq!(
+            side,
+            Some(SponsorSide::Sold),
+            "l'émetteur de l'objet prend le relais"
+        );
     }
 
     #[test]
     fn un_mode_disabled_ne_paie_jamais() {
         let price = pol(GasSponsorMode::Disabled);
         let sold = pol(GasSponsorMode::Disabled);
-        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("les deux en Disabled → {side:?}");
-        assert_eq!(side, None, "aucune réserve ne paie ⇒ l'acheteur paie, ou la vente est refusée");
+        assert_eq!(
+            side, None,
+            "aucune réserve ne paie ⇒ l'acheteur paie, ou la vente est refusée"
+        );
     }
 
     #[test]
@@ -457,9 +551,25 @@ mod tests {
         price.min_transfer_amount = Some(dec!(1000));
         let mut sold = pol(GasSponsorMode::Required);
         sold.min_transfer_amount = Some(dec!(1));
-        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("prix 100 < min 1000, quantité 1 >= min 1 → {side:?}");
-        assert_eq!(side, Some(SponsorSide::Sold), "le paiement est écarté par SON minimum");
+        assert_eq!(
+            side,
+            Some(SponsorSide::Sold),
+            "le paiement est écarté par SON minimum"
+        );
     }
 
     #[test]
@@ -467,7 +577,19 @@ mod tests {
         let mut price = pol(GasSponsorMode::Required);
         price.max_fee_per_tx_pms = Some(dec!(0.001)); // < frais de 0.003
         let sold = pol(GasSponsorMode::Required);
-        let side = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let side = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("le paiement plafonne à 0.001 pour un frais de 0.003 → {side:?}");
         assert_eq!(
             side,
@@ -477,7 +599,19 @@ mod tests {
         // Et si les deux refusent, personne ne paie.
         let mut sold2 = pol(GasSponsorMode::Required);
         sold2.max_fee_per_tx_pms = Some(dec!(0.0005));
-        let none = arbitrate_market_sponsor(MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true }, MarketSponsorCandidate { policy: Some(&sold2), base: dec!(1), buyer_allowed: true }, dec!(0.003));
+        let none = arbitrate_market_sponsor(
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold2),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
+            dec!(0.003),
+        );
         println!("les deux plafonnent sous le frais → {none:?}");
         assert_eq!(none, None);
     }
@@ -493,17 +627,37 @@ mod tests {
         // passant par /v1/market/settle — alors que le chemin de transfert
         // ordinaire, lui, l'a toujours vérifiée.
         let side = arbitrate_market_sponsor(
-            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: false },
-            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: false,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
             dec!(0.003),
         );
         println!("acheteur hors allowlist du paiement → {side:?}");
-        assert_eq!(side, Some(SponsorSide::Sold), "la réserve à allowlist est protégée");
+        assert_eq!(
+            side,
+            Some(SponsorSide::Sold),
+            "la réserve à allowlist est protégée"
+        );
 
         // Inscrit : elle redevient prioritaire.
         let ok = arbitrate_market_sponsor(
-            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: true },
-            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
             dec!(0.003),
         );
         println!("acheteur inscrit → {ok:?}");
@@ -513,8 +667,16 @@ mod tests {
         let mut sold_al = pol(GasSponsorMode::Required);
         sold_al.allowlist_only = true;
         let none = arbitrate_market_sponsor(
-            MarketSponsorCandidate { policy: Some(&price), base: dec!(100), buyer_allowed: false },
-            MarketSponsorCandidate { policy: Some(&sold_al), base: dec!(1), buyer_allowed: false },
+            MarketSponsorCandidate {
+                policy: Some(&price),
+                base: dec!(100),
+                buyer_allowed: false,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold_al),
+                base: dec!(1),
+                buyer_allowed: false,
+            },
             dec!(0.003),
         );
         println!("inconnu des deux → {none:?}");
@@ -530,11 +692,22 @@ mod tests {
         let mut sold = pol(GasSponsorMode::Required);
         sold.max_fee_per_tx_pms = Some(dec!(0.0001));
         let side = arbitrate_market_sponsor(
-            MarketSponsorCandidate { policy: None, base: dec!(100), buyer_allowed: true },
-            MarketSponsorCandidate { policy: Some(&sold), base: dec!(1), buyer_allowed: true },
+            MarketSponsorCandidate {
+                policy: None,
+                base: dec!(100),
+                buyer_allowed: true,
+            },
+            MarketSponsorCandidate {
+                policy: Some(&sold),
+                base: dec!(1),
+                buyer_allowed: true,
+            },
             dec!(0.003),
         );
         println!("objet plafonné à 0.0001 pour un frais de 0.003 → {side:?}");
-        assert_eq!(side, None, "l'émetteur de l'objet refuse de couvrir CE frais");
+        assert_eq!(
+            side, None,
+            "l'émetteur de l'objet refuse de couvrir CE frais"
+        );
     }
 }

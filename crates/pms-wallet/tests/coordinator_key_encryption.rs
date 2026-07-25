@@ -47,11 +47,9 @@ fn load_from_encrypted_file_round_trip() {
     println!("envelope size = {} bytes", json.len());
 
     // 2. what the server does at boot:
-    let wallet = Wallet::load_from_encrypted_file(
-        enc_path.to_str().unwrap(),
-        TEST_PASSPHRASE.to_string(),
-    )
-    .expect("load_from_encrypted_file");
+    let wallet =
+        Wallet::load_from_encrypted_file(enc_path.to_str().unwrap(), TEST_PASSPHRASE.to_string())
+            .expect("load_from_encrypted_file");
 
     // 3. the resulting Wallet must match a Wallet built directly from the
     //    same private key — otherwise the server would sign with a
@@ -96,11 +94,9 @@ fn load_from_encrypted_file_rejects_corrupt_envelope() {
     let enc_path = tmp.path().join("node.key.enc");
     fs::write(&enc_path, b"not actually json at all").unwrap();
 
-    let err = Wallet::load_from_encrypted_file(
-        enc_path.to_str().unwrap(),
-        TEST_PASSPHRASE.to_string(),
-    )
-    .expect_err("non-JSON envelope must fail");
+    let err =
+        Wallet::load_from_encrypted_file(enc_path.to_str().unwrap(), TEST_PASSPHRASE.to_string())
+            .expect_err("non-JSON envelope must fail");
 
     println!("corrupt envelope → {err}");
     assert!(err.to_string().contains("parse"));

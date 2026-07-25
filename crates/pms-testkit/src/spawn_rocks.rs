@@ -92,7 +92,16 @@ pub async fn spawn_node_generic_rocks_with_seed(
     }
 
     // 1) Store Rocks
-    let store = Arc::new(RocksStore::new(db_path, tip_limit, prefix, None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            db_path,
+            tip_limit,
+            prefix,
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
 
     // 1.bis) Schéma + GENESIS si DB vide (pipeline prod-like)
     store.ensure_schema().await?;
@@ -116,14 +125,16 @@ pub async fn spawn_node_generic_rocks_with_seed(
     let dag = Arc::new(ConcurrentDag::bootstrap_from_store::<RocksStore>(&*store).await?);
 
     // 3) Adapter + serveur
-    let mut policy = ValidatePolicy::from_settings(&settings.validation, &settings.network.network_id);
+    let mut policy =
+        ValidatePolicy::from_settings(&settings.validation, &settings.network.network_id);
     policy.enforce_parent_existence = enforce_parents;
     eprintln!(
         "[TEST] spawn_rocks: enforce_parents={} policy.enforce={}",
         enforce_parents, policy.enforce_parent_existence
     );
 
-    let adapter_concrete = CoreAdapter::new_with_policy(dag.clone(), store.clone(), policy, 0, None);
+    let adapter_concrete =
+        CoreAdapter::new_with_policy(dag.clone(), store.clone(), policy, 0, None);
     let adapter: Arc<dyn NetDagAdapter> = adapter_concrete.clone();
 
     let server = Server::new(

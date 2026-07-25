@@ -82,7 +82,8 @@ impl SftClassStorage for RocksStore {
 
     fn put_collection_owner(&self, collection_id: &str, owner: &str) -> Result<()> {
         let cf = self.cf("sft_collections");
-        self.db.put_cf(&cf, collection_id.as_bytes(), owner.as_bytes())?;
+        self.db
+            .put_cf(&cf, collection_id.as_bytes(), owner.as_bytes())?;
         Ok(())
     }
 
@@ -112,6 +113,7 @@ mod tests {
 
     fn class(collection: &str, class: &str) -> SftClass {
         SftClass {
+            transfer_policy: Default::default(),
             asset_id: format!("{collection}:{class}"),
             collection_id: collection.into(),
             class_id: class.into(),
@@ -137,7 +139,10 @@ mod tests {
     #[tokio::test]
     async fn sft_class_roundtrip_and_listing() {
         let (store, _d) = fresh_store().await;
-        assert!(store.list_sft_classes().unwrap().is_empty(), "fresh store vide");
+        assert!(
+            store.list_sft_classes().unwrap().is_empty(),
+            "fresh store vide"
+        );
 
         let sword = class("edenite-game", "iron-sword");
         let shield = class("edenite-game", "wood-shield");
@@ -147,7 +152,10 @@ mod tests {
         store.put_sft_class(&ticket).unwrap();
 
         // get exact round-trip
-        let got = store.get_sft_class("edenite-game:iron-sword").unwrap().unwrap();
+        let got = store
+            .get_sft_class("edenite-game:iron-sword")
+            .unwrap()
+            .unwrap();
         println!("stored class: {got:?}");
         assert_eq!(got, sword, "round-trip exact");
         assert!(store.get_sft_class("nope:nope").unwrap().is_none());
@@ -156,11 +164,28 @@ mod tests {
         assert_eq!(store.list_sft_classes().unwrap().len(), 3);
 
         // list par collection (préfixe) — edenite-game a 2 classes, concert 1
-        let game = store.list_sft_classes_by_collection("edenite-game").unwrap();
-        println!("edenite-game classes: {:?}", game.iter().map(|c| &c.asset_id).collect::<Vec<_>>());
+        let game = store
+            .list_sft_classes_by_collection("edenite-game")
+            .unwrap();
+        println!(
+            "edenite-game classes: {:?}",
+            game.iter().map(|c| &c.asset_id).collect::<Vec<_>>()
+        );
         assert_eq!(game.len(), 2, "edenite-game = 2 classes");
         assert!(game.iter().all(|c| c.collection_id == "edenite-game"));
-        assert_eq!(store.list_sft_classes_by_collection("concert").unwrap().len(), 1);
-        assert_eq!(store.list_sft_classes_by_collection("absent").unwrap().len(), 0);
+        assert_eq!(
+            store
+                .list_sft_classes_by_collection("concert")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_sft_classes_by_collection("absent")
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

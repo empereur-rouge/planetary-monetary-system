@@ -64,7 +64,11 @@ async fn mint_policy_enforced_on_admin_vs_non_admin() -> anyhow::Result<()> {
     let meta2 = WireMeta::from(&settings2);
 
     // 4) Prépare un payload Mint simple
-    let outputs = vec![TxOutput::new("dummy-address-for-test".to_string(), "10".to_string(), None)];
+    let outputs = vec![TxOutput::new(
+        "dummy-address-for-test".to_string(),
+        "10".to_string(),
+        None,
+    )];
     let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
 
     // Parents = genesis
@@ -195,7 +199,11 @@ async fn dev_mode_mint_signed_by_admin_is_accepted() -> anyhow::Result<()> {
     }
 
     // 4) Prépare un payload Mint simple
-    let outputs = vec![TxOutput::new("dummy-address-for-test".to_string(), "10".to_string(), None)];
+    let outputs = vec![TxOutput::new(
+        "dummy-address-for-test".to_string(),
+        "10".to_string(),
+        None,
+    )];
     let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
 
     // Parents = genesis
@@ -524,9 +532,9 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
                 "error should mention empty signer_pubkeys, got: {signer_pk_hex}"
             );
         }
-        other => panic!(
-            "Empty signer_pubkeys in Testnet should be UnauthorizedMint, got: {other:?}"
-        ),
+        other => {
+            panic!("Empty signer_pubkeys in Testnet should be UnauthorizedMint, got: {other:?}")
+        }
     }
 }
 
@@ -682,9 +690,9 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
                 "error should mention empty signer_pubkeys, got: {signer_pk_hex}"
             );
         }
-        other => panic!(
-            "Empty signer_pubkeys in Mainnet should be UnauthorizedMint, got: {other:?}"
-        ),
+        other => {
+            panic!("Empty signer_pubkeys in Mainnet should be UnauthorizedMint, got: {other:?}")
+        }
     }
 }
 

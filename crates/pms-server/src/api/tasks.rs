@@ -79,12 +79,11 @@ pub fn spawn_fee_distributor_task(state: AppState) {
                             ledger_state.store = instance.store.clone();
                             ledger_state.ledger_id = lid.clone();
                             ledger_state.fee_pool = pool;
-                            ledger_state.effective_fees = Arc::new(
-                                crate::api_fn::tx_helpers::resolve_effective_fees(
+                            ledger_state.effective_fees =
+                                Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
                                     &state_distrib.settings.fees,
                                     instance.def.fees.as_ref(),
-                                ),
-                            );
+                                ));
 
                             distribute_for_ledger(&ledger_state).await;
                         }
@@ -292,9 +291,10 @@ pub async fn governance_enact_tick(state: &AppState) {
             return;
         }
     };
-    for rec in proposals.iter().filter(|r| {
-        r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now
-    }) {
+    for rec in proposals
+        .iter()
+        .filter(|r| r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now)
+    {
         match crate::api_fn::governance::do_enact(
             state,
             &rec.proposal_id,
@@ -368,16 +368,13 @@ pub fn spawn_activity_retention_task(state: AppState) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let cutoff_ms = now_ms.saturating_sub(
-                (retention_days.saturating_mul(86_400_000)) as i64,
-            );
+            let cutoff_ms =
+                now_ms.saturating_sub((retention_days.saturating_mul(86_400_000)) as i64);
 
             let store = state.store.clone();
             let cutoff = cutoff_ms;
-            let result = tokio::task::spawn_blocking(move || {
-                store.purge_activity_before(cutoff)
-            })
-            .await;
+            let result =
+                tokio::task::spawn_blocking(move || store.purge_activity_before(cutoff)).await;
 
             match result {
                 Ok(Ok(stats)) => {
@@ -562,8 +559,8 @@ async fn sample_ledger(
     prev_bloom: &mut std::collections::HashMap<String, (u64, u64)>,
 ) {
     use crate::metrics::{
-        FEE_POOL_TOTAL, PERSIST_QUEUE_CAPACITY, PERSIST_QUEUE_DEPTH,
-        ROCKSDB_WRITE_STALLED_SECONDS, UTXO_SET_SIZE,
+        FEE_POOL_TOTAL, PERSIST_QUEUE_CAPACITY, PERSIST_QUEUE_DEPTH, ROCKSDB_WRITE_STALLED_SECONDS,
+        UTXO_SET_SIZE,
     };
     use std::sync::atomic::Ordering;
 
@@ -604,10 +601,7 @@ async fn sample_ledger(
     // the global Prometheus IntCounter (which is also monotonic).
     let cur_skips = store.bloom_skips.load(Ordering::Relaxed);
     let cur_hits = store.bloom_hits.load(Ordering::Relaxed);
-    let (prev_s, prev_h) = prev_bloom
-        .get(ledger_id)
-        .copied()
-        .unwrap_or((0, 0));
+    let (prev_s, prev_h) = prev_bloom.get(ledger_id).copied().unwrap_or((0, 0));
     if cur_skips > prev_s {
         pms_core::metrics::PERSIST_BLOOM_SKIPS.inc_by(cur_skips - prev_s);
     }
@@ -761,16 +755,19 @@ pub fn spawn_resource_guard_task(state: AppState) {
         .health
         .persist_queue_critical_pct
         .clamp(0.0, 1.0);
-    let min_arm_duration = Duration::from_secs(state.settings.health.read_only_min_arm_duration_secs);
+    let min_arm_duration =
+        Duration::from_secs(state.settings.health.read_only_min_arm_duration_secs);
     let rocks_path = std::path::PathBuf::from(&state.settings.rocks.path);
 
     if low_pct >= high_pct {
         tracing::error!(
             target = "read_only_guard",
-            high_pct, low_pct,
+            high_pct,
+            low_pct,
             "memory_low_watermark_pct ({:.1}) >= memory_high_watermark_pct ({:.1}); \
              disabling resource guard to prevent flapping. Fix the config and restart.",
-            low_pct, high_pct
+            low_pct,
+            high_pct
         );
         return;
     }
@@ -929,8 +926,7 @@ pub fn spawn_resource_guard_task(state: AppState) {
             let persist_pressure = depth_pressure || producer_signal_pressure;
 
             // ─── 5. Decide ──────────────────────────────────────────
-            let any_pressure =
-                mem_pressure || disk_pressure || rocks_pressure || persist_pressure;
+            let any_pressure = mem_pressure || disk_pressure || rocks_pressure || persist_pressure;
             let new_reason = if mem_pressure {
                 ReadOnlyReason::Memory
             } else if disk_pressure {
@@ -1011,9 +1007,8 @@ pub fn spawn_resource_guard_task(state: AppState) {
                             let prev = state.read_only.disarm();
                             crate::metrics::ENGINE_READ_ONLY.set(0);
                             under_count = 0;
-                            let armed_for_secs = armed_at
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
+                            let armed_for_secs =
+                                armed_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             armed_at = None;
                             tracing::info!(
                                 target = "read_only_guard",
@@ -1027,9 +1022,8 @@ pub fn spawn_resource_guard_task(state: AppState) {
                             // floor hasn't elapsed yet — log at debug
                             // so an operator can see the floor at
                             // work without spamming warn.
-                            let armed_for_secs = armed_at
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
+                            let armed_for_secs =
+                                armed_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             tracing::debug!(
                                 target = "read_only_guard",
                                 armed_for_secs,
@@ -1217,10 +1211,8 @@ pub fn spawn_activity_backfill_task(state: AppState) {
         // Run the reindex in a blocking task to avoid stalling the async runtime
         let store_bg = store.clone();
         let lid = ledger_id.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            store_bg.reindex_all_activity_items()
-        })
-        .await;
+        let result =
+            tokio::task::spawn_blocking(move || store_bg.reindex_all_activity_items()).await;
 
         match result {
             Ok(Ok(stats)) => {
@@ -1294,7 +1286,10 @@ pub fn spawn_sponsor_settlement_task(state: AppState) {
             }
 
             if let Err(e) = settle_sponsor_pools(&state).await {
-                tracing::warn!(target = "sponsor_settlement", "settlement round failed: {e}");
+                tracing::warn!(
+                    target = "sponsor_settlement",
+                    "settlement round failed: {e}"
+                );
             }
         }
     });
@@ -1321,9 +1316,7 @@ async fn settle_sponsor_pools(state: &AppState) -> anyhow::Result<()> {
         let mut sorted: Vec<_> = utxos
             .into_iter()
             .filter(|(_, o)| o.asset_id.is_none())
-            .filter_map(|(id, o)| {
-                Decimal::from_str_exact(&o.amount).ok().map(|v| (id, v))
-            })
+            .filter_map(|(id, o)| Decimal::from_str_exact(&o.amount).ok().map(|v| (id, v)))
             .collect();
         sorted.sort_by(|a, b| b.1.cmp(&a.1));
 
@@ -1367,7 +1360,9 @@ async fn settle_sponsor_pools(state: &AppState) -> anyhow::Result<()> {
             ),
             Err(e) => tracing::warn!(
                 target = "sponsor_settlement",
-                "{} : règlement rejeté — {}", pool.asset_id, e.internal_detail()
+                "{} : règlement rejeté — {}",
+                pool.asset_id,
+                e.internal_detail()
             ),
         }
     }

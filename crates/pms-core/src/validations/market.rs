@@ -199,17 +199,23 @@ pub fn validate_settlement(
             .ok_or_else(|| "settlement: amount overflow".to_string())?;
     }
     let get = |ident: &str, asset: Option<&str>| -> Decimal {
-        net.get(&(ident.to_string(), asset)).copied().unwrap_or(Decimal::ZERO)
+        net.get(&(ident.to_string(), asset))
+            .copied()
+            .unwrap_or(Decimal::ZERO)
     };
 
     // ── The EXHAUSTIVE set of allowed positive nets (audit F1) ───────────
     // Accumulated per (identity, asset) so beneficiary == seller sums to `price`.
     let mut allowed: HashMap<(String, Option<&str>), Decimal> = HashMap::new();
     *allowed.entry((buyer_id, item)).or_default() += c.quantity;
-    *allowed.entry((seller_id.clone(), c.price_asset)).or_default() += net_to_seller;
+    *allowed
+        .entry((seller_id.clone(), c.price_asset))
+        .or_default() += net_to_seller;
     if c.royalty > Decimal::ZERO {
         let b = c.beneficiary.expect("beneficiary present when royalty > 0");
-        *allowed.entry((address_identity(b), c.price_asset)).or_default() += c.royalty;
+        *allowed
+            .entry((address_identity(b), c.price_asset))
+            .or_default() += c.royalty;
     }
 
     // 1. Every positive net MUST be a declared gain of the EXACT expected amount.
@@ -293,7 +299,11 @@ mod tests {
     fn compute_royalty_overflow_returns_none_not_panic() {
         // audit F3: price near Decimal::MAX must not panic the validator.
         let huge = Decimal::MAX;
-        assert_eq!(compute_royalty(huge, 10_000, 8), None, "overflow → None, no panic");
+        assert_eq!(
+            compute_royalty(huge, 10_000, 8),
+            None,
+            "overflow → None, no panic"
+        );
         println!("compute_royalty overflow → None: OK");
     }
 
@@ -305,7 +315,10 @@ mod tests {
         c.price = d("0.0001");
         c.royalty = d("0"); // floors to 0 at this price
         c.beneficiary = None;
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("alice", "100", Some("usdc")), // seller grabs the real 100
@@ -321,8 +334,8 @@ mod tests {
         // audit F1: pay the declared price in a worthless asset, route real value
         // to the seller in a DIFFERENT asset. The side credit must be rejected.
         let inputs = vec![
-            out("bob", "100", Some("usdc")),          // declared payment
-            out("bob", "100", Some("realtoken")),     // side value
+            out("bob", "100", Some("usdc")),      // declared payment
+            out("bob", "100", Some("realtoken")), // side value
             out("alice", "1", Some("studio:ticket")),
         ];
         let outputs = vec![
@@ -340,7 +353,10 @@ mod tests {
     #[test]
     fn reject_seller_overpaid() {
         // Seller gets 85 (>80). Exact accounting rejects (not a floor).
-        let inputs = vec![out("bob", "105", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "105", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", Some("usdc")),
@@ -353,7 +369,10 @@ mod tests {
 
     #[test]
     fn reject_third_party_credit_in_price_asset() {
-        let inputs = vec![out("bob", "120", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "120", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", Some("usdc")),
@@ -369,11 +388,14 @@ mod tests {
     #[test]
     fn happy_custom_token_price() {
         // Bob spends 100 usdc; Alice spends 1 ticket.
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
-            out("bob", "1", Some("studio:ticket")),   // item to buyer
-            out("creator", "20", Some("usdc")),        // royalty
-            out("alice", "80", Some("usdc")),          // seller net
+            out("bob", "1", Some("studio:ticket")), // item to buyer
+            out("creator", "20", Some("usdc")),     // royalty
+            out("alice", "80", Some("usdc")),       // seller net
         ];
         let c = baseline_check();
         let r = validate_settlement(&inputs, &outputs, &c);
@@ -385,8 +407,14 @@ mod tests {
     fn happy_native_pms_price_with_change_and_gas() {
         // Price asset = native PMS. Bob has a 130 PMS UTXO; 100 price + ~2 gas
         // burned + 28 change. Alice provides the ticket.
-        let c = SettlementCheck { price_asset: None, ..baseline_check() };
-        let inputs = vec![out("bob", "130", None), out("alice", "1", Some("studio:ticket"))];
+        let c = SettlementCheck {
+            price_asset: None,
+            ..baseline_check()
+        };
+        let inputs = vec![
+            out("bob", "130", None),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", None),
@@ -402,7 +430,10 @@ mod tests {
     #[test]
     fn happy_item_change_partial_sell() {
         // Alice holds a single 5-unit UTXO of the class, sells 1, keeps 4.
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "5", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "5", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("alice", "4", Some("studio:ticket")), // item change
@@ -417,7 +448,10 @@ mod tests {
     #[test]
     fn reject_royalty_too_low() {
         // Creator gets only 10 instead of 20 → seller would get 90 (over net).
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "10", Some("usdc")), // TAMPERED
@@ -426,12 +460,18 @@ mod tests {
         let r = validate_settlement(&inputs, &outputs, &baseline_check());
         println!("tampered low royalty → {r:?}");
         assert!(r.is_err(), "under-paid royalty must be rejected");
-        assert!(r.unwrap_err().contains("settlement"), "settlement-shape violation");
+        assert!(
+            r.unwrap_err().contains("settlement"),
+            "settlement-shape violation"
+        );
     }
 
     #[test]
     fn reject_missing_royalty_output() {
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("alice", "100", Some("usdc")), // seller takes everything, no royalty
@@ -443,7 +483,10 @@ mod tests {
 
     #[test]
     fn reject_buyer_not_receiving_item() {
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             // item wrongly sent to a third party
             out("mallory", "1", Some("studio:ticket")),
@@ -460,7 +503,10 @@ mod tests {
     fn reject_wrong_quantity() {
         let mut c = baseline_check();
         c.quantity = d("2"); // declares 2 but tx only moves 1
-        let inputs = vec![out("bob", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", Some("usdc")),
@@ -475,7 +521,10 @@ mod tests {
     fn reject_buyer_underpays() {
         // Buyer only funds 50 usdc but outputs claim 100 distributed — conservation
         // is checked elsewhere; here the buyer-pays-price binding must catch it.
-        let inputs = vec![out("bob", "50", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "50", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", Some("usdc")),
@@ -492,7 +541,10 @@ mod tests {
     #[test]
     fn reject_role_swap_seller_provides_payment() {
         // Alice (seller) tries to also fund the payment; buyer provides nothing.
-        let inputs = vec![out("alice", "100", Some("usdc")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("alice", "100", Some("usdc")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "20", Some("usdc")),
@@ -510,7 +562,10 @@ mod tests {
         let mut c = baseline_check();
         c.seller = "creator";
         c.beneficiary = Some("creator");
-        let inputs = vec![out("bob", "100", Some("usdc")), out("creator", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("usdc")),
+            out("creator", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![
             out("bob", "1", Some("studio:ticket")),
             out("creator", "100", Some("usdc")), // net 80 + royalty 20 combined
@@ -533,7 +588,10 @@ mod tests {
     fn reject_same_asset_both_legs() {
         let mut c = baseline_check();
         c.price_asset = Some("studio:ticket"); // item == payment
-        let inputs = vec![out("bob", "100", Some("studio:ticket")), out("alice", "1", Some("studio:ticket"))];
+        let inputs = vec![
+            out("bob", "100", Some("studio:ticket")),
+            out("alice", "1", Some("studio:ticket")),
+        ];
         let outputs = vec![out("bob", "1", Some("studio:ticket"))];
         let r = validate_settlement(&inputs, &outputs, &c);
         println!("same asset both legs → {r:?}");
@@ -577,11 +635,19 @@ mod tests {
         let id_hex = address_identity(&hex);
         let id_bech32 = address_identity(&bech32);
         let id_0x_upper = address_identity(&format!("0x{}", hex.to_uppercase()));
-        println!("id(hex)={id_hex}\nid(bech32)={id_bech32}\nid(0xUPPER)={id_0x_upper}\nhash20={h20}");
+        println!(
+            "id(hex)={id_hex}\nid(bech32)={id_bech32}\nid(0xUPPER)={id_0x_upper}\nhash20={h20}"
+        );
 
-        assert_eq!(id_hex, h20, "identité(hex) == hash20 embarqué dans le bech32m");
+        assert_eq!(
+            id_hex, h20,
+            "identité(hex) == hash20 embarqué dans le bech32m"
+        );
         assert_eq!(id_bech32, h20, "identité(bech32m) == son hash20");
-        assert_eq!(id_0x_upper, h20, "0x + casse normalisés vers la même identité");
+        assert_eq!(
+            id_0x_upper, h20,
+            "0x + casse normalisés vers la même identité"
+        );
 
         let other = Wallet::from_seed(&[10u8; 32], None).expect("wallet");
         assert_ne!(
@@ -659,7 +725,10 @@ mod tests {
         ];
         let r = validate_settlement(&inputs, &outputs, &c);
         println!("buyer pays from hex-form, change to bech32m → {r:?}");
-        assert!(r.is_ok(), "le paiement hex de l'acheteur doit être accepté: {r:?}");
+        assert!(
+            r.is_ok(),
+            "le paiement hex de l'acheteur doit être accepté: {r:?}"
+        );
     }
 
     /// Garde-fou : la normalisation NE doit PAS accepter un input détenu par un
@@ -695,7 +764,10 @@ mod tests {
         ];
         let r = validate_settlement(&inputs, &outputs, &c);
         println!("foreign hex item (not the declared seller) → {r:?}");
-        assert!(r.is_err(), "un item d'un tiers ne compte pas comme relinquish du vendeur");
+        assert!(
+            r.is_err(),
+            "un item d'un tiers ne compte pas comme relinquish du vendeur"
+        );
         assert!(r.unwrap_err().contains("net-relinquish"));
     }
 }

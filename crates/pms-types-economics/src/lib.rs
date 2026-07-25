@@ -218,40 +218,89 @@ mod sponsor_pool_tests {
     fn pool_accounting_walkthrough() {
         let mut p = SponsorPool::with_franchise("edenite".into(), dec(10), 0);
         println!("--- création : franchise 10, aucun dépôt ---");
-        println!("  disponible={} retirable={} à_régler={}", p.available(), p.withdrawable(), p.settleable());
-        assert_eq!(p.available(), dec(10), "la franchise paie du gaz dès la création");
-        assert_eq!(p.withdrawable(), Decimal::ZERO, "INVARIANT I4 : la franchise n'est JAMAIS retirable");
+        println!(
+            "  disponible={} retirable={} à_régler={}",
+            p.available(),
+            p.withdrawable(),
+            p.settleable()
+        );
+        assert_eq!(
+            p.available(),
+            dec(10),
+            "la franchise paie du gaz dès la création"
+        );
+        assert_eq!(
+            p.withdrawable(),
+            Decimal::ZERO,
+            "INVARIANT I4 : la franchise n'est JAMAIS retirable"
+        );
 
         p.deposited += dec(100);
         println!("--- après dépôt réel de 100 ---");
-        println!("  disponible={} retirable={}", p.available(), p.withdrawable());
+        println!(
+            "  disponible={} retirable={}",
+            p.available(),
+            p.withdrawable()
+        );
         assert_eq!(p.available(), dec(110));
-        assert_eq!(p.withdrawable(), dec(100), "seuls les dépôts sont retirables");
+        assert_eq!(
+            p.withdrawable(),
+            dec(100),
+            "seuls les dépôts sont retirables"
+        );
 
         // Consommation de 6 : entièrement absorbée par la franchise.
         p.consumed += dec(6);
         println!("--- après consommation de 6 (franchise d'abord) ---");
-        println!("  disponible={} retirable={} à_régler={}", p.available(), p.withdrawable(), p.settleable());
+        println!(
+            "  disponible={} retirable={} à_régler={}",
+            p.available(),
+            p.withdrawable(),
+            p.settleable()
+        );
         assert_eq!(p.available(), dec(104));
-        assert_eq!(p.withdrawable(), dec(100), "l'argent réel du créateur est intact");
-        assert_eq!(p.settleable(), Decimal::ZERO, "rien à brûler : la franchise n'a pas de contrepartie UTXO");
+        assert_eq!(
+            p.withdrawable(),
+            dec(100),
+            "l'argent réel du créateur est intact"
+        );
+        assert_eq!(
+            p.settleable(),
+            Decimal::ZERO,
+            "rien à brûler : la franchise n'a pas de contrepartie UTXO"
+        );
 
         // Consommation cumulée de 30 : 10 de franchise + 20 de dépôts.
         p.consumed = dec(30);
         println!("--- après consommation cumulée de 30 (10 franchise + 20 dépôts) ---");
-        println!("  disponible={} retirable={} à_régler={}", p.available(), p.withdrawable(), p.settleable());
+        println!(
+            "  disponible={} retirable={} à_régler={}",
+            p.available(),
+            p.withdrawable(),
+            p.settleable()
+        );
         assert_eq!(p.available(), dec(80));
-        assert_eq!(p.withdrawable(), dec(80), "20 de dépôts consommés → 80 retirables");
+        assert_eq!(
+            p.withdrawable(),
+            dec(80),
+            "20 de dépôts consommés → 80 retirables"
+        );
         assert_eq!(p.settleable(), dec(20), "20 à brûler depuis la réserve");
 
         // Règlement de 20 : la dette est purgée, le retirable NE bouge PAS.
         let withdrawable_before = p.withdrawable();
         p.settled = dec(20);
         println!("--- après règlement de 20 ---");
-        println!("  disponible={} retirable={} à_régler={}", p.available(), p.withdrawable(), p.settleable());
+        println!(
+            "  disponible={} retirable={} à_régler={}",
+            p.available(),
+            p.withdrawable(),
+            p.settleable()
+        );
         assert_eq!(p.settleable(), Decimal::ZERO);
         assert_eq!(
-            p.withdrawable(), withdrawable_before,
+            p.withdrawable(),
+            withdrawable_before,
             "le règlement ne libère PAS de retirable : il ne fait que solder une dette déjà décomptée"
         );
     }
@@ -265,7 +314,7 @@ mod sponsor_pool_tests {
             asset_id: "edenite".into(),
             deposited: dec(100),
             franchise: Decimal::ZERO,
-            consumed: dec(40), // 40 déjà consommés par les utilisateurs…
+            consumed: dec(40),      // 40 déjà consommés par les utilisateurs…
             settled: Decimal::ZERO, // …mais pas encore brûlés depuis la réserve.
             version: 0,
             window_start_ms: 0,
@@ -275,10 +324,17 @@ mod sponsor_pool_tests {
         let naive_on_settled = p.deposited - p.settled;
         println!("--- fenêtre entre deux règlements ---");
         println!("  déposé=100 consommé=40 réglé=0");
-        println!("  retirable (correct, sur `consumed`) = {}", p.withdrawable());
+        println!(
+            "  retirable (correct, sur `consumed`) = {}",
+            p.withdrawable()
+        );
         println!("  retirable (BUG, sur `settled`)      = {naive_on_settled}");
         assert_eq!(p.withdrawable(), dec(60), "seuls 60 restent au créateur");
-        assert_eq!(naive_on_settled, dec(100), "témoin : le calcul sur `settled` laisserait tout retirer");
+        assert_eq!(
+            naive_on_settled,
+            dec(100),
+            "témoin : le calcul sur `settled` laisserait tout retirer"
+        );
     }
 
     /// Une consommation qui dépasse tout ne rend jamais un solde négatif — les
@@ -296,7 +352,12 @@ mod sponsor_pool_tests {
             window_spent: Decimal::ZERO,
             created_at: 0,
         };
-        println!("  disponible={} retirable={} à_régler={}", p.available(), p.withdrawable(), p.settleable());
+        println!(
+            "  disponible={} retirable={} à_régler={}",
+            p.available(),
+            p.withdrawable(),
+            p.settleable()
+        );
         assert_eq!(p.available(), Decimal::ZERO);
         assert_eq!(p.withdrawable(), Decimal::ZERO);
         assert_eq!(p.settleable(), Decimal::ZERO);
@@ -340,12 +401,18 @@ mod daily_cap_tests {
             p.try_charge(dec(1), 0, cap)
                 .unwrap_or_else(|e| panic!("charge {i} refusée: {e:?}"));
         }
-        println!("  10 × 1 PMS → dépensé_fenêtre={} consommé={}", p.window_spent, p.consumed);
+        println!(
+            "  10 × 1 PMS → dépensé_fenêtre={} consommé={}",
+            p.window_spent, p.consumed
+        );
         assert_eq!(p.window_spent, dec(10));
 
         // La 11e est refusée — alors que la réserve a encore 990 PMS.
         let err = p.try_charge(dec(1), 0, cap).unwrap_err();
-        println!("  11e charge → {err:?} (réserve encore à {})", p.available());
+        println!(
+            "  11e charge → {err:?} (réserve encore à {})",
+            p.available()
+        );
         assert_eq!(err, SponsorChargeError::DailyCapReached);
         assert_eq!(p.consumed, dec(10), "une charge refusée ne consomme RIEN");
         assert!(p.available() > dec(900), "la réserve est protégée");
@@ -368,9 +435,16 @@ mod daily_cap_tests {
         // 24h pile : la fenêtre repart.
         p.try_charge(dec(1), SponsorPool::DAILY_WINDOW_MS, cap)
             .expect("la fenêtre doit repartir à 24 h");
-        println!("  après 24 h → dépensé_fenêtre={} consommé={}", p.window_spent, p.consumed);
+        println!(
+            "  après 24 h → dépensé_fenêtre={} consommé={}",
+            p.window_spent, p.consumed
+        );
         assert_eq!(p.window_spent, dec(1), "la fenêtre est repartie de zéro");
-        assert_eq!(p.consumed, dec(11), "le cumul à vie, lui, ne se réinitialise jamais");
+        assert_eq!(
+            p.consumed,
+            dec(11),
+            "le cumul à vie, lui, ne se réinitialise jamais"
+        );
     }
 
     /// Une horloge qui recule (NTP, VM restaurée) ne doit pas geler le pool pour
@@ -392,7 +466,11 @@ mod daily_cap_tests {
         for _ in 0..500 {
             p.try_charge(dec(2), 0, None).expect("pas de plafond");
         }
-        println!("  sans plafond : consommé={} disponible={}", p.consumed, p.available());
+        println!(
+            "  sans plafond : consommé={} disponible={}",
+            p.consumed,
+            p.available()
+        );
         assert_eq!(p.consumed, dec(1000));
         // La réserve, elle, reste une borne dure.
         assert_eq!(

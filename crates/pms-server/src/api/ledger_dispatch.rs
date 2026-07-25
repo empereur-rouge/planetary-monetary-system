@@ -1,13 +1,13 @@
 // pms-server/src/api/ledger_dispatch — Dynamic per-ledger request routing.
 
 use super::middleware::{require_api_key, require_writable};
-use super::routes::{build_ledger_scoped_routes, build_ledger_admin_routes};
+use super::routes::{build_ledger_admin_routes, build_ledger_scoped_routes};
 use super::state::AppState;
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::sync::Arc;
 use tower::ServiceExt as _;
@@ -69,7 +69,8 @@ pub(super) async fn dynamic_ledger_handler(
     // 503 with `error: read_only` when the resource guard has armed read-only
     // mode (cgroup memory / disk / RocksDB pressure). Read routes keep
     // serving normally on custom ledgers — same semantics as the main ledger.
-    let (public_routes, auth_read_routes, auth_write_routes) = build_ledger_scoped_routes(&ledger_state);
+    let (public_routes, auth_read_routes, auth_write_routes) =
+        build_ledger_scoped_routes(&ledger_state);
     let auth_read_routes = auth_read_routes.route_layer(middleware::from_fn_with_state(
         ledger_state.clone(),
         require_api_key,

@@ -97,8 +97,8 @@ pub async fn register_contract(
     }
 
     // Generate contract_id as SHA-256 of (name + trigger + actions)
-    let content_bytes = serde_json::to_vec(&(&req.name, &req.trigger, &req.actions))
-        .unwrap_or_default();
+    let content_bytes =
+        serde_json::to_vec(&(&req.name, &req.trigger, &req.actions)).unwrap_or_default();
     let contract_id = hex::encode(Sha256::digest(&content_bytes));
 
     let contract = Contract {
@@ -120,8 +120,10 @@ pub async fn register_contract(
     }
 
     // Charge contract deployment fee (if configured)
-    let fee =
-        crate::api_fn::tx_helpers::load_contract_deployment_fee(&state.store, Some(&state.effective_fees));
+    let fee = crate::api_fn::tx_helpers::load_contract_deployment_fee(
+        &state.store,
+        Some(&state.effective_fees),
+    );
     let fee_block_id: Option<String> = None;
     if let Some(fee_dec) = fee {
         crate::api_fn::tx_helpers::accumulate_tx_fee(&state, fee_dec).await;
@@ -158,7 +160,11 @@ pub async fn register_contract(
 
 pub async fn list_contracts(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.list_contracts() {
-        Ok(contracts) => (StatusCode::OK, Json(serde_json::json!({ "contracts": contracts }))).into_response(),
+        Ok(contracts) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "contracts": contracts })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Failed to list contracts: {e}") })),
@@ -403,11 +409,7 @@ pub async fn simulate_contract_handler(
     };
 
     // ── 3. Lancer la simulation ────────────────────────────────────────
-    match pms_contracts::simulate_contract(
-        state.contract_store.as_ref(),
-        &candidate,
-        &req.event,
-    ) {
+    match pms_contracts::simulate_contract(state.contract_store.as_ref(), &candidate, &req.event) {
         Ok(result) => {
             tracing::info!(
                 "Contract simulation '{}': matched={}, burn_results={}, transfer_fees={}, existing={}",

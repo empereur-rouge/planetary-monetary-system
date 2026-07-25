@@ -146,13 +146,13 @@ fn read_cgroup_v2_snapshot() -> Result<Value, String> {
 
     let mut out = Map::new();
     out.insert("current_bytes".into(), json!(cur));
-    out.insert("max_bytes".into(), max.map(|m| json!(m)).unwrap_or(json!(null)));
+    out.insert(
+        "max_bytes".into(),
+        max.map(|m| json!(m)).unwrap_or(json!(null)),
+    );
     if let Some(m) = max {
         if m > 0 {
-            out.insert(
-                "current_pct".into(),
-                json!((cur as f64 / m as f64) * 100.0),
-            );
+            out.insert("current_pct".into(), json!((cur as f64 / m as f64) * 100.0));
             out.insert(
                 "irreclaimable_pct".into(),
                 json!((irreclaimable as f64 / m as f64) * 100.0),
@@ -173,19 +173,8 @@ fn read_cgroup_v2_snapshot() -> Result<Value, String> {
         for line in status.lines() {
             // Lines look like "VmRSS:  <value> kB"
             for key in [
-                "VmRSS",
-                "VmPeak",
-                "VmSize",
-                "VmHWM",
-                "VmData",
-                "VmStk",
-                "VmExe",
-                "VmLib",
-                "VmPTE",
-                "VmSwap",
-                "RssAnon",
-                "RssFile",
-                "RssShmem",
+                "VmRSS", "VmPeak", "VmSize", "VmHWM", "VmData", "VmStk", "VmExe", "VmLib", "VmPTE",
+                "VmSwap", "RssAnon", "RssFile", "RssShmem",
             ] {
                 if let Some(rest) = line.strip_prefix(&format!("{}:", key)) {
                     let val_kb: u64 = rest

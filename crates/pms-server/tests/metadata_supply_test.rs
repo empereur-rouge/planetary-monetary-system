@@ -14,9 +14,15 @@ async fn test_metadata_persistence_and_supply() {
     let dir = tempdir().unwrap();
     // Fix: to_str() for path
     let store = Arc::new(
-        RocksStore::new(dir.path().to_str().unwrap(), 1000, "test", None, &RocksMemoryConfig::default())
-            .await
-            .unwrap(),
+        RocksStore::new(
+            dir.path().to_str().unwrap(),
+            1000,
+            "test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .unwrap(),
     );
 
     // Bootstrap DAG
@@ -86,10 +92,7 @@ async fn test_metadata_persistence_and_supply() {
     };
     adapter
         .utxos
-        .add(
-            oid,
-            TxOutput::new("addr_test", "100.0", None),
-        )
+        .add(oid, TxOutput::new("addr_test", "100.0", None))
         .await;
 
     // 3. Verify Supply

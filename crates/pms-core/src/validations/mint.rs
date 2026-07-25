@@ -113,9 +113,11 @@ pub fn minted_amounts_by_custom_asset(
         }
         // checked_add : pas de panic d'overflow sur des montants near-MAX (audit S2).
         let e = by_asset.entry(asset.clone()).or_insert(Decimal::ZERO);
-        *e = e.checked_add(amount).ok_or(ValidationError::InvalidAmount {
-            reason: "mint amount sum overflow".into(),
-        })?;
+        *e = e
+            .checked_add(amount)
+            .ok_or(ValidationError::InvalidAmount {
+                reason: "mint amount sum overflow".into(),
+            })?;
     }
     Ok(by_asset)
 }
@@ -241,7 +243,10 @@ pub fn validate_custom_asset_mint_amounts(
         };
 
         // 2. Granularité : decimals de l'asset respectées par chaque output
-        for out in outputs.iter().filter(|o| o.asset_id.as_deref() == Some(asset_id)) {
+        for out in outputs
+            .iter()
+            .filter(|o| o.asset_id.as_deref() == Some(asset_id))
+        {
             let amount = Decimal::from_str(&out.amount).unwrap_or(Decimal::ZERO);
             if amount.normalize().scale() > meta.decimals as u32 {
                 return Err(ValidationError::InvalidAmount {
@@ -259,10 +264,7 @@ pub fn validate_custom_asset_mint_amounts(
                 Decimal::from_str(max_supply_str).map_err(|_| ValidationError::InvalidAmount {
                     reason: format!("token registry max_supply is not a decimal: {max_supply_str}"),
                 })?;
-            let current = circulating
-                .get(asset_id)
-                .copied()
-                .unwrap_or(Decimal::ZERO);
+            let current = circulating.get(asset_id).copied().unwrap_or(Decimal::ZERO);
             // `checked_add` : un `max_supply` proche de `Decimal::MAX` (le registry
             // n'impose pas de plafond) rendrait `current + mint` overflow → panic
             // sur input attaquant (S2 : même défense que `minted_amounts_by_custom_asset`).
@@ -284,10 +286,7 @@ pub fn validate_custom_asset_mint_amounts(
             // ratio garanti Some(>0) par validate_token_metadata au registry ;
             // défense en profondeur : metadata forgée hors registry → 10_000.
             let ratio = Decimal::from(meta.collateral_ratio_bps.unwrap_or(10_000));
-            let current = circulating
-                .get(asset_id)
-                .copied()
-                .unwrap_or(Decimal::ZERO);
+            let current = circulating.get(asset_id).copied().unwrap_or(Decimal::ZERO);
             // Arithmétique checked (S2) : un `current + mint` ou un `× ratio` près de
             // `Decimal::MAX` overflow sinon → panic sur input attaquant. Un overflow
             // du collatéral requis = couverture impossible à prouver → rejet conservateur.
@@ -311,4 +310,3 @@ pub fn validate_custom_asset_mint_amounts(
     }
     Ok(())
 }
-

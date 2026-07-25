@@ -124,7 +124,10 @@ fn balance_union_forms(
     if let Some(pk) = public_key_hex {
         let pk_norm = pk.trim().trim_start_matches("0x").to_lowercase();
         if !pms_wallet::is_valid_secp_pubkey_hex(&pk_norm) {
-            return Err((StatusCode::BAD_REQUEST, "invalid public_key_hex".to_string()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid public_key_hex".to_string(),
+            ));
         }
         // La pubkey doit correspondre à l'adresse interrogée (anti-somme de
         // wallets sans rapport). Même relation forme↔hash20 que l'autorisation.

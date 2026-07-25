@@ -241,19 +241,35 @@ mod tests {
     fn authenticated_register_is_monotonic_anti_replay() {
         let mut reg = NodeRegistry::new();
         // First signed registration (ts=1000) accepted.
-        assert!(reg.try_register_authenticated("pk1".into(), "url_a".into(), None, 1000).is_ok());
+        assert!(
+            reg.try_register_authenticated("pk1".into(), "url_a".into(), None, 1000)
+                .is_ok()
+        );
         assert_eq!(addr("pk1", &reg).as_deref(), Some("url_a"));
 
         // Replay of the SAME ts → rejected; does NOT overwrite.
-        assert!(reg.try_register_authenticated("pk1".into(), "url_evil".into(), None, 1000).is_err());
-        assert_eq!(addr("pk1", &reg).as_deref(), Some("url_a"), "replay must not overwrite");
+        assert!(
+            reg.try_register_authenticated("pk1".into(), "url_evil".into(), None, 1000)
+                .is_err()
+        );
+        assert_eq!(
+            addr("pk1", &reg).as_deref(),
+            Some("url_a"),
+            "replay must not overwrite"
+        );
 
         // OLDER ts → rejected (rollback prevented).
-        assert!(reg.try_register_authenticated("pk1".into(), "url_evil".into(), None, 500).is_err());
+        assert!(
+            reg.try_register_authenticated("pk1".into(), "url_evil".into(), None, 500)
+                .is_err()
+        );
         assert_eq!(addr("pk1", &reg).as_deref(), Some("url_a"));
 
         // Strictly NEWER ts → accepted, updates the entry.
-        assert!(reg.try_register_authenticated("pk1".into(), "url_b".into(), None, 2000).is_ok());
+        assert!(
+            reg.try_register_authenticated("pk1".into(), "url_b".into(), None, 2000)
+                .is_ok()
+        );
         assert_eq!(addr("pk1", &reg).as_deref(), Some("url_b"));
     }
 
@@ -262,18 +278,23 @@ mod tests {
         let mut reg = NodeRegistry::new();
         for i in 0..MAX_REGISTERED_NODES {
             assert!(
-                reg.try_register_authenticated(format!("pk{i}"), "u".into(), None, 1).is_ok(),
+                reg.try_register_authenticated(format!("pk{i}"), "u".into(), None, 1)
+                    .is_ok(),
                 "fill {i} must succeed"
             );
         }
         // A NEW pk beyond the cap → rejected as "full".
         let over = reg.try_register_authenticated("pk-over".into(), "u".into(), None, 1);
         assert!(over.is_err(), "new node beyond cap must be rejected");
-        assert!(over.unwrap_err().contains("full"), "reason must mention 'full'");
+        assert!(
+            over.unwrap_err().contains("full"),
+            "reason must mention 'full'"
+        );
 
         // An UPDATE to an EXISTING node (strictly newer ts) is still allowed.
         assert!(
-            reg.try_register_authenticated("pk0".into(), "u2".into(), None, 2).is_ok(),
+            reg.try_register_authenticated("pk0".into(), "u2".into(), None, 2)
+                .is_ok(),
             "update to existing node must be allowed even at cap"
         );
     }

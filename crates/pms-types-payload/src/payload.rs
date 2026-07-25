@@ -310,6 +310,35 @@ pub enum PlainPayload {
     ///
     /// Les deux champs sont appliqués `remove` **après** `add` : une même identité
     /// présente dans les deux listes finit retirée (choix fail-closed).
+    /// Grave la politique de transfert **restreinte** d'un actif (protocole
+    /// 2.10 P4) — opération à sens unique, une seule fois par actif.
+    ///
+    /// C'est la voie de migration des actifs créés avant 2.10 : ils naissent
+    /// [`TransferPolicy::Open`] et doivent être gravés **explicitement**. Rien ne
+    /// bascule automatiquement — un actif déjà en circulation ne change pas de
+    /// nature dans le dos de ses porteurs.
+    ///
+    /// # Pourquoi le payload ne porte pas la politique cible
+    ///
+    /// Parce qu'il n'y en a qu'une possible. Ne pas exposer de champ, c'est
+    /// rendre le desserrage **non représentable** plutôt que le refuser par un
+    /// contrôle qu'un refactor pourrait perdre.
+    ///
+    /// # Autorité (consensus)
+    ///
+    /// Signature du `creator` de l'actif sur
+    /// [`asset_transfer_policy_signing_message`], re-vérifiée au persist — même
+    /// modèle que `RoyaltyUpdate`. Pas de compteur anti-replay : l'opération est
+    /// idempotente-par-refus, un rejeu tombe sur « déjà gravé ».
+    AssetTransferPolicySet {
+        /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
+        asset_id: String,
+        /// Clé publique secp256k1 (hex sec1) de l'autorisateur = `creator`.
+        auth_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) du `creator` sur le message canonique.
+        auth_signature_b64: String,
+    },
+
     AcceptorUpdate {
         /// Adresses à INSCRIRE. Formes acceptées : bech32m, pubkey hex compressée
         /// ou non — le consensus normalise en identité avant d'écrire, pour qu'un
@@ -759,6 +788,39 @@ pub fn royalty_update_signing_message(
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Message canonique que le `creator` signe pour **graver** la politique de
+/// transfert restreinte d'un actif (protocole 2.10 P4).
+///
+/// Pas de compteur de version, contrairement à
+/// [`royalty_update_signing_message`] : l'opération est à sens unique et
+/// n'arrive qu'une fois. Un rejeu de la signature tombe sur « déjà gravé » au
+/// consensus, donc il n'y a rien à protéger contre le rejeu — la seconde
+/// application n'existe pas.
+///
+/// Le domaine est distinct de tous les autres : une signature de royalty ou de
+/// politique de sponsorisation ne peut pas être détournée pour graver un actif.
+pub fn asset_transfer_policy_signing_message(network_id: &str, asset_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        asset_id: &'a str,
+        /// Écrit en dur : la seule transition représentable. Le champ existe pour
+        /// que le message soit auto-descriptif dans un audit de signature.
+        policy: &'a str,
+    }
+    let canon = Canon {
+        domain: "pms-asset-transfer-policy-v1",
+        network_id,
+        asset_id,
+        policy: "AcceptorsOnly",
+    };
+    let bytes =
+        serde_json::to_vec(&canon).expect("canonical transfer policy message is infallible");
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Domaine de dérivation de l'adresse de réserve d'un pool de sponsorisation.
 const SPONSOR_POOL_DOMAIN_TAG: &[u8] = b"pms-sponsor-pool-v1";
 /// Préfixe des adresses de réserve. Ne collisionne ni avec bech32m (`pms1…`,
@@ -1133,7 +1195,9 @@ pub fn validate_sponsor_fields(
             return Err(format!("{field} must be > 0, got {s}"));
         }
         if d.scale() > SPONSOR_DECIMALS {
-            return Err(format!("{field} exceeds {SPONSOR_DECIMALS} decimals, got {s}"));
+            return Err(format!(
+                "{field} exceeds {SPONSOR_DECIMALS} decimals, got {s}"
+            ));
         }
         Ok(d)
     }
@@ -1323,6 +1387,59 @@ pub struct TokenMetadata {
     /// s'invalider mutuellement.
     #[serde(default)]
     pub sponsor_version: u64,
+    /// Politique de transfert **de cet actif** (protocole 2.10 P4).
+    ///
+    /// Gravée à l'enregistrement, ou une fois pour toutes par
+    /// [`PlainPayload::AssetTransferPolicySet`] — et **jamais réversible** :
+    /// aucun payload ne permet de revenir à [`TransferPolicy::Open`]. Voir
+    /// [`TransferPolicy`] pour le raisonnement.
+    #[serde(default)]
+    pub transfer_policy: TransferPolicy,
+}
+
+/// Politique de transfert d'un actif (protocole 2.10 P4).
+///
+/// # Pourquoi elle existe alors que `restricted_mode` existe déjà
+///
+/// `restricted_mode` est un paramètre **du réseau**, gouverné : il se lève au
+/// terme d'un préavis public de 45 jours. C'est un engagement crédible, mais un
+/// régulateur qui demande « pouvez-vous rouvrir ? » obtient « oui, en 45 jours ».
+///
+/// Cette politique-ci est portée par **l'actif**. Une fois gravée, aucun chemin
+/// du protocole ne la retire — la réponse devient « non, jamais, pour les unités
+/// déjà émises ». C'est la différence entre un engagement et une propriété.
+///
+/// # L'irréversibilité est structurelle, pas vérifiée
+///
+/// Il n'existe **aucune** opération qui écrit `Open`. `AssetTransferPolicySet`
+/// ne sait que graver `AcceptorsOnly`, et refuse un actif déjà gravé. Il n'y a
+/// donc pas de contrôle « interdit de desserrer » qu'un futur refactor pourrait
+/// contourner : le desserrage n'est pas représentable.
+///
+/// # Vouloir du fongible plus tard
+///
+/// Créer un **nouvel actif** en `Open`. L'ancien reste ce qu'il était — ce qui
+/// est précisément l'intérêt : on n'a pas menti sur le premier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TransferPolicy {
+    /// Librement transmissible entre toutes adresses. Comportement historique et
+    /// défaut : un actif créé avant 2.10, ou créé sans déclaration, est `Open`.
+    ///
+    /// Reste soumis au `restricted_mode` **global** : « ouvert » décrit l'actif,
+    /// pas le réseau.
+    #[default]
+    Open,
+    /// Ne peut aller que vers un accepteur inscrit, l'émetteur lui-même (rendu
+    /// de monnaie) ou une adresse de frais — **quel que soit l'état du
+    /// `restricted_mode` global**, et pour toujours.
+    AcceptorsOnly,
+}
+
+impl TransferPolicy {
+    /// L'actif impose-t-il la règle des accepteurs à lui seul ?
+    pub fn is_acceptors_only(self) -> bool {
+        matches!(self, TransferPolicy::AcceptorsOnly)
+    }
 }
 
 impl TokenMetadata {
@@ -1428,6 +1545,13 @@ pub struct SftClass {
     /// sponsorisation (cf. champ homonyme de [`TokenMetadata`]).
     #[serde(default)]
     pub sponsor_version: u64,
+    /// Politique de transfert de cette classe (protocole 2.10 P4). Gravée à
+    /// l'enregistrement ou une fois pour toutes par
+    /// [`PlainPayload::AssetTransferPolicySet`], jamais réversible. Reprise
+    /// telle quelle par [`SftClass::to_token_metadata`] : le moteur applique la
+    /// même règle aux tokens et aux classes SFT.
+    #[serde(default)]
+    pub transfer_policy: TransferPolicy,
 }
 
 impl SftClass {
@@ -1444,6 +1568,7 @@ impl SftClass {
             decimals: self.decimals,
             max_supply: self.max_supply.clone(),
             creator: self.creator.clone(),
+            transfer_policy: self.transfer_policy,
             mint_authority: self.mint_authority.clone(),
             demurrage_bps_per_day: self.demurrage_bps_per_day,
             collateral_address: None,
@@ -1469,6 +1594,7 @@ mod royalty_tests {
 
     pub(super) fn base_meta() -> TokenMetadata {
         TokenMetadata {
+            transfer_policy: Default::default(),
             asset_id: "tkn".into(),
             symbol: "TKN".into(),
             name: "Token".into(),
@@ -1499,7 +1625,13 @@ mod royalty_tests {
         //   {"domain":"pms-royalty-update-v1","network_id":"pms-dev-v1",
         //    "asset_id":"studio:ticket","royalty_bps":2000,
         //    "royalty_beneficiary":"8e1abc","current_version":0}
-        let v1 = royalty_update_signing_message("pms-dev-v1", "studio:ticket", Some(2000), Some("8e1abc"), 0);
+        let v1 = royalty_update_signing_message(
+            "pms-dev-v1",
+            "studio:ticket",
+            Some(2000),
+            Some("8e1abc"),
+            0,
+        );
         // JSON attendu (vecteur 2, cas None) :
         //   {"domain":"pms-royalty-update-v1","network_id":"pms-dev-v1",
         //    "asset_id":"col:cls","royalty_bps":null,
@@ -1509,8 +1641,14 @@ mod royalty_tests {
         println!("GOLDEN v2 = {v2}");
         // Golden hardcodés (indépendants de la formule) — toute divergence côté SDK
         // OU tout changement du format de message casse ce test (bien voulu).
-        assert_eq!(v1, "5ef3ba01105c96e4e1ab07a702ee4b2ccb2e21aa15f4243956261bd4ebbaeb4e", "PIN v1");
-        assert_eq!(v2, "4ae5830ef7f4ce6d8a966fc3fd19053cc3b40094e3e5930c813621b9dec5880f", "PIN v2");
+        assert_eq!(
+            v1, "5ef3ba01105c96e4e1ab07a702ee4b2ccb2e21aa15f4243956261bd4ebbaeb4e",
+            "PIN v1"
+        );
+        assert_eq!(
+            v2, "4ae5830ef7f4ce6d8a966fc3fd19053cc3b40094e3e5930c813621b9dec5880f",
+            "PIN v2"
+        );
     }
 
     #[test]
@@ -1557,7 +1695,8 @@ mod royalty_tests {
         //   {"domain":"pms-sponsor-policy-v1","network_id":"pms-dev-v1",
         //    "asset_id":"edenite","gas_sponsor_mode":null,"gas_rate":null,
         //    "sponsor_limits":null,"current_version":0}
-        let p2 = sponsor_policy_update_signing_message("pms-dev-v1", "edenite", None, None, None, 0);
+        let p2 =
+            sponsor_policy_update_signing_message("pms-dev-v1", "edenite", None, None, None, 0);
 
         // ── 2) Allowlist ────────────────────────────────────────────────────
         // Les listes sont liées VERBATIM, dans l'ordre soumis : réordonner
@@ -1591,11 +1730,26 @@ mod royalty_tests {
         assert_ne!(a1, a2, "l'ordre des adresses est LIÉ à la signature");
         assert_ne!(p1, p2, "les champs de politique sont LIÉS à la signature");
 
-        assert_eq!(p1, "05cbeba7c4854e60bc6965f3e31afe87f9f9c83b0d087411128961004778edb8", "PIN politique v1");
-        assert_eq!(p2, "fa7e7bde6a450f7970349473f8e7b259d537ab4dc9e685c46c11fa43a11f878d", "PIN politique v2");
-        assert_eq!(a1, "b5a80a4ec72768fa0106703478ad2e8bccf9527ffd8481bca2113f4bce19c204", "PIN allowlist v1");
-        assert_eq!(a2, "a7f28a8b6528f9da697ff7d8e437cb4a348a4e4016a3cb3e4f8b7f25c5ad0b83", "PIN allowlist v2 (ordre inversé)");
-        assert_eq!(w1, "842dc9544adb81e85ed930adcee93360ab410fdfca4dccaca6afc8e5ea6dc7ef", "PIN retrait v1");
+        assert_eq!(
+            p1, "05cbeba7c4854e60bc6965f3e31afe87f9f9c83b0d087411128961004778edb8",
+            "PIN politique v1"
+        );
+        assert_eq!(
+            p2, "fa7e7bde6a450f7970349473f8e7b259d537ab4dc9e685c46c11fa43a11f878d",
+            "PIN politique v2"
+        );
+        assert_eq!(
+            a1, "b5a80a4ec72768fa0106703478ad2e8bccf9527ffd8481bca2113f4bce19c204",
+            "PIN allowlist v1"
+        );
+        assert_eq!(
+            a2, "a7f28a8b6528f9da697ff7d8e437cb4a348a4e4016a3cb3e4f8b7f25c5ad0b83",
+            "PIN allowlist v2 (ordre inversé)"
+        );
+        assert_eq!(
+            w1, "842dc9544adb81e85ed930adcee93360ab410fdfca4dccaca6afc8e5ea6dc7ef",
+            "PIN retrait v1"
+        );
     }
 
     #[test]
@@ -1611,7 +1765,8 @@ mod royalty_tests {
         //    "outputs":[{"address":"8e1recipient","amount":"100","asset_id":"studio:ticket"}],
         //    "mint_nonce":"nonce-abc"}
         let out1 = TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()));
-        let v1 = custodial_mint_signing_message("pms-dev-v1", "studio:ticket", &[out1], "nonce-abc");
+        let v1 =
+            custodial_mint_signing_message("pms-dev-v1", "studio:ticket", &[out1], "nonce-abc");
         // Vecteur 2 — output TIME-LOCKÉ (prouve que `locked_until` est lié à la
         // signature). JSON attendu :
         //   {"domain":"pms-custodial-mint-v1","network_id":"pms-dev-v1","asset_id":"col:cls",
@@ -1625,15 +1780,25 @@ mod royalty_tests {
             created_at: Some(1700000000000),
             ..TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()))
         };
-        let v3 = custodial_mint_signing_message("pms-dev-v1", "studio:ticket", &[out3], "nonce-abc");
+        let v3 =
+            custodial_mint_signing_message("pms-dev-v1", "studio:ticket", &[out3], "nonce-abc");
         println!("GOLDEN cmint v1 = {v1}");
         println!("GOLDEN cmint v2 = {v2}");
         println!("cmint v3 (created_at ignoré) = {v3}");
         // Golden hardcodés (indépendants de la formule) — toute divergence SDK OU
         // tout changement du format casse ce test (bien voulu).
-        assert_eq!(v1, "277ed5cc66c76ac6256dd4c84a9ce715fc0f8d386308c49876f2344ef143bfe1", "PIN cmint v1");
-        assert_eq!(v2, "7918974d7df75273dbd07982d644d99cd967a3cd3e94b66b29fadaaff3a6c5b3", "PIN cmint v2");
-        assert_eq!(v3, v1, "created_at NE DOIT PAS entrer dans le message signé");
+        assert_eq!(
+            v1, "277ed5cc66c76ac6256dd4c84a9ce715fc0f8d386308c49876f2344ef143bfe1",
+            "PIN cmint v1"
+        );
+        assert_eq!(
+            v2, "7918974d7df75273dbd07982d644d99cd967a3cd3e94b66b29fadaaff3a6c5b3",
+            "PIN cmint v2"
+        );
+        assert_eq!(
+            v3, v1,
+            "created_at NE DOIT PAS entrer dans le message signé"
+        );
     }
 
     #[test]
@@ -1671,12 +1836,17 @@ mod royalty_tests {
         m.royalty_beneficiary = Some("   ".into());
         let got = m.effective_royalty();
         println!("royalty 1000 bps, blank beneficiary → {got:?}");
-        assert_eq!(got, Some((1000, "pms1creator".to_string())), "blank → creator");
+        assert_eq!(
+            got,
+            Some((1000, "pms1creator".to_string())),
+            "blank → creator"
+        );
     }
 
     #[test]
     fn sft_class_carries_royalty_into_token_metadata() {
         let class = SftClass {
+            transfer_policy: Default::default(),
             asset_id: "col:cls".into(),
             collection_id: "col".into(),
             class_id: "cls".into(),
@@ -1697,9 +1867,15 @@ mod royalty_tests {
             sponsor_version: 0,
         };
         let tm = class.to_token_metadata();
-        println!("SFT class royalty → token_metadata: {:?}", tm.effective_royalty());
+        println!(
+            "SFT class royalty → token_metadata: {:?}",
+            tm.effective_royalty()
+        );
         // Beneficiary defaults to the class CREATOR (the artist), not the mint_authority.
-        assert_eq!(tm.effective_royalty(), Some((1500, "pms1artist".to_string())));
+        assert_eq!(
+            tm.effective_royalty(),
+            Some((1500, "pms1artist".to_string()))
+        );
     }
 }
 
@@ -1737,7 +1913,8 @@ mod sponsor_tests {
             0,
         );
         // Vecteur 2 — tout à None (politique effacée), version avancée.
-        let v2 = sponsor_policy_update_signing_message("pms-dev-v1", "col:cls", None, None, None, 7);
+        let v2 =
+            sponsor_policy_update_signing_message("pms-dev-v1", "col:cls", None, None, None, 7);
         // Vecteur 3 — avec garde-fous complets.
         let l = limits();
         let v3 = sponsor_policy_update_signing_message(
@@ -1751,9 +1928,18 @@ mod sponsor_tests {
         println!("GOLDEN sponsor v1 = {v1}");
         println!("GOLDEN sponsor v2 = {v2}");
         println!("GOLDEN sponsor v3 = {v3}");
-        assert_eq!(v1, "f4aceb306cad5a4586f5974b2c75203b8ee3dd1908b74ddbd0fefac45945c529", "PIN sponsor v1");
-        assert_eq!(v2, "c86324e719556fd72d0d81210eb8cebe4692b5b53b802ce901df2fbf2d8d0154", "PIN sponsor v2");
-        assert_eq!(v3, "2e35a393dd555c3b2d79a53726e6f76bf6b7236360683f3d2f45724ab8af5003", "PIN sponsor v3");
+        assert_eq!(
+            v1, "f4aceb306cad5a4586f5974b2c75203b8ee3dd1908b74ddbd0fefac45945c529",
+            "PIN sponsor v1"
+        );
+        assert_eq!(
+            v2, "c86324e719556fd72d0d81210eb8cebe4692b5b53b802ce901df2fbf2d8d0154",
+            "PIN sponsor v2"
+        );
+        assert_eq!(
+            v3, "2e35a393dd555c3b2d79a53726e6f76bf6b7236360683f3d2f45724ab8af5003",
+            "PIN sponsor v3"
+        );
     }
 
     #[test]
@@ -1778,14 +1964,94 @@ mod sponsor_tests {
         allowlist.allowlist_only = true;
 
         let variants = [
-            ("mode", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Preferred), Some("0.0004"), Some(&l), 1)),
-            ("gas_rate", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0005"), Some(&l), 1)),
-            ("limits absents", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), None, 1)),
-            ("daily_cap effacé", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&no_cap), 1)),
-            ("allowlist_only", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&allowlist), 1)),
-            ("version", sponsor_policy_update_signing_message("pms-dev-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 2)),
-            ("network_id", sponsor_policy_update_signing_message("pms-main-v1", "edenite", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 1)),
-            ("asset_id", sponsor_policy_update_signing_message("pms-dev-v1", "other", Some(GasSponsorMode::Required), Some("0.0004"), Some(&l), 1)),
+            (
+                "mode",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Preferred),
+                    Some("0.0004"),
+                    Some(&l),
+                    1,
+                ),
+            ),
+            (
+                "gas_rate",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0005"),
+                    Some(&l),
+                    1,
+                ),
+            ),
+            (
+                "limits absents",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    None,
+                    1,
+                ),
+            ),
+            (
+                "daily_cap effacé",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    Some(&no_cap),
+                    1,
+                ),
+            ),
+            (
+                "allowlist_only",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    Some(&allowlist),
+                    1,
+                ),
+            ),
+            (
+                "version",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    Some(&l),
+                    2,
+                ),
+            ),
+            (
+                "network_id",
+                sponsor_policy_update_signing_message(
+                    "pms-main-v1",
+                    "edenite",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    Some(&l),
+                    1,
+                ),
+            ),
+            (
+                "asset_id",
+                sponsor_policy_update_signing_message(
+                    "pms-dev-v1",
+                    "other",
+                    Some(GasSponsorMode::Required),
+                    Some("0.0004"),
+                    Some(&l),
+                    1,
+                ),
+            ),
         ];
         println!("base            = {base}");
         for (label, h) in &variants {
@@ -1838,6 +2104,7 @@ mod sponsor_tests {
         // facturation (qui ne voit qu'un TokenMetadata) la perdrait silencieusement.
         let l = limits();
         let class = SftClass {
+            transfer_policy: Default::default(),
             asset_id: "col:cls".into(),
             collection_id: "col".into(),
             class_id: "cls".into(),
@@ -1866,7 +2133,10 @@ mod sponsor_tests {
         assert_eq!(tm.effective_sponsor_mode(), GasSponsorMode::Required);
         assert_eq!(tm.gas_rate.as_deref(), Some("0.0004"));
         assert_eq!(tm.sponsor_limits, Some(l));
-        assert_eq!(tm.sponsor_version, 5, "la version doit traverser, sinon le rejeu redevient possible");
+        assert_eq!(
+            tm.sponsor_version, 5,
+            "la version doit traverser, sinon le rejeu redevient possible"
+        );
     }
 
     #[test]
@@ -1875,14 +2145,21 @@ mod sponsor_tests {
         // 2.9 (champ absent du JSON) ne doit pas se mettre à puiser dans un pool.
         let mut meta = super::royalty_tests::base_meta();
         meta.gas_sponsor_mode = None;
-        println!("mode effectif sans champ : {:?}", meta.effective_sponsor_mode());
+        println!(
+            "mode effectif sans champ : {:?}",
+            meta.effective_sponsor_mode()
+        );
         assert_eq!(meta.effective_sponsor_mode(), GasSponsorMode::Disabled);
 
         // Et la désérialisation d'un JSON pré-2.9 doit donner exactement ça.
         let legacy = r#"{"asset_id":"tkn","symbol":"TKN","name":"Token","decimals":8,
             "creator":"pms1creator","mint_authority":"pms1creator"}"#;
         let parsed: TokenMetadata = serde_json::from_str(legacy).expect("JSON pré-2.9 lisible");
-        println!("TokenMetadata pré-2.9 → mode {:?}, version {}", parsed.effective_sponsor_mode(), parsed.sponsor_version);
+        println!(
+            "TokenMetadata pré-2.9 → mode {:?}, version {}",
+            parsed.effective_sponsor_mode(),
+            parsed.sponsor_version
+        );
         assert_eq!(parsed.effective_sponsor_mode(), GasSponsorMode::Disabled);
         assert_eq!(parsed.sponsor_version, 0);
         assert!(parsed.gas_rate.is_none());

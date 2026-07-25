@@ -167,7 +167,18 @@ pub const CURRENT_VER: i64 = 17;
 // `AcceptorUpdate` ET n'applique pas la règle — en mode restreint il ACCEPTERAIT
 // des blocs qu'un 3.23.x rejette, donc divergence de consensus : upgrade
 // coordonné OBLIGATOIRE avant d'activer le mode restreint.)
-pub const DAG_VERSION: &str = "3.23.0";
+// 3.23.0 → 3.24.0 (protocole 2.10 phase 4, politique de transfert par actif) :
+// nouveau payload `PlainPayload::AssetTransferPolicySet` (gravure à SENS UNIQUE,
+// signée par le `creator`, refusée si l'actif est déjà gravé) et champ additif
+// `transfer_policy` sur `TokenMetadata`/`SftClass` (serde default = `Open`, donc
+// tout actif existant se relit OUVERT — pas de bump de CURRENT_VER, qui reste 17).
+// Nouvelle règle de consensus : une sortie portant un actif GRAVÉ doit viser un
+// accepteur, un émetteur (rendu) ou une adresse de frais, **quel que soit l'état
+// du `restricted_mode` global** — c'est ce qui rend la restriction irréversible
+// alors que le mode réseau, lui, se lève en 45 jours. Additif → MINOR, migration
+// auto, pas de wipe. (Mixed-version P2P : un nœud 3.23.x n'applique pas la
+// politique par actif — upgrade coordonné requis AVANT toute gravure.)
+pub const DAG_VERSION: &str = "3.24.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

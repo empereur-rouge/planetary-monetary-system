@@ -301,7 +301,6 @@ pub async fn mint_nft(
     headers: HeaderMap,
     Json(req): Json<MintNftRequest>,
 ) -> impl IntoResponse {
-
     // 1. Vérif basique
     if req.token_id.len() != 64 {
         return (
@@ -371,8 +370,12 @@ pub async fn mint_nft(
             &req.owner_address,
             &req.metadata,
         );
-        if pms_core::validations::signature::verify_detached_signature(msg.as_bytes(), creator_pk, sig)
-            .is_err()
+        if pms_core::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            creator_pk,
+            sig,
+        )
+        .is_err()
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -640,7 +643,6 @@ pub async fn burn_nft(
     State(state): State<AppState>,
     Json(wb): Json<WireBlock>,
 ) -> impl IntoResponse {
-
     use pms_storage::NftStorage;
 
     let payload_json = match &wb.payload_json {
@@ -944,7 +946,6 @@ pub async fn burn_nft_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftSimpleRequest>,
 ) -> impl IntoResponse {
-
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;
     use pms_types_nft::NftAction;
@@ -1113,7 +1114,6 @@ pub async fn burn_nft_batch_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftBatchSimpleRequest>,
 ) -> impl IntoResponse {
-
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;
     use pms_types_nft::NftAction;

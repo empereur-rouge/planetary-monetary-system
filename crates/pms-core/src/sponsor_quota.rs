@@ -239,8 +239,15 @@ mod tests {
         for _ in 0..1000 {
             assert!(q.try_consume("edn", "alice", None, T0));
         }
-        println!("quota=None → 1000 tx autorisées, entrées stockées = {}", q.len());
-        assert_eq!(q.len(), 0, "aucune mémoire consommée quand il n'y a pas de quota");
+        println!(
+            "quota=None → 1000 tx autorisées, entrées stockées = {}",
+            q.len()
+        );
+        assert_eq!(
+            q.len(),
+            0,
+            "aucune mémoire consommée quand il n'y a pas de quota"
+        );
     }
 
     #[test]
@@ -254,7 +261,11 @@ mod tests {
             q.used("edn", "alice", T0)
         );
         assert_eq!(allowed, 3, "exactement 3 transactions passent");
-        assert_eq!(q.used("edn", "alice", T0), 3, "les refus n'incrémentent pas");
+        assert_eq!(
+            q.used("edn", "alice", T0),
+            3,
+            "les refus n'incrémentent pas"
+        );
     }
 
     #[test]
@@ -271,7 +282,10 @@ mod tests {
         assert!(q.try_consume("edn", "alice", Some(1), T0));
         assert!(!q.try_consume("edn", "alice", Some(1), T0 + 1000));
         let after = q.try_consume("edn", "alice", Some(1), T0 + QUOTA_WINDOW_MS);
-        println!("après 24 h → autorisé={after}, compteur={}", q.used("edn", "alice", T0 + QUOTA_WINDOW_MS));
+        println!(
+            "après 24 h → autorisé={after}, compteur={}",
+            q.used("edn", "alice", T0 + QUOTA_WINDOW_MS)
+        );
         assert!(after, "la fenêtre repart à zéro à 24 h pile");
         assert_eq!(q.used("edn", "alice", T0 + QUOTA_WINDOW_MS), 1);
     }
@@ -301,7 +315,10 @@ mod tests {
         q.try_consume("edn", "vieux", Some(5), T0);
         q.try_consume("edn", "recent", Some(5), T0 + QUOTA_WINDOW_MS);
         let removed = q.purge_expired(T0 + QUOTA_WINDOW_MS + 1);
-        println!("purge à T0+24h+1ms → {removed} retirée(s), {} restante(s)", q.len());
+        println!(
+            "purge à T0+24h+1ms → {removed} retirée(s), {} restante(s)",
+            q.len()
+        );
         assert_eq!(removed, 1, "seule la fenêtre expirée part");
         assert_eq!(q.len(), 1);
         assert_eq!(
@@ -322,8 +339,14 @@ mod tests {
         // Une transaction 25 h plus tard : le seuil est franchi ET l'intervalle
         // écoulé, donc la purge balaie les fenêtres mortes au passage.
         q.try_consume("edn", "vivant", Some(5), T0 + QUOTA_WINDOW_MS + 1000);
-        println!("avant purge={before}, après={} (seuil={PURGE_THRESHOLD})", q.len());
-        assert!(before > PURGE_THRESHOLD, "le seuil doit être dépassé pour armer la purge");
+        println!(
+            "avant purge={before}, après={} (seuil={PURGE_THRESHOLD})",
+            q.len()
+        );
+        assert!(
+            before > PURGE_THRESHOLD,
+            "le seuil doit être dépassé pour armer la purge"
+        );
         assert_eq!(q.len(), 1, "seul le compteur vivant survit");
     }
 
@@ -347,13 +370,25 @@ mod tests {
         for _ in 0..1000 {
             assert!(!q.would_exceed("edn", "alice", Some(1), T0));
         }
-        println!("après 1000 would_exceed → compteur={}", q.used("edn", "alice", T0));
+        println!(
+            "après 1000 would_exceed → compteur={}",
+            q.used("edn", "alice", T0)
+        );
         assert_eq!(q.used("edn", "alice", T0), 0, "aucune consommation");
         assert!(q.try_consume("edn", "alice", Some(1), T0));
-        assert!(q.would_exceed("edn", "alice", Some(1), T0), "épuisé après consommation réelle");
+        assert!(
+            q.would_exceed("edn", "alice", Some(1), T0),
+            "épuisé après consommation réelle"
+        );
         // Cohérent avec try_consume sur les cas limites.
-        assert!(!q.would_exceed("edn", "bob", None, T0), "pas de quota → jamais dépassé");
-        assert!(q.would_exceed("edn", "bob", Some(0), T0), "quota zéro → toujours dépassé");
+        assert!(
+            !q.would_exceed("edn", "bob", None, T0),
+            "pas de quota → jamais dépassé"
+        );
+        assert!(
+            q.would_exceed("edn", "bob", Some(0), T0),
+            "quota zéro → toujours dépassé"
+        );
     }
 
     #[test]

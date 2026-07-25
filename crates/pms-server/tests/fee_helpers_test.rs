@@ -19,9 +19,15 @@ async fn temp_store() -> Arc<RocksStore> {
     // Leak the tempdir so it doesn't get cleaned up during test
     std::mem::forget(dir);
     Arc::new(
-        RocksStore::new(db_path.to_str().unwrap(), 256, "test:fee", None, &RocksMemoryConfig::default())
-            .await
-            .expect("RocksStore::new failed"),
+        RocksStore::new(
+            db_path.to_str().unwrap(),
+            256,
+            "test:fee",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .expect("RocksStore::new failed"),
     )
 }
 
@@ -88,7 +94,7 @@ fn base_fees_settings() -> FeesSettings {
         annual_ceiling_percent: 10.0,
         annual_floor_percent: 0.0,
         emission_epoch_duration_sec: 86400,
-            coord_shard_count: 0,
+        coord_shard_count: 0,
         burn_rate_bps: 0,
         contract_deployment_fee: None,
         storage_fee_per_kb: None,

@@ -233,8 +233,7 @@ impl Wallet {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let meta = fs::metadata(path)
-                .map_err(|e| anyhow::anyhow!("stat {path}: {e}"))?;
+            let meta = fs::metadata(path).map_err(|e| anyhow::anyhow!("stat {path}: {e}"))?;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 let msg = format!(
@@ -491,7 +490,10 @@ pub fn address_candidates(hrp: &str, ecdsa_pub_hex: &str, x25519_pub_hex: &str) 
 /// ```
 pub fn spend_address_forms(hrp: &str, ecdsa_pub_hex: &str, x25519_pub_hex: &str) -> Vec<String> {
     let pk = ecdsa_pub_hex.trim().trim_start_matches("0x").to_lowercase();
-    let xpk = x25519_pub_hex.trim().trim_start_matches("0x").to_lowercase();
+    let xpk = x25519_pub_hex
+        .trim()
+        .trim_start_matches("0x")
+        .to_lowercase();
 
     let mut out = Vec::with_capacity(3);
 

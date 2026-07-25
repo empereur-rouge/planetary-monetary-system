@@ -156,10 +156,8 @@ impl ValidatePolicy {
             match settings.network.mode {
                 pms_config::NetworkMode::Dev => {
                     // Dev mode must NOT use production keys
-                    let is_mainnet_key =
-                        custom_key == pms_config::COORDINATOR_PUBLIC_KEY_MAINNET;
-                    let is_testnet_key =
-                        custom_key == pms_config::COORDINATOR_PUBLIC_KEY_TESTNET;
+                    let is_mainnet_key = custom_key == pms_config::COORDINATOR_PUBLIC_KEY_MAINNET;
+                    let is_testnet_key = custom_key == pms_config::COORDINATOR_PUBLIC_KEY_TESTNET;
 
                     if is_mainnet_key || is_testnet_key {
                         return Err(ValidationError::ProdKeyInDevMode {
@@ -390,6 +388,7 @@ pub fn validate_block(
             | PlainPayload::SponsorPolicyUpdate { .. }
             | PlainPayload::SponsorAllowlistUpdate { .. }
             | PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
             | PlainPayload::SponsorDeposit { .. }
             | PlainPayload::SponsorSettle { .. }
             | PlainPayload::SponsorWithdraw { .. }

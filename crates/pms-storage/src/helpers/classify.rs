@@ -9,8 +9,7 @@ use std::collections::HashMap;
 pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
     let mut addrs = Vec::new();
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => {
+        PlainPayload::Mint { outputs } | PlainPayload::CustodialMint { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         PlainPayload::TxUtxo(tx) => {
@@ -18,7 +17,9 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         }
         // MarketSettle: seller, buyer AND every output recipient (incl. the
         // royalty beneficiary) so the sale surfaces in each party's activity.
-        PlainPayload::MarketSettle { tx, seller, buyer, .. } => {
+        PlainPayload::MarketSettle {
+            tx, seller, buyer, ..
+        } => {
             addrs.push(seller.clone());
             addrs.push(buyer.clone());
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
@@ -43,7 +44,10 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
             pms_types_nft::NftAction::BatchBurn { burner, .. } => addrs.push(burner.clone()),
         },
         PlainPayload::TokenCreate(meta) => addrs.push(meta.creator.clone()),
-        PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => {
+        PlainPayload::RoyaltyUpdate {
+            royalty_beneficiary,
+            ..
+        } => {
             if let Some(b) = royalty_beneficiary {
                 addrs.push(b.clone());
             }
@@ -94,17 +98,26 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         // aucun (`sponsor.rs`: `if change > Decimal::ZERO`), et l'adresse qui a
         // payé l'opération serait alors la seule à ne pas la voir. On la dérive
         // donc de l'`asset_id` plutôt que de l'espérer dans les outputs.
-        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
             addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            outputs,
+            to,
+            ..
+        } => {
             addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
             addrs.push(to.clone());
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         _other => {
-            tracing::trace!("extract_addresses_from_payload: skipped variant (no extractable addresses)");
+            tracing::trace!(
+                "extract_addresses_from_payload: skipped variant (no extractable addresses)"
+            );
         }
     }
     // `Vec::dedup` ne retire que les doublons CONSÉCUTIFS. Les arms ci-dessus
@@ -177,8 +190,7 @@ impl ActivityCategory {
 pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, ActivityCategory)> {
     let mut out = Vec::new();
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => {
+        PlainPayload::Mint { outputs } | PlainPayload::CustodialMint { outputs, .. } => {
             for o in outputs {
                 out.push((o.address.clone(), ActivityCategory::Mint));
             }
@@ -228,7 +240,10 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
         PlainPayload::TokenCreate(meta) => {
             out.push((meta.creator.clone(), ActivityCategory::TokenCreate));
         }
-        PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => {
+        PlainPayload::RoyaltyUpdate {
+            royalty_beneficiary,
+            ..
+        } => {
             if let Some(b) = royalty_beneficiary {
                 out.push((b.clone(), ActivityCategory::TokenCreate));
             }
@@ -238,7 +253,9 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
         }
         // MarketSettle: seller/buyer + all recipients under Transfer (the sale is
         // a value movement for each). Deduped downstream by the index writer.
-        PlainPayload::MarketSettle { tx, seller, buyer, .. } => {
+        PlainPayload::MarketSettle {
+            tx, seller, buyer, ..
+        } => {
             out.push((seller.clone(), ActivityCategory::Transfer));
             out.push((buyer.clone(), ActivityCategory::Transfer));
             for o in &tx.outputs {
@@ -287,7 +304,9 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
         }
         // Même raison qu'au-dessus : la réserve est dérivée, pas espérée dans
         // les outputs (un retrait qui la vide n'émet pas de change).
-        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
             out.push((
                 pms_types_payload::sponsor_pool_address(asset_id),
                 ActivityCategory::Sponsor,
@@ -296,7 +315,12 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
                 out.push((o.address.clone(), ActivityCategory::Sponsor));
             }
         }
-        PlainPayload::SponsorWithdraw { asset_id, outputs, to, .. } => {
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            outputs,
+            to,
+            ..
+        } => {
             out.push((
                 pms_types_payload::sponsor_pool_address(asset_id),
                 ActivityCategory::Sponsor,
@@ -349,8 +373,7 @@ pub fn classify_for_storage(
     sender_addr: Option<&str>,
 ) -> Vec<StoredActivityItem> {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => outputs
+        PlainPayload::Mint { outputs } | PlainPayload::CustodialMint { outputs, .. } => outputs
             .iter()
             .filter(|o| o.address == addr)
             .map(|o| StoredActivityItem {
@@ -578,7 +601,9 @@ pub fn classify_for_storage(
                 })
                 .collect()
         }
-        PlainPayload::SponsorSettle { asset_id, outputs, .. } => {
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
             // Le règlement BRÛLE : le change qui revient à la réserve n'est pas
             // le montant intéressant. On rend l'événement, pas un flux.
             let _ = outputs;
@@ -795,20 +820,18 @@ pub fn classify_for_storage(
 
         PlainPayload::Reverse {
             outputs, reason: _, ..
-        } => {
-            outputs
-                .iter()
-                .filter(|o| o.address == addr)
-                .map(|o| StoredActivityItem {
-                    activity_type: "reverse_received".into(),
-                    direction: "in".into(),
-                    amount: Some(o.amount.clone()),
-                    asset_id: o.asset_id.clone(),
-                    counterparty: None,
-                    payload: serde_json::to_value(plain).unwrap_or_default(),
-                })
-                .collect()
-        }
+        } => outputs
+            .iter()
+            .filter(|o| o.address == addr)
+            .map(|o| StoredActivityItem {
+                activity_type: "reverse_received".into(),
+                direction: "in".into(),
+                amount: Some(o.amount.clone()),
+                asset_id: o.asset_id.clone(),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            })
+            .collect(),
 
         _ => vec![],
     }

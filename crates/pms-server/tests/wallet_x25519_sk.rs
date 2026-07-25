@@ -27,13 +27,25 @@ async fn wallet_create_returns_x25519_sk() {
     assert_eq!(status.as_u16(), 200);
 
     // x25519_sk_hex must be present and non-empty
-    let sk = body["x25519_sk_hex"].as_str().expect("x25519_sk_hex missing");
-    let pk = body["x25519_pub_hex"].as_str().expect("x25519_pub_hex missing");
+    let sk = body["x25519_sk_hex"]
+        .as_str()
+        .expect("x25519_sk_hex missing");
+    let pk = body["x25519_pub_hex"]
+        .as_str()
+        .expect("x25519_pub_hex missing");
     println!("x25519_sk_hex: {sk}");
     println!("x25519_pub_hex: {pk}");
 
-    assert_eq!(sk.len(), 64, "x25519_sk_hex should be 64 hex chars (32 bytes)");
-    assert_eq!(pk.len(), 64, "x25519_pub_hex should be 64 hex chars (32 bytes)");
+    assert_eq!(
+        sk.len(),
+        64,
+        "x25519_sk_hex should be 64 hex chars (32 bytes)"
+    );
+    assert_eq!(
+        pk.len(),
+        64,
+        "x25519_pub_hex should be 64 hex chars (32 bytes)"
+    );
     assert!(sk.chars().all(|c| c.is_ascii_hexdigit()), "sk must be hex");
 
     // Verify sk derives to pk (using x25519-dalek)
@@ -54,8 +66,7 @@ async fn wallet_restore_mnemonic_requires_admin() {
     let ctx = make_test_ctx().await.unwrap();
 
     // Get a valid mnemonic from create (create stays API-key/public).
-    let (_, create_body) =
-        post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
+    let (_, create_body) = post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
     let words: Vec<String> = create_body["mnemonic_words"]
         .as_array()
         .unwrap()
@@ -75,7 +86,10 @@ async fn wallet_restore_mnemonic_requires_admin() {
     .await;
     println!("=== restore/mnemonic remote WITHOUT admin token ===");
     println!("Status: {status_noauth}");
-    println!("Body: {}", serde_json::to_string_pretty(&body_noauth).unwrap());
+    println!(
+        "Body: {}",
+        serde_json::to_string_pretty(&body_noauth).unwrap()
+    );
     assert_eq!(
         status_noauth.as_u16(),
         401,
@@ -106,8 +120,7 @@ async fn wallet_restore_mnemonic_returns_x25519_sk() {
     let ctx = make_test_ctx().await.unwrap();
 
     // First create a wallet to get valid mnemonic words
-    let (_, create_body) =
-        post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
+    let (_, create_body) = post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
     let words: Vec<String> = create_body["mnemonic_words"]
         .as_array()
         .unwrap()
@@ -136,8 +149,12 @@ async fn wallet_restore_mnemonic_returns_x25519_sk() {
 
     assert_eq!(status.as_u16(), 200);
 
-    let sk = body["x25519_sk_hex"].as_str().expect("x25519_sk_hex missing");
-    let pk = body["x25519_pub_hex"].as_str().expect("x25519_pub_hex missing");
+    let sk = body["x25519_sk_hex"]
+        .as_str()
+        .expect("x25519_sk_hex missing");
+    let pk = body["x25519_pub_hex"]
+        .as_str()
+        .expect("x25519_pub_hex missing");
     println!("Restored x25519_sk_hex: {sk}");
     println!("Restored x25519_pub_hex: {pk}");
 
@@ -160,8 +177,7 @@ async fn wallet_restore_private_key_returns_x25519_sk() {
     let ctx = make_test_ctx().await.unwrap();
 
     // First create a wallet to get a valid private key
-    let (_, create_body) =
-        post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
+    let (_, create_body) = post_json(&ctx.app, "/v1/wallet/create", serde_json::json!({})).await;
     let priv_hex = create_body["private_key_hex"].as_str().unwrap().to_string();
     let original_sk = create_body["x25519_sk_hex"].as_str().unwrap().to_string();
     let original_pk = create_body["x25519_pub_hex"].as_str().unwrap().to_string();
@@ -184,8 +200,12 @@ async fn wallet_restore_private_key_returns_x25519_sk() {
 
     assert_eq!(status.as_u16(), 200);
 
-    let sk = body["x25519_sk_hex"].as_str().expect("x25519_sk_hex missing");
-    let pk = body["x25519_pub_hex"].as_str().expect("x25519_pub_hex missing");
+    let sk = body["x25519_sk_hex"]
+        .as_str()
+        .expect("x25519_sk_hex missing");
+    let pk = body["x25519_pub_hex"]
+        .as_str()
+        .expect("x25519_pub_hex missing");
     println!("Restored x25519_sk_hex: {sk}");
     println!("Restored x25519_pub_hex: {pk}");
 

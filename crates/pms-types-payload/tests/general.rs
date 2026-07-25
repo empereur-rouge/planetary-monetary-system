@@ -13,7 +13,11 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
 
     // 2) Payload clair
     let mint_block = PlainPayload::Mint {
-        outputs: vec![TxOutput::new("wallet123".to_string(), "42.00000000".to_string(), None)],
+        outputs: vec![TxOutput::new(
+            "wallet123".to_string(),
+            "42.00000000".to_string(),
+            None,
+        )],
     };
     let pt = serde_json::to_vec(&mint_block).unwrap();
 
@@ -34,6 +38,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::Nft(_) => println!("Type = Nft"),
         PlainPayload::ConfigUpdate(_) => println!("Type = ConfigUpdate"),
         PlainPayload::AcceptorUpdate { .. } => println!("Type = AcceptorUpdate"),
+        PlainPayload::AssetTransferPolicySet { .. } => println!("Type = AssetTransferPolicySet"),
         PlainPayload::GovernanceProposal { .. } => println!("Type = GovernanceProposal"),
         PlainPayload::GovernanceEnact { .. } => println!("Type = GovernanceEnact"),
         PlainPayload::GovernanceCancel { .. } => println!("Type = GovernanceCancel"),

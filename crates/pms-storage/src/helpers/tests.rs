@@ -15,8 +15,14 @@ fn is_fee_output_only_basic() {
         fee: "1".into(),
         unlocks: vec![],
     };
-    println!("admin (amount=1, fee=1): {}", is_fee_output_only(&tx, "admin"));
-    println!("receiver (amount=99, fee=1): {}", is_fee_output_only(&tx, "receiver"));
+    println!(
+        "admin (amount=1, fee=1): {}",
+        is_fee_output_only(&tx, "admin")
+    );
+    println!(
+        "receiver (amount=99, fee=1): {}",
+        is_fee_output_only(&tx, "receiver")
+    );
     assert!(is_fee_output_only(&tx, "admin"));
     assert!(!is_fee_output_only(&tx, "receiver"));
 }
@@ -41,7 +47,10 @@ fn is_fee_output_only_decimal() {
         fee: "0.0003001".into(),
         unlocks: vec![],
     };
-    println!("treasury (0.0003001 == fee): {}", is_fee_output_only(&tx, "treasury"));
+    println!(
+        "treasury (0.0003001 == fee): {}",
+        is_fee_output_only(&tx, "treasury")
+    );
     println!("bob (9.9996999 != fee): {}", is_fee_output_only(&tx, "bob"));
     assert!(is_fee_output_only(&tx, "treasury"));
     assert!(!is_fee_output_only(&tx, "bob"));
@@ -74,14 +83,26 @@ fn classify_for_storage_fee_receiver() {
 
     // admin is fee-only receiver -> fee_received
     let items = classify_for_storage(&plain, "admin", None);
-    println!("admin items: {:?}", items.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "admin items: {:?}",
+        items
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].activity_type, "fee_received");
     assert_eq!(items[0].amount.as_deref(), Some("1"));
 
     // receiver is NOT fee -> transfer_in
     let items = classify_for_storage(&plain, "receiver", None);
-    println!("receiver items: {:?}", items.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "receiver items: {:?}",
+        items
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].activity_type, "transfer_in");
 }
@@ -98,7 +119,13 @@ fn classify_for_storage_sender_with_fee_output() {
 
     // sender sees transfer_out (fee detection only applies to receivers)
     let items = classify_for_storage(&plain, "sender", Some("sender"));
-    println!("sender items: {:?}", items.iter().map(|i| (&i.activity_type, &i.amount)).collect::<Vec<_>>());
+    println!(
+        "sender items: {:?}",
+        items
+            .iter()
+            .map(|i| (&i.activity_type, &i.amount))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].activity_type, "transfer_out");
     // total sent to non-sender outputs: bob(99) + admin(1) = 100
@@ -117,7 +144,12 @@ fn extract_category_txutxo_with_fee_output() {
     };
     let plain = pms_types_payload::PlainPayload::TxUtxo(tx);
     let cats = extract_involved_with_category(&plain);
-    println!("categories: {:?}", cats.iter().map(|(a, c)| (a.as_str(), *c)).collect::<Vec<_>>());
+    println!(
+        "categories: {:?}",
+        cats.iter()
+            .map(|(a, c)| (a.as_str(), *c))
+            .collect::<Vec<_>>()
+    );
 
     // receiver -> Transfer, admin -> Fee
     assert_eq!(cats.len(), 2);
@@ -138,7 +170,12 @@ fn extract_category_txutxo_no_fee_output() {
     };
     let plain = pms_types_payload::PlainPayload::TxUtxo(tx);
     let cats = extract_involved_with_category(&plain);
-    println!("categories (no fee output): {:?}", cats.iter().map(|(a, c)| (a.as_str(), *c)).collect::<Vec<_>>());
+    println!(
+        "categories (no fee output): {:?}",
+        cats.iter()
+            .map(|(a, c)| (a.as_str(), *c))
+            .collect::<Vec<_>>()
+    );
 
     assert!(cats.iter().all(|(_, c)| *c == ActivityCategory::Transfer));
 }
@@ -153,7 +190,12 @@ fn extract_category_txutxo_decimal_fee() {
     };
     let plain = pms_types_payload::PlainPayload::TxUtxo(tx);
     let cats = extract_involved_with_category(&plain);
-    println!("decimal fee categories: {:?}", cats.iter().map(|(a, c)| (a.as_str(), *c)).collect::<Vec<_>>());
+    println!(
+        "decimal fee categories: {:?}",
+        cats.iter()
+            .map(|(a, c)| (a.as_str(), *c))
+            .collect::<Vec<_>>()
+    );
 
     let treasury_cat = cats.iter().find(|(a, _)| a == "treasury").unwrap();
     let bob_cat = cats.iter().find(|(a, _)| a == "bob").unwrap();
@@ -175,9 +217,16 @@ fn precompute_all_items_fee_output() {
     let addrs = extract_involved_addresses(&plain);
     let items_map = precompute_all_items(&plain, &addrs, None);
 
-    println!("precompute keys: {:?}", items_map.keys().collect::<Vec<_>>());
+    println!(
+        "precompute keys: {:?}",
+        items_map.keys().collect::<Vec<_>>()
+    );
     for (addr, items) in &items_map {
-        println!("  {}: {:?}", addr, items.iter().map(|i| &i.activity_type).collect::<Vec<_>>());
+        println!(
+            "  {}: {:?}",
+            addr,
+            items.iter().map(|i| &i.activity_type).collect::<Vec<_>>()
+        );
     }
 
     let admin_items = items_map.get("admin").unwrap();

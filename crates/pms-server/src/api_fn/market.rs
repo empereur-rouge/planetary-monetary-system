@@ -29,7 +29,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use pms_core::validations::market;
-use pms_storage::{SponsorAllowlistStorage, PutResult, SftClassStorage, SponsorPoolStorage};
+use pms_storage::{PutResult, SftClassStorage, SponsorAllowlistStorage, SponsorPoolStorage};
 use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock};
 use pms_types_payload::TokenMetadata;
 use pms_wallet::SignerBackend;
@@ -199,7 +199,10 @@ pub(crate) fn resolve_authorization(
 
 /// `resolve_meta` + 404 typé — le motif exact répété par tous les handlers de
 /// politique d'asset.
-pub(crate) fn resolve_meta_or_404(state: &AppState, asset_id: &str) -> Result<TokenMetadata, ApiError> {
+pub(crate) fn resolve_meta_or_404(
+    state: &AppState,
+    asset_id: &str,
+) -> Result<TokenMetadata, ApiError> {
     resolve_meta(state, asset_id).ok_or_else(|| ApiError::NotFound {
         kind: "asset",
         id: asset_id.to_string(),
@@ -211,18 +214,16 @@ pub async fn market_settle(
     Json(req): Json<SettleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     // 1) Wallets + adresses.
-    let seller_wallet = wallet_from_b64(&req.seller_private_key_b64).map_err(|e| {
-        ApiError::InvalidField {
+    let seller_wallet =
+        wallet_from_b64(&req.seller_private_key_b64).map_err(|e| ApiError::InvalidField {
             field: "seller_private_key_b64",
             reason: e.to_string(),
-        }
-    })?;
-    let buyer_wallet = wallet_from_b64(&req.buyer_private_key_b64).map_err(|e| {
-        ApiError::InvalidField {
+        })?;
+    let buyer_wallet =
+        wallet_from_b64(&req.buyer_private_key_b64).map_err(|e| ApiError::InvalidField {
             field: "buyer_private_key_b64",
             reason: e.to_string(),
-        }
-    })?;
+        })?;
     let hrp = &state.settings.address.hrp;
     let seller = seller_wallet.get_address(hrp);
     let buyer = buyer_wallet.get_address(hrp);
@@ -231,10 +232,16 @@ pub async fn market_settle(
     // (forme SDK) reste dépensable, alors que `settle` dérive le bech32m.
     // Sans ça, l'item du vendeur minté en hex → `3001 InsufficientBalance`
     // (fonds piégés). Les OUTPUTS de settlement restent en forme canonique.
-    let seller_forms =
-        pms_wallet::spend_address_forms(hrp, &seller_wallet.public_key_hex, &seller_wallet.x25519_pub_hex);
-    let buyer_forms =
-        pms_wallet::spend_address_forms(hrp, &buyer_wallet.public_key_hex, &buyer_wallet.x25519_pub_hex);
+    let seller_forms = pms_wallet::spend_address_forms(
+        hrp,
+        &seller_wallet.public_key_hex,
+        &seller_wallet.x25519_pub_hex,
+    );
+    let buyer_forms = pms_wallet::spend_address_forms(
+        hrp,
+        &buyer_wallet.public_key_hex,
+        &buyer_wallet.x25519_pub_hex,
+    );
 
     // 2) Montants + sanity (le validateur re-vérifie tout au consensus).
     let max_amount = Decimal::from(market::MAX_SETTLEMENT_AMOUNT);
@@ -270,28 +277,27 @@ pub async fn market_settle(
     // 3) Politique royalty de l'ASSET VENDU (registre) → montant + bénéficiaire.
     //    Pas de politique → royalty 0 (swap atomique pur). Décimales du prix
     //    résolues via le MÊME chemin que le validateur (aucune divergence).
-    let (royalty, beneficiary) = match resolve_meta(&state, &req.asset_sold)
-        .and_then(|m| m.effective_royalty())
-    {
-        Some((bps, b)) => {
-            let price_dec_places = market::price_decimals(
-                req.price_asset
-                    .as_deref()
-                    .and_then(|a| resolve_meta(&state, a))
-                    .map(|m| m.decimals),
-            );
-            // Shares the validator's exact formula; None = overflow (rejected there too).
-            match market::compute_royalty(price, bps, price_dec_places) {
-                Some(r) => (r, Some(b)),
-                None => {
-                    return Err(ApiError::InvalidAmount {
-                        reason: "price too large: royalty computation overflow".into(),
-                    });
+    let (royalty, beneficiary) =
+        match resolve_meta(&state, &req.asset_sold).and_then(|m| m.effective_royalty()) {
+            Some((bps, b)) => {
+                let price_dec_places = market::price_decimals(
+                    req.price_asset
+                        .as_deref()
+                        .and_then(|a| resolve_meta(&state, a))
+                        .map(|m| m.decimals),
+                );
+                // Shares the validator's exact formula; None = overflow (rejected there too).
+                match market::compute_royalty(price, bps, price_dec_places) {
+                    Some(r) => (r, Some(b)),
+                    None => {
+                        return Err(ApiError::InvalidAmount {
+                            reason: "price too large: royalty computation overflow".into(),
+                        });
+                    }
                 }
             }
-        }
-        None => (Decimal::ZERO, None),
-    };
+            None => (Decimal::ZERO, None),
+        };
     let net_to_seller = price - royalty;
 
     // 4) Frais de gas (PMS, brûlé) — calculé sur le prix, comme un transfert.
@@ -310,14 +316,15 @@ pub async fn market_settle(
 
     // 5) Sélection des UTXOs.
     // 5.a) Item du VENDEUR.
-    let (item_inputs, item_sum) = tx_helpers::select_utxos_multi(&adapter, &seller_forms, quantity, &sold)
-        .await
-        .map_err(|_| ApiError::InsufficientBalance {
-            addr: seller.clone(),
-            asset_id: sold.clone(),
-            requested: quantity.to_string(),
-            available: "0".into(),
-        })?;
+    let (item_inputs, item_sum) =
+        tx_helpers::select_utxos_multi(&adapter, &seller_forms, quantity, &sold)
+            .await
+            .map_err(|_| ApiError::InsufficientBalance {
+                addr: seller.clone(),
+                asset_id: sold.clone(),
+                requested: quantity.to_string(),
+                available: "0".into(),
+            })?;
     let item_change = item_sum - quantity;
 
     // 5.b) Paiement de l'ACHETEUR (+ gas selon l'asset de paiement).
@@ -375,7 +382,10 @@ pub async fn market_settle(
                 // contournerait l'inscription.
                 let buyer_id = pms_core::validations::ownership::address_identity(&buyer);
                 let allowed = |asset: &str| {
-                    state.store.is_sponsor_allowed(asset, &buyer_id).unwrap_or(false)
+                    state
+                        .store
+                        .is_sponsor_allowed(asset, &buyer_id)
+                        .unwrap_or(false)
                 };
                 use pms_economics::sponsored_gas::MarketSponsorCandidate;
                 let side = pms_economics::sponsored_gas::arbitrate_market_sponsor(
@@ -442,7 +452,11 @@ pub async fn market_settle(
     //    On mémorise combien d'inputs appartiennent au vendeur pour l'unlock.
     let seller_input_count = item_inputs.len();
     let mut tx_inputs: Vec<TxInput> = Vec::new();
-    for (oid, _, _) in item_inputs.iter().chain(pay_inputs.iter()).chain(gas_inputs.iter()) {
+    for (oid, _, _) in item_inputs
+        .iter()
+        .chain(pay_inputs.iter())
+        .chain(gas_inputs.iter())
+    {
         tx_inputs.push(TxInput { out: oid.clone() });
     }
 
@@ -465,7 +479,11 @@ pub async fn market_settle(
     }
     push(&seller, net_to_seller, price_asset.clone());
     // Change de paiement → acheteur (PMS natif : le gas est brûlé, in − out).
-    let pay_change = if pms_native_price { pay_sum - price - gas } else { pay_sum - price };
+    let pay_change = if pms_native_price {
+        pay_sum - price - gas
+    } else {
+        pay_sum - price
+    };
     push(&buyer, pay_change, price_asset.clone());
     // Change de gas PMS → acheteur (paiement en asset custom seulement).
     push(&buyer, gas_change, None);
@@ -486,12 +504,16 @@ pub async fn market_settle(
     // 9) Co-signature : le MÊME message est signé par les DEUX parties ; chaque
     //    input porte l'unlock de SON propriétaire (vendeur pour l'item, acheteur
     //    pour le paiement/gas) — appariement positionnel `input[i] ↔ unlock[i]`.
-    let seller_sig = seller_wallet.sign(&tx_hash).map_err(|e| ApiError::Internal {
-        reason: format!("seller sign: {e:?}"),
-    })?;
-    let buyer_sig = buyer_wallet.sign(&tx_hash).map_err(|e| ApiError::Internal {
-        reason: format!("buyer sign: {e:?}"),
-    })?;
+    let seller_sig = seller_wallet
+        .sign(&tx_hash)
+        .map_err(|e| ApiError::Internal {
+            reason: format!("seller sign: {e:?}"),
+        })?;
+    let buyer_sig = buyer_wallet
+        .sign(&tx_hash)
+        .map_err(|e| ApiError::Internal {
+            reason: format!("buyer sign: {e:?}"),
+        })?;
     let unlocks: Vec<Unlock> = (0..unsigned.inputs.len())
         .map(|i| {
             if i < seller_input_count {
@@ -501,7 +523,10 @@ pub async fn market_settle(
             }
         })
         .collect();
-    let signed = Transaction { unlocks, ..unsigned };
+    let signed = Transaction {
+        unlocks,
+        ..unsigned
+    };
 
     // 10) Payload MarketSettle (PLAIN) + forge bloc Coordinator + persist.
     let payload = PlainPayload::MarketSettle {

@@ -22,11 +22,7 @@ pub struct InternalHealthResp {
 /// With the Gateway's `SERVICES_MONITOR` polling every 20s, this caused
 /// repeated OOM kills on 7 GB Docker containers.
 pub async fn internal_health(State(app): State<AppState>) -> impl IntoResponse {
-    let count = app
-        .store
-        .block_count_estimate()
-        .await
-        .unwrap_or(0) as usize;
+    let count = app.store.block_count_estimate().await.unwrap_or(0) as usize;
     Json(InternalHealthResp {
         status: "ok".into(),
         block_count: count,

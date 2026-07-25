@@ -160,7 +160,8 @@ where
         address: &str,
         asset_id: Option<&str>,
     ) -> rust_decimal::Decimal {
-        self.do_balance_by_address_and_asset(address, asset_id).await
+        self.do_balance_by_address_and_asset(address, asset_id)
+            .await
     }
 
     async fn utxos_by_address(
@@ -177,7 +178,11 @@ where
         target: rust_decimal::Decimal,
         limit: usize,
     ) -> (
-        Vec<(pms_types::OutputId, pms_types::TxOutput, rust_decimal::Decimal)>,
+        Vec<(
+            pms_types::OutputId,
+            pms_types::TxOutput,
+            rust_decimal::Decimal,
+        )>,
         rust_decimal::Decimal,
     ) {
         self.do_utxos_for_selection(address, asset_id, target, limit)

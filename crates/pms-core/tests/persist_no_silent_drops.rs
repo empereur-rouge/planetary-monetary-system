@@ -56,10 +56,7 @@ impl CountingFailStore {
 
 #[async_trait]
 impl DagStorage for CountingFailStore {
-    async fn append_blocks_batch(
-        &self,
-        blocks: &[pms_storage::BlockWrite<'_>],
-    ) -> Result<usize> {
+    async fn append_blocks_batch(&self, blocks: &[pms_storage::BlockWrite<'_>]) -> Result<usize> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         if n < self.fail_first {
             return Err(anyhow!("injected transient failure (call #{n})"));

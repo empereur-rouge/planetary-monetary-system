@@ -206,7 +206,6 @@ pub async fn wallet_send_tx(
 
     match persist_result {
         Ok(PutResult::Inserted) => {
-
             // Index activity for encrypted payload (both untyped + typed).
             // Plain payloads are indexed automatically in append_block_atomic_with_utxo,
             // but encrypted payloads need explicit indexing since the coordinator
@@ -224,12 +223,16 @@ pub async fn wallet_send_tx(
                     }
                 }
                 let precomputed = pms_storage::helpers::precompute_all_items(
-                    &plain, &addrs, sender_addr.as_deref(),
+                    &plain,
+                    &addrs,
+                    sender_addr.as_deref(),
                 );
-                if let Err(e) = state
-                    .store
-                    .write_addr_activity_entries_with_categories(&wb.id, &addrs, &typed, Some(&precomputed))
-                {
+                if let Err(e) = state.store.write_addr_activity_entries_with_categories(
+                    &wb.id,
+                    &addrs,
+                    &typed,
+                    Some(&precomputed),
+                ) {
                     tracing::warn!("addr_activity index for encrypted block: {e}");
                 }
             }
@@ -465,11 +468,19 @@ pub async fn prepare_tx(
     let mut tx_outputs: Vec<TxOutput> = Vec::new();
 
     // Output destination
-    tx_outputs.push(TxOutput::new(req.to.clone(), amount_dec.to_string(), req.asset_id.clone()));
+    tx_outputs.push(TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        req.asset_id.clone(),
+    ));
 
     // Outputs frais de transfert (smart contract) — même asset que le transfert
     for fee_result in &transfer_fees {
-        tx_outputs.push(TxOutput::new(fee_result.beneficiary_address.clone(), fee_result.fee_amount.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            fee_result.beneficiary_address.clone(),
+            fee_result.fee_amount.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // Change (retour vers l'expéditeur) — same asset as the transfer.
@@ -477,13 +488,21 @@ pub async fn prepare_tx(
     // est minoré du frais → `in − out = fee` (brûlé).
     let change = selected_sum - total_needed;
     if change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(req.from.clone(), change.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            req.from.clone(),
+            change.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // PMS change (only for custom token transfers where we also spent PMS for fees).
     // `pms_change = pms_sum − fee_dec` : le frais PMS est brûlé (pas d'output).
     if pms_change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(req.from.clone(), pms_change.to_string(), None,));
+        tx_outputs.push(TxOutput::new(
+            req.from.clone(),
+            pms_change.to_string(),
+            None,
+        ));
     }
 
     // ════════════════════════════════════════════════════════════════════════

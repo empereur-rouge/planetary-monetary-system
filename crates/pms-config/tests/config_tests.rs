@@ -174,9 +174,15 @@ fn test_p2p_config_custom_values() {
     }"#;
 
     let p2p: P2pConfig = serde_json::from_str(json).unwrap();
-    println!("custom: max_connections={} per_peer_queue_cap={} max_orphans={} max_inflight_requests={} max_parent_deps={} max_peer_retries={}",
-        p2p.max_connections, p2p.per_peer_queue_cap, p2p.max_orphans,
-        p2p.max_inflight_requests, p2p.max_parent_deps, p2p.max_peer_retries);
+    println!(
+        "custom: max_connections={} per_peer_queue_cap={} max_orphans={} max_inflight_requests={} max_parent_deps={} max_peer_retries={}",
+        p2p.max_connections,
+        p2p.per_peer_queue_cap,
+        p2p.max_orphans,
+        p2p.max_inflight_requests,
+        p2p.max_parent_deps,
+        p2p.max_peer_retries
+    );
     assert_eq!(p2p.known_peers, "node1:8443");
     assert_eq!(p2p.max_connections, 512);
     assert_eq!(p2p.per_peer_queue_cap, 5_000);
@@ -300,8 +306,7 @@ fn deployed_configs_keep_tightened_rate_limits() {
             println!("{name}: SKIP (non déployé)");
             continue;
         }
-        let text =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("lecture {name}: {e}"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("lecture {name}: {e}"));
         let val: toml::Value =
             toml::from_str(&text).unwrap_or_else(|e| panic!("parse {name}: {e}"));
         let Some(limits) = val.get("limits") else {
@@ -355,8 +360,7 @@ fn deploy_scripts_overwrite_xff() {
         "scripts/upgrade-mainnet.sh",
     ] {
         let path = format!("{root}/{script}");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("lecture {path}: {e}"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("lecture {path}: {e}"));
         let has_overwrite = text.contains("header_up X-Forwarded-For {remote_host}");
         let has_reverse_proxy = text.contains("reverse_proxy https://pms-gateway:8443");
         println!(

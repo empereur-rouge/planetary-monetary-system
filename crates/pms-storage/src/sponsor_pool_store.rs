@@ -41,12 +41,7 @@ pub trait SponsorPoolStorage: Send + Sync {
     /// une seule fois par asset, sinon recréer un asset la re-créditerait.
     ///
     /// Renvoie `true` si un pool a été créé.
-    fn ensure_sponsor_pool(
-        &self,
-        asset_id: &str,
-        franchise: Decimal,
-        now_ms: i64,
-    ) -> Result<bool> {
+    fn ensure_sponsor_pool(&self, asset_id: &str, franchise: Decimal, now_ms: i64) -> Result<bool> {
         if self.get_sponsor_pool(asset_id)?.is_some() {
             return Ok(false);
         }

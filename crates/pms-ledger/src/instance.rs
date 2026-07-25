@@ -74,10 +74,12 @@ impl LedgerInstance {
             ),
         }
 
-        store
-            .ensure_schema()
-            .await
-            .with_context(|| format!("schema migration failed for ledger '{}' — refusing to start with outdated schema", def.id))?;
+        store.ensure_schema().await.with_context(|| {
+            format!(
+                "schema migration failed for ledger '{}' — refusing to start with outdated schema",
+                def.id
+            )
+        })?;
 
         // Load frozen addresses into in-memory cache (O(1) lookups on hot path)
         if let Err(e) = store.load_frozen_cache() {
@@ -143,7 +145,9 @@ impl LedgerInstance {
                             "Ledger '{}': DAG version downgrade not supported. \
                              Stored: {}, Binary: {}. \
                              This data was created with a newer version. Please upgrade the software.",
-                            def.id, stored, current
+                            def.id,
+                            stored,
+                            current
                         );
                     }
                     VersionCheck::MajorMismatch => {
@@ -151,7 +155,9 @@ impl LedgerInstance {
                             "Ledger '{}': DAG version MAJOR mismatch. \
                              Stored: {}, Binary: {}. \
                              Breaking changes detected. Manual migration or fresh DB required.",
-                            def.id, stored, current
+                            def.id,
+                            stored,
+                            current
                         );
                     }
                 }
@@ -181,12 +187,8 @@ impl LedgerInstance {
         });
 
         // Adapter + UTXO bootstrap from RocksDB utxo CF (authoritative, never pruned)
-        let core_adapter = CoreAdapter::new(
-            dag.clone(),
-            store.clone(),
-            max_utxos,
-            Some(utxo_fallback),
-        );
+        let core_adapter =
+            CoreAdapter::new(dag.clone(), store.clone(), max_utxos, Some(utxo_fallback));
         {
             use std::sync::mpsc;
 
@@ -212,10 +214,7 @@ impl LedgerInstance {
             // and add().await resolves immediately (no lock contention).
             let mut utxo_count: usize = 0;
             while let Ok((txid, idx, uv)) = rx.recv() {
-                let oid = pms_types::OutputId {
-                    txid,
-                    index: idx,
-                };
+                let oid = pms_types::OutputId { txid, index: idx };
                 core_adapter.utxos.add(oid, uv.into_tx_output()).await;
                 utxo_count += 1;
                 if utxo_count % 100_000 == 0 {
@@ -227,9 +226,7 @@ impl LedgerInstance {
             producer
                 .join()
                 .map_err(|e| anyhow::anyhow!("UTXO stream thread panicked: {e:?}"))?
-                .with_context(|| {
-                    format!("UTXO stream iteration failed for ledger '{}'", def.id)
-                })?;
+                .with_context(|| format!("UTXO stream iteration failed for ledger '{}'", def.id))?;
 
             // When all UTXOs fit in cache, rebuild indexes from shard data (defensive).
             // When eviction occurred, skip rebuild — add() already computed correct caches.

@@ -4,7 +4,9 @@
 //! covering block persistence, tip management, child edges, finality,
 //! import/export, and batch operations.
 
-use crate::helpers::{be_to_ts, key_time_index, le_to_u64, now_ms_i64, parse_time_index_key, ts_to_be, u64_to_le};
+use crate::helpers::{
+    be_to_ts, key_time_index, le_to_u64, now_ms_i64, parse_time_index_key, ts_to_be, u64_to_le,
+};
 use crate::rocks_store::activity_index::make_utxo_key;
 use crate::rocks_store::store::RocksStore;
 use crate::{DagStorage, PutResult, StoredBlock, UtxoDelta};
@@ -635,7 +637,11 @@ impl DagStorage for RocksStore {
         let (bridge_lock, custodial_key) = block_anti_replay_markers(b);
         if let Some(lock_block_id) = bridge_lock {
             let cf_bridge_consumed = self.cf("bridge_consumed");
-            batch.put_cf(&cf_bridge_consumed, lock_block_id.as_bytes(), b.id.as_bytes());
+            batch.put_cf(
+                &cf_bridge_consumed,
+                lock_block_id.as_bytes(),
+                b.id.as_bytes(),
+            );
         }
         if let Some(consumed_key) = custodial_key {
             let cf_custodial = self.cf("custodial_mint_consumed");
@@ -835,7 +841,11 @@ impl DagStorage for RocksStore {
             let (bridge_lock, custodial_key) = block_anti_replay_markers(b);
             if let Some(lock_block_id) = bridge_lock {
                 let cf_bridge_consumed = self.cf("bridge_consumed");
-                batch.put_cf(&cf_bridge_consumed, lock_block_id.as_bytes(), b.id.as_bytes());
+                batch.put_cf(
+                    &cf_bridge_consumed,
+                    lock_block_id.as_bytes(),
+                    b.id.as_bytes(),
+                );
             }
             if let Some(consumed_key) = custodial_key {
                 let cf_custodial = self.cf("custodial_mint_consumed");
@@ -850,7 +860,11 @@ impl DagStorage for RocksStore {
             if !w.sponsor_pools.is_empty() {
                 let cf_pools = self.cf("sponsor_pools");
                 for pool in w.sponsor_pools {
-                    batch.put_cf(&cf_pools, pool.asset_id.as_bytes(), &serde_json::to_vec(pool)?);
+                    batch.put_cf(
+                        &cf_pools,
+                        pool.asset_id.as_bytes(),
+                        &serde_json::to_vec(pool)?,
+                    );
                 }
             }
 
@@ -877,8 +891,7 @@ impl DagStorage for RocksStore {
                     batch.put_cf(&cf_count, p_bytes, u64_to_le(*new_count));
                 }
 
-                let mut edge_key =
-                    Vec::with_capacity(p.len() + 1 + b.id.len());
+                let mut edge_key = Vec::with_capacity(p.len() + 1 + b.id.len());
                 edge_key.extend_from_slice(p_bytes);
                 edge_key.push(0);
                 edge_key.extend_from_slice(b.id.as_bytes());
@@ -949,10 +962,7 @@ impl DagStorage for RocksStore {
     /// Persist the activity-index entries for a batch of blocks in a
     /// single `WriteBatch`. Called by the dedicated activity-writer
     /// background task — see `pms_core::background_activity`.
-    async fn append_activity_batch(
-        &self,
-        blocks: &[(&StoredBlock, i64)],
-    ) -> Result<usize> {
+    async fn append_activity_batch(&self, blocks: &[(&StoredBlock, i64)]) -> Result<usize> {
         use rocksdb::WriteBatch;
 
         if blocks.is_empty() {

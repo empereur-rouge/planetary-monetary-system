@@ -209,7 +209,10 @@ async fn a_to_b_through_coordinator_via_send_tx_http() {
         StatusCode::CREATED,
         "coordinator must accept A's signed tx and wrap it in a block"
     );
-    assert!(block_id.is_some(), "coordinator must return the new block id");
+    assert!(
+        block_id.is_some(),
+        "coordinator must return the new block id"
+    );
 
     // ── 8. Assert the funds moved, with full conservation. ─────────────────
     let bob_final = poll_balance(&http, &base, &bob_addr, amount).await;
@@ -229,7 +232,10 @@ async fn a_to_b_through_coordinator_via_send_tx_http() {
     );
     println!("─────────────────────────────────────────────");
 
-    assert_eq!(bob_final, amount, "Bob must receive exactly the sent amount");
+    assert_eq!(
+        bob_final, amount,
+        "Bob must receive exactly the sent amount"
+    );
     assert_eq!(
         alice_final, expected_alice,
         "Alice's change must equal funded − amount − fee"
@@ -275,11 +281,13 @@ async fn a_to_b_with_coordinator_sharding_fee_burned() {
     const SHARDS: u32 = 4;
     // Derive the SAME shard addresses the engine will use (deterministic from
     // node_wallet), so we can assert where the fee lands.
-    let shard_wallets =
-        pms_wallet::shard_derivation::derive_coord_shard_set(&node_wallet, SHARDS)
-            .expect("derive coord shards");
+    let shard_wallets = pms_wallet::shard_derivation::derive_coord_shard_set(&node_wallet, SHARDS)
+        .expect("derive coord shards");
     let shard_addrs: Vec<String> = shard_wallets.iter().map(|w| w.get_address(&hrp)).collect();
-    println!("[E2E-shard] {} coordinator shard addresses derived", shard_addrs.len());
+    println!(
+        "[E2E-shard] {} coordinator shard addresses derived",
+        shard_addrs.len()
+    );
 
     // Sharding ON. No admin fee address needed — the fee goes to a shard.
     let ctx = make_test_ctx_with_admin_sharded(vec![], vec![node_pk], SHARDS)
@@ -358,10 +366,9 @@ async fn a_to_b_with_coordinator_sharding_fee_burned() {
     // Submit via the real CLI helper.
     let alice_xpk = alice.x25519_pub_hex.clone();
     let (_h, bob_xpk) = decode_address(&bob_addr).expect("decode bob");
-    let (status, block_id) =
-        pms_utils::send_tx_http_to(&base, &tx, &[alice_xpk, bob_xpk], true)
-            .await
-            .expect("send_tx_http_to");
+    let (status, block_id) = pms_utils::send_tx_http_to(&base, &tx, &[alice_xpk, bob_xpk], true)
+        .await
+        .expect("send_tx_http_to");
     println!("[E2E-shard] send_tx_http_to → {status} block={block_id:?}");
     assert_eq!(
         status,
@@ -390,7 +397,10 @@ async fn a_to_b_with_coordinator_sharding_fee_burned() {
     );
     println!("─────────────────────────────────────────────");
 
-    assert_eq!(bob_final, amount, "Bob must receive exactly the sent amount");
+    assert_eq!(
+        bob_final, amount,
+        "Bob must receive exactly the sent amount"
+    );
     assert_eq!(
         alice_final, expected_alice,
         "Alice's change must equal funded − amount − fee"
@@ -473,7 +483,11 @@ async fn faucet(
         .send()
         .await
         .unwrap();
-    assert!(r.status().is_success(), "faucet must succeed: {}", r.status());
+    assert!(
+        r.status().is_success(),
+        "faucet must succeed: {}",
+        r.status()
+    );
     let j: serde_json::Value = r.json().await.unwrap();
     j["block_id"].as_str().unwrap().to_string()
 }
@@ -510,10 +524,7 @@ async fn duplicate_input_cannot_inflate_via_encrypted_path() {
         index: 0,
     };
     let tx = Transaction {
-        inputs: vec![
-            TxInput { out: utxo.clone() },
-            TxInput { out: utxo.clone() },
-        ],
+        inputs: vec![TxInput { out: utxo.clone() }, TxInput { out: utxo.clone() }],
         outputs: vec![TxOutput::new(bob_addr.clone(), "200".to_string(), None)],
         fee: "0".to_string(),
         unlocks: vec![],
@@ -532,7 +543,11 @@ async fn duplicate_input_cannot_inflate_via_encrypted_path() {
     let bob_bal = get_balance(&http, &base, &bob_addr).await;
     let alice_bal = get_balance(&http, &base, &alice_addr).await;
     println!("[DUP-INPUT] after: alice={alice_bal} (expect 100)  bob={bob_bal} (expect 0)");
-    assert_eq!(bob_bal, Decimal::ZERO, "Bob must NOT receive inflated funds");
+    assert_eq!(
+        bob_bal,
+        Decimal::ZERO,
+        "Bob must NOT receive inflated funds"
+    );
     assert_eq!(
         alice_bal,
         Decimal::from(100u32),

@@ -2,9 +2,8 @@
 
 use super::{PeerState, Server};
 use crate::limits::{
-    HANDSHAKE_TIMEOUT_MS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES,
-    MAX_PARSE_ERRORS, PING_EVERY_MS, RATE_BURST,
-    RATE_MSGS_PER_SEC,
+    HANDSHAKE_TIMEOUT_MS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES, MAX_PARSE_ERRORS, PING_EVERY_MS,
+    RATE_BURST, RATE_MSGS_PER_SEC,
 };
 use crate::rate::TokenBucket;
 use pms_network::messages::NetMsg;
@@ -31,7 +30,6 @@ impl Server {
         let (r, w) = tokio::io::split(stream);
         self.handle_new_peer_from_io(r, w, sa, true).await // inbound = true
     }
-
 
     pub async fn handle_new_peer_tls(
         self: &Arc<Self>,
@@ -133,10 +131,8 @@ impl Server {
             // Wrap in BufWriter to batch multiple messages before flushing.
             // This reduces TLS record overhead from per-message to periodic (5ms).
             let mut writer = tokio::io::BufWriter::new(writer_io);
-            let mut flush_interval =
-                tokio::time::interval(Duration::from_millis(5));
-            flush_interval
-                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut flush_interval = tokio::time::interval(Duration::from_millis(5));
+            flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
                 tokio::select! {
@@ -428,7 +424,10 @@ impl Server {
                                 }
                             }
                             if !to_fetch.is_empty() {
-                                tracing::debug!(count = to_fetch.len(), "sending GetBlocks for missing tips");
+                                tracing::debug!(
+                                    count = to_fetch.len(),
+                                    "sending GetBlocks for missing tips"
+                                );
                                 let _ =
                                     this.unicast(&sa, NetMsg::GetBlocks { ids: to_fetch }).await;
                             }
@@ -443,5 +442,4 @@ impl Server {
 
         Ok(())
     }
-
 }

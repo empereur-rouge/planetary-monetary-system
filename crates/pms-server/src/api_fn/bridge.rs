@@ -66,7 +66,8 @@ pub fn from_address_control_proven(
         return false;
     }
     // La clé doit dériver vers from_address (preuve que c'est bien le propriétaire).
-    if !pms_core::validations::ownership::unlock_matches_address(from_pubkey_hex, &req.from_address) {
+    if !pms_core::validations::ownership::unlock_matches_address(from_pubkey_hex, &req.from_address)
+    {
         return false;
     }
     let msg = bridge_transfer_signing_message(
@@ -451,7 +452,14 @@ mod tests {
         let req = mk(&from);
         let ts = pms_utils::ts_ms() as i64;
         let msg = bridge_transfer_signing_message(
-            net, &req.from_ledger, &req.to_ledger, &req.from_address, &req.to_address, &req.amount, None, ts,
+            net,
+            &req.from_ledger,
+            &req.to_ledger,
+            &req.from_address,
+            &req.to_address,
+            &req.amount,
+            None,
+            ts,
         );
         let sig = owner.sign(&msg).unwrap();
 
@@ -481,7 +489,14 @@ mod tests {
         // Stale ts (valid sig over an old ts) → false (freshness window).
         let stale = ts - 3_600_000;
         let msg_stale = bridge_transfer_signing_message(
-            net, &req.from_ledger, &req.to_ledger, &req.from_address, &req.to_address, &req.amount, None, stale,
+            net,
+            &req.from_ledger,
+            &req.to_ledger,
+            &req.from_address,
+            &req.to_address,
+            &req.amount,
+            None,
+            stale,
         );
         let sig_stale = owner.sign(&msg_stale).unwrap();
         assert!(

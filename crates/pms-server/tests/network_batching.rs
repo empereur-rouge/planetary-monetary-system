@@ -103,8 +103,7 @@ impl NetDagAdapter for MockAdapter {
         Vec::new()
     }
 
-    async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {
-    }
+    async fn add_utxo(&self, _txid: String, _index: u32, _output: pms_types::TxOutput) {}
 
     async fn remove_utxo(&self, _output_id: &pms_types::OutputId) -> bool {
         false
@@ -226,7 +225,10 @@ async fn batching_delivers_all_enqueued_ids_exactly_once() -> Result<()> {
         10,
         "each id must be flushed exactly once (no loss/dup)"
     );
-    assert_eq!(got, expected, "all 10 enqueued ids must arrive in Inv batches");
+    assert_eq!(
+        got, expected,
+        "all 10 enqueued ids must arrive in Inv batches"
+    );
     assert!(
         invs.lock().unwrap().iter().all(|b| b.len() <= 100),
         "no batch may exceed max_batch=100"
@@ -338,7 +340,10 @@ async fn batching_no_loss_under_concurrent_enqueue() -> Result<()> {
 
     assert_eq!(received.len(), 500, "exactly 500 ids delivered (no loss)");
     assert_eq!(got.len(), 500, "no duplicate ids under concurrency");
-    assert_eq!(got, expected, "every enqueued id from every task must arrive");
+    assert_eq!(
+        got, expected,
+        "every enqueued id from every task must arrive"
+    );
     assert!(
         invs.lock().unwrap().iter().all(|b| b.len() <= 100),
         "no batch may exceed max_batch=100"

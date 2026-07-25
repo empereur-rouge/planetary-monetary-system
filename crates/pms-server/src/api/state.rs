@@ -2,14 +2,11 @@
 
 use crate::api_keys::SharedApiKeyStore;
 use crate::stats::Stats;
-use pms_config::{Settings, ServerConfig, TreasuryWallets};
+use pms_config::{ServerConfig, Settings, TreasuryWallets};
 use pms_storage::ContractStorage;
 use pms_storage::rocks_store::store::RocksStore;
 use pms_wallet::Wallet;
-use std::sync::{
-    Arc,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // RefundSink implementation for pms-contracts listener
@@ -43,7 +40,9 @@ impl pms_contracts::RefundSink for FeePoolRefundSink {
                 let pool = pool.clone();
                 let address = address.to_string();
                 tokio::spawn(async move {
-                    pool.write().await.add_burn_refund(&address, amount, asset_id);
+                    pool.write()
+                        .await
+                        .add_burn_refund(&address, amount, asset_id);
                 });
             }
         }

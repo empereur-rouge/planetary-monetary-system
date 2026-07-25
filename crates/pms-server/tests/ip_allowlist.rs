@@ -59,8 +59,16 @@ async fn out_of_allowlist_ip_rejected_403_code_1030() {
     let status = resp.status();
     let code = error_code(resp).await;
     println!("8.8.8.8 (out of 10/8), no token → {status} code={code:?}");
-    assert_eq!(status, StatusCode::FORBIDDEN, "out-of-allowlist IP must be 403");
-    assert_eq!(code, Some(1030), "must be IpNotAllowed (1030), not a token error");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "out-of-allowlist IP must be 403"
+    );
+    assert_eq!(
+        code,
+        Some(1030),
+        "must be IpNotAllowed (1030), not a token error"
+    );
 }
 
 #[tokio::test]
@@ -98,7 +106,11 @@ async fn in_allowlist_ip_without_token_rejected_401() {
         StatusCode::UNAUTHORIZED,
         "in-allowlist IP passes the IP gate, then fails the token gate → 401"
     );
-    assert_eq!(code, Some(1001), "must be MissingAuth (1001) — IP gate passed");
+    assert_eq!(
+        code,
+        Some(1001),
+        "must be MissingAuth (1001) — IP gate passed"
+    );
 }
 
 #[tokio::test]
@@ -148,17 +160,22 @@ async fn cidr_boundary_matching_through_real_middleware() {
     let in_status = in_edge.status();
     let in_code = error_code(in_edge).await;
     println!("10.255.255.255 (edge in 10/8) → {in_status} code={in_code:?}");
-    assert_eq!(in_status, StatusCode::UNAUTHORIZED, "10.255.255.255 is inside 10/8");
+    assert_eq!(
+        in_status,
+        StatusCode::UNAUTHORIZED,
+        "10.255.255.255 is inside 10/8"
+    );
     assert_eq!(in_code, Some(1001));
 
     // Première IP hors 10.0.0.0/8 → HORS plage → 403 IpNotAllowed.
-    let out_edge = app
-        .oneshot(admin_ping_req("11.0.0.0", None))
-        .await
-        .unwrap();
+    let out_edge = app.oneshot(admin_ping_req("11.0.0.0", None)).await.unwrap();
     let out_status = out_edge.status();
     let out_code = error_code(out_edge).await;
     println!("11.0.0.0 (just outside 10/8) → {out_status} code={out_code:?}");
-    assert_eq!(out_status, StatusCode::FORBIDDEN, "11.0.0.0 is outside 10/8");
+    assert_eq!(
+        out_status,
+        StatusCode::FORBIDDEN,
+        "11.0.0.0 is outside 10/8"
+    );
     assert_eq!(out_code, Some(1030));
 }

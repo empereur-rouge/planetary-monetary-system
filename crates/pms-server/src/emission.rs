@@ -177,7 +177,10 @@ impl std::fmt::Display for EmissionError {
             ),
             EmissionError::Persist(e) => write!(f, "emission counter persist failed: {}", e),
             EmissionError::MintDisabled => {
-                write!(f, "native PMS mint is disabled by governance (mint_enabled=false)")
+                write!(
+                    f,
+                    "native PMS mint is disabled by governance (mint_enabled=false)"
+                )
             }
         }
     }
@@ -375,7 +378,10 @@ mod tests {
             epoch_duration_sec: 86_400,
         };
         let budget = compute_epoch_budget(dec("1000"), p);
-        println!("T1 budget(supply=1000, target=2%/yr, epoch=1d) = {}", budget);
+        println!(
+            "T1 budget(supply=1000, target=2%/yr, epoch=1d) = {}",
+            budget
+        );
         assert_eq!(
             budget,
             dec("0.05479452"),
@@ -447,6 +453,9 @@ mod tests {
         let json = st.to_json().unwrap();
         println!("T_json persisted = {}", json);
         let back = EmissionEpochState::from_json(&json).unwrap();
-        assert_eq!(st, back, "le round-trip JSON doit être exact (Decimal en string)");
+        assert_eq!(
+            st, back,
+            "le round-trip JSON doit être exact (Decimal en string)"
+        );
     }
 }

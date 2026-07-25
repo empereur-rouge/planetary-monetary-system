@@ -154,7 +154,15 @@ async fn wrong_recipient_key_cannot_decrypt() -> Result<()> {
 
     // Genesis
     let g = Block::genesis(compute_block_id);
-    let gsb = mk_sb(g.id.clone(), vec![], &g.payload.clone().unwrap_or(PayloadEnvelope::Plain(PlainPayload::Genesis)), g.nonce, &meta);
+    let gsb = mk_sb(
+        g.id.clone(),
+        vec![],
+        &g.payload
+            .clone()
+            .unwrap_or(PayloadEnvelope::Plain(PlainPayload::Genesis)),
+        g.nonce,
+        &meta,
+    );
     let _ = store.append_block_atomic(&gsb).await?;
 
     // Wallet A (destinataire prévu) et Wallet B (intrus).
@@ -176,21 +184,33 @@ async fn wrong_recipient_key_cannot_decrypt() -> Result<()> {
     let env = PayloadEnvelope::Encrypted(enc);
     let id = compute_block_id(
         &parents,
-        &serde_json::to_string(&env).ok().and_then(|s| serde_json::from_str(&s).ok()),
+        &serde_json::to_string(&env)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok()),
         1,
     );
-    let _ = store.append_block_atomic(&mk_sb(id, parents, &env, 1, &meta)).await?;
+    let _ = store
+        .append_block_atomic(&mk_sb(id, parents, &env, 1, &meta))
+        .await?;
 
     // B tente de déchiffrer avec SA clé → 0 bloc (isolation cryptographique).
     let dec_b = scan_decrypt_recent_for_address(&*store, &b_sk, &b_addr, 200).await?;
     println!("wallet B (wrong key) decrypted {} blocks", dec_b.len());
-    assert_eq!(dec_b.len(), 0, "a foreign key must NOT decrypt A's encrypted block");
+    assert_eq!(
+        dec_b.len(),
+        0,
+        "a foreign key must NOT decrypt A's encrypted block"
+    );
 
     // Contrôle positif : A déchiffre bien le bloc (prouve qu'il est présent et
     // déchiffrable — donc le 0 ci-dessus vient de la crypto, pas d'une absence).
     let dec_a = scan_decrypt_recent_for_address(&*store, &a_sk, &a_addr, 200).await?;
     println!("wallet A (right key) decrypted {} blocks", dec_a.len());
-    assert_eq!(dec_a.len(), 1, "the intended recipient A must decrypt the block");
+    assert_eq!(
+        dec_a.len(),
+        1,
+        "the intended recipient A must decrypt the block"
+    );
 
     Ok(())
 }

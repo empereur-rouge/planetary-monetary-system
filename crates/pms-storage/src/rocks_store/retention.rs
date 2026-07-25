@@ -203,10 +203,7 @@ impl RocksStore {
     /// it automatically; require an explicit operator action with a
     /// specific cutoff. The whole point of the log is that it
     /// outlives day-to-day operations.
-    pub fn purge_compliance_log_before(
-        &self,
-        cutoff_ms: i64,
-    ) -> Result<ComplianceLogPurgeStats> {
+    pub fn purge_compliance_log_before(&self, cutoff_ms: i64) -> Result<ComplianceLogPurgeStats> {
         use crate::rocks_store::compliance_registry::ComplianceLogEntry;
 
         let cf = self.cf("compliance_log");
@@ -299,10 +296,7 @@ mod tests {
 
     fn count_cf(store: &RocksStore, cf_name: &str) -> usize {
         let cf = store.cf(cf_name);
-        store
-            .db
-            .iterator_cf(&cf, IteratorMode::Start)
-            .count()
+        store.db.iterator_cf(&cf, IteratorMode::Start).count()
     }
 
     #[tokio::test]
@@ -370,7 +364,11 @@ mod tests {
             });
             store
                 .db
-                .put_cf(&cf, block_id.as_bytes(), serde_json::to_vec(&entry).unwrap())
+                .put_cf(
+                    &cf,
+                    block_id.as_bytes(),
+                    serde_json::to_vec(&entry).unwrap(),
+                )
                 .unwrap();
         }
         assert_eq!(count_cf(&store, "compliance_log"), 3);

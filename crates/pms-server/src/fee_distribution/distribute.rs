@@ -143,7 +143,11 @@ pub async fn perform_fee_distribution(
         if *amount <= Decimal::ZERO {
             continue;
         }
-        all_outputs.push(TxOutput::new(wallet_address.clone(), amount.to_string(), asset_id.clone()));
+        all_outputs.push(TxOutput::new(
+            wallet_address.clone(),
+            amount.to_string(),
+            asset_id.clone(),
+        ));
         // Only count PMS-native refunds towards total_distributed (for stats)
         if asset_id.is_none() {
             total_distributed += *amount;
@@ -175,7 +179,11 @@ pub async fn perform_fee_distribution(
             };
 
             if let Some(target) = treasury_wallets.first() {
-                all_outputs.push(TxOutput::new(target.clone(), treasury_cut.to_string(), None));
+                all_outputs.push(TxOutput::new(
+                    target.clone(),
+                    treasury_cut.to_string(),
+                    None,
+                ));
                 total_distributed += treasury_cut;
                 node_pool_amount -= treasury_cut;
                 crate::metrics::FEES_DISTRIBUTED
@@ -238,8 +246,8 @@ pub async fn perform_fee_distribution(
                 .ledger_mgr
                 .as_ref()
                 .and_then(|mgr| mgr.get(&state.ledger_id))
-                .and_then(|inst| {
-                    match (&inst.def.owner_pubkey, &inst.def.owner_x25519_pubkey) {
+                .and_then(
+                    |inst| match (&inst.def.owner_pubkey, &inst.def.owner_x25519_pubkey) {
                         (Some(opk), Some(oxpk)) => {
                             match crate::api::serve::derive_address_from_keys(opk, oxpk, self_hrp) {
                                 Ok(addr) => Some((opk.clone(), addr)),
@@ -253,8 +261,8 @@ pub async fn perform_fee_distribution(
                             }
                         }
                         _ => None,
-                    }
-                })
+                    },
+                )
         } else {
             None
         };

@@ -89,10 +89,7 @@ pub enum ApiError {
     /// 2020 — Amount out of range, negative, or wrong format.
     InvalidAmount { reason: String },
     /// 2030 — A required field is missing or has an invalid value.
-    InvalidField {
-        field: &'static str,
-        reason: String,
-    },
+    InvalidField { field: &'static str, reason: String },
     /// 2040 — Body / parameter exceeded a configured size limit.
     TooLarge { kind: &'static str, limit: u64 },
 
@@ -311,10 +308,9 @@ impl ApiError {
                 // standard practice (Stripe does this).
                 format!("Insufficient permissions (required: {})", required)
             }
-            ApiError::ReadOnly { reason } => format!(
-                "Service temporarily unavailable ({}): retry in 30s",
-                reason
-            ),
+            ApiError::ReadOnly { reason } => {
+                format!("Service temporarily unavailable ({}): retry in 30s", reason)
+            }
 
             // Validation — specific (helps legit clients, no info leak).
             ApiError::MalformedJson(reason) => format!("Malformed JSON: {}", reason),
@@ -538,10 +534,9 @@ impl IntoResponse for ApiError {
         // ReadOnly attaches a Retry-After header so well-behaved HTTP
         // clients back off without parsing the body.
         if matches!(self, ApiError::ReadOnly { .. }) {
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static("30"),
-            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         }
 
         response
@@ -610,15 +605,27 @@ mod tests {
             ApiError::AddressFrozen("x".into()).code(),
             ApiError::Conflict("x".into()).code(),
             ApiError::GovernanceRejected { reason: "x".into() }.code(),
-            ApiError::RestrictedMode { surface: "custodial" }.code(),
+            ApiError::RestrictedMode {
+                surface: "custodial",
+            }
+            .code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
             ApiError::AuthorizationSignatureInvalid { reason: "x".into() }.code(),
             ApiError::RateLimited.code(),
-            ApiError::SponsorPoolEmpty { asset_id: "x".into() }.code(),
-            ApiError::SponsorQuotaExceeded { asset_id: "x".into() }.code(),
-            ApiError::SponsorNotEligible { asset_id: "x".into() }.code(),
+            ApiError::SponsorPoolEmpty {
+                asset_id: "x".into(),
+            }
+            .code(),
+            ApiError::SponsorQuotaExceeded {
+                asset_id: "x".into(),
+            }
+            .code(),
+            ApiError::SponsorNotEligible {
+                asset_id: "x".into(),
+            }
+            .code(),
             ApiError::SubscriptionInactive("x".into()).code(),
             ApiError::EmissionBudgetExhausted { reason: "x".into() }.code(),
             ApiError::MintDisabled.code(),
@@ -660,7 +667,8 @@ mod tests {
             // Forbidden: the internal reason may name the current royalty
             // beneficiary address — it MUST NOT leak into the public message.
             ApiError::Forbidden {
-                reason: "provided key is not the current royalty beneficiary 8e1benef_secret".into(),
+                reason: "provided key is not the current royalty beneficiary 8e1benef_secret"
+                    .into(),
             },
         ];
         for err in cases {

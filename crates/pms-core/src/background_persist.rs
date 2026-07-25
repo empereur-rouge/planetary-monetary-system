@@ -233,15 +233,13 @@ where
                         let batch_us = batch_elapsed.as_micros() as u64;
                         crate::metrics::PERSIST_CONSUMER_US.inc_by(batch_us);
                         crate::metrics::PERSIST_CONSUMER_BATCHES.inc();
-                        crate::metrics::PERSIST_CONSUMER_BLOCKS
-                            .inc_by(batch_size as u64);
+                        crate::metrics::PERSIST_CONSUMER_BLOCKS.inc_by(batch_size as u64);
                         // Histograms (v0.7.30) — let operators see the
                         // distribution of batch sizes + durations, not
                         // just the cumulative average. Critical for
                         // diagnosing whether the consumer is fsync-bound,
                         // compaction-bound, or genuinely idle.
-                        crate::metrics::PERSIST_CONSUMER_BATCH_SIZE
-                            .observe(batch_size as f64);
+                        crate::metrics::PERSIST_CONSUMER_BATCH_SIZE.observe(batch_size as f64);
                         crate::metrics::PERSIST_CONSUMER_BATCH_DURATION_MS
                             .observe(batch_elapsed.as_secs_f64() * 1000.0);
                         persisted_count += new_count as u64;

@@ -5,16 +5,16 @@
 //! `mod.rs` can remain thin.
 
 use super::helpers::plain_payload_type_str;
+use crate::CoreAdapter;
 use crate::crypto::crypto::verify_block_signature;
 use crate::validations::mint::validate_mint_security;
 use crate::validations::nft::validate_nft_action;
 use crate::validations::policy::validate_mint_policy;
-use crate::CoreAdapter;
 use anyhow::Result;
 use num_traits::ToPrimitive;
 use pms_event::PmsEvent;
-use pms_storage::store::PutResult;
 use pms_storage::coordinator_key_store::KeyRotationRecord;
+use pms_storage::store::PutResult;
 use pms_storage::{StoredBlock, UtxoDelta};
 use pms_types::{Block, PayloadEnvelope, PlainPayload};
 use pms_wire::WireBlock;
@@ -82,9 +82,8 @@ fn reconcile_bridge_mint(
                 o.address, lock.dest_address
             ));
         }
-        let amt = Decimal::from_str(&o.amount).map_err(|e| {
-            format!("bridge mint output amount '{}' unparseable: {e}", o.amount)
-        })?;
+        let amt = Decimal::from_str(&o.amount)
+            .map_err(|e| format!("bridge mint output amount '{}' unparseable: {e}", o.amount))?;
         if amt < Decimal::ZERO {
             return Err("bridge mint output amount is negative".to_string());
         }
@@ -214,7 +213,12 @@ where
         if assets.len() != 1 {
             return Ok(None);
         }
-        let asset_id = assets.iter().next().copied().unwrap_or_default().to_string();
+        let asset_id = assets
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or_default()
+            .to_string();
 
         let Some(pol) = self
             .store
@@ -432,14 +436,7 @@ where
         // payloads chiffrés via `validate_txutxo_full`. Un contrôle posé dans un
         // handler HTTP serait contourné par un bloc soumis directement ou reçu
         // d'un pair — exactement le piège que `CLAUDE.md` documente.
-        if self
-            .store
-            .get_runtime_config()
-            .map(|c| c.restricted_mode)
-            .unwrap_or(false)
-        {
-            self.enforce_acceptor_only(tx, &tx_input_outputs, policy)?;
-        }
+        self.enforce_transfer_policy(tx, &tx_input_outputs, policy)?;
 
         Ok(tx_input_outputs)
     }
@@ -467,18 +464,31 @@ where
     /// Une erreur de lecture du registre vaut « non inscrit » : en mode restreint,
     /// on refuse la transaction plutôt que d'ouvrir la boucle sur un incident de
     /// stockage.
-    fn enforce_acceptor_only(
+    fn enforce_transfer_policy(
         &self,
         tx: &pms_types::Transaction,
         tx_input_outputs: &[pms_types::TxOutput],
         policy: &crate::ValidatePolicy,
     ) -> Result<(), String> {
-        use pms_storage::AcceptorStorage;
         use std::collections::HashSet;
 
-        let ident = |a: &str| crate::validations::ownership::address_identity(a);
+        // Le mode GLOBAL contraint toutes les sorties ; sinon seules celles dont
+        // l'ACTIF est gravé le sont (2.10 P4).
+        let global = self
+            .store
+            .get_runtime_config()
+            .map(|c| c.restricted_mode)
+            .unwrap_or(false);
 
-        // Identités qui financent la transaction : elles ont droit au rendu.
+        // Court-circuit du chemin chaud : hors mode global, une transaction qui ne
+        // porte que du PMS natif (`asset_id = None`) ne peut être contrainte par
+        // aucune politique d'actif — le natif n'a pas de `TokenMetadata`. On évite
+        // ainsi toute lecture de registre sur le cas le plus fréquent.
+        if !global && tx.outputs.iter().all(|o| o.asset_id.is_none()) {
+            return Ok(());
+        }
+
+        let ident = |a: &str| crate::validations::ownership::address_identity(a);
         let senders: HashSet<String> = tx_input_outputs.iter().map(|o| ident(&o.address)).collect();
         // Adresses de frais, normalisées comme tout le reste : la config les
         // porte en bech32m alors qu'une sortie peut viser la forme pubkey-hex.
@@ -489,6 +499,19 @@ where
             .collect();
 
         for out in &tx.outputs {
+            // Politique de l'actif porté par CETTE sortie. Fail-open à `Open` sur
+            // erreur de lecture : c'est le mode global qui est le filet de
+            // sécurité du réseau, et un actif non gravé n'a rien à contraindre.
+            let asset_restricted = out
+                .asset_id
+                .as_deref()
+                .and_then(|a| self.resolve_asset_metadata(a))
+                .map(|m| m.transfer_policy.is_acceptors_only())
+                .unwrap_or(false);
+            if !global && !asset_restricted {
+                continue;
+            }
+
             let identity = ident(&out.address);
             if senders.contains(&identity) {
                 continue; // rendu de monnaie
@@ -499,8 +522,15 @@ where
             if self.store.is_acceptor(&identity).unwrap_or(false) {
                 continue; // accepteur inscrit
             }
+            // Le message distingue les deux origines : un intégrateur doit savoir
+            // s'il attend 45 jours (mode réseau) ou si c'est définitif (actif gravé).
+            let origin = if asset_restricted {
+                "asset transfer policy (AcceptorsOnly, irreversible)"
+            } else {
+                "restricted mode"
+            };
             return Err(format!(
-                "restricted mode: recipient is not a registered acceptor: {}",
+                "{origin}: recipient is not a registered acceptor: {}",
                 out.address
             ));
         }
@@ -902,14 +932,11 @@ where
                         // Le supply cache n'est interrogé que si une cap OU un
                         // collatéral existe — validate_custom_asset_mints
                         // traite une entrée absente comme ZERO.
-                        if meta
-                            .as_ref()
-                            .is_some_and(|m| m.max_supply.is_some() || m.collateral_address.is_some())
-                        {
-                            let (supply, _count) = self
-                                .utxos
-                                .circulating_supply_by_asset(Some(asset_id))
-                                .await;
+                        if meta.as_ref().is_some_and(|m| {
+                            m.max_supply.is_some() || m.collateral_address.is_some()
+                        }) {
+                            let (supply, _count) =
+                                self.utxos.circulating_supply_by_asset(Some(asset_id)).await;
                             circulating.insert(asset_id.clone(), supply);
                         }
                         // Mint collatéralisé (2.3 v2) : somme des UTXOs de
@@ -918,8 +945,7 @@ where
                         // d'UTXOs, lookup par-mint (pas le hot path tx).
                         if let Some(m) = meta.as_ref() {
                             if let Some(reserve_addr) = &m.collateral_address {
-                                let reserve_utxos =
-                                    self.utxos.utxos_by_address(reserve_addr).await;
+                                let reserve_utxos = self.utxos.utxos_by_address(reserve_addr).await;
                                 let locked = crate::validations::mint::sum_locked_collateral(
                                     &reserve_utxos,
                                     &m.collateral_asset_id,
@@ -1016,15 +1042,22 @@ where
             // (a) Structure : outputs non vides, TOUS sur `asset_id` (jamais natif
             //     ni un autre asset), conditions de dépense bien formées.
             if outputs.is_empty() {
-                return Ok(PutResult::Rejected("custodial mint: no outputs".to_string()));
+                return Ok(PutResult::Rejected(
+                    "custodial mint: no outputs".to_string(),
+                ));
             }
-            if outputs.iter().any(|o| o.asset_id.as_deref() != Some(asset_id.as_str())) {
+            if outputs
+                .iter()
+                .any(|o| o.asset_id.as_deref() != Some(asset_id.as_str()))
+            {
                 return Ok(PutResult::Rejected(
                     "custodial mint: every output must carry the declared asset_id (native/other asset forbidden)".to_string(),
                 ));
             }
             if let Err(e) = crate::validations::conditions::validate_output_conditions(outputs) {
-                return Ok(PutResult::Rejected(format!("custodial mint output condition: {e}")));
+                return Ok(PutResult::Rejected(format!(
+                    "custodial mint output condition: {e}"
+                )));
             }
 
             // (b) Résolution FAIL-CLOSED : l'asset DOIT être enregistré (token OU
@@ -1377,9 +1410,8 @@ where
                 wb.id
             );
         }
-        if let Some(PayloadEnvelope::Plain(PlainPayload::GovernanceEnact {
-            proposal_id, ..
-        })) = &payload
+        if let Some(PayloadEnvelope::Plain(PlainPayload::GovernanceEnact { proposal_id, .. })) =
+            &payload
         {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1460,7 +1492,9 @@ where
                 pms_config::GovernanceStatus::Cancelled,
                 &wb.id,
             ) {
-                return Ok(PutResult::Rejected(format!("governance cancel failed: {e}")));
+                return Ok(PutResult::Rejected(format!(
+                    "governance cancel failed: {e}"
+                )));
             }
             tracing::info!(
                 "🏛️ Governance proposal {} CANCELLED (block {})",
@@ -1477,7 +1511,8 @@ where
             let valid_seg = |s: &str| {
                 !s.is_empty()
                     && s.len() <= 32
-                    && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             };
             if !valid_seg(&class.collection_id) || !valid_seg(&class.class_id) {
                 return Ok(PutResult::Rejected(
@@ -1499,7 +1534,9 @@ where
                 ));
             }
             if class.decimals > 18 {
-                return Ok(PutResult::Rejected("sft class: decimals must be <= 18".to_string()));
+                return Ok(PutResult::Rejected(
+                    "sft class: decimals must be <= 18".to_string(),
+                ));
             }
             if let Some(ms) = &class.max_supply {
                 // Doit être un décimal STRICTEMENT positif (parité avec
@@ -1537,9 +1574,10 @@ where
             // Rejeté ICI pour un message de consensus précis, ET re-vérifié par
             // `put_sft_class` (invariant de store) — un écrivain futur qui
             // court-circuiterait cet arm ne peut pas corrompre le registre.
-            if let Err(e) =
-                pms_types::validate_sponsor_fields(class.gas_rate.as_deref(), class.sponsor_limits.as_ref())
-            {
+            if let Err(e) = pms_types::validate_sponsor_fields(
+                class.gas_rate.as_deref(),
+                class.sponsor_limits.as_ref(),
+            ) {
                 return Ok(PutResult::Rejected(format!("sft class: {e}")));
             }
             // ANTI-SQUAT de collection (protocole 2.8, Q4) — la 1ʳᵉ classe d'une
@@ -1707,7 +1745,11 @@ where
                     }
                     tracing::info!(
                         "👑 Royalty updated (token {}): {:?} bps → {:?} v{} (block {})",
-                        asset_id, royalty_bps, royalty_beneficiary, next_version, wb.id
+                        asset_id,
+                        royalty_bps,
+                        royalty_beneficiary,
+                        next_version,
+                        wb.id
                     );
                 }
                 Ok(None) => match self.store.get_sft_class(asset_id) {
@@ -1720,7 +1762,11 @@ where
                         }
                         tracing::info!(
                             "👑 Royalty updated (SFT class {}): {:?} bps → {:?} v{} (block {})",
-                            asset_id, royalty_bps, royalty_beneficiary, next_version, wb.id
+                            asset_id,
+                            royalty_bps,
+                            royalty_beneficiary,
+                            next_version,
+                            wb.id
                         );
                     }
                     Ok(None) => {
@@ -1760,12 +1806,13 @@ where
             //     Renvoie le taux DÉJÀ parsé — le couloir (c) le réutilise tel
             //     quel, au lieu de re-parser la chaîne et de devoir inventer un
             //     repli sur l'échec.
-            let parsed_rate =
-                match pms_types::validate_sponsor_fields(gas_rate.as_deref(), sponsor_limits.as_ref())
-                {
-                    Ok(r) => r,
-                    Err(e) => return Ok(PutResult::Rejected(format!("sponsor policy: {e}"))),
-                };
+            let parsed_rate = match pms_types::validate_sponsor_fields(
+                gas_rate.as_deref(),
+                sponsor_limits.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(e) => return Ok(PutResult::Rejected(format!("sponsor policy: {e}"))),
+            };
 
             // (b) Politique COURANTE, fail-closed : un asset inconnu ou une
             // erreur de store REJETTE, jamais un "None" silencieux.
@@ -1847,7 +1894,11 @@ where
                     }
                     tracing::info!(
                         "⛽ Sponsor policy updated (token {}): mode={:?} rate={:?} v{} (block {})",
-                        asset_id, gas_sponsor_mode, gas_rate, next_version, wb.id
+                        asset_id,
+                        gas_sponsor_mode,
+                        gas_rate,
+                        next_version,
+                        wb.id
                     );
                 }
                 Ok(None) => match self.store.get_sft_class(asset_id) {
@@ -1861,7 +1912,11 @@ where
                         }
                         tracing::info!(
                             "⛽ Sponsor policy updated (SFT class {}): mode={:?} rate={:?} v{} (block {})",
-                            asset_id, gas_sponsor_mode, gas_rate, next_version, wb.id
+                            asset_id,
+                            gas_sponsor_mode,
+                            gas_rate,
+                            next_version,
+                            wb.id
                         );
                     }
                     Ok(None) => {
@@ -1958,17 +2013,13 @@ where
             for addr in add {
                 let identity = crate::validations::ownership::address_identity(addr);
                 if let Err(e) = self.store.set_sponsor_allowed(asset_id, &identity, true) {
-                    return Ok(PutResult::Rejected(format!(
-                        "sponsor allowlist store: {e}"
-                    )));
+                    return Ok(PutResult::Rejected(format!("sponsor allowlist store: {e}")));
                 }
             }
             for addr in remove {
                 let identity = crate::validations::ownership::address_identity(addr);
                 if let Err(e) = self.store.set_sponsor_allowed(asset_id, &identity, false) {
-                    return Ok(PutResult::Rejected(format!(
-                        "sponsor allowlist store: {e}"
-                    )));
+                    return Ok(PutResult::Rejected(format!("sponsor allowlist store: {e}")));
                 }
             }
 
@@ -1999,9 +2050,7 @@ where
                     )));
                 }
                 Err(e) => {
-                    return Ok(PutResult::Rejected(format!(
-                        "sponsor allowlist store: {e}"
-                    )));
+                    return Ok(PutResult::Rejected(format!("sponsor allowlist store: {e}")));
                 }
             }
             tracing::info!(
@@ -2024,7 +2073,6 @@ where
             ref remove,
         })) = payload
         {
-            use pms_storage::AcceptorStorage;
             // `remove` APRÈS `add` : une identité présente dans les deux listes
             // finit RETIRÉE. Repli fail-closed — face à une demande
             // contradictoire, on préfère un accepteur en moins qu'en trop.
@@ -2044,6 +2092,95 @@ where
                 "🏪 Acceptor registry updated: +{} -{} (block {})",
                 add.len(),
                 remove.len(),
+                wb.id
+            );
+        }
+
+        // ─── AssetTransferPolicySet (2.10 P4) : gravure à sens unique ───────
+        // Migration explicite d'un actif né OUVERT vers la politique restreinte.
+        // Trois refus, dans cet ordre : actif inconnu, signature invalide,
+        // signataire ≠ `creator`, actif DÉJÀ gravé.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::AssetTransferPolicySet {
+            ref asset_id,
+            ref auth_pubkey_hex,
+            ref auth_signature_b64,
+        })) = payload
+        {
+            let current = match self.resolve_asset_metadata_strict(asset_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "transfer policy: asset not found: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "transfer policy: asset lookup: {e}"
+                    )));
+                }
+            };
+            // Déjà gravé ⇒ refus. C'est ce qui rend l'opération une GRAVURE et
+            // non une bascule : appliquée deux fois, la seconde n'a pas lieu.
+            // Un rejeu de la signature capturée sur-DAG meurt donc ici, sans
+            // qu'un compteur anti-replay soit nécessaire.
+            if current.transfer_policy.is_acceptors_only() {
+                return Ok(PutResult::Rejected(format!(
+                    "transfer policy: already engraved (irreversible): {asset_id}"
+                )));
+            }
+            let msg = pms_types::asset_transfer_policy_signing_message(
+                &self.wire_meta.network_id,
+                asset_id,
+            );
+            if crate::validations::signature::verify_detached_signature(
+                msg.as_bytes(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            )
+            .is_err()
+            {
+                return Ok(PutResult::Rejected(
+                    "transfer policy: invalid authorization signature".to_string(),
+                ));
+            }
+            if !crate::validations::ownership::unlock_matches_address(
+                auth_pubkey_hex,
+                &current.creator,
+            ) {
+                return Ok(PutResult::Rejected(
+                    "transfer policy: signer is not the asset creator".to_string(),
+                ));
+            }
+
+            // Écriture, MÊME ordre de résolution que la lecture (token puis SFT).
+            let written = match self.store.get_token(asset_id) {
+                Ok(Some(mut meta)) => {
+                    meta.transfer_policy = pms_types::TransferPolicy::AcceptorsOnly;
+                    self.store.put_token(&meta).map(|_| true)
+                }
+                Ok(None) => match self.store.get_sft_class(asset_id) {
+                    Ok(Some(mut class)) => {
+                        class.transfer_policy = pms_types::TransferPolicy::AcceptorsOnly;
+                        self.store.put_sft_class(&class).map(|_| true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match written {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "transfer policy: asset vanished mid-apply: {asset_id}"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!("transfer policy store: {e}")));
+                }
+            }
+            tracing::info!(
+                "🔒 Transfer policy engraved AcceptorsOnly on {asset_id} (block {})",
                 wb.id
             );
         }
@@ -2393,8 +2530,8 @@ where
                     //     asset. Sans ce garde, un règlement pourrait brûler la
                     //     réserve d'un autre émetteur — ou n'importe quel UTXO.
                     Some(o) if o.address == reserve && o.asset_id.is_none() => {
-                        in_sum += rust_decimal::Decimal::from_str_exact(&o.amount)
-                            .unwrap_or_default();
+                        in_sum +=
+                            rust_decimal::Decimal::from_str_exact(&o.amount).unwrap_or_default();
                     }
                     Some(_) => {
                         return Ok(PutResult::Rejected(format!(
@@ -2402,9 +2539,7 @@ where
                         )));
                     }
                     None => {
-                        return Ok(PutResult::Rejected(
-                            "sponsor settle: unknown input".into(),
-                        ));
+                        return Ok(PutResult::Rejected("sponsor settle: unknown input".into()));
                     }
                 }
             }
@@ -2438,7 +2573,9 @@ where
                     )));
                 }
                 Err(e) => {
-                    return Ok(PutResult::Rejected(format!("sponsor settle pool read: {e}")));
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor settle pool read: {e}"
+                    )));
                 }
             };
             let burned = in_sum - out_sum;
@@ -2504,7 +2641,9 @@ where
                     )));
                 }
                 Err(e) => {
-                    return Ok(PutResult::Rejected(format!("sponsor withdraw pool read: {e}")));
+                    return Ok(PutResult::Rejected(format!(
+                        "sponsor withdraw pool read: {e}"
+                    )));
                 }
             };
 
@@ -2532,8 +2671,10 @@ where
                     "sponsor withdraw: invalid authorization signature".into(),
                 ));
             }
-            if !crate::validations::ownership::unlock_matches_address(auth_pubkey_hex, &meta.creator)
-            {
+            if !crate::validations::ownership::unlock_matches_address(
+                auth_pubkey_hex,
+                &meta.creator,
+            ) {
                 return Ok(PutResult::Rejected(
                     "sponsor withdraw: signer is not the asset creator".into(),
                 ));
@@ -2559,8 +2700,8 @@ where
             for inp in inputs {
                 match self.utxos.get(&inp.out).await {
                     Some(o) if o.address == reserve && o.asset_id.is_none() => {
-                        in_sum += rust_decimal::Decimal::from_str_exact(&o.amount)
-                            .unwrap_or_default();
+                        in_sum +=
+                            rust_decimal::Decimal::from_str_exact(&o.amount).unwrap_or_default();
                     }
                     Some(_) => {
                         return Ok(PutResult::Rejected(format!(
@@ -2568,7 +2709,9 @@ where
                         )));
                     }
                     None => {
-                        return Ok(PutResult::Rejected("sponsor withdraw: unknown input".into()));
+                        return Ok(PutResult::Rejected(
+                            "sponsor withdraw: unknown input".into(),
+                        ));
                     }
                 }
             }
@@ -2638,7 +2781,9 @@ where
                 ));
             };
             let Ok(price_dec) = rust_decimal::Decimal::from_str_exact(price) else {
-                return Ok(PutResult::Rejected("settlement: price not a decimal".to_string()));
+                return Ok(PutResult::Rejected(
+                    "settlement: price not a decimal".to_string(),
+                ));
             };
             // 3. Politique royalty de l'ASSET VENDU (registre) + décimales du prix.
             //    Résolution FAIL-CLOSED (audit F5) : une erreur store rejette (pas
@@ -2724,7 +2869,12 @@ where
                 let expected = match price_pol.as_deref() {
                     Some(pol) => {
                         pms_economics::sponsored_gas::quote_sponsored_gas(
-                            pol, price_dec, floor, ratio, Decimal::ONE, false,
+                            pol,
+                            price_dec,
+                            floor,
+                            ratio,
+                            Decimal::ONE,
+                            false,
                         )
                         .fee
                     }
@@ -3004,12 +3154,13 @@ where
         // Forme canonique des `create` du delta : un seul endroit construit
         // les tuples (block_id, index, output estampillé) — un futur payload
         // à UTXO ne peut pas oublier le stamp.
-        let stamped_creates = |outs: &[pms_types::TxOutput]| -> Vec<(String, u32, pms_types::TxOutput)> {
-            outs.iter()
-                .enumerate()
-                .map(|(i, out)| (sb.id.clone(), i as u32, stamp(out)))
-                .collect()
-        };
+        let stamped_creates =
+            |outs: &[pms_types::TxOutput]| -> Vec<(String, u32, pms_types::TxOutput)> {
+                outs.iter()
+                    .enumerate()
+                    .map(|(i, out)| (sb.id.clone(), i as u32, stamp(out)))
+                    .collect()
+            };
 
         let delta = if let Some(d) = external_delta {
             Some(d)
@@ -3321,15 +3472,23 @@ where
                     Ok(Some(p)) => p,
                     // Premier dépôt d'un asset créé avant 2.9, ou dont la
                     // franchise était désactivée : le pool naît vide.
-                    Ok(None) => pms_types_economics::SponsorPool::new(asset_id.clone(), now_ms as i64),
+                    Ok(None) => {
+                        pms_types_economics::SponsorPool::new(asset_id.clone(), now_ms as i64)
+                    }
                     Err(e) => {
-                        return Ok(PutResult::Rejected(format!("sponsor deposit pool read: {e}")));
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor deposit pool read: {e}"
+                        )));
                     }
                 };
                 pool.deposited += *credited;
                 tracing::info!(
                     "⛽ Sponsor pool credited: {} +{} → déposé={} disponible={} (block {})",
-                    asset_id, credited, pool.deposited, pool.available(), wb.id
+                    asset_id,
+                    credited,
+                    pool.deposited,
+                    pool.available(),
+                    wb.id
                 );
                 // Valeur ABSOLUE portée jusqu'au WriteBatch du bloc : un delta y
                 // serait écrasé si deux dépôts du même asset tombaient dans le
@@ -3361,7 +3520,10 @@ where
                 // honnêtes : le bloc est rejeté, mais leur unité serait partie.
                 // Une unité de quota ne doit être dépensée que par une
                 // transaction qui s'écrit réellement.
-                if self.sponsor_quota.would_exceed(asset_id, spender, per_address, now_ms) {
+                if self
+                    .sponsor_quota
+                    .would_exceed(asset_id, spender, per_address, now_ms)
+                {
                     crate::metrics::SPONSOR_REFUSALS
                         .with_label_values(&[asset_id.as_str(), "per_address_quota"])
                         .inc();
@@ -3398,9 +3560,7 @@ where
                     crate::metrics::SPONSOR_REFUSALS
                         .with_label_values(&[asset_id.as_str(), reason])
                         .inc();
-                    tracing::info!(
-                        "⛽ Sponsored gas refused for {asset_id}: {e:?} (fee={fee})"
-                    );
+                    tracing::info!("⛽ Sponsored gas refused for {asset_id}: {e:?} (fee={fee})");
                     return Ok(PutResult::Rejected(format!(
                         "sponsor charge refused for {asset_id}: {e:?}"
                     )));
@@ -3421,7 +3581,12 @@ where
                 crate::metrics::SPONSOR_QUOTA_ENTRIES.set(self.sponsor_quota.len() as i64);
                 tracing::debug!(
                     "⛽ Sponsored gas charged: {} −{} → disponible={} à_régler={} fenêtre={} (block {})",
-                    asset_id, fee, pool.available(), pool.settleable(), pool.window_spent, wb.id
+                    asset_id,
+                    fee,
+                    pool.available(),
+                    pool.settleable(),
+                    pool.window_spent,
+                    wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }
@@ -3436,13 +3601,19 @@ where
                         )));
                     }
                     Err(e) => {
-                        return Ok(PutResult::Rejected(format!("sponsor settle pool read: {e}")));
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor settle pool read: {e}"
+                        )));
                     }
                 };
                 pool.settled += *burned;
                 tracing::info!(
                     "⛽ Sponsor reserve settled: {} −{} brûlés → réglé={} dette={} (block {})",
-                    asset_id, burned, pool.settled, pool.settleable(), wb.id
+                    asset_id,
+                    burned,
+                    pool.settled,
+                    pool.settleable(),
+                    wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }
@@ -3457,7 +3628,9 @@ where
                         )));
                     }
                     Err(e) => {
-                        return Ok(PutResult::Rejected(format!("sponsor withdraw pool read: {e}")));
+                        return Ok(PutResult::Rejected(format!(
+                            "sponsor withdraw pool read: {e}"
+                        )));
                     }
                 };
                 pool.deposited -= *withdrawn;
@@ -3466,7 +3639,12 @@ where
                 pool.version = pool.version.saturating_add(1);
                 tracing::info!(
                     "⛽ Sponsor reserve withdrawn: {} −{} → déposé={} retirable={} v{} (block {})",
-                    asset_id, withdrawn, pool.deposited, pool.withdrawable(), pool.version, wb.id
+                    asset_id,
+                    withdrawn,
+                    pool.deposited,
+                    pool.withdrawable(),
+                    pool.version,
+                    wb.id
                 );
                 sponsor_pool_updates.push(pool);
             }
@@ -3680,8 +3858,7 @@ where
             let send_fut = self.persist_tx.send(job);
             tokio::pin!(send_fut);
 
-            let mut warn_interval =
-                tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut warn_interval = tokio::time::interval(std::time::Duration::from_secs(1));
             // `interval`'s first tick fires immediately; consume it so warnings
             // only start after ~1s of real blocking.
             warn_interval.tick().await;

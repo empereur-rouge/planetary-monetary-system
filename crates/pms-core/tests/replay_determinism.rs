@@ -38,7 +38,9 @@ type ConcreteAdapter = Arc<CoreAdapter<RocksStore>>;
 /// Adapter concret prod-like sur `store`, DAG genesis neuf. `max_utxos = 0`
 /// (illimité) pour que `rebuild_indexes` s'exécute au bootstrap (cf. instance.rs).
 fn adapter_on(store: Arc<RocksStore>) -> (Arc<ConcurrentDag>, ConcreteAdapter) {
-    let dag = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
+    let dag = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
     let adapter = CoreAdapter::new(dag.clone(), store, 0, None);
     (dag, adapter)
 }
@@ -77,9 +79,15 @@ fn build_scenario(genesis_id: &str, meta: &WireMeta) -> Scenario {
     // dépenser le mint de A dans le transfert).
     let admin = Wallet::from_seed(&[99u8; 32], None).unwrap();
     let addr_a = admin.get_address("8e");
-    let addr_b = Wallet::from_seed(&[11u8; 32], None).unwrap().get_address("8e");
-    let addr_c = Wallet::from_seed(&[22u8; 32], None).unwrap().get_address("8e");
-    let addr_d = Wallet::from_seed(&[33u8; 32], None).unwrap().get_address("8e");
+    let addr_b = Wallet::from_seed(&[11u8; 32], None)
+        .unwrap()
+        .get_address("8e");
+    let addr_c = Wallet::from_seed(&[22u8; 32], None)
+        .unwrap()
+        .get_address("8e");
+    let addr_d = Wallet::from_seed(&[33u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     let mint = |to: &str, amt: &str| {
         Some(PayloadEnvelope::Plain(PlainPayload::Mint {
@@ -96,7 +104,10 @@ fn build_scenario(genesis_id: &str, meta: &WireMeta) -> Scenario {
     let m3 = forge(vec![m2.id.clone()], 3, mint(&addr_c, "777"));
 
     // Transfert : A dépense l'UTXO du mint #1 (out 0 de m1) → 1000 vers D, fee 0.
-    let spend = OutputId { txid: m1.id.clone(), index: 0 };
+    let spend = OutputId {
+        txid: m1.id.clone(),
+        index: 0,
+    };
     let tx_unsigned = Transaction {
         inputs: vec![TxInput { out: spend }],
         outputs: vec![TxOutput::new(&addr_d, "1000", None)],
@@ -104,9 +115,19 @@ fn build_scenario(genesis_id: &str, meta: &WireMeta) -> Scenario {
         unlocks: vec![],
     };
     let tx = sign_tx_inputs(&admin, &tx_unsigned, &meta.network_id);
-    let t1 = forge(vec![m3.id.clone()], 4, Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx))));
+    let t1 = forge(
+        vec![m3.id.clone()],
+        4,
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx))),
+    );
 
-    Scenario { blocks: vec![m1, m2, m3, t1], addr_a, addr_b, addr_c, addr_d }
+    Scenario {
+        blocks: vec![m1, m2, m3, t1],
+        addr_a,
+        addr_b,
+        addr_c,
+        addr_d,
+    }
 }
 
 /// Persiste toute la séquence via l'adapter ; chaque persist doit Inserted.
@@ -146,7 +167,11 @@ async fn restart_adapter(store: Arc<RocksStore>) -> anyhow::Result<ConcreteAdapt
     let dag = Arc::new(ConcurrentDag::bootstrap_from_store::<RocksStore>(&store).await?);
     let store_for_fallback = store.clone();
     let fallback: UtxoFetcher = Arc::new(move |txid: &str, index: u32| {
-        store_for_fallback.get_utxo(txid, index).ok().flatten().map(|uv| uv.into_tx_output())
+        store_for_fallback
+            .get_utxo(txid, index)
+            .ok()
+            .flatten()
+            .map(|uv| uv.into_tx_output())
     });
     let adapter = CoreAdapter::new(dag, store.clone(), 0, Some(fallback));
     // Rehydrate le UTXO set RAM depuis la CF utxo persistée.
@@ -161,10 +186,7 @@ async fn restart_adapter(store: Arc<RocksStore>) -> anyhow::Result<ConcreteAdapt
 }
 
 /// Snapshot (A,B,C,D, supply native) des soldes d'un adapter.
-async fn balances(
-    a: &ConcreteAdapter,
-    s: &Scenario,
-) -> (String, String, String, String, String) {
+async fn balances(a: &ConcreteAdapter, s: &Scenario) -> (String, String, String, String, String) {
     (
         a.balance_by_address(&s.addr_a).await.to_string(),
         a.balance_by_address(&s.addr_b).await.to_string(),
@@ -211,16 +233,25 @@ async fn replay_from_store_reconstructs_identical_balances() -> anyhow::Result<(
     );
 
     // 1) Déterminisme total : B == A, champ par champ.
-    assert_eq!(replayed, live, "le replay depuis le store doit reconstruire EXACTEMENT les soldes live");
+    assert_eq!(
+        replayed, live,
+        "le replay depuis le store doit reconstruire EXACTEMENT les soldes live"
+    );
 
     // 2) Valeurs golden indépendantes (anti-tautologie #4) :
     //    A a dépensé son unique UTXO → 0 (PAS de fantôme du mint dépensé) ;
     //    B/C reçus par mint ; D reçu par transfert ; supply = 1000+2500+777.
-    assert_eq!(replayed.0, "0", "A : UTXO dépensé ne doit PAS ré-apparaître (no ghost)");
+    assert_eq!(
+        replayed.0, "0",
+        "A : UTXO dépensé ne doit PAS ré-apparaître (no ghost)"
+    );
     assert_eq!(replayed.1, "2500", "B : mint reçu");
     assert_eq!(replayed.2, "777", "C : mint reçu");
     assert_eq!(replayed.3, "1000", "D : transfert reçu (no lost utxo)");
-    assert_eq!(replayed.4, "4277", "supply native = somme des mints (transfert fee 0 ⇒ inchangée)");
+    assert_eq!(
+        replayed.4, "4277",
+        "supply native = somme des mints (transfert fee 0 ⇒ inchangée)"
+    );
 
     drop(tr); // garde explicite : le store a vécu jusqu'ici.
     Ok(())
@@ -249,10 +280,19 @@ async fn same_block_sequence_is_application_deterministic() -> anyhow::Result<()
 
     let b1 = balances(&a1, &scenario).await;
     let b2 = balances(&a2, &scenario).await;
-    println!("adapter#1 : A={} B={} C={} D={} supply={}", b1.0, b1.1, b1.2, b1.3, b1.4);
-    println!("adapter#2 : A={} B={} C={} D={} supply={}", b2.0, b2.1, b2.2, b2.3, b2.4);
+    println!(
+        "adapter#1 : A={} B={} C={} D={} supply={}",
+        b1.0, b1.1, b1.2, b1.3, b1.4
+    );
+    println!(
+        "adapter#2 : A={} B={} C={} D={} supply={}",
+        b2.0, b2.1, b2.2, b2.3, b2.4
+    );
 
-    assert_eq!(b1, b2, "deux applications indépendantes de la même séquence doivent coïncider");
+    assert_eq!(
+        b1, b2,
+        "deux applications indépendantes de la même séquence doivent coïncider"
+    );
     // Ancre golden (sinon b1==b2 passerait même si les deux régressaient à 0).
     assert_eq!(b1.3, "1000", "D reçoit 1000");
     assert_eq!(b1.4, "4277", "supply native = 4277");

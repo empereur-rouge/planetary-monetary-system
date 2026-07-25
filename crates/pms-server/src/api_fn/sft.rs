@@ -73,7 +73,9 @@ async fn forge_sft_block(
 ) -> Result<String, ApiError> {
     let parents = tx_helpers::get_block_parents(&state.store, &state.settings)
         .await
-        .map_err(|e| ApiError::Internal { reason: format!("parents: {e}") })?;
+        .map_err(|e| ApiError::Internal {
+            reason: format!("parents: {e}"),
+        })?;
     let wb = tx_helpers::forge_and_sign_block(
         Some(PayloadEnvelope::Plain(payload)),
         parents,
@@ -83,10 +85,15 @@ async fn forge_sft_block(
         Some(label),
     )
     .await
-    .map_err(|e| ApiError::Internal { reason: format!("forge: {e}") })?;
+    .map_err(|e| ApiError::Internal {
+        reason: format!("forge: {e}"),
+    })?;
     match tx_helpers::persist_and_broadcast(state, &wb).await {
         Ok(PutResult::Inserted) => Ok(wb.id),
-        Ok(PutResult::AlreadyExists) => Err(ApiError::AlreadyExists { kind: "block", id: wb.id }),
+        Ok(PutResult::AlreadyExists) => Err(ApiError::AlreadyExists {
+            kind: "block",
+            id: wb.id,
+        }),
         Ok(PutResult::Rejected(r)) => Err(ApiError::Conflict(format!("sft rejected: {r}"))),
         Err(e) => Err(ApiError::StorageError { reason: e }),
     }
@@ -104,6 +111,10 @@ pub async fn admin_create_sft_class(
     let coordinator_pk = state.node_wallet.encoded_public_key();
     req.sponsor.validate(&state)?;
     let class = SftClass {
+        // Tout actif naît OUVERT (2.10 P4). Le graver est un acte explicite
+        // et séparé (`AssetTransferPolicySet`) : un actif ne devient jamais
+        // restreint par un défaut de configuration.
+        transfer_policy: pms_types_payload::TransferPolicy::Open,
         asset_id: asset_id.clone(),
         collection_id: req.collection_id.clone(),
         class_id: req.class_id.clone(),
@@ -124,7 +135,12 @@ pub async fn admin_create_sft_class(
         sponsor_version: 0,
     };
     // La validation (format, asset_id==collection:class, unicité…) vit dans persist.
-    let block_id = forge_sft_block(&state, PlainPayload::SftClassCreate(class), "SftClassCreate").await?;
+    let block_id = forge_sft_block(
+        &state,
+        PlainPayload::SftClassCreate(class),
+        "SftClassCreate",
+    )
+    .await?;
     // Franchise d'amorçage (2.9 §7). Octroyée APRÈS le forge : c'est l'arm
     // consensus `SftClassCreate` qui écrit la classe au registre, donc avant ce
     // point l'asset n'existe pas encore.
@@ -146,7 +162,9 @@ pub async fn admin_mint_sft(
     // Fail-fast : refuser un `to` non canonique (typo bech32, pubkey tronquée…)
     // AVANT de forger le bloc — sinon fonds mintés mais indépensables.
     crate::api_fn::recipient::validate_recipient_address(&req.to)?;
-    let amount = Decimal::from_str_exact(&req.amount).ok().filter(|d| *d > Decimal::ZERO);
+    let amount = Decimal::from_str_exact(&req.amount)
+        .ok()
+        .filter(|d| *d > Decimal::ZERO);
     let Some(amount) = amount else {
         return Err(ApiError::InvalidField {
             field: "amount",
@@ -160,21 +178,40 @@ pub async fn admin_mint_sft(
     let class = state
         .store
         .get_sft_class(&req.asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?
-        .ok_or_else(|| ApiError::NotFound { kind: "sft class", id: req.asset_id.clone() })?;
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?
+        .ok_or_else(|| ApiError::NotFound {
+            kind: "sft class",
+            id: req.asset_id.clone(),
+        })?;
 
     // Pré-check du cap (la supply d'une classe SFT est publique → pas de fuite).
-    if let Some(max_supply) = class.max_supply.as_deref().and_then(|s| Decimal::from_str_exact(s).ok()) {
-        let (current, _) = state.srv.adapter_arc().circulating_supply_by_asset(Some(&req.asset_id)).await;
+    if let Some(max_supply) = class
+        .max_supply
+        .as_deref()
+        .and_then(|s| Decimal::from_str_exact(s).ok())
+    {
+        let (current, _) = state
+            .srv
+            .adapter_arc()
+            .circulating_supply_by_asset(Some(&req.asset_id))
+            .await;
         if current + amount > max_supply {
             return Err(ApiError::InvalidField {
                 field: "amount",
-                reason: format!("would exceed max_supply (current={current}, requested={amount}, max={max_supply})"),
+                reason: format!(
+                    "would exceed max_supply (current={current}, requested={amount}, max={max_supply})"
+                ),
             });
         }
     }
 
-    let outputs = vec![TxOutput::new(req.to.clone(), amount.to_string(), Some(req.asset_id.clone()))];
+    let outputs = vec![TxOutput::new(
+        req.to.clone(),
+        amount.to_string(),
+        Some(req.asset_id.clone()),
+    )];
     let block_id = forge_sft_block(&state, PlainPayload::Mint { outputs }, "SftMint").await?;
     Ok(Json(json!({
         "status": "ok",
@@ -186,11 +223,15 @@ pub async fn admin_mint_sft(
 }
 
 /// `GET /v1/sft/classes` — **public** : toutes les classes.
-pub async fn list_sft_classes(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub async fn list_sft_classes(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
     let classes = state
         .store
         .list_sft_classes()
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?;
     Ok(Json(json!({ "count": classes.len(), "classes": classes })))
 }
 
@@ -202,10 +243,14 @@ pub async fn get_sft_class(
     match state
         .store
         .get_sft_class(&asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?
-    {
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })? {
         Some(class) => Ok(Json(json!(class))),
-        None => Err(ApiError::NotFound { kind: "sft class", id: asset_id }),
+        None => Err(ApiError::NotFound {
+            kind: "sft class",
+            id: asset_id,
+        }),
     }
 }
 
@@ -217,6 +262,10 @@ pub async fn list_sft_collection(
     let classes = state
         .store
         .list_sft_classes_by_collection(&collection)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
-    Ok(Json(json!({ "collection": collection, "count": classes.len(), "classes": classes })))
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?;
+    Ok(Json(
+        json!({ "collection": collection, "count": classes.len(), "classes": classes }),
+    ))
 }

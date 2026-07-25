@@ -75,7 +75,11 @@ impl SponsorPolicyInput {
     /// dépaqueter les mêmes champs dans le même ordre, et un cinquième ne peut
     /// pas se tromper d'argument.
     pub fn validate(&self, state: &AppState) -> Result<(), ApiError> {
-        validate_sponsor_policy(state, self.gas_rate.as_deref(), self.sponsor_limits.as_ref())
+        validate_sponsor_policy(
+            state,
+            self.gas_rate.as_deref(),
+            self.sponsor_limits.as_ref(),
+        )
     }
 }
 
@@ -130,7 +134,9 @@ pub fn grant_bootstrap_franchise(state: &AppState, asset_id: &str) {
         .store
         .ensure_sponsor_pool(asset_id, franchise, pms_utils::ts_ms() as i64)
     {
-        Ok(true) => tracing::info!("⛽ Franchise d'amorçage : {asset_id} crédité de {franchise} PMS"),
+        Ok(true) => {
+            tracing::info!("⛽ Franchise d'amorçage : {asset_id} crédité de {franchise} PMS")
+        }
         // Pool déjà existant : la franchise n'est offerte qu'UNE fois par asset.
         Ok(false) => {}
         Err(e) => tracing::warn!("franchise d'amorçage {asset_id}: {e}"),
@@ -239,7 +245,13 @@ fn resolve_change(
         limits.as_ref(),
         current.sponsor_version,
     );
-    Ok(ResolvedChange { current, mode, gas_rate, limits, message_hex })
+    Ok(ResolvedChange {
+        current,
+        mode,
+        gas_rate,
+        limits,
+        message_hex,
+    })
 }
 
 /// `GET /v1/sponsor/policy/{asset_id}` — politique de sponsorisation courante.
@@ -361,7 +373,9 @@ pub async fn get_sponsor_pool(
     let pool = state
         .store
         .get_sponsor_pool(&asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?;
 
     let body = match pool {
         Some(p) => json!({
@@ -419,7 +433,8 @@ pub async fn sponsor_deposit(
     let depositor = wallet.get_address(hrp);
     // Formes-propriétaire équivalentes : du PMS minté vers la pubkey hex reste
     // dépensable pour un dépôt (fix « fonds piégés » v0.32.0).
-    let forms = pms_wallet::spend_address_forms(hrp, &wallet.public_key_hex, &wallet.x25519_pub_hex);
+    let forms =
+        pms_wallet::spend_address_forms(hrp, &wallet.public_key_hex, &wallet.x25519_pub_hex);
 
     // Le dépôt est une transaction PMS native : elle paie son propre frais,
     // comme n'importe quelle autre. Cotation par la MÊME fonction que les
@@ -456,13 +471,20 @@ pub async fn sponsor_deposit(
         outputs.push(TxOutput::new(depositor.clone(), change.to_string(), None));
     }
 
-    let unsigned = Transaction { inputs, outputs, fee: fee.to_string(), unlocks: vec![] };
+    let unsigned = Transaction {
+        inputs,
+        outputs,
+        fee: fee.to_string(),
+        unlocks: vec![],
+    };
     let msg = unsigned
         .signing_message(&state.settings.network.network_id)
-        .map_err(|e| ApiError::Internal { reason: format!("tx hash failed: {e}") })?;
-    let sig = wallet
-        .sign(&msg)
-        .map_err(|e| ApiError::Internal { reason: format!("signing failed: {e:?}") })?;
+        .map_err(|e| ApiError::Internal {
+            reason: format!("tx hash failed: {e}"),
+        })?;
+    let sig = wallet.sign(&msg).map_err(|e| ApiError::Internal {
+        reason: format!("signing failed: {e:?}"),
+    })?;
     let tx = Transaction {
         unlocks: crate::api_fn::tx_helpers::replicate_unlocks(
             &wallet.public_key_hex,
@@ -474,7 +496,10 @@ pub async fn sponsor_deposit(
 
     let block_id = forge_persist_plain(
         &state,
-        PlainPayload::SponsorDeposit { asset_id: req.asset_id.clone(), tx },
+        PlainPayload::SponsorDeposit {
+            asset_id: req.asset_id.clone(),
+            tx,
+        },
         "SponsorDeposit",
     )
     .await?;
@@ -510,13 +535,18 @@ mod tests {
     #[test]
     fn franchise_must_stay_below_the_token_creation_fee() {
         let cases = [
-            ("franchise saine",        dec("0.5"), dec("100"), Some(dec("0.5"))),
-            ("juste sous le coût",     dec("99.99999999"), dec("100"), Some(dec("99.99999999"))),
-            ("ÉGALE au coût",          dec("100"), dec("100"), None),
-            ("au-dessus du coût",      dec("150"), dec("100"), None),
-            ("coût de création nul",   dec("0.5"), dec("0"),   None),
-            ("franchise désactivée",   dec("0"),   dec("100"), None),
-            ("franchise négative",     dec("-1"),  dec("100"), None),
+            ("franchise saine", dec("0.5"), dec("100"), Some(dec("0.5"))),
+            (
+                "juste sous le coût",
+                dec("99.99999999"),
+                dec("100"),
+                Some(dec("99.99999999")),
+            ),
+            ("ÉGALE au coût", dec("100"), dec("100"), None),
+            ("au-dessus du coût", dec("150"), dec("100"), None),
+            ("coût de création nul", dec("0.5"), dec("0"), None),
+            ("franchise désactivée", dec("0"), dec("100"), None),
+            ("franchise négative", dec("-1"), dec("100"), None),
         ];
         println!("--- octroi de la franchise (franchise vs coût de création) ---");
         for (label, franchise, fee, expected) in cases {
@@ -536,7 +566,10 @@ mod tests {
     fn equality_is_already_farmable_hence_rejected() {
         assert_eq!(effective_franchise(dec("100"), dec("100")), None);
         // Un centième de PMS d'écart suffit à rendre le farming perdant.
-        assert_eq!(effective_franchise(dec("99.99"), dec("100")), Some(dec("99.99")));
+        assert_eq!(
+            effective_franchise(dec("99.99"), dec("100")),
+            Some(dec("99.99"))
+        );
     }
 }
 
@@ -582,7 +615,9 @@ async fn resolve_withdraw(
     let pool = state
         .store
         .get_sponsor_pool(&req.asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?
         .ok_or_else(|| ApiError::NotFound {
             kind: "sponsor pool",
             id: req.asset_id.clone(),
@@ -764,7 +799,12 @@ fn resolve_allowlist(
             reason: "au moins une adresse à inscrire ou à retirer".into(),
         });
     }
-    if req.add.iter().chain(&req.remove).any(|a| a.trim().is_empty()) {
+    if req
+        .add
+        .iter()
+        .chain(&req.remove)
+        .any(|a| a.trim().is_empty())
+    {
         return Err(ApiError::InvalidField {
             field: "add/remove",
             reason: "adresse vide".into(),
@@ -868,10 +908,13 @@ pub async fn get_sponsor_allowlist(
         kind: "asset",
         id: asset_id.clone(),
     })?;
-    let identities = state
-        .store
-        .list_sponsor_allowed(&asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?;
+    let identities =
+        state
+            .store
+            .list_sponsor_allowed(&asset_id)
+            .map_err(|e| ApiError::StorageError {
+                reason: e.to_string(),
+            })?;
     let allowlist_only = meta
         .sponsor_limits
         .map(|l| l.allowlist_only)

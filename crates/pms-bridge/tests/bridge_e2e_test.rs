@@ -278,7 +278,10 @@ async fn execute_transfer_rejects_unauthorized() -> Result<()> {
         asset_id: None,
     };
     let res = engine.execute_transfer(&req, false).await;
-    assert!(res.is_err(), "unauthorized bridge transfer must be rejected");
+    assert!(
+        res.is_err(),
+        "unauthorized bridge transfer must be rejected"
+    );
     let msg = res.unwrap_err().to_string();
     println!("unauthorized transfer rejected: {msg}");
     assert!(
@@ -546,7 +549,11 @@ async fn bridge_mint_replay_is_rejected() -> Result<()> {
     // async persist consumer in the same atomic batch as the mint block).
     let mut durable = false;
     for _ in 0..40 {
-        if nft_inst.store.is_bridge_lock_consumed(&resp.lock_block_id).await? {
+        if nft_inst
+            .store
+            .is_bridge_lock_consumed(&resp.lock_block_id)
+            .await?
+        {
             durable = true;
             break;
         }
@@ -583,7 +590,8 @@ async fn bridge_mint_replay_is_rejected() -> Result<()> {
     });
     // nonce 999 ⇒ a different block id than the original mint: this is a genuine
     // replay, not the idempotent same-block dedup path.
-    let replay_wb = forge_signed_wire_block(parents, &nft_meta, &coordinator, 999, Some(replay_payload));
+    let replay_wb =
+        forge_signed_wire_block(parents, &nft_meta, &coordinator, 999, Some(replay_payload));
     println!(
         "replay block id={} (original mint id={})",
         replay_wb.id, resp.mint_block_id
@@ -683,7 +691,13 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
     } else {
         vec![main_tips[0].clone()]
     };
-    let lock_wb = forge_signed_wire_block(main_parents, &main_meta, &coordinator, 1, Some(lock_payload));
+    let lock_wb = forge_signed_wire_block(
+        main_parents,
+        &main_meta,
+        &coordinator,
+        1,
+        Some(lock_payload),
+    );
     let lock_block_id = lock_wb.id.clone();
     let lock_res = main_inst.adapter.persist_block(&lock_wb).await?;
     println!("BridgeLock persist: {lock_res:?} (id={lock_block_id})");
@@ -709,13 +723,24 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
             lock_block_id: lock_id.to_string(),
             source_ledger_id: "main".to_string(),
         });
-        forge_signed_wire_block(nft_parents.clone(), &nft_meta, &coordinator, nonce, Some(payload))
+        forge_signed_wire_block(
+            nft_parents.clone(),
+            &nft_meta,
+            &coordinator,
+            nonce,
+            Some(payload),
+        )
     };
 
     // ── (1) WRONG AMOUNT (999 vs locked 100) → rejected (inflation guard).
     let r1 = nft_inst
         .adapter
-        .persist_block(&forge_mint(101, &receiver_addr, "999.00000000", &lock_block_id))
+        .persist_block(&forge_mint(
+            101,
+            &receiver_addr,
+            "999.00000000",
+            &lock_block_id,
+        ))
         .await?;
     println!("wrong-amount mint: {r1:?}");
     assert!(
@@ -726,7 +751,12 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
     // ── (2) WRONG RECIPIENT (right amount, attacker address) → rejected.
     let r2 = nft_inst
         .adapter
-        .persist_block(&forge_mint(102, &attacker_addr, "100.00000000", &lock_block_id))
+        .persist_block(&forge_mint(
+            102,
+            &attacker_addr,
+            "100.00000000",
+            &lock_block_id,
+        ))
         .await?;
     println!("wrong-recipient mint: {r2:?}");
     assert!(
@@ -766,8 +796,13 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
         lock_block_id: lock_block_id.clone(),
         source_ledger_id: "main".to_string(),
     });
-    let wrong_ledger_wb =
-        forge_signed_wire_block(main_parents2, &main_meta, &coordinator, 107, Some(wrong_ledger_payload));
+    let wrong_ledger_wb = forge_signed_wire_block(
+        main_parents2,
+        &main_meta,
+        &coordinator,
+        107,
+        Some(wrong_ledger_payload),
+    );
     let r35 = main_inst.adapter.persist_block(&wrong_ledger_wb).await?;
     println!("wrong-dest-ledger mint (applied on main): {r35:?}");
     assert!(
@@ -779,7 +814,12 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
     // ── (4) CORRECT mint → accepted, receiver credited 100.
     let r4 = nft_inst
         .adapter
-        .persist_block(&forge_mint(104, &receiver_addr, "100.00000000", &lock_block_id))
+        .persist_block(&forge_mint(
+            104,
+            &receiver_addr,
+            "100.00000000",
+            &lock_block_id,
+        ))
         .await?;
     println!("correct mint: {r4:?}");
     assert!(
@@ -800,7 +840,12 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
     // ── (5) Now the lock is consumed → replay rejected by the anti-replay guard.
     let r5 = nft_inst
         .adapter
-        .persist_block(&forge_mint(105, &receiver_addr, "100.00000000", &lock_block_id))
+        .persist_block(&forge_mint(
+            105,
+            &receiver_addr,
+            "100.00000000",
+            &lock_block_id,
+        ))
         .await?;
     println!("replay-after-consume mint: {r5:?}");
     assert!(
@@ -878,8 +923,13 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
     } else {
         vec![main_tips[0].clone()]
     };
-    let lock_wb =
-        forge_signed_wire_block(main_parents, &main_meta, &coordinator, 1, Some(lock_payload));
+    let lock_wb = forge_signed_wire_block(
+        main_parents,
+        &main_meta,
+        &coordinator,
+        1,
+        Some(lock_payload),
+    );
     let lock_block_id = lock_wb.id.clone();
     let lock_res = main_inst.adapter.persist_block(&lock_wb).await?;
     println!("BridgeLock persist: {lock_res:?} (id={lock_block_id})");
@@ -901,7 +951,13 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
             lock_block_id: lock_block_id.clone(),
             source_ledger_id: "main".to_string(),
         });
-        forge_signed_wire_block(nft_parents.clone(), &nft_meta, &coordinator, nonce, Some(payload))
+        forge_signed_wire_block(
+            nft_parents.clone(),
+            &nft_meta,
+            &coordinator,
+            nonce,
+            Some(payload),
+        )
     };
 
     // ── (A) SPLIT THEFT: 60 → receiver + 40 → attacker. Sum == 100 (== lock).
@@ -955,7 +1011,11 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
     // single-output full-amount mint must still succeed → receiver credited 100.
     let ok = forge_multi(
         204,
-        vec![TxOutput::new(receiver_addr.clone(), "100.00000000".to_string(), None)],
+        vec![TxOutput::new(
+            receiver_addr.clone(),
+            "100.00000000".to_string(),
+            None,
+        )],
     );
     let rd = nft_inst.adapter.persist_block(&ok).await?;
     println!("correct mint after rejected attacks: {rd:?}");

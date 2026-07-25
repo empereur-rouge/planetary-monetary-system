@@ -22,12 +22,12 @@
 //! d'écriture.
 
 use crate::api::AppState;
-use crate::helper::is_admin_authorized;
 use crate::api_fn::tx_helpers;
+use crate::helper::is_admin_authorized;
+use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
 use pms_types::{PayloadEnvelope, PlainPayload};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -209,10 +209,7 @@ pub async fn admin_snapshot_reserves(
     }
     match perform_reserve_snapshot(&state).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e})),
-        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))),
     }
 }
 
@@ -249,10 +246,7 @@ pub async fn admin_verify_reserves(
     let live = match compute_reserves(state.store.clone()).await {
         Ok(c) => c,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e})),
-            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e})));
         }
     };
 

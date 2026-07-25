@@ -150,6 +150,10 @@ pub async fn admin_create_token(
     }
 
     let metadata = TokenMetadata {
+        // Tout actif naît OUVERT (2.10 P4). Le graver est un acte explicite
+        // et séparé (`AssetTransferPolicySet`) : un actif ne devient jamais
+        // restreint par un défaut de configuration.
+        transfer_policy: pms_types_payload::TransferPolicy::Open,
         asset_id: req.asset_id.clone(),
         symbol: req.symbol,
         name: req.name,
@@ -422,14 +426,18 @@ pub async fn admin_mint_token(
     };
 
     // Build Mint block
-    let mut outputs = vec![TxOutput::new(req.to.clone(), amount_dec.to_string(), Some(req.asset_id.clone()))];
+    let mut outputs = vec![TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        Some(req.asset_id.clone()),
+    )];
 
     // Add fee output if configured (fee always in PMS native token).
     // Routes through coord shards when sharding is enabled — see
     // AppState::fee_recipient_address.
     if mint_fee_dec > Decimal::ZERO {
         if let Some(addr) = state.fee_recipient_address() {
-            outputs.push(TxOutput::new(addr, mint_fee_dec.to_string(), None,));
+            outputs.push(TxOutput::new(addr, mint_fee_dec.to_string(), None));
         }
     }
 

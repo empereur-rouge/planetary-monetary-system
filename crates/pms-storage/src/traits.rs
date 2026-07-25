@@ -132,7 +132,6 @@ pub trait DagStorage: Send + Sync {
         delta: Option<&UtxoDelta>,
     ) -> Result<bool>;
 
-
     /// Persist multiple blocks in a single atomic write.
     ///
     /// Returns the number of NEW blocks persisted (duplicates are skipped).
@@ -164,10 +163,7 @@ pub trait DagStorage: Send + Sync {
     /// Default impl is a no-op so non-RocksDB backends (mocks) don't
     /// need to maintain a separate index. The RocksStore override is
     /// what actually persists to disk.
-    async fn append_activity_batch(
-        &self,
-        _blocks: &[(&StoredBlock, i64)],
-    ) -> Result<usize> {
+    async fn append_activity_batch(&self, _blocks: &[(&StoredBlock, i64)]) -> Result<usize> {
         Ok(0)
     }
 

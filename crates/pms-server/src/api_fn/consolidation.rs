@@ -71,22 +71,16 @@ pub async fn admin_consolidate_utxos(
     // ════════════════════════════════════════════════════════════════════
     let adapter = state.srv.adapter_arc();
 
-    let (mut selected, selected_sum) = match tx_helpers::select_utxos(
-        &adapter,
-        &address,
-        Decimal::MAX,
-        &req.asset_id,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": format!("coin selection failed: {e}") })),
-            );
-        }
-    };
+    let (mut selected, selected_sum) =
+        match tx_helpers::select_utxos(&adapter, &address, Decimal::MAX, &req.asset_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": format!("coin selection failed: {e}") })),
+                );
+            }
+        };
 
     // Cap to max_inputs
     selected.truncate(max_inputs);
@@ -149,7 +143,11 @@ pub async fn admin_consolidate_utxos(
     let mut tx_outputs: Vec<TxOutput> = Vec::new();
 
     // Consolidated output back to coordinator
-    tx_outputs.push(TxOutput::new(address.clone(), consolidation_amount.to_string(), req.asset_id.clone()));
+    tx_outputs.push(TxOutput::new(
+        address.clone(),
+        consolidation_amount.to_string(),
+        req.asset_id.clone(),
+    ));
 
     // Fee output to treasury/admin
     if fee_dec > Decimal::ZERO {
@@ -171,7 +169,11 @@ pub async fn admin_consolidate_utxos(
             }
         };
 
-        tx_outputs.push(TxOutput::new(admin_addr, fee_dec.to_string(), req.asset_id.clone(),));
+        tx_outputs.push(TxOutput::new(
+            admin_addr,
+            fee_dec.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // ════════════════════════════════════════════════════════════════════

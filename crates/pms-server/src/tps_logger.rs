@@ -127,11 +127,7 @@ pub fn spawn_tps_logger(state: AppState, rocks_path: String) {
 }
 
 /// Collects a single TPS log entry from the current server state.
-async fn collect_entry(
-    state: &AppState,
-    deployment_id: &str,
-    started_at: &Instant,
-) -> TpsLogEntry {
+async fn collect_entry(state: &AppState, deployment_id: &str, started_at: &Instant) -> TpsLogEntry {
     let now = std::time::SystemTime::now();
     let epoch_ms = now
         .duration_since(std::time::UNIX_EPOCH)
@@ -176,9 +172,8 @@ async fn append_entry(path: &Path, entry: &TpsLogEntry) -> std::io::Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let mut line = serde_json::to_string(entry).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-    })?;
+    let mut line = serde_json::to_string(entry)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
 
     let mut file = tokio::fs::OpenOptions::new()

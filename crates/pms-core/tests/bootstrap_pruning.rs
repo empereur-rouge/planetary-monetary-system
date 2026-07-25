@@ -675,7 +675,10 @@ async fn mock_store_is_empty() -> Result<()> {
     assert!(store.is_empty().await?, "fresh store should be empty");
 
     store.insert("g", vec![]);
-    assert!(!store.is_empty().await?, "store with genesis should not be empty");
+    assert!(
+        !store.is_empty().await?,
+        "store with genesis should not be empty"
+    );
 
     Ok(())
 }
@@ -691,8 +694,10 @@ async fn mock_store_block_count_estimate() -> Result<()> {
 
     println!("[count] exact={}, estimate={}", exact, estimate);
     assert_eq!(exact, 1000);
-    assert_eq!(estimate, exact, "MockStore estimate should equal exact count");
+    assert_eq!(
+        estimate, exact,
+        "MockStore estimate should equal exact count"
+    );
 
     Ok(())
 }
-

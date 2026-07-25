@@ -249,7 +249,11 @@ mod tests {
             "le gateway DOIT forwarder X-Forwarded-For (rate limit per-client engine)"
         );
         assert_eq!(key, Some("test-key-abc"), "X-API-Key doit être forwardé");
-        assert_eq!(auth, Some("Bearer tok123"), "Authorization doit être forwardé");
+        assert_eq!(
+            auth,
+            Some("Bearer tok123"),
+            "Authorization doit être forwardé"
+        );
         assert_eq!(
             cookie, None,
             "le gateway ne doit PAS forwarder un header ambiant (Cookie)"

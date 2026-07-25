@@ -1,8 +1,6 @@
-use pms_config::{
-    FeeDistributionConfig, FeeTier, FeesSettings, LedgerFeesOverride, RuntimeConfig,
-};
-use pms_storage::rocks_store::store::RocksStore;
+use pms_config::{FeeDistributionConfig, FeeTier, FeesSettings, LedgerFeesOverride, RuntimeConfig};
 use pms_storage::ConfigStorage;
+use pms_storage::rocks_store::store::RocksStore;
 use pms_token::FeePolicy;
 use pms_types::TxOutput;
 use rust_decimal::Decimal;
@@ -495,4 +493,3 @@ pub fn is_nft_type_fee_exempt(
         None => false,
     }
 }
-

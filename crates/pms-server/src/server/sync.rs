@@ -1,13 +1,13 @@
 //! Synchronization, outbound connections, and inflight request management.
 
 use super::Server;
+use crate::limits::PING_EVERY_MS;
 use pms_config::TlsConfig;
 use pms_network::messages::NetMsg;
 use rand::random;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use crate::limits::PING_EVERY_MS;
 
 impl Server {
     pub async fn connect_to_peer(
@@ -75,7 +75,6 @@ impl Server {
         Ok(())
     }
 
-
     pub async fn trigger_sync(&self) {
         // 1) Cleanup inflight requests (TTL)
         self.cleanup_inflight().await;
@@ -129,5 +128,4 @@ impl Server {
 
         Ok(())
     }
-
 }

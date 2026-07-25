@@ -27,17 +27,18 @@ fn market_settle_items(plain: &PlainPayload, addr: &str) -> Vec<ActivityItem> {
         .filter(|o| o.address == addr && o.asset_id.as_deref() == price_asset.as_deref())
         .filter_map(|o| o.amount.parse::<rust_decimal::Decimal>().ok())
         .sum();
-    let mk = |activity_type: &str, direction: &str, amount: String, counterparty: &str| ActivityItem {
-        block_id: String::new(),
-        ts_ms: 0,
-        activity_type: activity_type.to_string(),
-        direction: direction.to_string(),
-        amount: Some(amount),
-        asset_id: price_asset.clone(),
-        counterparty: Some(counterparty.to_string()),
-        ledger_id: None,
-        payload: serde_json::to_value(plain).unwrap_or_default(),
-    };
+    let mk =
+        |activity_type: &str, direction: &str, amount: String, counterparty: &str| ActivityItem {
+            block_id: String::new(),
+            ts_ms: 0,
+            activity_type: activity_type.to_string(),
+            direction: direction.to_string(),
+            amount: Some(amount),
+            asset_id: price_asset.clone(),
+            counterparty: Some(counterparty.to_string()),
+            ledger_id: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        };
     if addr == buyer {
         vec![mk("market_buy", "out", price.clone(), seller)]
     } else if addr == seller {
@@ -57,8 +58,7 @@ pub(crate) async fn classify_activity(
     adapter: &dyn pms_interface::NetDagAdapter,
 ) -> Vec<ActivityItem> {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => {
+        PlainPayload::Mint { outputs } | PlainPayload::CustodialMint { outputs, .. } => {
             let my_outputs: Vec<_> = outputs.iter().filter(|o| o.address == addr).collect();
             my_outputs
                 .iter()
@@ -314,7 +314,7 @@ pub(crate) async fn classify_activity(
             block_id: String::new(),
             ts_ms: 0,
             ledger_id: None,
-                activity_type: "sponsor_settle".to_string(),
+            activity_type: "sponsor_settle".to_string(),
             direction: "out".to_string(),
             amount: None,
             asset_id: Some(asset_id.clone()),
@@ -549,8 +549,7 @@ pub(crate) async fn classify_activity(
 /// Sync version for SSE (no UTXO lookup, outputs-only for TxUtxo sender detection).
 pub(crate) fn classify_activity_sync(plain: &PlainPayload, addr: &str) -> Vec<ActivityItem> {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => outputs
+        PlainPayload::Mint { outputs } | PlainPayload::CustodialMint { outputs, .. } => outputs
             .iter()
             .filter(|o| o.address == addr)
             .map(|o| ActivityItem {

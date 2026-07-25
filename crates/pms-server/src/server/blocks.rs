@@ -221,7 +221,8 @@ impl Server {
                         if self.inflight_fetch.len() < self.max_inflight_requests
                             || self.inflight_fetch.contains_key(&pid_clean)
                         {
-                            self.inflight_fetch.insert(pid_clean.clone(), Instant::now());
+                            self.inflight_fetch
+                                .insert(pid_clean.clone(), Instant::now());
                             let _ = self.unicast(&sa, NetMsg::GetBlock { id: pid_clean }).await;
                         }
                     } else {
@@ -236,7 +237,6 @@ impl Server {
             }
         }
     }
-
 }
 
 fn extract_missing_parent_id(reason: &str) -> Option<String> {

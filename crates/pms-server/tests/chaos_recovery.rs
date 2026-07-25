@@ -92,11 +92,18 @@ async fn s1_durability_after_unclean_drop() {
     let store2 = open_store(&path).await.expect("reopen");
     let count = store2.block_count().await.expect("block_count");
     println!("[S1] reopened, block_count = {count}");
-    assert_eq!(count, 32, "every previously-Inserted block must be present after reopen");
+    assert_eq!(
+        count, 32,
+        "every previously-Inserted block must be present after reopen"
+    );
 
     for i in 0..32 {
         let id = format!("blk-{i:04}");
-        let got = store2.get_block(&id).await.expect("get_block").expect("present");
+        let got = store2
+            .get_block(&id)
+            .await
+            .expect("get_block")
+            .expect("present");
         assert_eq!(got.id, id);
     }
     println!("[S1] PASS — 32/32 blocks survived the drop+reopen");
@@ -157,12 +164,18 @@ async fn s3_corrupted_sst_fails_loud_or_recovers() {
         // The flush didn't materialise (memtable wasn't full enough);
         // nothing to corrupt — the test isn't meaningful in this run.
         // Treat as inconclusive rather than failing.
-        println!("[S3] SKIP — no SSTs were generated; tune up the write volume if this happens often");
+        println!(
+            "[S3] SKIP — no SSTs were generated; tune up the write volume if this happens often"
+        );
         return;
     }
     let target = sst_files.last().unwrap().clone();
     let target_size = std::fs::metadata(&target).expect("metadata").len();
-    println!("[S3] corrupting {} ({} bytes)", target.display(), target_size);
+    println!(
+        "[S3] corrupting {} ({} bytes)",
+        target.display(),
+        target_size
+    );
 
     // Overwrite ~64 bytes in the middle. Avoid the very start (file
     // format header) so the corruption looks like a real bit-rot
@@ -204,7 +217,9 @@ async fn s3_corrupted_sst_fails_loud_or_recovers() {
             );
         }
     }
-    println!("[S3] PASS — corruption was either recovered or surfaced loudly (no silent acceptance)");
+    println!(
+        "[S3] PASS — corruption was either recovered or surfaced loudly (no silent acceptance)"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -294,7 +309,7 @@ async fn s4_batch_atomicity_across_reopen() {
 async fn s5_pipeline_failure_surfaces_to_caller() {
     use anyhow::anyhow;
     use async_trait::async_trait;
-    use pms_core::background_persist::{spawn_background_persist_with_retry, PersistJob};
+    use pms_core::background_persist::{PersistJob, spawn_background_persist_with_retry};
     use pms_storage::PutResult;
     use pms_wire::WireBlock;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -316,35 +331,75 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
         async fn persist_final(&self, _ids: &[String]) -> Result<()> {
             Ok(())
         }
-        async fn put_block(&self, _: &StoredBlock) -> Result<PutResult> { todo!() }
-        async fn get_block(&self, _: &str) -> Result<Option<StoredBlock>> { todo!() }
-        async fn add_child_edge(&self, _: &str, _: &str) -> Result<()> { todo!() }
-        async fn children_count(&self, _: &str) -> Result<u64> { todo!() }
-        async fn add_tip(&self, _: &str) -> Result<()> { todo!() }
-        async fn remove_tip(&self, _: &str) -> Result<()> { todo!() }
-        async fn top_tips(&self, _: usize) -> Result<Vec<String>> { todo!() }
-        async fn all_block_ids(&self) -> Result<Vec<String>> { todo!() }
-        async fn block_count(&self) -> Result<u64> { todo!() }
-        async fn export_json(&self) -> Result<String> { todo!() }
-        async fn export_namespace(&self) -> Result<String> { todo!() }
-        async fn import_json(&self, _: &str) -> Result<()> { todo!() }
-        async fn append_block_atomic(&self, _: &StoredBlock) -> Result<bool> { todo!() }
+        async fn put_block(&self, _: &StoredBlock) -> Result<PutResult> {
+            todo!()
+        }
+        async fn get_block(&self, _: &str) -> Result<Option<StoredBlock>> {
+            todo!()
+        }
+        async fn add_child_edge(&self, _: &str, _: &str) -> Result<()> {
+            todo!()
+        }
+        async fn children_count(&self, _: &str) -> Result<u64> {
+            todo!()
+        }
+        async fn add_tip(&self, _: &str) -> Result<()> {
+            todo!()
+        }
+        async fn remove_tip(&self, _: &str) -> Result<()> {
+            todo!()
+        }
+        async fn top_tips(&self, _: usize) -> Result<Vec<String>> {
+            todo!()
+        }
+        async fn all_block_ids(&self) -> Result<Vec<String>> {
+            todo!()
+        }
+        async fn block_count(&self) -> Result<u64> {
+            todo!()
+        }
+        async fn export_json(&self) -> Result<String> {
+            todo!()
+        }
+        async fn export_namespace(&self) -> Result<String> {
+            todo!()
+        }
+        async fn import_json(&self, _: &str) -> Result<()> {
+            todo!()
+        }
+        async fn append_block_atomic(&self, _: &StoredBlock) -> Result<bool> {
+            todo!()
+        }
         async fn append_block_atomic_with_utxo(
             &self,
             _: &StoredBlock,
             _: Option<&UtxoDelta>,
-        ) -> Result<bool> { todo!() }
-        async fn load_final(&self) -> Result<Vec<String>> { todo!() }
-        async fn load_last_milestone(&self) -> Result<Option<String>> { todo!() }
-        async fn recent_ids(&self, _: usize) -> Result<Vec<String>> { todo!() }
+        ) -> Result<bool> {
+            todo!()
+        }
+        async fn load_final(&self) -> Result<Vec<String>> {
+            todo!()
+        }
+        async fn load_last_milestone(&self) -> Result<Option<String>> {
+            todo!()
+        }
+        async fn recent_ids(&self, _: usize) -> Result<Vec<String>> {
+            todo!()
+        }
         async fn recent_ids_by_time(
             &self,
             _: Option<i64>,
             _: Option<String>,
             _: usize,
-        ) -> Result<(Vec<String>, Option<(i64, String, bool)>)> { todo!() }
-        async fn get_blocks_by_ids(&self, _: &[String]) -> Result<Vec<WireBlock>> { todo!() }
-        async fn persist_last_milestone(&self, _: &str) -> Result<()> { todo!() }
+        ) -> Result<(Vec<String>, Option<(i64, String, bool)>)> {
+            todo!()
+        }
+        async fn get_blocks_by_ids(&self, _: &[String]) -> Result<Vec<WireBlock>> {
+            todo!()
+        }
+        async fn persist_last_milestone(&self, _: &str) -> Result<()> {
+            todo!()
+        }
     }
 
     let store = Arc::new(AlwaysFails(AtomicUsize::new(0)));

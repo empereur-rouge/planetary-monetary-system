@@ -107,7 +107,10 @@ async fn purge_activity_returns_stats_on_empty_db() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
-    assert_eq!(body.get("action").and_then(|v| v.as_str()), Some("purge-activity"));
+    assert_eq!(
+        body.get("action").and_then(|v| v.as_str()),
+        Some("purge-activity")
+    );
     assert_eq!(body.get("before_days").and_then(|v| v.as_u64()), Some(30));
     let stats = body.get("stats").expect("stats present");
     // Empty DB → scanned == 0, deleted == 0.

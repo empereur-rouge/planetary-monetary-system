@@ -4,16 +4,16 @@ use super::Server;
 use crate::api;
 use crate::stats::Stats;
 use pms_config::{ServerConfig, TlsConfig};
+use pms_network::messages::NetMsg;
 use pms_storage::rocks_store::store::RocksStore;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::time::{sleep, Instant};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
-use pms_network::messages::NetMsg;
 
 impl Server {
     pub async fn run(
@@ -72,7 +72,9 @@ impl Server {
                                         continue;
                                     }
                                 }
-                                srv_for_sync.inflight_fetch.insert(pid.clone(), Instant::now());
+                                srv_for_sync
+                                    .inflight_fetch
+                                    .insert(pid.clone(), Instant::now());
                                 to_fetch.push(pid);
                                 if to_fetch.len() >= 100 {
                                     break;
@@ -98,9 +100,7 @@ impl Server {
                     // 3) Active Sync: Broadcast GetTips every ~10s (tick%5 with 2s interval)
                     // Reduced from 200ms/1024 to 10s/64 to avoid network amplification
                     if tick % 5 == 0 {
-                        let _ = srv_for_sync
-                            .broadcast(&NetMsg::GetTips { limit: 64 })
-                            .await;
+                        let _ = srv_for_sync.broadcast(&NetMsg::GetTips { limit: 64 }).await;
                     }
                 }
             });
@@ -150,8 +150,8 @@ impl Server {
         let maint_handle = store.spawn_background_maintenance(
             cancel.clone(),
             Duration::from_secs(21600), // compact toutes les 6h (L0 drain handled by sub-compactions)
-            Duration::from_secs(600),  // flush WAL toutes les 10 min
-            Duration::from_secs(1800), // stats toutes les 30 min
+            Duration::from_secs(600),   // flush WAL toutes les 10 min
+            Duration::from_secs(1800),  // stats toutes les 30 min
         );
 
         // 4) Marque le nœud comme "ready" pour /ready
@@ -200,7 +200,6 @@ impl Server {
         res
     }
 
-
     async fn run_api(
         self: Arc<Self>,
         addr: String,
@@ -212,7 +211,6 @@ impl Server {
         api::serve_api(&addr, self, cfg, ready, stats, store).await?;
         Ok(())
     }
-
 
     pub async fn listen_tls(self: Arc<Self>, bind: &str, tls: TlsConfig) -> anyhow::Result<()> {
         use tokio::net::TcpListener;
@@ -325,7 +323,6 @@ impl Server {
         }
     }
 
-
     pub async fn listen_ready(
         self: Arc<Self>,
         addr: &str,
@@ -363,5 +360,4 @@ impl Server {
             }
         }
     }
-
 }

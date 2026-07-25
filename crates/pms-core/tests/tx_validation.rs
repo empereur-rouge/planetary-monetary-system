@@ -238,6 +238,9 @@ fn accept_tx_signed_for_matching_network() -> Result<()> {
         Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx_signed))),
     );
     validate_block(&dag, &b2, &policy).expect("matching-network tx must validate");
-    println!("CONTROL: TX signed for {} accepted on matching verifier", policy.network_id);
+    println!(
+        "CONTROL: TX signed for {} accepted on matching verifier",
+        policy.network_id
+    );
     Ok(())
 }

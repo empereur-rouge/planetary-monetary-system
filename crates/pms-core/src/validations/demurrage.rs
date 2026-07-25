@@ -87,7 +87,10 @@ mod tests {
     #[test]
     fn no_decay_without_created_at_or_rate() {
         let a = Decimal::from(500);
-        println!("none created_at: {}", effective_value(a, None, 10 * DAY_MS, 100));
+        println!(
+            "none created_at: {}",
+            effective_value(a, None, 10 * DAY_MS, 100)
+        );
         assert_eq!(effective_value(a, None, 10 * DAY_MS, 100), a);
         println!("zero rate: {}", effective_value(a, Some(0), 10 * DAY_MS, 0));
         assert_eq!(effective_value(a, Some(0), 10 * DAY_MS, 0), a);

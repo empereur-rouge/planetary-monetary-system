@@ -279,12 +279,16 @@ impl RuntimeConfig {
         if let Some(min) = bound(&self.gas_rate_min)
             && rate < min
         {
-            return Err(format!("gas_rate below the governed corridor minimum ({min})"));
+            return Err(format!(
+                "gas_rate below the governed corridor minimum ({min})"
+            ));
         }
         if let Some(max) = bound(&self.gas_rate_max)
             && rate > max
         {
-            return Err(format!("gas_rate above the governed corridor maximum ({max})"));
+            return Err(format!(
+                "gas_rate above the governed corridor maximum ({max})"
+            ));
         }
         Ok(())
     }
@@ -409,7 +413,9 @@ impl RuntimeConfig {
                     ));
                 }
                 if *epoch_duration_sec == 0 {
-                    return Err("invalid emission corridor: epoch_duration_sec must be > 0".to_string());
+                    return Err(
+                        "invalid emission corridor: epoch_duration_sec must be > 0".to_string()
+                    );
                 }
                 new_config.emission_ceiling_bps = Some(*ceiling_bps);
                 new_config.emission_floor_bps = Some(*floor_bps);
@@ -730,7 +736,10 @@ mod tests {
                 1_700_000_001_000,
             )
             .unwrap();
-        println!("après SetRestrictedMode(false) → restricted_mode={}", reopened.restricted_mode);
+        println!(
+            "après SetRestrictedMode(false) → restricted_mode={}",
+            reopened.restricted_mode
+        );
         assert!(!reopened.restricted_mode);
 
         // Le reste de la config n'est pas touché par le drapeau.
@@ -771,7 +780,10 @@ mod tests {
             "updated_at_timestamp": 0
         });
         let parsed: RuntimeConfig = serde_json::from_value(legacy).expect("config legacy lisible");
-        println!("config pré-2.10 relue → restricted_mode={}", parsed.restricted_mode);
+        println!(
+            "config pré-2.10 relue → restricted_mode={}",
+            parsed.restricted_mode
+        );
         assert!(!parsed.restricted_mode);
         assert_eq!(parsed.fee_rate_bps, 300);
     }

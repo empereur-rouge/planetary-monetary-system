@@ -1,5 +1,5 @@
-use dashmap::DashMap;
 use super::ActivityResp;
+use dashmap::DashMap;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub(super) struct ActivityCacheKey {
@@ -149,4 +149,3 @@ pub async fn run_cache_invalidation_loop(
 // ═══════════════════════════════════════════════════════════════════
 // GET /v1/wallet/{address}/activity
 // ═══════════════════════════════════════════════════════════════════
-

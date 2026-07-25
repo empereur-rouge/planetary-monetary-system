@@ -5,8 +5,8 @@ use crate::api_error::ApiError;
 use crate::api_keys;
 use axum::extract::{ConnectInfo, MatchedPath, State};
 use axum::http::HeaderMap;
-use axum::response::IntoResponse;
 use axum::middleware::Next;
+use axum::response::IntoResponse;
 use std::net::SocketAddr;
 
 /// Middleware to check if request is allowed for admin routes.
@@ -266,7 +266,12 @@ pub(super) async fn reject_when_restricted(
     next: Next,
 ) -> impl IntoResponse {
     use pms_storage::ConfigStorage;
-    if state.store.get_runtime_config().unwrap_or_default().restricted_mode {
+    if state
+        .store
+        .get_runtime_config()
+        .unwrap_or_default()
+        .restricted_mode
+    {
         return ApiError::RestrictedMode {
             surface: "custodial",
         }

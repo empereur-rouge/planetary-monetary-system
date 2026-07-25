@@ -449,7 +449,10 @@ mod tests {
             250,
         )));
         let res = app.oneshot(get("/livez")).await.unwrap();
-        println!("/livez → status {} (attendu 200, sans engine)", res.status());
+        println!(
+            "/livez → status {} (attendu 200, sans engine)",
+            res.status()
+        );
         assert_eq!(res.status(), StatusCode::OK);
     }
 }

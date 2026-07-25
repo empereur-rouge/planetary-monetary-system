@@ -179,8 +179,8 @@ pub static PERSIST_CONSUMER_BATCH_DURATION_MS: Lazy<Histogram> = Lazy::new(|| {
         "pms_persist_consumer_batch_duration_ms",
         "Wall-time duration of each `append_blocks_batch` call, in milliseconds",
         vec![
-            0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0,
-            1000.0, 2500.0, 5000.0, 10_000.0, 30_000.0,
+            0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0,
+            5000.0, 10_000.0, 30_000.0,
         ]
     )
     .unwrap()

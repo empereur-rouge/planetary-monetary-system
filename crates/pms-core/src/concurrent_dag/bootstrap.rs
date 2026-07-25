@@ -100,7 +100,11 @@ impl ConcurrentDag {
                 dag.bootstrap_insert(block);
             }
             if (i + 1) % 10_000 == 0 {
-                tracing::info!(loaded = i + 1, total = ids.len(), "DAG bootstrap progress...");
+                tracing::info!(
+                    loaded = i + 1,
+                    total = ids.len(),
+                    "DAG bootstrap progress..."
+                );
             }
         }
 

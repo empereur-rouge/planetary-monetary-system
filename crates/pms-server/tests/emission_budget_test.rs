@@ -8,7 +8,7 @@
 //! Lancer : `cargo test -p pms-server --test emission_budget_test -- --nocapture`
 
 use pms_config::ConfigUpdate;
-use pms_server::emission::{EmissionGate, EmissionParams, EmissionError, Voie};
+use pms_server::emission::{EmissionError, EmissionGate, EmissionParams, Voie};
 use pms_storage::ConfigStorage;
 use pms_storage::rocks_store::store::{RocksMemoryConfig, RocksStore};
 use rust_decimal::Decimal;
@@ -64,7 +64,14 @@ async fn t4_exhaustion_rejects_and_reserves_nothing() {
 
     // Demande 0.1 alors que le budget de la période n'est que 0.05479452.
     let res = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.1")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.1")),
+        )
         .await;
     println!("T4 reserve(0.1) over budget {} → {:?}", ref_budget(), res);
     assert!(
@@ -74,13 +81,31 @@ async fn t4_exhaustion_rejects_and_reserves_nothing() {
 
     // Rien n'a été réservé : le compteur est resté à 0.
     let snap = gate.snapshot().await;
-    println!("T4 after reject: emitted={}, budget={}", snap.emitted, snap.budget);
-    assert_eq!(snap.emitted, Decimal::ZERO, "un rejet ne consomme aucun budget");
-    assert_eq!(snap.budget, ref_budget(), "budget de période = couloir × supply × frac");
+    println!(
+        "T4 after reject: emitted={}, budget={}",
+        snap.emitted, snap.budget
+    );
+    assert_eq!(
+        snap.emitted,
+        Decimal::ZERO,
+        "un rejet ne consomme aucun budget"
+    );
+    assert_eq!(
+        snap.budget,
+        ref_budget(),
+        "budget de période = couloir × supply × frac"
+    );
 
     // Une demande dans le budget passe ensuite.
     let ok = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.01")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.01")),
+        )
         .await
         .expect("0.01 < budget doit passer");
     println!("T4 reserve(0.01) within budget → amount={}", ok.amount);
@@ -101,10 +126,26 @@ async fn t5_concurrent_reserves_close_toctou() {
     let (g1, s1) = (gate.clone(), store.clone());
     let (g2, s2) = (gate.clone(), store.clone());
     let h1 = tokio::spawn(async move {
-        g1.reserve(&s1, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.04"))).await
+        g1.reserve(
+            &s1,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.04")),
+        )
+        .await
     });
     let h2 = tokio::spawn(async move {
-        g2.reserve(&s2, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.04"))).await
+        g2.reserve(
+            &s2,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.04")),
+        )
+        .await
     });
     let (r1, r2) = (h1.await.unwrap(), h2.await.unwrap());
 
@@ -115,10 +156,20 @@ async fn t5_concurrent_reserves_close_toctou() {
         "T5 concurrent 2×0.04 on budget {}: oks={}, errs={}, final emitted={}",
         snap.budget, oks, errs, snap.emitted
     );
-    assert_eq!(oks, 1, "exactement une réservation concurrente doit réussir");
+    assert_eq!(
+        oks, 1,
+        "exactement une réservation concurrente doit réussir"
+    );
     assert_eq!(errs, 1, "l'autre doit être rejetée (budget insuffisant)");
-    assert!(snap.emitted <= snap.budget, "P1 : émis ≤ budget, jamais de dépassement");
-    assert_eq!(snap.emitted, dec("0.04"), "exactement un mint de 0.04 réservé");
+    assert!(
+        snap.emitted <= snap.budget,
+        "P1 : émis ≤ budget, jamais de dépassement"
+    );
+    assert_eq!(
+        snap.emitted,
+        dec("0.04"),
+        "exactement un mint de 0.04 réservé"
+    );
 }
 
 /// T7 — Crash-consistency (P2). L'état est rechargé à l'identique depuis le
@@ -131,27 +182,55 @@ async fn t7_reload_from_store_reconstructs_state() {
     // Première vie : réserve 0.03.
     let gate1 = EmissionGate::new(Default::default());
     gate1
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.03")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.03")),
+        )
         .await
         .unwrap();
     let before = gate1.snapshot().await;
-    println!("T7 before crash: epoch={}, budget={}, emitted={}", before.epoch_id, before.budget, before.emitted);
+    println!(
+        "T7 before crash: epoch={}, budget={}, emitted={}",
+        before.epoch_id, before.budget, before.emitted
+    );
     drop(gate1);
 
     // Deuxième vie : recharge depuis le store.
     let gate2 = EmissionGate::load(&store);
     let after = gate2.snapshot().await;
-    println!("T7 after reload: epoch={}, budget={}, emitted={}", after.epoch_id, after.budget, after.emitted);
+    println!(
+        "T7 after reload: epoch={}, budget={}, emitted={}",
+        after.epoch_id, after.budget, after.emitted
+    );
     assert_eq!(after, before, "l'état rechargé doit être identique (P2)");
     assert_eq!(after.emitted, dec("0.03"));
 
     // Même période après reload → pas de reset, le restant tient compte du déjà-émis.
     let r = gate2
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.01")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.01")),
+        )
         .await
         .unwrap();
-    println!("T7 post-reload reserve(0.01) → amount={}, emitted={}", r.amount, gate2.snapshot().await.emitted);
-    assert_eq!(gate2.snapshot().await.emitted, dec("0.04"), "0.03 (rechargé) + 0.01");
+    println!(
+        "T7 post-reload reserve(0.01) → amount={}, emitted={}",
+        r.amount,
+        gate2.snapshot().await.emitted
+    );
+    assert_eq!(
+        gate2.snapshot().await.emitted,
+        dec("0.04"),
+        "0.03 (rechargé) + 0.01"
+    );
 }
 
 /// T8 — Rollover d'epoch. Le budget se réinitialise au changement de période
@@ -164,33 +243,72 @@ async fn t8_epoch_rollover_forward_only() {
 
     // Epoch 100 : la baseline minte tout le budget (résidu = budget).
     let r100 = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
-    println!("T8 epoch100 baseline amount={}, emitted={}", r100.amount, gate.snapshot().await.emitted);
+    println!(
+        "T8 epoch100 baseline amount={}, emitted={}",
+        r100.amount,
+        gate.snapshot().await.emitted
+    );
     assert_eq!(r100.amount, ref_budget());
     assert_eq!(gate.snapshot().await.emitted, ref_budget());
 
     // Epoch 101 : rollover → compteur réinitialisé, nouveau budget.
     let r101 = gate
-        .reserve(&store, NOW_EPOCH_101, dec("1000"), std_params(), Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_101,
+            dec("1000"),
+            std_params(),
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
     let snap101 = gate.snapshot().await;
-    println!("T8 epoch101 baseline amount={}, epoch={}, emitted={}", r101.amount, snap101.epoch_id, snap101.emitted);
+    println!(
+        "T8 epoch101 baseline amount={}, epoch={}, emitted={}",
+        r101.amount, snap101.epoch_id, snap101.emitted
+    );
     assert_eq!(snap101.epoch_id, 101, "rollover vers l'epoch 101");
-    assert_eq!(r101.amount, ref_budget(), "budget frais à la nouvelle période");
+    assert_eq!(
+        r101.amount,
+        ref_budget(),
+        "budget frais à la nouvelle période"
+    );
 
     // Horloge qui recule (epoch 100) → PAS de reset : le budget 101 est épuisé.
     let back = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.001")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.001")),
+        )
         .await;
-    println!("T8 backward clock reserve → {:?} (must be rejected, no reset)", back);
+    println!(
+        "T8 backward clock reserve → {:?} (must be rejected, no reset)",
+        back
+    );
     assert!(
         matches!(back, Err(EmissionError::BudgetExhausted { .. })),
         "une horloge qui recule ne DOIT pas réinitialiser le budget"
     );
-    assert_eq!(gate.snapshot().await.epoch_id, 101, "epoch_id ne recule jamais");
+    assert_eq!(
+        gate.snapshot().await.epoch_id,
+        101,
+        "epoch_id ne recule jamais"
+    );
 }
 
 /// T3 — La baseline minte le RÉSIDU. Une voie consomme une partie du budget,
@@ -201,13 +319,27 @@ async fn t3_baseline_mints_residual() {
     let gate = EmissionGate::new(Default::default());
 
     // Voie A émet 0.02 dans la période.
-    gate.reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.02")))
-        .await
-        .unwrap();
+    gate.reserve(
+        &store,
+        NOW_EPOCH_100,
+        dec("1000"),
+        std_params(),
+        Voie::OnRamp,
+        Some(dec("0.02")),
+    )
+    .await
+    .unwrap();
 
     // La baseline complète : résidu = budget − 0.02 = 0.03479452.
     let base = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
     let snap = gate.snapshot().await;
@@ -215,16 +347,35 @@ async fn t3_baseline_mints_residual() {
         "T3 onramp 0.02 + baseline residual {} → total emitted={} (budget={})",
         base.amount, snap.emitted, snap.budget
     );
-    assert_eq!(base.amount, dec("0.03479452"), "résidu = budget − déjà-émis");
-    assert_eq!(snap.emitted, ref_budget(), "total période = budget cible exact");
+    assert_eq!(
+        base.amount,
+        dec("0.03479452"),
+        "résidu = budget − déjà-émis"
+    );
+    assert_eq!(
+        snap.emitted,
+        ref_budget(),
+        "total période = budget cible exact"
+    );
 
     // Une 2e baseline dans la même période ne minte plus rien (budget consommé).
     let base2 = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
     println!("T3 second baseline same epoch → amount={}", base2.amount);
-    assert_eq!(base2.amount, Decimal::ZERO, "budget déjà consommé → 0, pas de bloc vide");
+    assert_eq!(
+        base2.amount,
+        Decimal::ZERO,
+        "budget déjà consommé → 0, pas de bloc vide"
+    );
 }
 
 /// T10 — Rollback sur échec de persistance du bloc. `release` annule la
@@ -234,16 +385,27 @@ async fn t10_release_rolls_back_reservation() {
     let (store, _tmp) = temp_store().await;
     let gate = EmissionGate::new(Default::default());
 
-    gate.reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.03")))
-        .await
-        .unwrap();
+    gate.reserve(
+        &store,
+        NOW_EPOCH_100,
+        dec("1000"),
+        std_params(),
+        Voie::OnRamp,
+        Some(dec("0.03")),
+    )
+    .await
+    .unwrap();
     assert_eq!(gate.snapshot().await.emitted, dec("0.03"));
 
     // Simule un échec de persist_block après réservation : on relâche.
     gate.release(&store, dec("0.03")).await;
     let snap = gate.snapshot().await;
     println!("T10 after release: emitted={}", snap.emitted);
-    assert_eq!(snap.emitted, Decimal::ZERO, "release rend le budget réservé");
+    assert_eq!(
+        snap.emitted,
+        Decimal::ZERO,
+        "release rend le budget réservé"
+    );
 
     // Le rollback est durable : un reload depuis le store voit emitted=0.
     let reloaded = EmissionGate::load(&store).snapshot().await;
@@ -265,23 +427,52 @@ async fn t11_mint_disabled_killswitch_rejects_all_voies() {
 
     // Sanity : kill-switch désarmé (défaut mint_enabled=true) → réservation OK.
     let ok = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.01")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.01")),
+        )
         .await
         .expect("default mint_enabled=true → reserve passes");
-    println!("T11 baseline (mint_enabled=true) reserve(0.01) → amount={}", ok.amount);
+    println!(
+        "T11 baseline (mint_enabled=true) reserve(0.01) → amount={}",
+        ok.amount
+    );
     assert_eq!(ok.amount, dec("0.01"));
 
     // Arme le kill-switch via le chemin gouverné (ConfigUpdate), pas un write direct.
     store
-        .apply_config_update(&ConfigUpdate::SetMintEnabled { enabled: false }, "killswitch-block", 1)
+        .apply_config_update(
+            &ConfigUpdate::SetMintEnabled { enabled: false },
+            "killswitch-block",
+            1,
+        )
         .unwrap();
-    assert!(!store.get_runtime_config().unwrap().mint_enabled, "kill-switch armé");
+    assert!(
+        !store.get_runtime_config().unwrap().mint_enabled,
+        "kill-switch armé"
+    );
 
     // TOUTE voie est désormais refusée par MintDisabled (chokepoint unique).
-    for voie in [Voie::OnRamp, Voie::Baseline, Voie::TokenConversion, Voie::Faucet] {
+    for voie in [
+        Voie::OnRamp,
+        Voie::Baseline,
+        Voie::TokenConversion,
+        Voie::Faucet,
+    ] {
         let label = voie.as_str();
         let res = gate
-            .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), voie, Some(dec("0.001")))
+            .reserve(
+                &store,
+                NOW_EPOCH_100,
+                dec("1000"),
+                std_params(),
+                voie,
+                Some(dec("0.001")),
+            )
             .await;
         println!("T11 mint_enabled=false reserve({label}) → {res:?}");
         assert!(
@@ -298,16 +489,29 @@ async fn t11_mint_disabled_killswitch_rejects_all_voies() {
 
     // Réactivation (gouvernance) → le mint repasse.
     store
-        .apply_config_update(&ConfigUpdate::SetMintEnabled { enabled: true }, "reenable-block", 2)
+        .apply_config_update(
+            &ConfigUpdate::SetMintEnabled { enabled: true },
+            "reenable-block",
+            2,
+        )
         .unwrap();
     let ok2 = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), std_params(), Voie::OnRamp, Some(dec("0.001")))
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            std_params(),
+            Voie::OnRamp,
+            Some(dec("0.001")),
+        )
         .await
         .expect("re-enabled → reserve passes");
     println!("T11 re-enabled reserve(0.001) → amount={}", ok2.amount);
     assert_eq!(ok2.amount, dec("0.001"));
 
-    println!("\n   T11/G6 PASSED: mint_enabled=false refuse toutes les voies (MintDisabled), réactivation OK.");
+    println!(
+        "\n   T11/G6 PASSED: mint_enabled=false refuse toutes les voies (MintDisabled), réactivation OK."
+    );
 }
 
 /// T12 / G9 — le couloir d'émission est gouverné : un `SetEmissionCorridor`
@@ -339,18 +543,32 @@ async fn t12_emission_corridor_governs_budget() {
         .unwrap();
     let rt = store.get_runtime_config().unwrap();
     let params_20 = pms_server::emission_mint::params_from_runtime(&settings, &rt);
-    println!("corridor governed: ceiling_pct={}, target_pct={}", params_20.ceiling_pct, params_20.target_pct);
+    println!(
+        "corridor governed: ceiling_pct={}, target_pct={}",
+        params_20.ceiling_pct, params_20.target_pct
+    );
     assert_eq!(params_20.ceiling_pct, 20.0, "bps→pct: 2000 bps = 20%");
     assert_eq!(params_20.target_pct, 20.0);
 
     // Epoch 100, supply 1000 → baseline réserve le budget = 1000 × 20% / 365.
     let r20 = gate
-        .reserve(&store, NOW_EPOCH_100, dec("1000"), params_20, Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_100,
+            dec("1000"),
+            params_20,
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
     println!("epoch100 budget @20% → {}", r20.amount);
     // 1000 * 0.20 / 365 = 0.547945205...
-    assert!(r20.amount > dec("0.5479") && r20.amount < dec("0.5480"), "budget@20% ~= 0.54794, got {}", r20.amount);
+    assert!(
+        r20.amount > dec("0.5479") && r20.amount < dec("0.5480"),
+        "budget@20% ~= 0.54794, got {}",
+        r20.amount
+    );
 
     // 2) Gouvernance BAISSE le couloir à 5 % (resserrage).
     store
@@ -371,13 +589,31 @@ async fn t12_emission_corridor_governs_budget() {
 
     // Epoch 101 (rollover) → nouveau budget = 1000 × 5% / 365.
     let r5 = gate
-        .reserve(&store, NOW_EPOCH_101, dec("1000"), params_5, Voie::Baseline, None)
+        .reserve(
+            &store,
+            NOW_EPOCH_101,
+            dec("1000"),
+            params_5,
+            Voie::Baseline,
+            None,
+        )
         .await
         .unwrap();
     println!("epoch101 budget @5% → {}", r5.amount);
     // 1000 * 0.05 / 365 = 0.136986301...
-    assert!(r5.amount > dec("0.1369") && r5.amount < dec("0.1370"), "budget@5% ~= 0.13698, got {}", r5.amount);
-    assert!(r5.amount < r20.amount, "G9: baisser le couloir RÉDUIT le budget ({} < {})", r5.amount, r20.amount);
+    assert!(
+        r5.amount > dec("0.1369") && r5.amount < dec("0.1370"),
+        "budget@5% ~= 0.13698, got {}",
+        r5.amount
+    );
+    assert!(
+        r5.amount < r20.amount,
+        "G9: baisser le couloir RÉDUIT le budget ({} < {})",
+        r5.amount,
+        r20.amount
+    );
 
-    println!("\n   T12/G9 PASSED: le couloir d'émission est gouverné (20% → 5% via SetEmissionCorridor change le budget).");
+    println!(
+        "\n   T12/G9 PASSED: le couloir d'émission est gouverné (20% → 5% via SetEmissionCorridor change le budget)."
+    );
 }

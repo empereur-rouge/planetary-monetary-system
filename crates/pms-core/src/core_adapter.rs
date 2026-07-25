@@ -4,7 +4,7 @@ use crate::concurrent_dag::ConcurrentDag;
 use crate::utxo::{ShardedUtxoSet, UtxoFetcher};
 use crate::{DagRef, ValidatePolicy};
 use parking_lot::RwLock;
-use pms_config::{load_config, Settings};
+use pms_config::{Settings, load_config};
 use pms_event::EventBus;
 use pms_storage::coordinator_key_store::KeyRotationRecord;
 use pms_wire::WireMeta;
@@ -144,9 +144,7 @@ mod key_rotation_state_tests {
 /// - `dag` : DAG concurrent (lock-free) pour haute performance (IOTA-like).
 /// - `store` : persistance (RocksDB, …).
 /// - `server` : lien **faible** vers le serveur réseau pour éviter un cycle Arc.
-pub struct CoreAdapter<
-    S: pms_storage::EngineStorage,
-> {
+pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// DAG concurrent lock-free (IOTA-like architecture)
     pub dag: Arc<ConcurrentDag>,
     /// Stockage persistant.
@@ -203,10 +201,7 @@ pub struct CoreAdapter<
     pub sponsor_quota: Arc<crate::sponsor_quota::SponsorQuota>,
 }
 
-impl<
-    S: pms_storage::EngineStorage,
-> CoreAdapter<S>
-{
+impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
     /// Étape 1/2 : construit l'adapter **sans** serveur attaché.
     ///
     /// On met `server` à `Weak::new()` ; il sera renseigné par `set_server` (étape 2/2).
@@ -236,8 +231,7 @@ impl<
         // activity_items CFs out-of-band). The buffer is intentionally
         // generous — activity events are non-critical, so we'd rather
         // absorb spikes than drop dashboard rows during prod load.
-        let (activity_tx, _activity_handle) =
-            spawn_activity_writer(store.clone(), 50_000);
+        let (activity_tx, _activity_handle) = spawn_activity_writer(store.clone(), 50_000);
 
         // Spawn background persist task. v0.7.28: buffer 5 K blocks
         // (was 2 K) — gives the v0.7.27 read-only resource guard more
@@ -247,11 +241,8 @@ impl<
         // forwards each freshly-persisted block to the activity writer
         // via `activity_tx` so the dashboard's history is populated
         // without blocking the critical persist `db.write()` slot.
-        let (persist_tx, _handle) = spawn_background_persist_with_activity(
-            store.clone(),
-            5_000,
-            activity_tx,
-        );
+        let (persist_tx, _handle) =
+            spawn_background_persist_with_activity(store.clone(), 5_000, activity_tx);
 
         // Event bus avec capacité 4096 (haut débit)
         let event_bus = EventBus::new(4096);
@@ -354,8 +345,7 @@ impl<
         // activity_items CFs out-of-band). The buffer is intentionally
         // generous — activity events are non-critical, so we'd rather
         // absorb spikes than drop dashboard rows during prod load.
-        let (activity_tx, _activity_handle) =
-            spawn_activity_writer(store.clone(), 50_000);
+        let (activity_tx, _activity_handle) = spawn_activity_writer(store.clone(), 50_000);
 
         // Spawn background persist task. v0.7.28: buffer 5 K blocks
         // (was 2 K) — gives the v0.7.27 read-only resource guard more
@@ -365,11 +355,8 @@ impl<
         // forwards each freshly-persisted block to the activity writer
         // via `activity_tx` so the dashboard's history is populated
         // without blocking the critical persist `db.write()` slot.
-        let (persist_tx, _handle) = spawn_background_persist_with_activity(
-            store.clone(),
-            5_000,
-            activity_tx,
-        );
+        let (persist_tx, _handle) =
+            spawn_background_persist_with_activity(store.clone(), 5_000, activity_tx);
 
         // Event bus avec capacité 4096
         let event_bus = EventBus::new(4096);
@@ -477,10 +464,9 @@ impl<
                 // change outputs — replay them on rebuild exactly like a TxUtxo
                 // (audit B1), else the buyer's item and the seller's proceeds
                 // vanish after a restart.
-                Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::MarketSettle {
-                    tx,
-                    ..
-                })) => Some((tx.outputs.clone(), 0)),
+                Some(pms_types::PayloadEnvelope::Plain(
+                    pms_types::PlainPayload::MarketSettle { tx, .. },
+                )) => Some((tx.outputs.clone(), 0)),
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::BridgeMint {
                     outputs,
                     ..

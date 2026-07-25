@@ -132,9 +132,15 @@ async fn test_automated_fee_distribution() {
     // 1. Setup Temp RocksDB
     let temp_dir = TempDir::new().unwrap();
     let rocks_store_arc = Arc::new(
-        RocksStore::new(temp_dir.path().to_str().unwrap(), 100, "test", None, &RocksMemoryConfig::default())
-            .await
-            .unwrap(),
+        RocksStore::new(
+            temp_dir.path().to_str().unwrap(),
+            100,
+            "test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .unwrap(),
     );
 
     // 2. Setup MockAdapter

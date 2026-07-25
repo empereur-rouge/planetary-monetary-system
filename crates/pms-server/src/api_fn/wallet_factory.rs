@@ -1,6 +1,5 @@
 use crate::api::AppState;
 use crate::api_error::ApiError;
-use pms_storage::{SponsorAllowlistStorage, SponsorPoolStorage};
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -10,6 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use pms_contracts::engine::evaluate_transfer;
 use pms_storage::{ConfigStorage, PutResult};
+use pms_storage::{SponsorAllowlistStorage, SponsorPoolStorage};
 use pms_types::{Transaction, TxInput, TxOutput};
 use pms_types_payload::{EncryptedPayload, PayloadEnvelope, PlainPayload};
 use pms_wallet::SignerBackend;
@@ -134,7 +134,10 @@ pub async fn wallet_canonical_address(
     Json(req): Json<CanonicalAddressRequest>,
 ) -> Result<impl IntoResponse, crate::api_error::ApiError> {
     use crate::api_error::ApiError;
-    let wallet = match (req.private_key_b64.as_deref(), req.private_key_hex.as_deref()) {
+    let wallet = match (
+        req.private_key_b64.as_deref(),
+        req.private_key_hex.as_deref(),
+    ) {
         (Some(b64), _) => wallet_from_b64(b64).map_err(|e| ApiError::InvalidField {
             field: "private_key_b64",
             reason: e,
@@ -425,15 +428,13 @@ pub async fn faucet_mint(
     // index (LRU re-insert evicts the existing entry, then addr_index_remove deletes the
     // outpoint that addr_index_add just re-added).
     match tx_helpers::persist_and_broadcast(&state, &wb).await {
-        Ok(PutResult::Inserted) => {
-            (
-                StatusCode::CREATED,
-                Json(json!(FaucetResponse {
-                    block_id: wb.id,
-                    amount: amount_dec.to_string(),
-                })),
-            )
-        }
+        Ok(PutResult::Inserted) => (
+            StatusCode::CREATED,
+            Json(json!(FaucetResponse {
+                block_id: wb.id,
+                amount: amount_dec.to_string(),
+            })),
+        ),
         Ok(PutResult::AlreadyExists) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "block already exists" })),
@@ -562,22 +563,18 @@ pub async fn wallet_send_simple(
     // ════════════════════════════════════════════════════════════════════
     let adapter = state.srv.adapter_arc();
 
-    let (selected_inputs, selected_sum) = match tx_helpers::select_utxos_multi(
-        &adapter,
-        &from_forms,
-        total_needed,
-        &req.asset_id,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": e })),
-            );
-        }
-    };
+    let (selected_inputs, selected_sum) =
+        match tx_helpers::select_utxos_multi(&adapter, &from_forms, total_needed, &req.asset_id)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": e })),
+                );
+            }
+        };
 
     // ════════════════════════════════════════════════════════════════════
     // 5) Build inputs
@@ -628,8 +625,7 @@ pub async fn wallet_send_simple(
                 // l'allowlist. Normalisée comme au consensus — sinon la MÊME
                 // clé détenue en bech32m et en pubkey-hex compterait pour deux
                 // adresses, et le quota serait contournable en changeant de forme.
-                let spender_id =
-                    pms_core::validations::ownership::address_identity(&from_address);
+                let spender_id = pms_core::validations::ownership::address_identity(&from_address);
                 let now_ms = pms_utils::ts_ms();
                 let err = match quote.payer {
                     pms_economics::sponsored_gas::GasPayer::Pool => {
@@ -695,7 +691,9 @@ pub async fn wallet_send_simple(
                             None
                         } else if matches!(
                             charge,
-                            Some(Err(pms_types_economics::SponsorChargeError::DailyCapReached))
+                            Some(Err(
+                                pms_types_economics::SponsorChargeError::DailyCapReached
+                            ))
                         ) {
                             // La réserve a du fonds : c'est un garde-fou de
                             // l'émetteur, pas un épuisement. Code distinct pour
@@ -740,11 +738,19 @@ pub async fn wallet_send_simple(
     let mut tx_outputs: Vec<TxOutput> = Vec::new();
 
     // Destination
-    tx_outputs.push(TxOutput::new(req.to.clone(), amount_dec.to_string(), req.asset_id.clone()));
+    tx_outputs.push(TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        req.asset_id.clone(),
+    ));
 
     // Transfer fee outputs (smart contract) — same asset as the transfer
     for fee_result in &transfer_fees {
-        tx_outputs.push(TxOutput::new(fee_result.beneficiary_address.clone(), fee_result.fee_amount.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            fee_result.beneficiary_address.clone(),
+            fee_result.fee_amount.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // Change. `total_needed` includes `fee_dec` (native), so the change is
@@ -752,13 +758,21 @@ pub async fn wallet_send_simple(
     // gas-fee output to the coordinator/admin/shard anymore.
     let change = selected_sum - total_needed;
     if change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(from_address.clone(), change.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            from_address.clone(),
+            change.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // PMS change (custom token). `pms_change = pms_sum − fee_dec`: the PMS gas
     // fee is burned (no fee output).
     if pms_change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(from_address.clone(), pms_change.to_string(), None));
+        tx_outputs.push(TxOutput::new(
+            from_address.clone(),
+            pms_change.to_string(),
+            None,
+        ));
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -935,7 +949,6 @@ pub async fn wallet_send_simple(
     .await
     {
         Ok(PutResult::Inserted) => {
-
             // Index activity for encrypted payload (both untyped + typed + precomputed items).
             {
                 let mut addrs = pms_storage::helpers::extract_involved_addresses(&plain);
@@ -948,12 +961,16 @@ pub async fn wallet_send_simple(
                     }
                 }
                 let precomputed = pms_storage::helpers::precompute_all_items(
-                    &plain, &addrs, sender_addr.as_deref(),
+                    &plain,
+                    &addrs,
+                    sender_addr.as_deref(),
                 );
-                if let Err(e) = state
-                    .store
-                    .write_addr_activity_entries_with_categories(&wb.id, &addrs, &typed, Some(&precomputed))
-                {
+                if let Err(e) = state.store.write_addr_activity_entries_with_categories(
+                    &wb.id,
+                    &addrs,
+                    &typed,
+                    Some(&precomputed),
+                ) {
                     tracing::warn!("addr_activity index for encrypted block: {e}");
                 }
             }

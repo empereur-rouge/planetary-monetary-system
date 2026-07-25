@@ -490,8 +490,14 @@ fn insert_block_raw(store: &pms_storage::rocks_store::store::RocksStore, sb: &St
     let json = serde_json::to_vec(sb).unwrap();
     let ts = pms_storage::helpers::now_ms_i64();
 
-    store.db.put_cf(&cf_blocks, sb.id.as_bytes(), &json).unwrap();
-    store.db.put_cf(&cf_i2t, sb.id.as_bytes(), ts_to_be(ts)).unwrap();
+    store
+        .db
+        .put_cf(&cf_blocks, sb.id.as_bytes(), &json)
+        .unwrap();
+    store
+        .db
+        .put_cf(&cf_i2t, sb.id.as_bytes(), ts_to_be(ts))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -514,10 +520,16 @@ async fn reindex_rebuilds_plain_payload_indexes() -> Result<()> {
     let (alice_ids, _) = store
         .recent_ids_by_address("alice", None, None, 100)
         .await?;
-    assert!(alice_ids.is_empty(), "alice should have 0 entries before reindex");
+    assert!(
+        alice_ids.is_empty(),
+        "alice should have 0 entries before reindex"
+    );
 
     let (bob_ids, _) = store.recent_ids_by_address("bob", None, None, 100).await?;
-    assert!(bob_ids.is_empty(), "bob should have 0 entries before reindex");
+    assert!(
+        bob_ids.is_empty(),
+        "bob should have 0 entries before reindex"
+    );
 
     // Run reindex
     let stats = store.reindex_all_activity()?;
@@ -529,7 +541,11 @@ async fn reindex_rebuilds_plain_payload_indexes() -> Result<()> {
     let (alice_ids, _) = store
         .recent_ids_by_address("alice", None, None, 100)
         .await?;
-    assert_eq!(alice_ids.len(), 2, "alice should have 2 entries (mint + tx change)");
+    assert_eq!(
+        alice_ids.len(),
+        2,
+        "alice should have 2 entries (mint + tx change)"
+    );
 
     let (bob_ids, _) = store.recent_ids_by_address("bob", None, None, 100).await?;
     assert_eq!(bob_ids.len(), 1, "bob should have 1 entry (tx recipient)");
@@ -537,7 +553,11 @@ async fn reindex_rebuilds_plain_payload_indexes() -> Result<()> {
     let (coord_ids, _) = store
         .recent_ids_by_address("coord", None, None, 100)
         .await?;
-    assert_eq!(coord_ids.len(), 1, "coord should have 1 entry (fee_received)");
+    assert_eq!(
+        coord_ids.len(),
+        1,
+        "coord should have 1 entry (fee_received)"
+    );
 
     // Typed index should also work
     let cats = &[ActivityCategory::Transfer.as_byte()];

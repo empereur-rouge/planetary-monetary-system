@@ -37,7 +37,7 @@ pub struct Server {
     pub(super) adapter: Arc<dyn NetDagAdapter>,
     pub(super) peers: DashMap<SocketAddr, PeerState>,
     pub(super) pong_waiters: DashMap<SocketAddr, oneshot::Sender<()>>,
-    node_id: String,                             // ident local
+    node_id: String,                                          // ident local
     seen_invs: parking_lot::Mutex<LruCache<String, Instant>>, // LRU pour les Inv (gossip)
     pub(super) inflight_fetch: DashMap<String, Instant>,
     pub(super) orphans: DashMap<String, WireBlock>,
@@ -292,5 +292,4 @@ impl Server {
             .iter()
             .any(|allowed| allowed == &ip_str || allowed == "*")
     }
-
 }

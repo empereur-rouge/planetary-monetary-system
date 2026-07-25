@@ -66,13 +66,9 @@ pub async fn admin_onramp(
     let description = format!("On-ramp mint (voie A) — payment_ref={}", req.payment_ref);
 
     // Voie A : montant EXPLICITE → réservé tel quel, refusé si > budget restant.
-    let outcome = emit_native_gated(
-        &state,
-        Voie::OnRamp,
-        Some(amount),
-        &description,
-        |amt| vec![TxOutput::new(to.clone(), amt.normalize().to_string(), None)],
-    )
+    let outcome = emit_native_gated(&state, Voie::OnRamp, Some(amount), &description, |amt| {
+        vec![TxOutput::new(to.clone(), amt.normalize().to_string(), None)]
+    })
     .await;
 
     match outcome {

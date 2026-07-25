@@ -8,8 +8,8 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::convert::Infallible;
 
-use super::handler::ActivityItem;
 use super::classify::{classify_activity_sync, parse_type_filter};
+use super::handler::ActivityItem;
 
 /// Hard cap on the address set for `/v1/activity/stream?addresses=...`.
 /// Prevents abuse (one client subscribing to millions of addresses).
@@ -38,7 +38,6 @@ pub struct MultiAddressStreamQuery {
     #[serde(rename = "type")]
     pub filter_type: Option<String>,
 }
-
 
 // ═══════════════════════════════════════════════════════════════════
 // GET /v1/wallet/{address}/activity/stream  (SSE)

@@ -70,7 +70,9 @@ async fn history_separation_test() -> anyhow::Result<()> {
     let sb_enc = StoredBlock {
         id: "ENC-1".into(),
         parents: vec!["genesis".into()],
-        payload_json: Some(serde_json::to_string(&PayloadEnvelope::Encrypted(enc_payload)).unwrap()),
+        payload_json: Some(
+            serde_json::to_string(&PayloadEnvelope::Encrypted(enc_payload)).unwrap(),
+        ),
         nonce: 1,
         network_id: meta.network_id.clone(),
         protocol_version: meta.protocol_version as u16,
@@ -127,7 +129,14 @@ async fn plain_history_paginates_via_cursor() -> anyhow::Result<()> {
 
     // 5 blocs Mint distincts. Petite pause pour des timestamps croissants stables.
     for i in 0..5 {
-        insert_plain_mint(&store, &meta, &format!("P{i}"), i as u64 + 1, &format!("addr{i}")).await?;
+        insert_plain_mint(
+            &store,
+            &meta,
+            &format!("P{i}"),
+            i as u64 + 1,
+            &format!("addr{i}"),
+        )
+        .await?;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 
@@ -180,9 +189,14 @@ async fn plain_history_paginates_via_cursor() -> anyhow::Result<()> {
     // contient aussi le bloc genesis, hors de notre jeu — on filtre nos ids).
     let p_seen: std::collections::HashSet<String> =
         seen.into_iter().filter(|id| id.starts_with('P')).collect();
-    let expected: std::collections::HashSet<String> =
-        (0..5).map(|i| format!("P{i}")).collect();
-    assert_eq!(p_seen, expected, "every inserted P-block must be paged exactly once");
-    assert!(pages >= 3, "5+ items at 2/page require at least 3 pages, got {pages}");
+    let expected: std::collections::HashSet<String> = (0..5).map(|i| format!("P{i}")).collect();
+    assert_eq!(
+        p_seen, expected,
+        "every inserted P-block must be paged exactly once"
+    );
+    assert!(
+        pages >= 3,
+        "5+ items at 2/page require at least 3 pages, got {pages}"
+    );
     Ok(())
 }

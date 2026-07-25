@@ -38,7 +38,7 @@ fn test_fees_settings() -> pms_config::FeesSettings {
         annual_ceiling_percent: 10.0,
         annual_floor_percent: 0.0,
         emission_epoch_duration_sec: 86400,
-            coord_shard_count: 0,
+        coord_shard_count: 0,
         burn_rate_bps: 0,
         contract_deployment_fee: None,
         storage_fee_per_kb: None,
@@ -189,8 +189,16 @@ fn custom_asset_transfer_is_not_taxed_on_token_units() {
     println!("fee exigé (corrigé)      : {fee} PMS");
     println!("fee exigé (bug v0.32.0)  : {legacy_buggy_fee} PMS");
 
-    assert_eq!(taxable, Decimal::ZERO, "un montant en EDN n'entre pas dans l'assiette PMS");
-    assert_eq!(fee, dec("0.0000001"), "seule la base_fee (plancher anti-spam) est due");
+    assert_eq!(
+        taxable,
+        Decimal::ZERO,
+        "un montant en EDN n'entre pas dans l'assiette PMS"
+    );
+    assert_eq!(
+        fee,
+        dec("0.0000001"),
+        "seule la base_fee (plancher anti-spam) est due"
+    );
     assert_eq!(
         legacy_buggy_fee,
         dec("30000.0000001"),
@@ -256,7 +264,11 @@ fn taxable_amount_keeps_native_output_to_third_party() {
     println!("assiette native retenue : {taxable}");
     println!("fee                     : {fee} PMS");
 
-    assert_eq!(taxable, dec("70"), "seul l'output PMS vers un tiers est taxé");
+    assert_eq!(
+        taxable,
+        dec("70"),
+        "seul l'output PMS vers un tiers est taxé"
+    );
     assert_eq!(fee, dec("2.1000001"), "0.0000001 + 70 × 3 %");
 }
 
@@ -307,8 +319,16 @@ fn congestion_multiplier_scales_and_rounds_to_8_decimals() {
     println!("fee 0 ×5 : {zero_fee}");
 
     assert_eq!(unchanged, dec("3.0000001"));
-    assert_eq!(doubled, dec("7.50000025"), "3.0000001 × 2.5, arrondi 8 décimales");
-    assert_eq!(below_one, dec("3.0000001"), "un multiplicateur < 1 ne réduit jamais le fee");
+    assert_eq!(
+        doubled,
+        dec("7.50000025"),
+        "3.0000001 × 2.5, arrondi 8 décimales"
+    );
+    assert_eq!(
+        below_one,
+        dec("3.0000001"),
+        "un multiplicateur < 1 ne réduit jamais le fee"
+    );
     assert_eq!(zero_fee, Decimal::ZERO);
 }
 
@@ -348,7 +368,10 @@ fn change_is_excluded_across_address_forms() {
         dec("70"),
         "le change bech32m doit être exclu même quand le sender est identifié par sa pubkey hex"
     );
-    assert_eq!(taxable, taxable_same_form, "la forme d'adresse ne doit rien changer");
+    assert_eq!(
+        taxable, taxable_same_form,
+        "la forme d'adresse ne doit rien changer"
+    );
 }
 
 #[test]

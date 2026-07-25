@@ -155,7 +155,10 @@ pub trait NetDagAdapter: Send + Sync {
     /// (no Vec clone, no BFS) — used by `GET /v1/dag/status` polled by SaaS
     /// watchers. Default impl falls back to `top_tips(usize::MAX).len()`.
     async fn tip_count_estimate(&self) -> usize {
-        self.top_tips(usize::MAX).await.map(|v| v.len()).unwrap_or(0)
+        self.top_tips(usize::MAX)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0)
     }
 
     /// Number of distinct descendants of `block_id` in the RAM DAG, capped at
@@ -223,7 +226,11 @@ pub trait NetDagAdapter: Send + Sync {
         target: rust_decimal::Decimal,
         limit: usize,
     ) -> (
-        Vec<(pms_types::OutputId, pms_types::TxOutput, rust_decimal::Decimal)>,
+        Vec<(
+            pms_types::OutputId,
+            pms_types::TxOutput,
+            rust_decimal::Decimal,
+        )>,
         rust_decimal::Decimal,
     ) {
         let all = self.utxos_by_address(address).await;
@@ -325,10 +332,5 @@ pub trait NetDagAdapter: Send + Sync {
     /// mocks. A production adapter that receives `BridgeMint` blocks but has NO
     /// resolver wired rejects them (fail-closed; see `CoreAdapter`).
     /// (audit rang 3, B3)
-    fn set_bridge_resolver(
-        &self,
-        _resolver: Arc<dyn BridgeLockResolver>,
-        _ledger_id: String,
-    ) {
-    }
+    fn set_bridge_resolver(&self, _resolver: Arc<dyn BridgeLockResolver>, _ledger_id: String) {}
 }

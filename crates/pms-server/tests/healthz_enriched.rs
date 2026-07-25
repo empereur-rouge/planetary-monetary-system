@@ -33,9 +33,7 @@ fn with_remote(mut req: Request<Body>) -> Request<Body> {
 
 #[tokio::test]
 async fn healthz_returns_structured_json_with_four_checks() {
-    let app = pms_testkit::make_test_app()
-        .await
-        .expect("test app builds");
+    let app = pms_testkit::make_test_app().await.expect("test app builds");
 
     let req = with_remote(
         Request::builder()
@@ -65,9 +63,7 @@ async fn healthz_returns_structured_json_with_four_checks() {
     // Top-level shape.
     assert!(body["status"].is_string());
     assert!(body["uptime_ready"].is_boolean());
-    let checks = body["checks"]
-        .as_array()
-        .expect("checks must be an array");
+    let checks = body["checks"].as_array().expect("checks must be an array");
 
     // Exactly the five checks the operator alerts on. `read_only_mode` a été
     // ajouté avec la safety-valve read-only (v0.7.23) — le test suivait encore
@@ -87,7 +83,11 @@ async fn healthz_returns_structured_json_with_four_checks() {
     // Every check carries an explicit ok flag.
     for c in checks {
         assert!(c["ok"].is_boolean(), "check {:?} missing 'ok'", c["name"]);
-        assert!(c["detail"].is_object(), "check {:?} missing 'detail'", c["name"]);
+        assert!(
+            c["detail"].is_object(),
+            "check {:?} missing 'detail'",
+            c["name"]
+        );
     }
 
     // Status string must be one of the expected enum values.
@@ -131,7 +131,10 @@ async fn healthz_status_matches_check_pass_fail_aggregate() {
         .iter()
         .all(|c| c["ok"].as_bool().unwrap_or(false));
 
-    println!("aggregate all_ok = {all_ok}, status = {status}, body.status = {}", body["status"]);
+    println!(
+        "aggregate all_ok = {all_ok}, status = {status}, body.status = {}",
+        body["status"]
+    );
 
     if all_ok {
         assert_eq!(body["status"], "ok");

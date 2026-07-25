@@ -408,9 +408,8 @@ pub async fn admin_rocksdb_stats(
     let store = state.store.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
         // String-typed properties (parse to u64 where applicable).
-        let read_str = |name: &str| -> Option<String> {
-            store.db.property_value(name).ok().flatten()
-        };
+        let read_str =
+            |name: &str| -> Option<String> { store.db.property_value(name).ok().flatten() };
         let read_u64 = |name: &str| -> Option<u64> {
             read_str(name).and_then(|v| v.trim().parse::<u64>().ok())
         };
@@ -435,8 +434,7 @@ pub async fn admin_rocksdb_stats(
         let append_trim = store.append_us_trim.load(Ordering::Relaxed);
         let bloom_skips = store.bloom_skips.load(Ordering::Relaxed);
         let bloom_hits = store.bloom_hits.load(Ordering::Relaxed);
-        let (bloom_front, bloom_back, bloom_capacity, bloom_warmed) =
-            store.bloom_filter_status();
+        let (bloom_front, bloom_back, bloom_capacity, bloom_warmed) = store.bloom_filter_status();
 
         json!({
             "num_files_at_level0": read_u64("rocksdb.num-files-at-level0"),
@@ -572,7 +570,11 @@ pub async fn admin_update_config(
     //   rendait le timelock sans effet.
     let tier = pms_config::min_tier(&update);
     let desc = update.description();
-    tracing::warn!("[ADMIN] Config change via governance ({}): {}", tier.as_str(), desc);
+    tracing::warn!(
+        "[ADMIN] Config change via governance ({}): {}",
+        tier.as_str(),
+        desc
+    );
 
     let out = match crate::api_fn::governance::do_propose(
         &state,
@@ -697,7 +699,9 @@ pub async fn admin_read_only_arm(
         );
     }
 
-    let prev = state.read_only.arm(crate::read_only::ReadOnlyReason::Manual);
+    let prev = state
+        .read_only
+        .arm(crate::read_only::ReadOnlyReason::Manual);
     crate::metrics::ENGINE_READ_ONLY.set(1);
     tracing::warn!(
         target = "read_only_guard",

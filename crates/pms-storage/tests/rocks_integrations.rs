@@ -21,7 +21,16 @@ async fn mk_store(tip_limit: usize, prefix: &str) -> Result<TestStore> {
     std::fs::create_dir_all(&path)?;
     let path_str = path.to_string_lossy().to_string();
 
-    let store = Arc::new(RocksStore::new(&path_str, tip_limit, prefix, None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            &path_str,
+            tip_limit,
+            prefix,
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
     Ok(TestStore {
         _dir: dir,
         path: path_str,
@@ -274,7 +283,10 @@ async fn remove_tip_protects_last_tip_rocks() -> Result<()> {
 
     // Verify the tip is STILL there (protection kicked in)
     let tips_after = ts.store.top_tips(10).await?;
-    println!("Tips after remove attempt (should still have 1): {:?}", tips_after);
+    println!(
+        "Tips after remove attempt (should still have 1): {:?}",
+        tips_after
+    );
     assert_eq!(
         tips_after.len(),
         1,

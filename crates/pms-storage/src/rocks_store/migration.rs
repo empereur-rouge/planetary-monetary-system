@@ -465,10 +465,7 @@ impl RocksStore {
             let pms_types_payload::PlainPayload::TxUtxo(tx) = plain else {
                 continue;
             };
-            let fee = tx
-                .fee
-                .parse::<rust_decimal::Decimal>()
-                .unwrap_or_default();
+            let fee = tx.fee.parse::<rust_decimal::Decimal>().unwrap_or_default();
             if fee <= rust_decimal::Decimal::ZERO {
                 continue;
             }
@@ -591,7 +588,9 @@ impl RocksStore {
             .delete_cf(&cf_subs, b"__init__")
             .map_err(|e| MigError::Any(anyhow!(e)))?;
 
-        tracing::info!("Migration 7→8: gas_pools + ledger_subscriptions CFs verified — economics system ready");
+        tracing::info!(
+            "Migration 7→8: gas_pools + ledger_subscriptions CFs verified — economics system ready"
+        );
         Ok(())
     }
 
@@ -847,9 +846,7 @@ mod data_preservation_tests {
         let sb = StoredBlock {
             id: id.to_string(),
             parents: vec![parent.to_string()],
-            payload_json: Some(
-                serde_json::to_string(&PayloadEnvelope::Plain(payload)).unwrap(),
-            ),
+            payload_json: Some(serde_json::to_string(&PayloadEnvelope::Plain(payload)).unwrap()),
             nonce: 0,
             network_id: "pms:test".to_string(),
             protocol_version: 1,
@@ -890,7 +887,10 @@ mod data_preservation_tests {
             let legacy = format!(
                 r#"{{"ledger_id":"{ledger}","balance":"{balance}","total_consumed":"0","total_deposited":"{balance}","created_at":1700000000000}}"#
             );
-            store.db.put_cf(&cf_gas, ledger.as_bytes(), legacy.as_bytes()).unwrap();
+            store
+                .db
+                .put_cf(&cf_gas, ledger.as_bytes(), legacy.as_bytes())
+                .unwrap();
         }
         let before = cf_entry_count(&store, "gas_pools");
         println!("gas_pools avant migration : {before} entrée(s)");
@@ -905,24 +905,45 @@ mod data_preservation_tests {
         println!("gas_pools après migration : {after} entrée(s)");
         assert_eq!(after, 0, "les soldes non adossés DOIVENT être purgés");
         assert!(
-            store.db.get_cf(&store.cf("gas_pools"), b"eden").unwrap().is_none(),
+            store
+                .db
+                .get_cf(&store.cf("gas_pools"), b"eden")
+                .unwrap()
+                .is_none(),
             "aucun solde fictif ne survit à la migration"
         );
 
         // Le nouveau CF est opérationnel et repart de zéro.
-        assert!(store.get_sponsor_pool("eden").unwrap().is_none(), "aucun pool hérité");
+        assert!(
+            store.get_sponsor_pool("eden").unwrap().is_none(),
+            "aucun pool hérité"
+        );
         let created = store
             .ensure_sponsor_pool("edenite", Decimal::from(3), 1_700_000_000_000)
             .unwrap();
-        let pool = store.get_sponsor_pool("edenite").unwrap().expect("pool créé");
+        let pool = store
+            .get_sponsor_pool("edenite")
+            .unwrap()
+            .expect("pool créé");
         println!(
             "sponsor_pool créé={created} franchise={} déposé={} disponible={} retirable={}",
-            pool.franchise, pool.deposited, pool.available(), pool.withdrawable()
+            pool.franchise,
+            pool.deposited,
+            pool.available(),
+            pool.withdrawable()
         );
         assert!(created);
         assert_eq!(pool.franchise, Decimal::from(3));
-        assert_eq!(pool.deposited, Decimal::ZERO, "un pool neuf n'est adossé à rien tant qu'on n'a pas déposé");
-        assert_eq!(pool.withdrawable(), Decimal::ZERO, "la franchise n'est pas retirable");
+        assert_eq!(
+            pool.deposited,
+            Decimal::ZERO,
+            "un pool neuf n'est adossé à rien tant qu'on n'a pas déposé"
+        );
+        assert_eq!(
+            pool.withdrawable(),
+            Decimal::ZERO,
+            "la franchise n'est pas retirable"
+        );
 
         // Idempotence : la franchise n'est offerte qu'une fois.
         let again = store
@@ -931,13 +952,20 @@ mod data_preservation_tests {
         let pool2 = store.get_sponsor_pool("edenite").unwrap().unwrap();
         println!("2e ensure → created={again} franchise={}", pool2.franchise);
         assert!(!again, "ensure_sponsor_pool est idempotent");
-        assert_eq!(pool2.franchise, Decimal::from(3), "la franchise n'est PAS re-créditée");
+        assert_eq!(
+            pool2.franchise,
+            Decimal::from(3),
+            "la franchise n'est PAS re-créditée"
+        );
 
         // Rejouer la migration entière ne doit rien casser (ensure_schema replay).
         store.set_version(13).await.unwrap();
         store.ensure_schema().await.unwrap();
         assert_eq!(
-            store.get_sponsor_pool("edenite").unwrap().map(|p| p.franchise),
+            store
+                .get_sponsor_pool("edenite")
+                .unwrap()
+                .map(|p| p.franchise),
             Some(Decimal::from(3)),
             "la migration est idempotente : elle ne touche pas les pools 2.9"
         );
@@ -993,7 +1021,11 @@ mod data_preservation_tests {
             wipe_cf(&store, cf);
         }
         assert_eq!(cf_entry_count(&store, "by_time"), 0, "by_time wiped");
-        assert_eq!(cf_entry_count(&store, "addr_activity"), 0, "addr_activity wiped");
+        assert_eq!(
+            cf_entry_count(&store, "addr_activity"),
+            0,
+            "addr_activity wiped"
+        );
 
         // Redescend la version → ensure_schema rejoue 1→CURRENT_VER.
         store.set_version(1).await.unwrap();
@@ -1016,7 +1048,10 @@ mod data_preservation_tests {
             // payload intact (toujours un Mint plain déserialisable)
             let env: PayloadEnvelope =
                 serde_json::from_str(b.unwrap().payload_json.as_deref().unwrap()).unwrap();
-            assert!(matches!(env, PayloadEnvelope::Plain(PlainPayload::Mint { .. })));
+            assert!(matches!(
+                env,
+                PayloadEnvelope::Plain(PlainPayload::Mint { .. })
+            ));
         }
 
         // 2) Version remontée à CURRENT_VER.

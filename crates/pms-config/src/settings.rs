@@ -147,9 +147,7 @@ impl Settings {
         // throughput that needs more than a few hundred shards.
         let n = self.fees.coord_shard_count;
         if n == 1 || n > 256 {
-            bail!(
-                "fees.coord_shard_count must be 0 (disabled) or in [2, 256], got {n}"
-            );
+            bail!("fees.coord_shard_count must be 0 (disabled) or in [2, 256], got {n}");
         }
 
         Ok(())

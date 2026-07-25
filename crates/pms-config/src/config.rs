@@ -85,7 +85,6 @@ pub struct Rocks {
     pub auto_reindex_activity_items: bool,
 
     // ── RocksDB memory tuning ──────────────────────────────────────────
-
     /// Write buffer (memtable) size per column family, in MB.
     /// Each CF can hold up to `max_write_buffer_number` memtables of this size.
     /// CRITICAL: Total memtable RAM = num_CFs × max_write_buffer_number × this value.
@@ -251,7 +250,6 @@ pub struct P2pConfig {
     pub strict_whitelist: bool,
 
     // ── Scaling limits (configurable since v0.5.9) ─────────────────────
-
     /// Maximum concurrent inbound P2P peer connections.
     /// Each connection uses ~2 tokio tasks + a per-peer queue.
     /// Increase for horizontal scaling (more peers). Default: 256.

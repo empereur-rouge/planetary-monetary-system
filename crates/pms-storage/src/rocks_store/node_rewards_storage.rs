@@ -56,7 +56,8 @@ impl NodeRewardsStorage for RocksStore {
             Some(bytes) => bytes_to_u64(&bytes),
             None => 0,
         };
-        self.db.put_cf(&cf, b"pool", (current + amount).to_le_bytes())?;
+        self.db
+            .put_cf(&cf, b"pool", (current + amount).to_le_bytes())?;
         Ok(())
     }
 

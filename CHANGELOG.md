@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)
 
 > `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
-> `DAG_VERSION 3.21.0 → 3.22.0`, `API_VERSION 52 → 53`.
-> **`CURRENT_VER` reste 16** — aucune migration RocksDB (champ `#[serde(default)]`).
+> `DAG_VERSION 3.21.0 → 3.24.0`, `API_VERSION 52 → 55`, `CURRENT_VER 16 → 17`
+> (un seul CF ajouté en phase 3 ; les champs de config et de métadonnées sont
+> `#[serde(default)]`, donc relus sans migration).
 > Feature livrée en 4 phases. Objectif : permettre au réseau de se comporter comme
 > une **boucle fermée** (pas de custody, pas de pair-à-pair, pas de bridge), et
 > rendre cet engagement **coûteux à révoquer** plutôt que révocable à volonté.
@@ -181,6 +182,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      interrupteur global.
 - Frais **brûlés** (`in > out`) dans le harnais : le test ne dépend donc pas de la
   configuration de `allowed_fee_addresses`.
+
+### Added (phase 4 — la politique de transfert par actif, irréversible)
+
+- **`TransferPolicy { Open, AcceptorsOnly }`** sur `TokenMetadata` **et**
+  `SftClass` (`#[serde(default)] = Open`, reprise par `to_token_metadata` — le
+  moteur applique donc la même règle aux tokens et aux classes SFT). Un actif
+  existant se relit `Open` : **`CURRENT_VER` reste 17**, pas de migration RocksDB.
+- **La différence avec `restricted_mode`, et c'est tout l'objet de la phase** :
+  le mode réseau est gouverné, donc il se lève en 45 jours — un régulateur qui
+  demande « pouvez-vous rouvrir ? » obtient « oui, en 45 jours ». La politique
+  d'actif, une fois gravée, **contraint quel que soit l'état du mode global** et
+  aucun chemin du protocole ne la retire : la réponse devient « non ».
+- **L'irréversibilité est structurelle, pas vérifiée.** Il n'existe aucune
+  opération qui écrit `Open` : `AssetTransferPolicySet` ne sait que graver
+  `AcceptorsOnly`. Il n'y a donc pas de contrôle « interdit de desserrer » qu'un
+  refactor pourrait perdre — **le desserrage n'est pas représentable**. Le payload
+  ne porte même pas de champ « politique cible », pour la même raison.
+- **`PlainPayload::AssetTransferPolicySet { asset_id, auth_pubkey_hex,
+  auth_signature_b64 }`** — signé par le `creator`, même modèle que
+  `RoyaltyUpdate`. Pas de compteur anti-replay : l'opération est
+  idempotente-par-refus, un rejeu tombe sur « déjà gravé ». Domaine de signature
+  distinct (`pms-asset-transfer-policy-v1`) : une signature de royalty ou de
+  politique de sponsorisation ne peut pas être détournée pour graver un actif.
+- **Tout actif naît `Open`**, y compris les nouveaux : graver est un acte
+  explicite et séparé. Un actif ne devient jamais restreint par un défaut de
+  configuration, et un actif déjà en circulation ne change pas de nature dans le
+  dos de ses porteurs (choix « migration explicite »).
+- **`POST /v1/asset/transfer-policy/prepare`** (message canonique) et
+  **`POST /v1/asset/transfer-policy`** (gravure). **Voie non-custodiale
+  exclusive** : graver la nature d'un actif de façon irréversible ne doit pas
+  pouvoir se faire en confiant une clé au serveur.
+- **`enforce_acceptor_only` devient `enforce_transfer_policy`**, appelé
+  systématiquement et décidant **par sortie** : contrainte si le mode global est
+  actif OU si l'actif de cette sortie est gravé. Court-circuit du chemin chaud —
+  hors mode global, une transaction qui ne porte que du PMS natif sort
+  immédiatement (le natif n'a pas de `TokenMetadata`, donc aucune politique). Le
+  message de rejet distingue les deux origines, pour qu'un intégrateur sache s'il
+  attend 45 jours ou si c'est définitif.
+- **`DAG_VERSION 3.23.0 → 3.24.0`**, `API_VERSION 54 → 55`.
+
+### Tests (phase 4)
+
+- **`test_asset_transfer_policy_is_irreversible`** (sandbox, `--ignored`) — tourne
+  **mode global ÉTEINT de bout en bout**, avec assertion explicite que
+  `restricted_mode == false` : si la restriction n'était qu'un effet du drapeau
+  réseau, le test échouerait.
+  - avant gravure, l'actif circule librement ;
+  - un **tiers** ne peut pas graver l'actif d'autrui ; le `creator` le peut ;
+  - après gravure, mode global toujours éteint : `alice → bob` **rejeté**, avec
+    une raison qui nomme *la politique d'actif* et non le mode réseau ;
+  - le **PMS natif circule toujours** — la politique est bien **par actif** ;
+  - `alice → shop` (accepteur inscrit) passe, shop reçoit 20 LOY ;
+  - **irréversibilité** : le `prepare` refuse de re-préparer, et le **consensus**
+    refuse une seconde gravure même en rejouant la signature valide du créateur —
+    c'est ce qui rend la gravure définitive et non « défendue par le handler ».
+- Le rejet est lu via **`/submit/block`** : `send_asset` enveloppe la raison du
+  consensus dans un `400 "transaction validation failed"` générique, si bien qu'un
+  test bâti dessus passerait au vert sur n'importe quel rejet.
+- **Suite sandbox complète : 60/60 verte.**
 
 ### Note d'exploitation (phase 3)
 

@@ -94,27 +94,23 @@ impl ContractStorage for RocksStore {
                 continue;
             }
             match &contract.trigger {
-                pms_types_contract::ContractTrigger::OnTransfer {
-                    asset_id: filter,
-                } => match filter {
-                    None => results.push(contract), // wildcard
-                    Some(f) => {
-                        if asset_id.is_some_and(|a| a == f) {
-                            results.push(contract);
+                pms_types_contract::ContractTrigger::OnTransfer { asset_id: filter } => {
+                    match filter {
+                        None => results.push(contract), // wildcard
+                        Some(f) => {
+                            if asset_id.is_some_and(|a| a == f) {
+                                results.push(contract);
+                            }
                         }
                     }
-                },
+                }
                 _ => continue,
             }
         }
         Ok(results)
     }
 
-    fn find_token_burn_contracts(
-        &self,
-        asset_id: &str,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>> {
+    fn find_token_burn_contracts(&self, asset_id: &str, ledger_id: &str) -> Result<Vec<Contract>> {
         let cf = self.cf("contracts");
         let mut results = Vec::new();
         for kv in self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start) {
@@ -156,8 +152,7 @@ impl ContractStorage for RocksStore {
             let mut contract: Contract = serde_json::from_slice(&v)?;
             contract.enabled = enabled;
             let json = serde_json::to_vec(&contract)?;
-            self.db
-                .put_cf(&cf, contract_id.as_bytes(), &json)?;
+            self.db.put_cf(&cf, contract_id.as_bytes(), &json)?;
         }
         Ok(())
     }

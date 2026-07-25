@@ -158,7 +158,9 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
             // n'y en avait aucune resserre (défaut `None` = aucune limite) ;
             // retirer une borne existante desserre. Exprimé UNE fois, appliqué
             // aux deux côtés — deux blocs jumeaux se désynchronisent.
-            let tightens = |cur: Option<Decimal>, new: Option<Decimal>, harder: fn(Decimal, Decimal) -> bool| {
+            let tightens = |cur: Option<Decimal>,
+                            new: Option<Decimal>,
+                            harder: fn(Decimal, Decimal) -> bool| {
                 match (cur, new) {
                     (Some(c), Some(n)) => harder(n, c),
                     (Some(_), None) => false,
@@ -240,17 +242,31 @@ mod tests {
     #[test]
     fn min_tier_table_golden() {
         // Golden hardcodés (anti-tautologie) : les paliers attendus par paramètre.
-        assert_eq!(min_tier(&ConfigUpdate::SetFeeRate { bps: 100 }), GovernanceTier::Operator);
-        assert_eq!(min_tier(&ConfigUpdate::SetBurnRate { bps: 100 }), GovernanceTier::Policy);
-        assert_eq!(min_tier(&ConfigUpdate::SetMintEnabled { enabled: true }), GovernanceTier::Policy);
-        assert_eq!(min_tier(&ConfigUpdate::SetMaxMint { amount: 5 }), GovernanceTier::Policy);
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetFeeRate { bps: 100 }),
+            GovernanceTier::Operator
+        );
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetBurnRate { bps: 100 }),
+            GovernanceTier::Policy
+        );
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetMintEnabled { enabled: true }),
+            GovernanceTier::Policy
+        );
+        assert_eq!(
+            min_tier(&ConfigUpdate::SetMaxMint { amount: 5 }),
+            GovernanceTier::Policy
+        );
         // Batch = max des composants (Operator + Policy ⇒ Policy).
         let batch = ConfigUpdate::BatchUpdate(vec![
             ConfigUpdate::SetFeeRate { bps: 1 },
             ConfigUpdate::SetBurnRate { bps: 1 },
         ]);
         assert_eq!(min_tier(&batch), GovernanceTier::Policy);
-        println!("min_tier: fee=Operator, burn=Policy, mint_enabled=Policy, batch(op,pol)=Policy ✓");
+        println!(
+            "min_tier: fee=Operator, burn=Policy, mint_enabled=Policy, batch(op,pol)=Policy ✓"
+        );
     }
 
     #[test]
@@ -269,15 +285,33 @@ mod tests {
         let mut c = cfg();
         c.emission_ceiling_bps = Some(1000);
         c.emission_target_bps = Some(200);
-        assert_eq!(direction(&corridor(500, 100), &c), Direction::Tighten, "baisse ceiling+target = tighten");
-        assert_eq!(direction(&corridor(2000, 200), &c), Direction::Loosen, "hausse ceiling = loosen");
-        assert_eq!(direction(&corridor(1000, 400), &c), Direction::Loosen, "hausse target = loosen");
+        assert_eq!(
+            direction(&corridor(500, 100), &c),
+            Direction::Tighten,
+            "baisse ceiling+target = tighten"
+        );
+        assert_eq!(
+            direction(&corridor(2000, 200), &c),
+            Direction::Loosen,
+            "hausse ceiling = loosen"
+        );
+        assert_eq!(
+            direction(&corridor(1000, 400), &c),
+            Direction::Loosen,
+            "hausse target = loosen"
+        );
 
         // Premier passage sous gouvernance (couloir None) = loosen (timelock plein).
         let fresh = cfg();
         assert!(fresh.emission_ceiling_bps.is_none());
-        assert_eq!(direction(&corridor(500, 100), &fresh), Direction::Loosen, "first governance set = loosen");
-        println!("corridor: min_tier=Constitution; lower=Tighten, raise=Loosen, first-set=Loosen ✓");
+        assert_eq!(
+            direction(&corridor(500, 100), &fresh),
+            Direction::Loosen,
+            "first governance set = loosen"
+        );
+        println!(
+            "corridor: min_tier=Constitution; lower=Tighten, raise=Loosen, first-set=Loosen ✓"
+        );
     }
 
     /// Le mode restreint (protocole 2.10) : palier Constitution + asymétrie.
@@ -298,8 +332,16 @@ mod tests {
         assert_eq!(min_tier(&off), GovernanceTier::Constitution);
 
         // Direction : fermer resserre, ouvrir desserre.
-        assert_eq!(direction(&on, &c), Direction::Tighten, "fermer la boucle = resserrage");
-        assert_eq!(direction(&off, &c), Direction::Loosen, "ouvrir la boucle = desserrage");
+        assert_eq!(
+            direction(&on, &c),
+            Direction::Tighten,
+            "fermer la boucle = resserrage"
+        );
+        assert_eq!(
+            direction(&off, &c),
+            Direction::Loosen,
+            "ouvrir la boucle = desserrage"
+        );
 
         // Timelock, valeurs golden hardcodées (anti-tautologie : 45 j en ms).
         assert_eq!(
@@ -312,7 +354,11 @@ mod tests {
             3_888_000_000,
             "lever le mode restreint doit coûter 45 jours pleins"
         );
-        assert_eq!(3_888_000_000u64, 45 * DAY_MS, "le golden doit bien valoir 45 jours");
+        assert_eq!(
+            3_888_000_000u64,
+            45 * DAY_MS,
+            "le golden doit bien valoir 45 jours"
+        );
 
         // On ne peut pas déclasser la levée en palier court.
         for weak in [GovernanceTier::Operator, GovernanceTier::Policy] {
@@ -368,7 +414,10 @@ mod tests {
             ConfigUpdate::SetRestrictedMode { enabled: true },
         ]);
         assert_eq!(direction(&honest, &c), Direction::Tighten);
-        assert_eq!(required_timelock_ms(&honest, &c, GovernanceTier::Constitution), 0);
+        assert_eq!(
+            required_timelock_ms(&honest, &c, GovernanceTier::Constitution),
+            0
+        );
 
         println!(
             "batch [mint_off + lever] → Loosen, {} ms (45 j) ; batch [mint_off + fermer] → Tighten, 0 ms ✓",
@@ -389,7 +438,10 @@ mod tests {
         let burn = ConfigUpdate::SetBurnRate { bps: 100 };
         let err = validate_tier(&burn, GovernanceTier::Operator).unwrap_err();
         println!("validate_tier(burn, Operator) → Err: {err}");
-        assert!(err.contains("requires at least tier policy"), "must name the required tier: {err}");
+        assert!(
+            err.contains("requires at least tier policy"),
+            "must name the required tier: {err}"
+        );
         // Policy ou Constitution → OK.
         assert!(validate_tier(&burn, GovernanceTier::Policy).is_ok());
         assert!(validate_tier(&burn, GovernanceTier::Constitution).is_ok());
@@ -399,14 +451,31 @@ mod tests {
     fn direction_tighten_loosen_golden() {
         let c = cfg();
         // Couper le mint = tighten ; le reprendre = loosen.
-        assert_eq!(direction(&ConfigUpdate::SetMintEnabled { enabled: false }, &c), Direction::Tighten);
-        assert_eq!(direction(&ConfigUpdate::SetMintEnabled { enabled: true }, &c), Direction::Loosen);
+        assert_eq!(
+            direction(&ConfigUpdate::SetMintEnabled { enabled: false }, &c),
+            Direction::Tighten
+        );
+        assert_eq!(
+            direction(&ConfigUpdate::SetMintEnabled { enabled: true }, &c),
+            Direction::Loosen
+        );
         // Baisser le plafond/bloc (< 1_000_000) = tighten ; le hausser = loosen.
-        assert_eq!(direction(&ConfigUpdate::SetMaxMint { amount: 1 }, &c), Direction::Tighten);
-        assert_eq!(direction(&ConfigUpdate::SetMaxMint { amount: 9_000_000 }, &c), Direction::Loosen);
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxMint { amount: 1 }, &c),
+            Direction::Tighten
+        );
+        assert_eq!(
+            direction(&ConfigUpdate::SetMaxMint { amount: 9_000_000 }, &c),
+            Direction::Loosen
+        );
         // Un fee change n'a pas de passe-droit → loosen.
-        assert_eq!(direction(&ConfigUpdate::SetFeeRate { bps: 100 }, &c), Direction::Loosen);
-        println!("direction: mint_off=Tighten, mint_on=Loosen, maxmint↓=Tighten, maxmint↑=Loosen, fee=Loosen ✓");
+        assert_eq!(
+            direction(&ConfigUpdate::SetFeeRate { bps: 100 }, &c),
+            Direction::Loosen
+        );
+        println!(
+            "direction: mint_off=Tighten, mint_on=Loosen, maxmint↓=Tighten, maxmint↑=Loosen, fee=Loosen ✓"
+        );
     }
 
     #[test]
@@ -415,17 +484,29 @@ mod tests {
         const DAY_MS: u64 = 86_400_000;
         // Tighten (couper le mint) → 0 (instantané), quel que soit le palier.
         assert_eq!(
-            required_timelock_ms(&ConfigUpdate::SetMintEnabled { enabled: false }, &c, GovernanceTier::Constitution),
+            required_timelock_ms(
+                &ConfigUpdate::SetMintEnabled { enabled: false },
+                &c,
+                GovernanceTier::Constitution
+            ),
             0
         );
         // Loosen (reprendre le mint) → durée pleine du palier déclaré (Policy = 15 j).
         assert_eq!(
-            required_timelock_ms(&ConfigUpdate::SetMintEnabled { enabled: true }, &c, GovernanceTier::Policy),
+            required_timelock_ms(
+                &ConfigUpdate::SetMintEnabled { enabled: true },
+                &c,
+                GovernanceTier::Policy
+            ),
             15 * DAY_MS
         );
         // Loosen fee en Operator → 7 j.
         assert_eq!(
-            required_timelock_ms(&ConfigUpdate::SetFeeRate { bps: 100 }, &c, GovernanceTier::Operator),
+            required_timelock_ms(
+                &ConfigUpdate::SetFeeRate { bps: 100 },
+                &c,
+                GovernanceTier::Operator
+            ),
             7 * DAY_MS
         );
         println!("timelock: mint_off=0 (instant), mint_on(Policy)=15d, fee(Operator)=7d ✓");
@@ -448,7 +529,12 @@ mod tests {
         assert_eq!(direction(&mixed, &c), Direction::Loosen);
         // Batch VIDE → Loosen (jamais Tighten par vacuité de `all()`) : un batch
         // vide ne doit pas décrocher un timelock instantané.
-        assert_eq!(direction(&ConfigUpdate::BatchUpdate(vec![]), &c), Direction::Loosen);
-        println!("batch: all-tighten=Tighten, mixed=Loosen, empty=Loosen (no smuggled/vacuous loosen) ✓");
+        assert_eq!(
+            direction(&ConfigUpdate::BatchUpdate(vec![]), &c),
+            Direction::Loosen
+        );
+        println!(
+            "batch: all-tighten=Tighten, mixed=Loosen, empty=Loosen (no smuggled/vacuous loosen) ✓"
+        );
     }
 }

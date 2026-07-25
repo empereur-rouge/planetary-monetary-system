@@ -258,7 +258,10 @@ impl LedgerManager {
             return Ok(());
         }
 
-        tracing::info!(count = persisted.len(), "Loading persisted ledger definitions from RocksDB");
+        tracing::info!(
+            count = persisted.len(),
+            "Loading persisted ledger definitions from RocksDB"
+        );
 
         for def in persisted {
             if let Some(existing) = self.ledgers.get(&def.id) {

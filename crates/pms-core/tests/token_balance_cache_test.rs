@@ -16,7 +16,11 @@ fn make_oid(hex_prefix: &str, index: u32) -> OutputId {
 
 /// Helper: create a TxOutput with a custom asset.
 fn make_token_txo(address: &str, amount: &str, asset_id: &str) -> TxOutput {
-    TxOutput::new(address.to_string(), amount.to_string(), Some(asset_id.to_string()))
+    TxOutput::new(
+        address.to_string(),
+        amount.to_string(),
+        Some(asset_id.to_string()),
+    )
 }
 
 /// Helper: create a native PMS TxOutput.
@@ -182,16 +186,11 @@ async fn token_and_native_balances_independent() {
 
     // Add edenite token
     utxos
-        .add(
-            make_oid("bb", 0),
-            make_token_txo("addr1", "500", "edenite"),
-        )
+        .add(make_oid("bb", 0), make_token_txo("addr1", "500", "edenite"))
         .await;
 
     let native = utxos.balance_by_address("addr1").await;
-    let native_via_asset = utxos
-        .balance_by_address_and_asset("addr1", None)
-        .await;
+    let native_via_asset = utxos.balance_by_address_and_asset("addr1", None).await;
     let token = utxos
         .balance_by_address_and_asset("addr1", Some("edenite"))
         .await;
@@ -236,9 +235,7 @@ async fn lru_eviction_preserves_token_balance_cache() {
     let bal = utxos
         .balance_by_address_and_asset("coordinator", Some("edenite"))
         .await;
-    let (supply, count) = utxos
-        .circulating_supply_by_asset(Some("edenite"))
-        .await;
+    let (supply, count) = utxos.circulating_supply_by_asset(Some("edenite")).await;
 
     println!("Token balance (512 UTXOs, 256 cache): {bal}");
     println!("Supply: {supply}, count: {count}");

@@ -108,7 +108,11 @@ fn treasury_coordinator_65_35_split_exact() {
         .iter()
         .map(|o| o.amount.parse::<Decimal>().unwrap())
         .sum();
-    assert_eq!(total, Decimal::from(100), "split must conserve the total fee");
+    assert_eq!(
+        total,
+        Decimal::from(100),
+        "split must conserve the total fee"
+    );
 }
 
 #[test]
@@ -148,7 +152,11 @@ fn dust_share_rounding_to_zero_is_skipped() {
         &config,
     );
     println!("dust split → {outputs:?}");
-    assert_eq!(outputs.len(), 1, "the sub-dust treasury share must be skipped");
+    assert_eq!(
+        outputs.len(),
+        1,
+        "the sub-dust treasury share must be skipped"
+    );
     assert_eq!(outputs[0].address, "8eCOORD");
     assert_eq!(outputs[0].amount, "0.00000001");
 }

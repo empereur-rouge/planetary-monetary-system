@@ -6,7 +6,6 @@
 
 use crate::CoreAdapter;
 
-
 impl<S> CoreAdapter<S>
 where
     S: pms_storage::EngineStorage,

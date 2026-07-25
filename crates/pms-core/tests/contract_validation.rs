@@ -9,10 +9,8 @@ use pms_types_contract::*;
 use pms_utils::compute_block_id;
 use rust_decimal::Decimal;
 
-const COORDINATOR_PK: &str =
-    "036ed4d5ad1c927fe972ef9728ac1888d237af57a488b6cbe50228fac442b5ae6b";
-const RANDOM_PK: &str =
-    "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COORDINATOR_PK: &str = "036ed4d5ad1c927fe972ef9728ac1888d237af57a488b6cbe50228fac442b5ae6b";
+const RANDOM_PK: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn make_policy(coord_pk: Option<&str>) -> ValidatePolicy {
     ValidatePolicy {
@@ -173,7 +171,10 @@ fn test_contract_register_empty_contract_id_rejected() {
     println!("ContractRegister empty contract_id: {:?}", result);
     assert!(result.is_err());
     let err_msg = format!("{:?}", result.unwrap_err());
-    assert!(err_msg.contains("contract_id"), "Error should mention contract_id");
+    assert!(
+        err_msg.contains("contract_id"),
+        "Error should mention contract_id"
+    );
     println!("Empty contract_id rejected: OK");
 }
 
@@ -287,7 +288,10 @@ fn test_contract_update_empty_contract_id_rejected() {
     println!("ContractUpdate empty contract_id: {:?}", result);
     assert!(result.is_err());
     let err_msg = format!("{:?}", result.unwrap_err());
-    assert!(err_msg.contains("contract_id"), "Error should mention contract_id");
+    assert!(
+        err_msg.contains("contract_id"),
+        "Error should mention contract_id"
+    );
     println!("ContractUpdate empty contract_id rejected: OK");
 }
 

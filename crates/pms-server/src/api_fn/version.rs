@@ -161,7 +161,7 @@ use crate::api::AppState;
 /// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
 /// sa signature détachée à compteur monotone. Nouveau
 /// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
-pub const API_VERSION: u32 = 54;
+pub const API_VERSION: u32 = 55;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,9 +181,7 @@ pub struct VersionResponse {
 /// GET /v1/version
 ///
 /// Retourne toutes les informations de version du noeud.
-pub async fn get_version(
-    State(st): State<AppState>,
-) -> (StatusCode, Json<VersionResponse>) {
+pub async fn get_version(State(st): State<AppState>) -> (StatusCode, Json<VersionResponse>) {
     let software_version = env!("CARGO_PKG_VERSION").to_string();
     let dag_version = st
         .store
@@ -223,9 +221,14 @@ mod tests {
         println!("Version API response JSON:\n{json}");
 
         let parsed: VersionResponse = serde_json::from_str(&json).unwrap();
-        println!("Parsed back: software={}, dag={}, schema={}, protocol={}, api={}",
-            parsed.software_version, parsed.dag_version,
-            parsed.schema_version, parsed.protocol_version, parsed.api_version);
+        println!(
+            "Parsed back: software={}, dag={}, schema={}, protocol={}, api={}",
+            parsed.software_version,
+            parsed.dag_version,
+            parsed.schema_version,
+            parsed.protocol_version,
+            parsed.api_version
+        );
 
         assert_eq!(parsed.software_version, "0.1.3");
         assert_eq!(parsed.dag_version, "1.0.0");

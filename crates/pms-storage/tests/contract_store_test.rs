@@ -6,16 +6,20 @@ use anyhow::Result;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-use pms_storage::rocks_store::store::{RocksMemoryConfig, RocksStore};
 use pms_storage::ContractStorage;
+use pms_storage::rocks_store::store::{RocksMemoryConfig, RocksStore};
 use pms_types_contract::*;
 
 async fn mk_store(prefix: &str) -> Result<(tempfile::TempDir, Arc<RocksStore>)> {
     let dir = tempdir()?;
-    let path = dir.path().join(format!("rocks-contract-{}", nanoid::nanoid!(6)));
+    let path = dir
+        .path()
+        .join(format!("rocks-contract-{}", nanoid::nanoid!(6)));
     std::fs::create_dir_all(&path)?;
     let path_str = path.to_string_lossy().to_string();
-    let store = Arc::new(RocksStore::new(&path_str, 64, prefix, None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(&path_str, 64, prefix, None, &RocksMemoryConfig::default()).await?,
+    );
     // Run migrations to create all CFs including "contracts"
     store.ensure_schema().await?;
     Ok((dir, store))
@@ -61,7 +65,10 @@ async fn test_put_and_get_contract() -> Result<()> {
     assert_eq!(got.name, "cube-burn");
     assert!(got.enabled);
     assert_eq!(got.version, 1);
-    println!("put_and_get: OK — contract_id={}, name={}", got.contract_id, got.name);
+    println!(
+        "put_and_get: OK — contract_id={}, name={}",
+        got.contract_id, got.name
+    );
     Ok(())
 }
 
@@ -86,8 +93,18 @@ async fn test_list_contracts() -> Result<()> {
     assert!(list.is_empty());
 
     // Add 3 contracts
-    store.put_contract(&make_contract("c1", "cube-burn", ContractScope::Global, Some("cube")))?;
-    store.put_contract(&make_contract("c2", "ticket-rebate", ContractScope::Global, Some("ticket")))?;
+    store.put_contract(&make_contract(
+        "c1",
+        "cube-burn",
+        ContractScope::Global,
+        Some("cube"),
+    ))?;
+    store.put_contract(&make_contract(
+        "c2",
+        "ticket-rebate",
+        ContractScope::Global,
+        Some("ticket"),
+    ))?;
     store.put_contract(&make_contract(
         "c3",
         "main-only",
@@ -119,7 +136,10 @@ async fn test_put_overwrites_existing() -> Result<()> {
     store.put_contract(&c1v2)?;
 
     let got = store.get_contract("c1")?.unwrap();
-    println!("After overwrite: name={}, version={}", got.name, got.version);
+    println!(
+        "After overwrite: name={}, version={}",
+        got.name, got.version
+    );
     assert_eq!(got.name, "cube-burn-v2");
     assert_eq!(got.version, 2);
     println!("put_overwrites: OK");
@@ -165,8 +185,18 @@ async fn test_set_enabled_toggle() -> Result<()> {
 async fn test_find_by_nft_type() -> Result<()> {
     let (_dir, store) = mk_store(&format!("ct:fnt:{}", nanoid::nanoid!(6))).await?;
 
-    store.put_contract(&make_contract("c1", "cube-burn", ContractScope::Global, Some("cube")))?;
-    store.put_contract(&make_contract("c2", "ticket-rebate", ContractScope::Global, Some("ticket")))?;
+    store.put_contract(&make_contract(
+        "c1",
+        "cube-burn",
+        ContractScope::Global,
+        Some("cube"),
+    ))?;
+    store.put_contract(&make_contract(
+        "c2",
+        "ticket-rebate",
+        ContractScope::Global,
+        Some("ticket"),
+    ))?;
 
     // Search for cube type
     let results = store.find_nft_burn_contracts(Some("cube"), "main")?;
@@ -194,7 +224,12 @@ async fn test_find_respects_scope() -> Result<()> {
     let (_dir, store) = mk_store(&format!("ct:fsc:{}", nanoid::nanoid!(6))).await?;
 
     // Global contract
-    store.put_contract(&make_contract("c1", "global", ContractScope::Global, Some("cube")))?;
+    store.put_contract(&make_contract(
+        "c1",
+        "global",
+        ContractScope::Global,
+        Some("cube"),
+    ))?;
     // Local to "main" only
     store.put_contract(&make_contract(
         "c2",
@@ -237,7 +272,12 @@ async fn test_find_respects_scope() -> Result<()> {
 async fn test_find_ignores_disabled() -> Result<()> {
     let (_dir, store) = mk_store(&format!("ct:fid:{}", nanoid::nanoid!(6))).await?;
 
-    store.put_contract(&make_contract("c1", "cube-burn", ContractScope::Global, Some("cube")))?;
+    store.put_contract(&make_contract(
+        "c1",
+        "cube-burn",
+        ContractScope::Global,
+        Some("cube"),
+    ))?;
     store.set_enabled("c1", false)?;
 
     let results = store.find_nft_burn_contracts(Some("cube"), "main")?;
@@ -252,15 +292,24 @@ async fn test_find_wildcard_trigger() -> Result<()> {
     let (_dir, store) = mk_store(&format!("ct:fwt:{}", nanoid::nanoid!(6))).await?;
 
     // Wildcard contract (nft_type = None)
-    store.put_contract(&make_contract("c1", "any-burn-rebate", ContractScope::Global, None))?;
+    store.put_contract(&make_contract(
+        "c1",
+        "any-burn-rebate",
+        ContractScope::Global,
+        None,
+    ))?;
 
     // Should match any nft_type
     let r1 = store.find_nft_burn_contracts(Some("cube"), "main")?;
     let r2 = store.find_nft_burn_contracts(Some("ticket"), "main")?;
     let r3 = store.find_nft_burn_contracts(None, "main")?;
 
-    println!("wildcard(cube): {}, wildcard(ticket): {}, wildcard(None): {}",
-        r1.len(), r2.len(), r3.len());
+    println!(
+        "wildcard(cube): {}, wildcard(ticket): {}, wildcard(None): {}",
+        r1.len(),
+        r2.len(),
+        r3.len()
+    );
     assert_eq!(r1.len(), 1);
     assert_eq!(r2.len(), 1);
     assert_eq!(r3.len(), 1);

@@ -88,7 +88,11 @@ pub async fn enriched_healthz(State(state): State<AppState>) -> impl IntoRespons
     // 2. persist_queue_depth — pull from the adapter (None if the mock
     //    backend doesn't expose it).
     {
-        let high_water = state.settings.health.persist_queue_high_water.clamp(0.0, 1.0);
+        let high_water = state
+            .settings
+            .health
+            .persist_queue_high_water
+            .clamp(0.0, 1.0);
         let (ok, detail) = match state.srv.adapter_arc().persist_queue_depth() {
             Some((depth, capacity)) => {
                 let usage = if capacity == 0 {
@@ -123,12 +127,12 @@ pub async fn enriched_healthz(State(state): State<AppState>) -> impl IntoRespons
     //    by-time index. Skip the check if the configured threshold is
     //    `0` (operator opt-out for tiny / paused testnets).
     {
-        let max_age_ms: u64 = state.settings.health.max_last_block_age_seconds.saturating_mul(1000);
-        let detail_and_ok = match state
-            .store
-            .recent_ids_by_time(None, None, 1)
-            .await
-        {
+        let max_age_ms: u64 = state
+            .settings
+            .health
+            .max_last_block_age_seconds
+            .saturating_mul(1000);
+        let detail_and_ok = match state.store.recent_ids_by_time(None, None, 1).await {
             Ok((ids, _next)) if !ids.is_empty() => {
                 let id = ids[0].clone();
                 match state.store.block_ts_ms(&id).await {

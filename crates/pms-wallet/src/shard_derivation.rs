@@ -171,8 +171,7 @@ mod tests {
         let master = fresh_master();
         let set = derive_coord_shard_set(&master, 32).unwrap();
         assert_eq!(set.len(), 32);
-        let addrs: std::collections::HashSet<_> =
-            set.iter().map(|w| w.get_address("8e")).collect();
+        let addrs: std::collections::HashSet<_> = set.iter().map(|w| w.get_address("8e")).collect();
         assert_eq!(addrs.len(), 32);
         println!("derived 32 distinct shard addresses");
     }

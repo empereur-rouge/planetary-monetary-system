@@ -231,8 +231,7 @@ impl RocksStore {
             }
         } else {
             // Auto-compute from payload (sender=None for TxUtxo — best-effort)
-            let items_map =
-                crate::helpers::precompute_all_items(plain, &addrs, None);
+            let items_map = crate::helpers::precompute_all_items(plain, &addrs, None);
             for (addr, items) in &items_map {
                 if !items.is_empty() {
                     let key = crate::helpers::key_addr_activity(addr, ts, &b.id);

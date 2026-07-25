@@ -43,13 +43,17 @@ fn test_export_dag_json() {
     println!("=== BACKUP ===\n{pretty}");
 
     // 1) Le dump contient exactement 4 blocs : genesis + 3 Mint chiffrés.
-    let blocks = j["blocks"].as_array().expect("export must have a blocks array");
+    let blocks = j["blocks"]
+        .as_array()
+        .expect("export must have a blocks array");
     println!("exported {} blocks", blocks.len());
     assert_eq!(blocks.len(), 4, "genesis + 3 mints expected");
 
     // 2) Le genesis est présent par son id réel.
     assert!(
-        blocks.iter().any(|b| b["id"] == serde_json::json!(genesis_id)),
+        blocks
+            .iter()
+            .any(|b| b["id"] == serde_json::json!(genesis_id)),
         "genesis block id {genesis_id} must appear in the export"
     );
 
