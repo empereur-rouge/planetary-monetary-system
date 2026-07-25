@@ -15,7 +15,7 @@ use thiserror::Error;
 
 /// Version logique du schéma attendu par ce binaire.
 /// Incrémentez lorsqu'une nouvelle migration est introduite.
-pub const CURRENT_VER: i64 = 16;
+pub const CURRENT_VER: i64 = 17;
 
 /// Version du protocole DAG (SemVer).
 /// - MAJOR : changement incompatible (refus de démarrer, migration manuelle requise)
@@ -155,7 +155,19 @@ pub const CURRENT_VER: i64 = 16;
 // 16** — pas de migration RocksDB. Additif → MINOR, migration auto, pas de wipe.
 // (Mixed-version P2P : un nœud 3.21.x ne sait pas désérialiser un
 // `SetRestrictedMode` — upgrade coordonné requis AVANT toute proposition.)
-pub const DAG_VERSION: &str = "3.22.0";
+// 3.22.0 → 3.23.0 (protocole 2.10 phase 3, registre d'accepteurs) : nouveau
+// payload `PlainPayload::AcceptorUpdate { add, remove }`, coordinator-only, et
+// nouveau CF `acceptors` (CURRENT_VER 16→17, `mig_16_to_17`, auto-migrating).
+// Nouvelle RÈGLE DE CONSENSUS : quand `restricted_mode` est actif, une sortie de
+// TxUtxo doit viser un accepteur inscrit, une identité émettrice (rendu de
+// monnaie) ou une adresse de frais du protocole — sinon le bloc est rejeté au
+// persist. La règle est INERTE tant que `restricted_mode = false` (le défaut),
+// donc aucun bloc existant ne devient invalide. Additif → MINOR, migration auto,
+// pas de wipe. (Mixed-version P2P : un nœud 3.22.x ne sait pas désérialiser un
+// `AcceptorUpdate` ET n'applique pas la règle — en mode restreint il ACCEPTERAIT
+// des blocs qu'un 3.23.x rejette, donc divergence de consensus : upgrade
+// coordonné OBLIGATOIRE avant d'activer le mode restreint.)
+pub const DAG_VERSION: &str = "3.23.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -44,6 +44,7 @@ fn admin_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/admin/ping"),
         ("POST", "/admin/compact"),
         ("POST", "/admin/distribute_fees"),
+        ("POST", "/admin/acceptors"),
         ("GET", "/admin/config"),
         ("POST", "/admin/config"),
         ("POST", "/admin/tokens/create"),

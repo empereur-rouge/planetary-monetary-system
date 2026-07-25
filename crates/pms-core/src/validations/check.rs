@@ -389,6 +389,7 @@ pub fn validate_block(
             | PlainPayload::RoyaltyUpdate { .. }
             | PlainPayload::SponsorPolicyUpdate { .. }
             | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::AcceptorUpdate { .. }
             | PlainPayload::SponsorDeposit { .. }
             | PlainPayload::SponsorSettle { .. }
             | PlainPayload::SponsorWithdraw { .. }

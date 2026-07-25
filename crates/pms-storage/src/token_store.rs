@@ -84,6 +84,7 @@ pub trait EngineStorage:
     + SftClassStorage
     + crate::sponsor_pool_store::SponsorPoolStorage
     + crate::sponsor_allowlist_store::SponsorAllowlistStorage
+    + crate::acceptor_store::AcceptorStorage
     + AssetPolicyStorage
     + Send
     + Sync
@@ -103,6 +104,7 @@ impl<T> EngineStorage for T where
         + SftClassStorage
         + crate::sponsor_pool_store::SponsorPoolStorage
         + crate::sponsor_allowlist_store::SponsorAllowlistStorage
+        + crate::acceptor_store::AcceptorStorage
         + AssetPolicyStorage
         + Send
         + Sync

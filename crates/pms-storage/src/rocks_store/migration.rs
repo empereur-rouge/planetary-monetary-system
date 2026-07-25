@@ -75,6 +75,7 @@ impl RocksStore {
                 13 => self.mig_13_to_14().await?,
                 14 => self.mig_14_to_15().await?,
                 15 => self.mig_15_to_16().await?,
+                16 => self.mig_16_to_17().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -713,6 +714,32 @@ impl RocksStore {
             .delete_cf(&cf, b"__init__")
             .map_err(|e| MigError::Any(anyhow!(e)))?;
         tracing::info!("Migration 15→16: CF sponsor_allowlist prêt (garde-fous 2.9 P4b)");
+        Ok(())
+    }
+
+    /// Migration 16→17 (protocole 2.10 P3) : ouvre le CF `acceptors`.
+    ///
+    /// Purement additive — aucune donnée existante n'est touchée, et le registre
+    /// démarre **vide**. C'est voulu : `restricted_mode` est `false` par défaut,
+    /// donc un registre vide n'a aucun effet. Le jour où l'opérateur ferme la
+    /// boucle sans avoir inscrit d'accepteur, TOUS les transferts vers un tiers
+    /// sont refusés — un réseau fermé sans accepteur est un réseau où l'on ne
+    /// peut payer personne, ce qui est la lecture correcte et non un bug.
+    ///
+    /// Comme pour la 15→16, le vrai travail est la **déclaration** du CF dans les
+    /// deux listes de `store.rs` : sans elle RocksDB refuse d'ouvrir une base qui
+    /// contient un CF non déclaré, et `self.cf(...)` panique sur un CF déclaré
+    /// nulle part. Le touch ci-dessous prouve que le handle est utilisable dès la
+    /// migration, pas seulement au premier write.
+    async fn mig_16_to_17(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf("acceptors");
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 16→17: CF acceptors prêt (mode restreint 2.10 P3)");
         Ok(())
     }
 

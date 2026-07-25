@@ -285,6 +285,42 @@ pub enum PlainPayload {
     /// dériver l'adresse `creator` de l'asset. Anti-replay : la signature commit
     /// au `sponsor_version` courant, qui avance à chaque application — une
     /// autorisation capturée sur-DAG est morte dès l'application suivante.
+    /// Inscrit ou retire des **accepteurs du réseau** (protocole 2.10 P3).
+    ///
+    /// En [mode restreint](pms_config::RuntimeConfig::restricted_mode), un
+    /// transfert ne peut aller que vers une adresse inscrite ici : c'est la règle
+    /// qui distingue une monnaie de boucle fermée d'un moyen de paiement
+    /// librement transmissible.
+    ///
+    /// # Autorité (consensus)
+    ///
+    /// **Coordinator-only**, comme `Freeze`/`Seize`/`ConfigUpdate`. C'est
+    /// l'opérateur qui contracte avec ses accepteurs : il n'existe pas de tiers
+    /// dont la signature aurait un sens ici. Le contrôle vit dans
+    /// `validate_payload_authority`.
+    ///
+    /// # Pourquoi pas de timelock de gouvernance
+    ///
+    /// Inscrire un accepteur sous contrat est un acte d'exploitation courant —
+    /// imposer 45 jours rendrait le produit inutilisable. Ce qui est gouverné,
+    /// c'est **l'existence de la règle** (`restricted_mode`), pas la composition
+    /// de la liste. L'auditabilité est assurée autrement : chaque mouvement est un
+    /// bloc DAG signé et horodaté, donc la composition du réseau à toute date
+    /// passée est reconstructible, et une expansion massive est visible.
+    ///
+    /// Les deux champs sont appliqués `remove` **après** `add` : une même identité
+    /// présente dans les deux listes finit retirée (choix fail-closed).
+    AcceptorUpdate {
+        /// Adresses à INSCRIRE. Formes acceptées : bech32m, pubkey hex compressée
+        /// ou non — le consensus normalise en identité avant d'écrire, pour qu'un
+        /// accepteur inscrit sous une forme soit reconnu sous les autres.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<String>,
+        /// Adresses à RETIRER, mêmes formes acceptées.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<String>,
+    },
+
     SponsorAllowlistUpdate {
         /// Asset ciblé : `asset_id` d'un token OU `"collection:class"` d'une classe SFT.
         asset_id: String,

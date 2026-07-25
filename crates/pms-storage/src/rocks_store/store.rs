@@ -346,6 +346,10 @@ impl RocksStore {
             // L'identité est un `ownership::address_identity`, pas une adresse
             // brute — cf. `SponsorAllowlistStorage`.
             "sponsor_allowlist",
+            // Registre des accepteurs du réseau (2.10 P3) : `identity` -> ()
+            // Consulté par la validation quand `restricted_mode` est actif —
+            // cf. `AcceptorStorage`.
+            "acceptors",
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",   // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
             // Coordinator key rotation history (audit item 8, v0.7.4):
@@ -516,6 +520,7 @@ impl RocksStore {
         "gas_pools",
         "sponsor_pools",
         "sponsor_allowlist",
+        "acceptors",
         "ledger_subscriptions",
         "ledger_defs",
         "coordinator_key_history",

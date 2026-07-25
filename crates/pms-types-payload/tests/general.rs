@@ -33,6 +33,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::Milestone { .. } => println!("Type = Milestone"),
         PlainPayload::Nft(_) => println!("Type = Nft"),
         PlainPayload::ConfigUpdate(_) => println!("Type = ConfigUpdate"),
+        PlainPayload::AcceptorUpdate { .. } => println!("Type = AcceptorUpdate"),
         PlainPayload::GovernanceProposal { .. } => println!("Type = GovernanceProposal"),
         PlainPayload::GovernanceEnact { .. } => println!("Type = GovernanceEnact"),
         PlainPayload::GovernanceCancel { .. } => println!("Type = GovernanceCancel"),

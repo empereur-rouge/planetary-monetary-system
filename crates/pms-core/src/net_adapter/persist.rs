@@ -418,7 +418,93 @@ where
             }
         }
 
+        // ── Mode restreint (protocole 2.10 P3) : boucle fermée ──────────────
+        //
+        // Un transfert ne peut aller que vers un ACCEPTEUR inscrit. C'est la
+        // règle qui distingue une monnaie de boucle fermée (des « bits ») d'un
+        // moyen de paiement librement transmissible : sans elle, le mode
+        // restreint ne ferait que retirer la custody, et les avoirs resteraient
+        // librement cessibles de pair à pair.
+        //
+        // **Pourquoi ICI et pas dans un handler** : `validate_plain_txutxo` est
+        // la source unique de validation TxUtxo, partagée par le hot path de
+        // persistance (donc `/submit/block` ET l'ingestion P2P) et par les
+        // payloads chiffrés via `validate_txutxo_full`. Un contrôle posé dans un
+        // handler HTTP serait contourné par un bloc soumis directement ou reçu
+        // d'un pair — exactement le piège que `CLAUDE.md` documente.
+        if self
+            .store
+            .get_runtime_config()
+            .map(|c| c.restricted_mode)
+            .unwrap_or(false)
+        {
+            self.enforce_acceptor_only(tx, &tx_input_outputs, policy)?;
+        }
+
         Ok(tx_input_outputs)
+    }
+
+    /// Refuse toute sortie qui ne va ni vers un accepteur inscrit, ni vers
+    /// l'émetteur lui-même (rendu de monnaie), ni vers une adresse de protocole.
+    ///
+    /// Extrait de [`Self::validate_plain_txutxo`] pour être testable seul et pour
+    /// que la règle des trois exceptions soit énoncée à UN endroit.
+    ///
+    /// # Les trois sorties légitimes
+    ///
+    /// 1. **Accepteur inscrit** — le paiement lui-même.
+    /// 2. **Retour à un émetteur** : toute identité qui possède déjà un input de
+    ///    cette transaction. C'est le rendu de monnaie du modèle UTXO ; l'interdire
+    ///    rendrait indépensable tout UTXO d'un montant supérieur au prix.
+    /// 3. **Adresse de frais du protocole** : `policy.allowed_fee_addresses` —
+    ///    la liste que le moteur utilise DÉJÀ pour valider le destinataire des
+    ///    frais. La réutiliser évite une seconde définition de « qui est le
+    ///    réseau » qui divergerait ; et les refuser bloquerait toute transaction
+    ///    dès que `fee_rate_bps > 0`.
+    ///
+    /// # Fail-closed
+    ///
+    /// Une erreur de lecture du registre vaut « non inscrit » : en mode restreint,
+    /// on refuse la transaction plutôt que d'ouvrir la boucle sur un incident de
+    /// stockage.
+    fn enforce_acceptor_only(
+        &self,
+        tx: &pms_types::Transaction,
+        tx_input_outputs: &[pms_types::TxOutput],
+        policy: &crate::ValidatePolicy,
+    ) -> Result<(), String> {
+        use pms_storage::AcceptorStorage;
+        use std::collections::HashSet;
+
+        let ident = |a: &str| crate::validations::ownership::address_identity(a);
+
+        // Identités qui financent la transaction : elles ont droit au rendu.
+        let senders: HashSet<String> = tx_input_outputs.iter().map(|o| ident(&o.address)).collect();
+        // Adresses de frais, normalisées comme tout le reste : la config les
+        // porte en bech32m alors qu'une sortie peut viser la forme pubkey-hex.
+        let fee_addrs: HashSet<String> = policy
+            .allowed_fee_addresses
+            .iter()
+            .map(|a| ident(a))
+            .collect();
+
+        for out in &tx.outputs {
+            let identity = ident(&out.address);
+            if senders.contains(&identity) {
+                continue; // rendu de monnaie
+            }
+            if fee_addrs.contains(&identity) {
+                continue; // frais réseau
+            }
+            if self.store.is_acceptor(&identity).unwrap_or(false) {
+                continue; // accepteur inscrit
+            }
+            return Err(format!(
+                "restricted mode: recipient is not a registered acceptor: {}",
+                out.address
+            ));
+        }
+        Ok(())
     }
 
     /// Full block persistence pipeline.
@@ -1920,6 +2006,42 @@ where
             }
             tracing::info!(
                 "⛽ Sponsor allowlist updated ({asset_id}): +{} -{} v{next_version} (block {})",
+                add.len(),
+                remove.len(),
+                wb.id
+            );
+        }
+
+        // ─── AcceptorUpdate (protocole 2.10 P3) : registre des accepteurs ───
+        // L'autorité (coordinator-only) est déjà vérifiée par
+        // `validate_payload_authority` en amont ; ici on APPLIQUE.
+        //
+        // Le registre est un index de lecture rapide reconstruit depuis les
+        // blocs — la source de vérité reste le DAG, donc l'écriture est
+        // idempotente et un re-gossip ou un replay au boot est sans effet de bord.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::AcceptorUpdate {
+            ref add,
+            ref remove,
+        })) = payload
+        {
+            use pms_storage::AcceptorStorage;
+            // `remove` APRÈS `add` : une identité présente dans les deux listes
+            // finit RETIRÉE. Repli fail-closed — face à une demande
+            // contradictoire, on préfère un accepteur en moins qu'en trop.
+            for addr in add {
+                let identity = crate::validations::ownership::address_identity(addr);
+                if let Err(e) = self.store.set_acceptor(&identity, true) {
+                    return Ok(PutResult::Rejected(format!("acceptor store: {e}")));
+                }
+            }
+            for addr in remove {
+                let identity = crate::validations::ownership::address_identity(addr);
+                if let Err(e) = self.store.set_acceptor(&identity, false) {
+                    return Ok(PutResult::Rejected(format!("acceptor store: {e}")));
+                }
+            }
+            tracing::info!(
+                "🏪 Acceptor registry updated: +{} -{} (block {})",
                 add.len(),
                 remove.len(),
                 wb.id

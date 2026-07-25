@@ -70,6 +70,15 @@ pub fn validate_payload_authority(
     match pp {
         PlainPayload::Milestone { .. } => require_coordinator(signer_pk, policy, "Milestone"),
         PlainPayload::ConfigUpdate(_) => require_coordinator(signer_pk, policy, "ConfigUpdate"),
+        // Registre des accepteurs (2.10 P3) — coordinator-only, comme
+        // Freeze/Seize. C'est l'opérateur qui contracte avec ses accepteurs :
+        // il n'existe pas de tiers dont la signature aurait un sens ici.
+        // Contrairement à `SponsorAllowlistUpdate` (qui appartient au `creator`
+        // d'un asset), ce registre décrit LE RÉSEAU, pas la politique d'un
+        // émetteur — donc il relève de celui qui opère le réseau.
+        PlainPayload::AcceptorUpdate { .. } => {
+            require_coordinator(signer_pk, policy, "AcceptorUpdate")
+        }
         // Gouvernance (plan §4) — coordinator-only ; le timelock + l'application
         // sont validés dans le hot path persist (pas ici, qui ne gère que l'autorité).
         PlainPayload::GovernanceProposal { .. } => {

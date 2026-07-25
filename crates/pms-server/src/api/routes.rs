@@ -265,6 +265,12 @@ pub(super) fn build_ledger_scoped_routes(
             get(crate::api_fn::reserves::get_latest_reserves),
         )
         .route("/v1/fee_pool", get(get_fee_pool_status))
+        // Registre des accepteurs (2.10 P3) — PUBLIC : la composition du
+        // réseau est ce qui rend l'engagement « réseau limité » opposable.
+        .route(
+            "/v1/acceptors",
+            get(crate::api_fn::acceptors::list_acceptors),
+        )
         // Gouvernance (plan §4) — PUBLIC : l'annonce des changements timelockés
         // (droit de sortie informée) + l'historique enacted/cancelled.
         .route(
@@ -650,6 +656,12 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     // router below.
     let admin_writable = Router::new()
         .route("/admin/distribute_fees", post(distribute_fees))
+        // Registre des accepteurs (2.10 P3) — forge un bloc `AcceptorUpdate`
+        // signé Coordinator, donc `admin_writable` (gated read-only).
+        .route(
+            "/admin/acceptors",
+            post(crate::api_fn::acceptors::admin_update_acceptors),
+        )
         // Admin Token API - Create and Mint custom tokens
         .route("/admin/tokens/create", post(admin_create_token))
         .route("/admin/tokens/mint", post(admin_mint_token))

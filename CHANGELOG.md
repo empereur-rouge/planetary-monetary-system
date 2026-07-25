@@ -113,6 +113,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Testé par le **routeur** et non par les handlers : le refus vient d'un
   `route_layer`, donc un test de handler passerait au vert avec le layer retiré.
 
+### Added (phase 3 — le registre d'accepteurs, règle de consensus)
+
+> ⚠️ **Cette phase n'est pas encore prouvée par un test.** Le code compile
+> (`--workspace --tests` + `--release --bin bin`) et la règle est posée au bon
+> endroit, mais **aucun test n'exerce encore le rejet**. Tant que le test
+> end-to-end n'existe pas, cette phase ne doit pas être mergée sur `main` ni
+> déployée — une règle de consensus non testée est exactement ce que le
+> `CLAUDE.md` interdit. Voir « Reste à faire » ci-dessous.
+
+- **`PlainPayload::AcceptorUpdate { add, remove }`** — coordinator-only, comme
+  `Freeze`/`Seize`. C'est l'opérateur qui contracte avec ses accepteurs : aucun
+  tiers n'a de signature qui aurait un sens ici. Contrairement à
+  `SponsorAllowlistUpdate` (qui appartient au `creator` d'un asset), ce registre
+  décrit **le réseau** — il relève donc de qui l'opère. `remove` est appliqué
+  après `add` (fail-closed sur demande contradictoire).
+- **Pas de timelock sur la composition de la liste** : inscrire un accepteur sous
+  contrat est un acte d'exploitation courant, 45 jours le rendraient inutilisable.
+  Ce qui est gouverné, c'est **l'existence de la règle** (`restricted_mode`), pas
+  la liste. L'auditabilité vient d'ailleurs : chaque mouvement est un bloc DAG
+  signé et horodaté, donc la composition du réseau à toute date passée est
+  reconstructible et une expansion massive est visible.
+- **CF `acceptors`** + trait `AcceptorStorage` (`is_acceptor` / `set_acceptor` /
+  `list_acceptors`), ajouté au supertrait `EngineStorage`. Clés = **identités**
+  (`ownership::address_identity`), pas des adresses brutes : sans ça, un accepteur
+  inscrit en bech32m ne serait pas reconnu quand une sortie vise sa forme
+  pubkey-hex, et un paiement légitime serait rejeté.
+- **`CURRENT_VER 16 → 17`** (`mig_16_to_17`, purement additive). Le registre
+  démarre **vide** — c'est voulu : `restricted_mode` étant `false` par défaut, un
+  registre vide n'a aucun effet. Fermer la boucle sans avoir inscrit d'accepteur
+  refuse tous les transferts vers un tiers, ce qui est la lecture correcte.
+- **`DAG_VERSION 3.22.0 → 3.23.0`**, `API_VERSION 53 → 54`.
+- **La règle vit dans `validate_plain_txutxo`**, pas dans un handler. C'est la
+  source unique de validation TxUtxo, partagée par le hot path de persistance
+  (donc `/submit/block` **et** l'ingestion P2P) et par les payloads chiffrés via
+  `validate_txutxo_full`. Un contrôle posé dans un handler HTTP serait contourné
+  par un bloc soumis directement ou reçu d'un pair.
+- **Trois sorties restent légitimes** (`enforce_acceptor_only`) : l'accepteur
+  inscrit ; toute identité qui possède déjà un input de la transaction (**rendu de
+  monnaie** — l'interdire rendrait indépensable tout UTXO supérieur au prix) ; et
+  les adresses de `policy.allowed_fee_addresses` (**frais réseau** — les refuser
+  bloquerait toute transaction dès `fee_rate_bps > 0`). Cette dernière liste est
+  celle que le moteur utilise déjà pour valider le destinataire des frais :
+  la réutiliser évite une seconde définition de « qui est le réseau ».
+- **Fail-closed** : une erreur de lecture du registre vaut « non inscrit ».
+- **`POST /admin/acceptors`** (admin, forge un bloc) et **`GET /v1/acceptors`**
+  (**public**) — la composition du réseau est précisément ce qu'un partenaire ou un
+  régulateur doit pouvoir vérifier sans permission : c'est elle qui rend
+  l'engagement « réseau limité » opposable. La réponse porte aussi
+  `restricted_mode`, sans quoi un client ne saurait pas si la liste contraint quoi
+  que ce soit.
+
+### Reste à faire (phase 3)
+
+- **Test end-to-end de la règle de consensus** : transfert vers un non-accepteur
+  rejeté ; vers un accepteur inscrit accepté ; rendu de monnaie et sortie de frais
+  acceptés ; et surtout **non-contournement par `/submit/block`** (bloc forgé à la
+  main) et par l'ingestion P2P. Sans ce test, la règle est écrite mais non prouvée.
+- **Upgrade coordonné obligatoire avant d'activer le mode restreint** : un nœud
+  3.22.x n'applique pas la règle et accepterait des blocs qu'un 3.23.x rejette —
+  divergence de consensus.
+
 ### Limites connues (phase 1)
 
 - Le drapeau est **posé mais pas encore appliqué** : les phases 2 à 4 lui donnent
