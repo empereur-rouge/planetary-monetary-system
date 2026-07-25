@@ -2,7 +2,7 @@
 tags: [security, governance, trust-model]
 created: 2026-04-25
 updated: 2026-07-25
-version: v0.33.0
+version: v0.34.0
 ---
 
 # Trust Model — PMS Engine
@@ -101,6 +101,38 @@ serveur : `/v1/sponsor/{policy,withdraw,allowlist}/prepare`,
   (MiCA art. 3(1)(17)). Ce document ne tranche pas la qualification, mais il ne
   doit plus servir à soutenir l'inverse.
 
+### Ce que le mode restreint (protocole 2.10) change, famille par famille
+
+Depuis v0.34.0, le réseau peut être basculé en **boucle fermée** — cf.
+[[restricted-mode]]. L'état du drapeau se lit publiquement dans
+`GET /v1/acceptors` et `GET /v1/config`.
+
+| Famille | Mode OUVERT (défaut) | Mode RESTREINT |
+|---|---|---|
+| **1 — custodiale obligatoire** | 10 endpoints acceptent la clé privée | **Fermés** : `403` + code `3072`. Remplacés par `/v1/tx/prepare` + `/wallet/tx/send` |
+| **2 — duale** | Clé privée **ou** signature détachée | Route ouverte, **branche clé privée refusée** — seule la voie pré-signée subsiste |
+| **3 — non-custodiale** | Inchangée | Inchangée — c'est la voie de remplacement |
+
+Autrement dit : **en mode restreint, aucune clé privée d'utilisateur n'atteint le
+serveur.** L'affirmation « le Coordinator ne peut pas signer à ta place » redevient
+vraie *pour toutes les familles* — mais **uniquement dans ce mode**, et il faut le
+dire ainsi. En mode ouvert, tout ce qui est écrit plus haut reste exact.
+
+Deux autres restrictions viennent avec, et elles ne portent pas sur la custody :
+
+- **Transferts limités aux accepteurs inscrits**, appliqué au **consensus**
+  (`validate_plain_txutxo`), donc ni `/submit/block` ni l'ingestion P2P ne le
+  contournent. Un utilisateur peut payer un accepteur ; il ne peut pas payer un
+  autre utilisateur.
+- **Bridge fermé, y compris à l'opérateur** — sortir de la boucle est ce que le
+  mode interdit, et c'est justement l'opérateur qu'il contraint.
+
+### Ce que le mode restreint ne change PAS
+
+`Seize`, `Freeze`, `Reverse` et le `Mint` arbitraire **restent intacts**. Le mode
+restreint retire la détention des clés et la libre cessibilité ; il ne retire
+aucun pouvoir du Coordinator sur le registre. Un solde reste saisissable.
+
 ### Atténuations réellement en place
 
 - Les corps de requête portant un secret ne sont **jamais loggés** (garde
@@ -140,6 +172,11 @@ DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
   et accumuler les frais indéfiniment.
 - **Émettre des récompenses** aux nœuds (`PlainPayload::Reward`) — le montant et
   les destinataires sont à sa discrétion (via `NodeRegistry`).
+- **Inscrire ou retirer des accepteurs** (`PlainPayload::AcceptorUpdate`, 2.10) —
+  en mode restreint, c'est lui qui décide qui peut recevoir un paiement. Pas de
+  timelock : c'est un acte d'exploitation. Mais chaque mouvement est un bloc DAG
+  signé et horodaté, donc la composition du réseau à toute date est publiquement
+  reconstructible (`GET /v1/acceptors`).
 
 ### Sur les ledgers custom (Edenite, etc.)
 
@@ -317,7 +354,10 @@ Le DAG sert à rendre les actes du Coordinator **vérifiables a posteriori**, pa
 > utilisateur peut donc à tout moment **vérifier** ce qui a été fait sur son
 > compte, mais doit **faire confiance** au Coordinator pour ne pas en abuser.
 >
-> **Détention de vos clés.** Sur la plupart des opérations (envoi de fonds,
+> **Détention de vos clés.** *(Ce paragraphe décrit le mode OUVERT. Si le réseau
+> est exploité en mode restreint, aucune clé n'est transmise — adapter le texte,
+> et ne jamais publier la version qui ne correspond pas au mode réellement actif.)*
+> Sur la plupart des opérations (envoi de fonds,
 > destruction de jetons ou de NFT, achat et revente sur la marketplace,
 > approvisionnement d'une réserve de gaz), l'application **transmet votre clé
 > privée aux serveurs du Coordinator**, qui signe l'opération à votre place.
@@ -350,7 +390,11 @@ Ces évolutions sont **possibles mais non implémentées** au moment de v0.7.4
   N sous-adresses dérivées HKDF pour borner l'accumulation d'UTXOs et
   garder le throughput plat sous charge sustainée. Voir section dédiée
   ci-dessus.
-- **Sortie de la custody sur la famille 1** (ouvert le 2026-07-25, non planifié) :
+- ✅ **Sortie de la custody sur la famille 1** — livrée v0.34.0, mais **sous
+  condition** : la surface custodiale n'est fermée que quand le mode restreint
+  est actif. Le code des endpoints existe toujours et redevient joignable si le
+  mode est levé (45 jours de préavis public). Le retrait DÉFINITIF des champs
+  `private_key_*` reste à faire :
   généraliser le motif `*/prepare` + signature détachée déjà en place sur la
   famille 3, retirer les champs `private_key_*` des corps de requête, et déplacer
   la signature dans le SDK (qui sait déjà signer). C'est le seul changement qui
