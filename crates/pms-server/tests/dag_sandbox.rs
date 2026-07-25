@@ -9636,3 +9636,224 @@ async fn test_market_settle_no_longer_gives_away_free_sales() -> Result<()> {
     println!("  ✅ une réserve paie, ou l'acheteur paie, ou la vente est refusée — jamais gratuite");
     Ok(())
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MODE RESTREINT (protocole 2.10 P3) — la règle de consensus « accepteurs »
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Construit, signe et soumet **via `/submit/block`** une transaction
+/// `from → to` d'un montant donné, avec rendu de monnaie et frais brûlés.
+///
+/// Passer par `/submit/block` est le cœur du test : c'est le chemin qui
+/// n'emprunte AUCUN handler métier. Si la règle des accepteurs vivait dans un
+/// handler HTTP, cette fonction la contournerait — et le test le prouverait en
+/// échouant. Elle exerce donc le même chokepoint que l'ingestion P2P.
+///
+/// Renvoie `(succès, raison)` — `/submit/block` répond en texte brut.
+async fn submit_transfer_via_raw_block(
+    sandbox: &Sandbox,
+    from: &Wallet,
+    from_addr: &str,
+    to_addr: &str,
+    amount: Decimal,
+) -> Result<(bool, String)> {
+    use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
+
+    const FEE: Decimal = Decimal::ONE;
+
+    let refs = sandbox.get_utxo_refs("main", from_addr).await?;
+    let (oid, _, utxo_amt) = refs
+        .iter()
+        .find(|(_, a, amt)| a.is_none() && *amt >= amount + FEE)
+        .cloned()
+        .context("aucun UTXO PMS assez gros")?;
+
+    // Sortie de paiement + rendu de monnaie vers l'émetteur. Le rendu est
+    // volontaire : il fait passer le test sur la 2e exception de la règle
+    // (une sortie vers une identité qui possède déjà un input est légitime).
+    // Sans lui, on ne saurait pas si le rendu est accepté ou juste absent.
+    let change = utxo_amt - amount - FEE;
+    let mut outputs = vec![TxOutput::new(to_addr.to_string(), amount.to_string(), None)];
+    if change > Decimal::ZERO {
+        outputs.push(TxOutput::new(from_addr.to_string(), change.to_string(), None));
+    }
+
+    let unsigned = Transaction {
+        inputs: vec![TxInput { out: oid }],
+        outputs,
+        // Frais BRÛLÉS (`in > out`) : pas de sortie de frais, donc le test ne
+        // dépend pas de la configuration de `allowed_fee_addresses`.
+        fee: FEE.to_string(),
+        unlocks: vec![],
+    };
+    let signed = pms_testkit::sign_tx_inputs(from, &unsigned, &sandbox.network_id);
+
+    let parents = sandbox.tips().await?;
+    let wb = forge_signed_wire_block_for_test(
+        parents,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet,
+        0,
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(signed))),
+    );
+    let resp = sandbox
+        .client
+        .post(format!("{}/submit/block", sandbox.base_url))
+        .json(&wb)
+        .send()
+        .await
+        .context("submit/block")?;
+    let ok = resp.status().is_success();
+    let reason = resp.text().await.unwrap_or_default();
+    Ok((ok, reason))
+}
+
+/// Active le mode restreint par la **vraie voie de gouvernance**.
+///
+/// Fermer la boucle est un *resserrage* : le timelock vaut 0, donc l'enact est
+/// autorisé immédiatement. Si un jour l'asymétrie était cassée (fermeture
+/// classée `Loosen`), ce helper échouerait sur l'enact — le test protège donc
+/// aussi l'invariant de la phase 1.
+async fn enable_restricted_mode(sandbox: &Sandbox) -> Result<()> {
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/governance/propose",
+            json!({
+                "update": { "SetRestrictedMode": { "enabled": true } },
+                "tier": "Constitution",
+                "reason": "close the loop (test)"
+            }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "propose restricted mode: {s} — {body}");
+    let pid = body["proposal_id"].as_str().context("proposal_id")?.to_string();
+    anyhow::ensure!(
+        body["enact_after_ms"].as_u64() == body["announced_at_ms"].as_u64(),
+        "fermer la boucle est un RESSERRAGE : le timelock doit être nul, obtenu {body}"
+    );
+
+    let (s, body) = sandbox
+        .admin_post(
+            &format!("/admin/governance/enact/{pid}"),
+            json!({ "reason": "tighten now" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "enact restricted mode: {s} — {body}");
+    sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// **Le test de la phase 3.** En mode restreint, une sortie ne peut viser qu'un
+/// accepteur inscrit, l'émetteur lui-même (rendu de monnaie) ou une adresse de
+/// frais — et cette règle n'est pas contournable en soumettant un bloc brut.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_restricted_mode_enforces_acceptor_only -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_restricted_mode_enforces_acceptor_only() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate(); // pair — ne sera JAMAIS inscrit
+    let shop = Wallet::generate(); // accepteur, inscrit en cours de test
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    let shop_addr = shop.get_address("8e");
+
+    println!("\n=== [MODE RESTREINT 2.10 P3 — accepteurs seuls] ===");
+    println!("  alice = {alice_addr}");
+    println!("  bob   = {bob_addr}  (pair, jamais inscrit)");
+    println!("  shop  = {shop_addr}  (accepteur)");
+
+    sandbox.faucet_mint(None, &alice_addr, "10000").await?;
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 1. MODE OUVERT : le pair-à-pair fonctionne ─────────────────────────
+    // Sans cette étape, un rejet en mode restreint ne prouverait rien : il
+    // pourrait venir du harnais et non de la règle.
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(10))
+            .await?;
+    println!("\n[ouvert]    alice → bob (pair)      : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "en mode ouvert le pair-à-pair doit passer: {reason}");
+    sleep(Duration::from_millis(250)).await;
+    let bob_open = sandbox.get_balance("main", &bob_addr).await?;
+    println!("            balance bob              = {bob_open}");
+    anyhow::ensure!(bob_open == Decimal::from(10), "bob doit avoir reçu 10");
+
+    // ── 2. FERMETURE DE LA BOUCLE (voie de gouvernance réelle) ─────────────
+    enable_restricted_mode(&sandbox).await?;
+    let (_, cfg) = sandbox.public_get("/v1/acceptors").await;
+    println!("\n[bascule]   GET /v1/acceptors        = {cfg}");
+    anyhow::ensure!(
+        cfg["restricted_mode"] == json!(true),
+        "le mode restreint doit être actif: {cfg}"
+    );
+
+    // ── 3. PAIR-À-PAIR REFUSÉ, par le consensus ────────────────────────────
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(10))
+            .await?;
+    println!("\n[restreint] alice → bob (non inscrit): ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok,
+        "un transfert vers un non-accepteur DOIT être rejeté, même via /submit/block"
+    );
+    anyhow::ensure!(
+        reason.to_lowercase().contains("not a registered acceptor"),
+        "le rejet doit nommer SA raison (pas un rejet fortuit): {reason:?}"
+    );
+    sleep(Duration::from_millis(200)).await;
+    let bob_after = sandbox.get_balance("main", &bob_addr).await?;
+    println!("            balance bob (inchangée)  = {bob_after}");
+    anyhow::ensure!(bob_after == bob_open, "aucun fonds n'a dû bouger");
+
+    // ── 4. INSCRIPTION D'UN ACCEPTEUR ──────────────────────────────────────
+    let (s, body) = sandbox
+        .admin_post("/admin/acceptors", json!({ "add": [shop_addr.clone()] }))
+        .await;
+    println!("\n[registre]  POST /admin/acceptors    → {s} {body}");
+    anyhow::ensure!(s.is_success(), "inscription accepteur: {s} — {body}");
+    sleep(Duration::from_millis(250)).await;
+
+    let (_, listed) = sandbox.public_get("/v1/acceptors").await;
+    println!("            GET /v1/acceptors        = {listed}");
+    anyhow::ensure!(
+        listed["count"].as_u64() == Some(1),
+        "le registre public doit lister l'accepteur: {listed}"
+    );
+
+    // ── 5. PAIEMENT VERS L'ACCEPTEUR : ACCEPTÉ ─────────────────────────────
+    // Cette tx porte AUSSI un rendu de monnaie vers alice : son succès prouve
+    // que la 2e exception (retour à un émetteur) est bien accordée.
+    let alice_before = sandbox.get_balance("main", &alice_addr).await?;
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &shop_addr, Decimal::from(25))
+            .await?;
+    println!("\n[restreint] alice → shop (inscrit)   : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "un paiement vers un accepteur inscrit doit passer: {reason}");
+    sleep(Duration::from_millis(250)).await;
+
+    let shop_bal = sandbox.get_balance("main", &shop_addr).await?;
+    let alice_after = sandbox.get_balance("main", &alice_addr).await?;
+    println!("            balance shop             = {shop_bal}");
+    println!("            balance alice {alice_before} → {alice_after} (rendu de monnaie conservé)");
+    anyhow::ensure!(shop_bal == Decimal::from(25), "shop doit avoir reçu 25");
+    anyhow::ensure!(
+        alice_after > Decimal::ZERO,
+        "le rendu de monnaie doit revenir à alice, sinon la 2e exception ne marche pas"
+    );
+
+    // ── 6. L'ALLOWLIST EST PAR ADRESSE, PAS UN INTERRUPTEUR GLOBAL ─────────
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(5))
+            .await?;
+    println!("\n[restreint] alice → bob (tjrs exclu) : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok && reason.to_lowercase().contains("not a registered acceptor"),
+        "inscrire shop ne doit pas ouvrir bob: {reason:?}"
+    );
+
+    println!("\n✅ règle « accepteurs seuls » appliquée au CONSENSUS — non contournable via /submit/block");
+    Ok(())
+}

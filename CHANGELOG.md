@@ -115,13 +115,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (phase 3 — le registre d'accepteurs, règle de consensus)
 
-> ⚠️ **Cette phase n'est pas encore prouvée par un test.** Le code compile
-> (`--workspace --tests` + `--release --bin bin`) et la règle est posée au bon
-> endroit, mais **aucun test n'exerce encore le rejet**. Tant que le test
-> end-to-end n'existe pas, cette phase ne doit pas être mergée sur `main` ni
-> déployée — une règle de consensus non testée est exactement ce que le
-> `CLAUDE.md` interdit. Voir « Reste à faire » ci-dessous.
-
 - **`PlainPayload::AcceptorUpdate { add, remove }`** — coordinator-only, comme
   `Freeze`/`Seize`. C'est l'opérateur qui contracte avec ses accepteurs : aucun
   tiers n'a de signature qui aurait un sens ici. Contrairement à
@@ -164,13 +157,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `restricted_mode`, sans quoi un client ne saurait pas si la liste contraint quoi
   que ce soit.
 
-### Reste à faire (phase 3)
+### Tests (phase 3)
 
-- **Test end-to-end de la règle de consensus** : transfert vers un non-accepteur
-  rejeté ; vers un accepteur inscrit accepté ; rendu de monnaie et sortie de frais
-  acceptés ; et surtout **non-contournement par `/submit/block`** (bloc forgé à la
-  main) et par l'ingestion P2P. Sans ce test, la règle est écrite mais non prouvée.
-- **Upgrade coordonné obligatoire avant d'activer le mode restreint** : un nœud
+- **`test_restricted_mode_enforces_acceptor_only`** (sandbox, `--ignored`) —
+  tout passe par **`/submit/block`** avec des blocs forgés à la main : c'est le
+  chemin qui n'emprunte aucun handler métier, donc le seul qui prouve que la règle
+  vit bien au consensus. Si elle avait été posée dans un handler HTTP, ce test
+  échouerait. Il exerce le même chokepoint que l'ingestion P2P.
+  1. **Mode ouvert** : le pair-à-pair passe (bob reçoit 10). Sans cette étape, un
+     rejet ultérieur ne prouverait rien — il pourrait venir du harnais.
+  2. **Fermeture par la vraie voie de gouvernance** (`propose` + `enact`), avec
+     assertion que `enact_after == announced_at` — le test protège donc aussi
+     l'asymétrie de la phase 1 : si fermer la boucle était un jour reclassé
+     `Loosen`, l'enact immédiat échouerait.
+  3. **Pair-à-pair rejeté** avec la raison exacte (`not a registered acceptor`) —
+     pas un rejet fortuit — et **balance inchangée**.
+  4. Inscription d'un accepteur → bloc `AcceptorUpdate` forgé, listé par le
+     `GET /v1/acceptors` public.
+  5. **Paiement vers l'accepteur accepté** ; la transaction porte un **rendu de
+     monnaie** vers l'émetteur, donc son succès prouve la 2ᵉ exception (alice
+     9989 → 9963 = −25 de paiement −1 de frais).
+  6. Inscrire `shop` **n'ouvre pas** `bob` : l'allowlist est par adresse, pas un
+     interrupteur global.
+- Frais **brûlés** (`in > out`) dans le harnais : le test ne dépend donc pas de la
+  configuration de `allowed_fee_addresses`.
+
+### Note d'exploitation (phase 3)
+
+- **Upgrade coordonné OBLIGATOIRE avant d'activer le mode restreint** : un nœud
   3.22.x n'applique pas la règle et accepterait des blocs qu'un 3.23.x rejette —
   divergence de consensus.
 
