@@ -39,6 +39,14 @@ pub struct Settings {
     /// automatiquement à partir de [rocks] et [network].
     #[serde(default)]
     pub ledgers: Vec<LedgerDef>,
+    /// Profil de lancement ATTENDU (`[launch]`, 0.35.0 A2). L'état réel vit dans
+    /// le DAG ; le démarrage compare les deux (`check_launch_expectations`).
+    /// Obligatoire en testnet / mainnet.
+    #[serde(default)]
+    pub launch: crate::LaunchSettings,
+    /// État ATTENDU des interrupteurs (`[features]`, clés facultatives).
+    #[serde(default)]
+    pub features: crate::ExpectedFeatures,
 }
 
 impl Settings {

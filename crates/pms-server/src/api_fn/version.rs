@@ -161,7 +161,12 @@ use crate::api::AppState;
 /// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
 /// sa signature détachée à compteur monotone. Nouveau
 /// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
-pub const API_VERSION: u32 = 56;
+///
+/// v57 (0.35.0 phase A2) : profil de lancement. `GET /v1/config` expose
+/// `launch_profile` et `features` ; `POST /admin/governance/propose` et
+/// `POST /admin/config` acceptent `SetLaunchProfile` / `SetFeature` ; nouveau code
+/// `3073` `FeatureForbidden` (403) quand `closed_loop` interdit l'interrupteur.
+pub const API_VERSION: u32 = 57;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -325,6 +330,8 @@ mod tests {
         //          fermée en mode restreint (code 3072), registre d'accepteurs
         //          POST /admin/acceptors + GET /v1/acceptors, gravure
         //          /v1/asset/transfer-policy{,/prepare}, plafond d'accepteurs).
-        assert_eq!(parsed.api_version, 56);
+        // v0.35.0: 56 → 57 (profil de lancement : SetLaunchProfile / SetFeature,
+        //          champs launch_profile / features dans GET /v1/config, code 3073).
+        assert_eq!(parsed.api_version, 57);
     }
 }

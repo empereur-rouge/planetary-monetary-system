@@ -7,7 +7,9 @@
 // - serve:           TLS/HTTP server bootstrap (`serve_api`)
 // - ledger_dispatch: Dynamic per-ledger request routing
 // - tasks:           Background tasks (fee distribution, inflation mint)
+// - launch_guard:    Boot check of the launch profile (TOML vs DAG)
 
+pub mod launch_guard;
 mod ledger_dispatch;
 mod middleware;
 mod routes;

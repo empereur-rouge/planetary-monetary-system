@@ -316,6 +316,18 @@ pub async fn serve_api(
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // PROFIL DE LANCEMENT (0.35.0 A2) — avant les tâches de fond de l'API et
+    // avant de servir HTTP. Les refus sont déjà tombés dans `bin/main.rs`, avant
+    // tout réseau ; ici on revérifie puis on ADOPTE `closed_loop` si le TOML le
+    // demande. Une erreur arrête le processus (watchdog de l'API).
+    // ═══════════════════════════════════════════════════════════════════════
+    if let Err(e) = super::launch_guard::enforce_launch_profile(&state, &settings).await {
+        eprintln!("❌ FATAL: {e:#}");
+        tracing::error!(target = "pms_launch", "{e:#}");
+        return Err(e);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // WEBHOOK DELIVERY LOOP (Phase 4) — subscribes to BlockPersisted and
     // POSTs HMAC-signed bodies to registered SaaS callbacks. Cheap when no
     // subscriptions exist (early-exit on `store.is_empty()`).

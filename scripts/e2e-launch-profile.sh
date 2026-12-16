@@ -1,0 +1,189 @@
+#!/bin/bash
+# =============================================================================
+# E2E — profil de lancement `closed_loop` sur le VRAI binaire (0.35.0 A2).
+# =============================================================================
+# Démarre le moteur réel (`bin`) sur une base RocksDB jetable et des ports
+# dédiés, puis vérifie, par HTTP et par le code de sortie du processus :
+#
+#   1. TOML `closed_loop` sur un DAG neuf  → le moteur démarre, a écrit
+#      l'entrée en boucle fermée au DAG (visible dans /v1/config et
+#      /v1/governance/history), refuse SetFeature(interdit) en 403/3073.
+#   2. Redémarrage, même TOML              → démarre, rien de réécrit.
+#   3. TOML `open` contre ce DAG           → REFUSE de démarrer (exit ≠ 0).
+#   4. TOML `closed_loop` + [features]
+#      fiat_onramp = true                  → REFUSE de démarrer, nomme l'interrupteur.
+#   Les refus (3, 4) doivent tomber avant tout réseau : aucune trace de l'API
+#   ni du P2P dans le journal.
+#
+# Usage : bash scripts/e2e-launch-profile.sh [--no-build]
+# Rien n'est touché hors d'un dossier temporaire ; aucun serveur distant.
+# =============================================================================
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dag-pms-target}"
+BIN="$CARGO_TARGET_DIR/release/bin"
+API_PORT="${E2E_API_PORT:-18480}"
+P2P_CLIENT_PORT="${E2E_CLIENT_PORT:-17481}"
+P2P_PORT="${E2E_P2P_PORT:-17482}"
+ADMIN_TOKEN="e2e-launch-profile-admin"
+API="http://127.0.0.1:$API_PORT"
+
+if [ "${1:-}" != "--no-build" ]; then
+    echo "── build release bin"
+    cargo build --release --bin bin >/dev/null
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/pms-e2e-launch.XXXXXX")"
+ENGINE_PID=""
+cleanup() {
+    if [ -n "$ENGINE_PID" ] && kill -0 "$ENGINE_PID" 2>/dev/null; then
+        kill "$ENGINE_PID" 2>/dev/null || true
+        wait "$ENGINE_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok()   { echo "   ✅ $1"; PASS=$((PASS + 1)); }
+fail() { echo "   ❌ $1"; FAIL=$((FAIL + 1)); }
+
+# Config dérivée de config.dev.toml : base jetable, ports dédiés, pas de TLS,
+# et la section [launch] / [features] voulue (arguments : profil, features TOML).
+write_config() {
+    python3 -I - "$ROOT/etc/config/config.dev.toml" "$WORK/config.toml" "$WORK/rocks" \
+        "$API_PORT" "$P2P_CLIENT_PORT" "$P2P_PORT" "$1" "${2:-}" <<'PY'
+import re, sys
+src, dst, rocks, api, client, p2p, profile, features = sys.argv[1:9]
+text = open(src, encoding="utf-8").read()
+# Retire les tables [tls] (dev l'autorise) et toute [launch]/[features] existante.
+def drop_table(t, name):
+    return re.sub(r"(?ms)^\[" + re.escape(name) + r"\]\n.*?(?=^\[|\Z)", "", t)
+for name in ("tls", "launch", "features"):
+    text = drop_table(text, name)
+text = re.sub(r'(?m)^path = "data/pms-rocks"', f'path = "{rocks}"', text)
+text = re.sub(r'(?m)^api_addr\s*=.*$', f'api_addr  = "127.0.0.1:{api}"', text)
+text = re.sub(r'(?m)^bind_addr = "127\.0\.0\.1:7001"', f'bind_addr = "127.0.0.1:{client}"', text)
+text = re.sub(r'(?m)^bind_addr = "127\.0\.0\.1:7002"', f'bind_addr = "127.0.0.1:{p2p}"', text)
+text += f'\n[launch]\nprofile = "{profile}"\n'
+if features:
+    text += "\n[features]\n" + features.replace(";", "\n") + "\n"
+open(dst, "w", encoding="utf-8").write(text)
+PY
+}
+
+start_engine() {
+    PMS_CONFIG="$WORK/config.toml" PMS_ADMIN_TOKEN_DEV="$ADMIN_TOKEN" PMS_NO_BROWSER=1 \
+        "$BIN" >"$WORK/engine.log" 2>&1 &
+    ENGINE_PID=$!
+}
+
+# Attend /livez (démarrage réussi) ou la fin du processus. Renvoie 0 si vivant.
+wait_ready_or_exit() {
+    for _ in $(seq 1 120); do
+        if ! kill -0 "$ENGINE_PID" 2>/dev/null; then
+            return 1
+        fi
+        if curl -fsS "$API/livez" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "   (timeout: engine neither ready nor exited)"
+    return 2
+}
+
+stop_engine() {
+    kill "$ENGINE_PID" 2>/dev/null || true
+    wait "$ENGINE_PID" 2>/dev/null || true
+    ENGINE_PID=""
+}
+
+expect_refusal() {
+    local label="$1" needle="$2"
+    start_engine
+    if wait_ready_or_exit; then
+        fail "$label: engine STARTED (it must refuse)"
+        stop_engine
+        return
+    fi
+    local code=0
+    wait "$ENGINE_PID" 2>/dev/null || code=$?
+    ENGINE_PID=""
+    local line
+    line="$(grep -m1 'refusing to start' "$WORK/engine.log" || true)"
+    echo "   exit=$code log: ${line:-<none>}"
+    if [ "$code" -ne 0 ] && grep -qF "$needle" "$WORK/engine.log"; then
+        ok "$label: refused to start (exit $code) — \"$needle\""
+        # Le refus doit tomber AVANT tout réseau (bin/main.rs, étape 4b).
+        if grep -qE 'serve_api starting|Launching connector|P2P listening' "$WORK/engine.log"; then
+            fail "$label: the engine got as far as networking before refusing"
+        else
+            ok "$label: refused before any API / P2P was started"
+        fi
+    else
+        fail "$label: expected non-zero exit and \"$needle\" in the log"
+        tail -20 "$WORK/engine.log"
+    fi
+}
+
+# Nombre d'entrées SetLaunchProfile dans GET /v1/governance/history ({"history": [...]}).
+count_launch_proposals() {
+    python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for p in d["history"] if "SetLaunchProfile" in json.dumps(p.get("update"))))'
+}
+
+json_get() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
+
+echo "── 1. first boot, [launch] profile = closed_loop, fresh DAG"
+write_config closed_loop
+start_engine
+if wait_ready_or_exit; then
+    cfg="$(curl -fsS "$API/v1/config")"
+    profile="$(echo "$cfg" | json_get 'd["launch_profile"]')"
+    onramp="$(echo "$cfg" | json_get 'd["features"]["fiat_onramp"]')"
+    fungible="$(echo "$cfg" | json_get 'd["features"]["fungible_market"]')"
+    echo "   GET /v1/config → launch_profile=$profile fiat_onramp=$onramp fungible_market=$fungible"
+    [ "$profile" = "closed_loop" ] && [ "$onramp" = "False" ] && [ "$fungible" = "False" ] \
+        && ok "DAG adopted closed_loop, forbidden switches off" \
+        || fail "DAG state after first boot"
+    hist="$(curl -fsS "$API/v1/governance/history")"
+    n="$(echo "$hist" | count_launch_proposals)"
+    echo "   GET /v1/governance/history → SetLaunchProfile proposals: $n"
+    [ "$n" = "1" ] && ok "adoption is a public governance record" || fail "governance history"
+    resp="$(curl -sS -X POST "$API/admin/config" -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H 'content-type: application/json' \
+        -d '{"SetFeature":{"feature":"market_pools","enabled":true}}' -w ' HTTP=%{http_code}')"
+    echo "   POST /admin/config SetFeature(market_pools=true) → $resp"
+    echo "$resp" | grep -q '"code":3073' && echo "$resp" | grep -q 'HTTP=403' \
+        && ok "forbidden switch refused 403/3073" || fail "forbidden switch not refused"
+    stop_engine
+else
+    fail "engine did not start"; tail -30 "$WORK/engine.log"
+fi
+
+echo "── 2. restart, same TOML"
+start_engine
+if wait_ready_or_exit; then
+    hist="$(curl -fsS "$API/v1/governance/history")"
+    n="$(echo "$hist" | count_launch_proposals)"
+    echo "   SetLaunchProfile proposals after restart: $n"
+    [ "$n" = "1" ] && ok "restart is conforming, nothing rewritten" || fail "restart rewrote governance"
+    stop_engine
+else
+    fail "engine did not restart"; tail -30 "$WORK/engine.log"
+fi
+
+echo "── 3. TOML says open, DAG is closed_loop"
+write_config open
+expect_refusal "toml open vs dag closed_loop" "leaving it requires a Constitution governance proposal"
+
+echo "── 4. TOML closed_loop + [features] fiat_onramp = true"
+write_config closed_loop "fiat_onramp = true"
+expect_refusal "feature mismatch" "[features] fiat_onramp = true but the DAG has false"
+
+echo ""
+echo "RESULT: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

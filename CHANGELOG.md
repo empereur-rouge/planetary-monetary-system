@@ -104,6 +104,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: `trust-model`, `gouvernance-timelock`, `config-system` ne décrivent
   plus le `ConfigUpdate` brut comme un hot-swap instantané.
 
+### Added (phase A2 — profil de lancement et interrupteurs gouvernés)
+
+- **feat(config,governance)**: `RuntimeConfig.launch_profile` (`open` |
+  `closed_loop`, défaut `open`) et `RuntimeConfig.features` (interrupteurs
+  `fiat_onramp`, `fungible_market`, `market_pools`, `holder_rewards`,
+  `binding_votes`, `weighted_votes`, `game_settlement`), changés uniquement par
+  deux nouvelles variantes gouvernées : `ConfigUpdate::SetLaunchProfile` (palier
+  Constitution : entrer instantané, quitter 45 j) et `ConfigUpdate::SetFeature`
+  (éteindre instantané ; allumer = palier de l'interrupteur, 45 j pour tout ce
+  que `closed_loop` interdit, 15 j pour `game_settlement`). Défauts en profil
+  `open` : `fiat_onramp` et `fungible_market` allumés (ils existent), le reste
+  éteint.
+- **feat(consensus)**: invariant du profil dans `RuntimeConfig::apply_update` —
+  sous `closed_loop`, aucune config résultante ne peut avoir un interrupteur
+  interdit allumé, quel que soit le chemin (bloc brut, enact, batch caché).
+  Entrer en `closed_loop` éteint d'office ces interrupteurs. La liste interdite
+  est une constante du code (`Feature::forbidden_by_closed_loop`), non
+  gouvernable. Une proposition qui violerait le profil est refusée dès
+  l'annonce, au consensus (`persist_block`) comme dans le handler.
+- **feat(boot)**: `[launch] profile` (obligatoire en testnet/mainnet ; une clé
+  inconnue dans `[launch]` fait échouer le chargement) et `[features]`
+  (facultatif) dans le TOML déclarent l'attendu. Deux points de contrôle :
+  `bin/main.rs` (étape 4b) vérifie juste après l'ouverture de RocksDB, **avant
+  tout réseau** (P2P, sync, API interne, API HTTP), et arrête le processus en
+  nommant la cause si le DAG diverge ; puis `enforce_launch_profile`, dans
+  `serve_api` avant de servir HTTP, revérifie et adopte `closed_loop` par la voie
+  de gouvernance (proposition + enact, timelock nul) quand le TOML le demande sur
+  un DAG encore ouvert. Le TOML ne peut jamais faire QUITTER la boucle. Un
+  suiveur ne forge rien et attend la synchronisation.
+- **chore(deploy)**: `deploy-mainnet.sh` affiche le profil déclaré dans la
+  config déployée et rappelle qu'au premier démarrage `closed_loop` est écrit au
+  DAG (45 j pour en sortir) — l'engagement est visible avant de continuer.
+- **refactor(server)**: `AppState::is_coordinator()` remplace six copies du même
+  test (`tasks.rs`, `distribute.rs`, `inflation.rs`, `coordinator.rs`,
+  `milestone.rs`, `fee_accumulation.rs`).
+- **feat(api)**: code stable **`3073` `FeatureForbidden`** (403, message public
+  explicite : le profil est une propriété publique du réseau). Renvoyé par
+  `POST /admin/governance/propose` et `POST /admin/config` pour une mise à jour
+  interdite par le profil. `GET /v1/config` expose `launch_profile` et `features`.
+- **chore(config)**: `[launch] profile = "closed_loop"` dans
+  `config.mainnet.toml`, `config.prod.template.toml`, `pms-config-user.toml` ;
+  `profile = "open"` dans les configs testnet (le passage du testnet en boucle
+  fermée reste une décision de l'opérateur).
+- **DAG_VERSION 3.27.0 → 3.28.0** (MINOR, pas de wipe, upgrade coordonné),
+  **API_VERSION 56 → 57**. CURRENT_VER inchangé (17) : les champs sont
+  `#[serde(default)]`, une config antérieure se relit en `open`.
+- **test**: `launch.rs` (5 tests dont les 5 règles de démarrage),
+  `runtime.rs` (3), `governance_policy.rs` (goldens 0 / 45 j / 15 j),
+  `pms-core/tests/governance_timelock_test.rs` (2, consensus sans handler),
+  `pms-server/tests/launch_profile_guard.rs` (5, vrai `enforce_launch_profile`
+  et vrai routeur). Les trois gardes (invariant, refus à l'annonce au consensus,
+  refus `3073` du handler) ont chacune été neutralisées pour voir leurs tests
+  rouges.
+- **test(e2e)**: `scripts/e2e-launch-profile.sh` — harnais réutilisable sur le
+  **vrai binaire** (base jetable, ports dédiés) : adoption au premier démarrage,
+  `403/3073` sur `POST /admin/config`, redémarrage conforme, refus de démarrer
+  (exit 1) si le TOML dit `open` contre un DAG fermé ou si `[features]` diverge,
+  et ce refus tombe avant tout API / P2P. Résultat : 8/8 ; avec la vérification
+  de `main.rs` neutralisée, les deux derniers contrôles tombent (6/8).
+- **chore(bin)**: `PMS_NO_BROWSER=1` saute l'ouverture automatique du dashboard
+  dans un navigateur (exécutions headless, CI, harnais).
+- **docs**: nouvelle fiche [[launch-profile]], MOC, renvoi depuis
+  [[restricted-mode]], grille `error-codes.md`.
+
+> **Écart au plan** : le faucet n'est pas un interrupteur (un interrupteur
+> gouverné imposerait un timelock avant chaque chaîne de dev neuve) ; il sera lié
+> au mode réseau et au profil en A3.
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

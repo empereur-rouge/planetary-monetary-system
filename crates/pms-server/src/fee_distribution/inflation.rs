@@ -3,7 +3,6 @@ use crate::emission::Voie;
 use crate::emission_mint::{EmitOutcome, emit_native_gated};
 use anyhow::Result;
 use pms_types::TxOutput;
-use pms_wallet::SignerBackend;
 use rust_decimal::Decimal;
 
 use super::distribute::DistributeFeesResult;
@@ -33,11 +32,7 @@ pub async fn perform_daily_inflation_mint(state: &AppState) -> Result<Distribute
     let node_wallet = &state.node_wallet;
 
     // Seul le Coordinator minte.
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true
-    };
+    let is_coordinator = state.is_coordinator();
     if !is_coordinator {
         return Ok(empty_result(false));
     }

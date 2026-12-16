@@ -3,7 +3,6 @@
 use super::state::AppState;
 use crate::read_only::ReadOnlyReason;
 use pms_storage::{DagStorage, GovernanceStorage};
-use pms_wallet::SignerBackend;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -275,10 +274,7 @@ pub async fn governance_enact_tick(state: &AppState) {
     // un `GovernanceEnact` à chaque tick, rejeté par le single-writer (persist) →
     // warn-spam + dépendance à un backstop d'une autre couche. On co-localise le
     // gate avec le producteur. En dev (pas de clé coordinateur) tout le monde forge.
-    let is_coordinator = match &state.settings.validation.coordinator_public_key {
-        Some(coord_pk) => state.node_wallet.encoded_public_key() == *coord_pk,
-        None => true, // dev mode
-    };
+    let is_coordinator = state.is_coordinator();
     if !is_coordinator {
         return;
     }

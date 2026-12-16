@@ -100,3 +100,14 @@ coordinator_public_key = ""
 # protocol_version = 1
 # [ledgers.fees]
 # ratio = "0.01"
+
+# ── Profil de lancement (0.35.0) ────────────────────────────────────────────
+# Ce que le moteur ATTEND du DAG. L'état réel est gouverné (blocs DAG
+# `SetLaunchProfile` / `SetFeature`), jamais lu d'ici. Au premier démarrage, le
+# Coordinator écrit `closed_loop` au DAG (resserrage, instantané) : plus d'émission
+# contre de l'argent réel, de marché à prix, de rémunération de la détention ni de
+# vote contraignant ou pondéré. Le quitter exige une proposition Constitution
+# (45 jours de préavis) — remettre "open" ici ferait refuser le démarrage.
+# Facultatif : [features] <nom> = true|false fait aussi vérifier un interrupteur.
+[launch]
+profile = "closed_loop"

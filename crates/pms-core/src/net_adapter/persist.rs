@@ -1432,6 +1432,15 @@ where
                     )));
                 }
             };
+            // PROFIL DE LANCEMENT (0.35.0 A2) — sous `closed_loop`, une proposition
+            // qui allumerait un interrupteur interdit est refusée dès l'annonce
+            // (l'enact la refuserait de toute façon, via `apply_update`).
+            if let Some(feature) = current_cfg.feature_forbidden_by(update) {
+                return Ok(PutResult::Rejected(format!(
+                    "governance proposal: feature '{}' is forbidden by the closed_loop launch profile",
+                    feature.as_str()
+                )));
+            }
             let expected_timelock = pms_config::required_timelock_ms(update, &current_cfg, *tier);
             let expected_enact_after = announced_at_ms.saturating_add(expected_timelock);
             if *enact_after_ms != expected_enact_after {

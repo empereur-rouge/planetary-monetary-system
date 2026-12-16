@@ -592,3 +592,160 @@ async fn stale_instant_proposal_cannot_loosen_at_enact() -> anyhow::Result<()> {
     assert_eq!(status, GovernanceStatus::Pending, "proposal stays pending");
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROFIL DE LANCEMENT `closed_loop` au consensus (0.35.0 phase A2). Ces tests
+// forgent les blocs directement : ils prouvent que la règle tient sans le
+// handler HTTP (chemin de `/submit/block` et du P2P).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Forge et persiste une proposition `Constitution` (préavis 45 j depuis
+/// `announced_at_ms`) ; renvoie (résultat, id bloc).
+#[allow(clippy::too_many_arguments)]
+async fn persist_constitution_proposal(
+    adapter: &Arc<dyn NetDagAdapter>,
+    meta: &WireMeta,
+    coord: &TestCoordinator,
+    parent: String,
+    nonce: u64,
+    proposal_id: &str,
+    update: ConfigUpdate,
+    announced_at_ms: u64,
+) -> anyhow::Result<(PutResult, String)> {
+    let wb = forge_signed_wire_block_for_test(
+        vec![parent],
+        meta,
+        &coord.wallet,
+        nonce,
+        Some(PayloadEnvelope::Plain(PlainPayload::GovernanceProposal {
+            proposal_id: proposal_id.to_string(),
+            update,
+            tier: GovernanceTier::Constitution,
+            reason: "test".to_string(),
+            announced_at_ms,
+            enact_after_ms: announced_at_ms + 45 * DAY_MS,
+        })),
+    );
+    let id = wb.id.clone();
+    Ok((adapter.persist_block(&wb).await?, id))
+}
+
+/// Sous `closed_loop`, une proposition qui allumerait un interrupteur interdit
+/// est refusée au consensus dès l'annonce, même forgée hors handler.
+#[tokio::test]
+async fn closed_loop_rejects_forbidden_feature_proposal_at_consensus() -> anyhow::Result<()> {
+    let (_dag, adapter, store, meta) = setup("cl-proposal").await?;
+    let coord = TestCoordinator::with_seed(&[42u8; 32]);
+    let genesis_id = Block::genesis(compute_block_id).id;
+
+    let (r, closed_id) = persist_raw_config_update(
+        &adapter,
+        &meta,
+        &coord,
+        genesis_id,
+        ConfigUpdate::SetLaunchProfile {
+            profile: pms_config::LaunchProfile::ClosedLoop,
+        },
+    )
+    .await?;
+    let cfg = store.get_runtime_config()?;
+    println!(
+        "   raw SetLaunchProfile(closed_loop) → {r:?} ; fiat_onramp={}",
+        cfg.features.fiat_onramp
+    );
+    assert!(matches!(r, PutResult::Inserted), "entering closed_loop is a tighten");
+    assert!(!cfg.features.fiat_onramp);
+
+    let now = pms_utils::ts_ms();
+    let (r, _) = persist_constitution_proposal(
+        &adapter,
+        &meta,
+        &coord,
+        closed_id,
+        2,
+        "cl-onramp-on",
+        ConfigUpdate::SetFeature {
+            feature: pms_config::Feature::FiatOnramp,
+            enabled: true,
+        },
+        now, // préavis correct (45 j) : seul le profil doit refuser
+    )
+    .await?;
+    println!("   proposal SetFeature(fiat_onramp=true) → {r:?}");
+    match &r {
+        PutResult::Rejected(reason) => assert_eq!(
+            reason,
+            "governance proposal: feature 'fiat_onramp' is forbidden by the closed_loop launch profile"
+        ),
+        other => panic!("forbidden proposal must be rejected, got {other:?}"),
+    }
+    assert!(store.get_governance_proposal("cl-onramp-on")?.is_none(), "nothing stored");
+    Ok(())
+}
+
+/// Une proposition faite en profil ouvert, pour allumer un interrupteur que
+/// `closed_loop` interdit, ne peut plus être enactée une fois la boucle fermée —
+/// même après son préavis complet. L'invariant de `apply_update` refuse.
+#[tokio::test]
+async fn closed_loop_blocks_enact_of_a_proposal_made_while_open() -> anyhow::Result<()> {
+    let (_dag, adapter, store, meta) = setup("cl-enact").await?;
+    let coord = TestCoordinator::with_seed(&[42u8; 32]);
+    let genesis_id = Block::genesis(compute_block_id).id;
+
+    // Proposition en profil ouvert, préavis déjà écoulé (annonce dans le passé).
+    let announced = pms_utils::ts_ms() - 46 * DAY_MS;
+    let (r, prop_id) = persist_constitution_proposal(
+        &adapter,
+        &meta,
+        &coord,
+        genesis_id,
+        1,
+        "open-pools-on",
+        ConfigUpdate::SetFeature {
+            feature: pms_config::Feature::MarketPools,
+            enabled: true,
+        },
+        announced,
+    )
+    .await?;
+    println!("   proposal (open) SetFeature(market_pools=true) → {r:?}");
+    assert!(matches!(r, PutResult::Inserted), "allowed while open, got {r:?}");
+
+    let (r, closed_id) = persist_raw_config_update(
+        &adapter,
+        &meta,
+        &coord,
+        prop_id,
+        ConfigUpdate::SetLaunchProfile {
+            profile: pms_config::LaunchProfile::ClosedLoop,
+        },
+    )
+    .await?;
+    assert!(matches!(r, PutResult::Inserted));
+
+    let wb_enact = forge_signed_wire_block_for_test(
+        vec![closed_id],
+        &meta,
+        &coord.wallet,
+        3,
+        Some(PayloadEnvelope::Plain(PlainPayload::GovernanceEnact {
+            proposal_id: "open-pools-on".to_string(),
+            reason: "enact after notice".to_string(),
+        })),
+    );
+    let r = adapter.persist_block(&wb_enact).await?;
+    let cfg = store.get_runtime_config()?;
+    println!(
+        "   enact under closed_loop → {r:?} ; market_pools={}",
+        cfg.features.market_pools
+    );
+    match &r {
+        PutResult::Rejected(reason) => assert!(
+            reason.contains("feature 'market_pools' is forbidden by the closed_loop launch profile"),
+            "got: {reason}"
+        ),
+        other => panic!("enact must be refused under closed_loop, got {other:?}"),
+    }
+    assert!(!cfg.features.market_pools, "switch stays off");
+    Ok(())
+}

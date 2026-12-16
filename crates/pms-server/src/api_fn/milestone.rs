@@ -7,7 +7,6 @@
 
 use crate::api::AppState;
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
-use pms_wallet::SignerBackend;
 use serde::{Deserialize, Serialize};
 
 /// Request to trigger fee distribution via Milestone
@@ -33,11 +32,7 @@ pub async fn distribute_fees(
     // However, the original handler returned 403 Forbidden.
     // Let's keep the explicit check for 403.
 
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true // Dev mode
-    };
+    let is_coordinator = st.is_coordinator();
 
     if !is_coordinator {
         return (

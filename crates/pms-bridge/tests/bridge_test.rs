@@ -135,6 +135,8 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
         },
         health: pms_config::HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
         ledgers: vec![
             LedgerDef {
                 id: "main".into(),

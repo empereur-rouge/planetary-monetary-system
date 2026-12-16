@@ -188,7 +188,18 @@ pub const CURRENT_VER: i64 = 17;
 // config ne passaient pas par le DAG : aucun bloc brut de desserrage n'est attendu
 // dans un historique existant. MINOR, pas de wipe. (Mixed-version P2P : un nœud
 // 3.26.x ACCEPTERAIT un desserrage brut qu'un 3.27.x rejette — upgrade coordonné.)
-pub const DAG_VERSION: &str = "3.27.0";
+// 3.27.0 → 3.28.0 (0.35.0 phase A2, profil de lancement) : deux variantes de
+// `ConfigUpdate` — `SetLaunchProfile { profile }` et `SetFeature { feature,
+// enabled }` — et deux champs `RuntimeConfig` (`launch_profile`, `features`),
+// `#[serde(default)]` : une config persistée avant 3.28 se relit en profil
+// `open` avec les interrupteurs par défaut (CURRENT_VER reste 17, aucun CF).
+// Nouvelle RÈGLE DE CONSENSUS : sous `closed_loop`, aucune mise à jour (brute,
+// enact ou batch) ne peut allumer un interrupteur interdit
+// (`RuntimeConfig::apply_update`), et une proposition qui le ferait est refusée
+// dès l'annonce. Inerte tant que le profil est `open` (le défaut). MINOR, pas de
+// wipe. (Mixed-version P2P : un nœud 3.27.x ne désérialise pas ces variantes —
+// upgrade coordonné AVANT d'entrer en `closed_loop`.)
+pub const DAG_VERSION: &str = "3.28.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -138,6 +138,14 @@ pub enum ApiError {
     /// `surface` nomme la famille refusée (`"custodial"`, `"bridge"`) — pas
     /// l'endpoint exact, pour que le message reste stable si une route bouge.
     RestrictedMode { surface: &'static str },
+    /// 3073 — Fonctionnalité interdite par le **profil de lancement**
+    /// `closed_loop` (0.35.0, `pms_config::Feature::forbidden_by_closed_loop`).
+    ///
+    /// Message public explicite, pour la même raison que 3072 : le profil et
+    /// les interrupteurs sont une propriété publique du réseau (`GET
+    /// /v1/config`). `feature` est le nom stable de l'interrupteur
+    /// (`"fiat_onramp"`, `"market_pools"`…).
+    FeatureForbidden { feature: &'static str },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -225,6 +233,7 @@ impl ApiError {
             ApiError::Conflict(_) => 3070,
             ApiError::GovernanceRejected { .. } => 3071,
             ApiError::RestrictedMode { .. } => 3072,
+            ApiError::FeatureForbidden { .. } => 3073,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -273,7 +282,9 @@ impl ApiError {
             // 403 et pas 404 : l'endpoint EXISTE, il est refusé par une politique
             // du réseau. Un 404 laisserait un intégrateur croire à une faute de
             // route et chercher au mauvais endroit.
-            ApiError::RestrictedMode { .. } => StatusCode::FORBIDDEN,
+            ApiError::RestrictedMode { .. } | ApiError::FeatureForbidden { .. } => {
+                StatusCode::FORBIDDEN
+            }
             // Crypto failures map to 401 instead of 400 to make timing
             // attacks against signature verification harder — same
             // status as a missing auth header so an attacker can't tell
@@ -352,6 +363,10 @@ impl ApiError {
                     _ => format!("{base}."),
                 }
             }
+            // Propriété publique du réseau, comme 3072 (cf. doc variant).
+            ApiError::FeatureForbidden { feature } => format!(
+                "the {feature} feature is forbidden by the network's closed_loop launch profile"
+            ),
 
             // Crypto / security — always vague.
             ApiError::SignatureMismatch { .. } => "Authentication failed".into(),
@@ -424,6 +439,9 @@ impl ApiError {
             ApiError::GovernanceRejected { reason } => reason.clone(),
             ApiError::RestrictedMode { surface } => {
                 format!("{surface} surface refused: restricted_mode=true")
+            }
+            ApiError::FeatureForbidden { feature } => {
+                format!("feature {feature} refused: launch_profile=closed_loop")
             }
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
@@ -607,6 +625,10 @@ mod tests {
             ApiError::GovernanceRejected { reason: "x".into() }.code(),
             ApiError::RestrictedMode {
                 surface: "custodial",
+            }
+            .code(),
+            ApiError::FeatureForbidden {
+                feature: "fiat_onramp",
             }
             .code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),

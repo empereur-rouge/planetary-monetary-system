@@ -84,3 +84,11 @@ enforce_fee_recipient = false
 # Coordinator public key - ENABLED for Single Writer Mode (uncompressed format)
 coordinator_public_key = "049d8208db3c396cb0b6b2931fccae8eeaa4e1326eb973fc4c5f22c426205d6fce1b707874c05fd9ff4ff843ef370b71f631ff4c4221953ea8a09a98573d074b4c"
 coordinator_x25519_public_key = "5a36e77f275e92ebce88155a6402bc66c201f8ac825bf540e9fc457ceff6bf17"
+
+# ── Profil de lancement (0.35.0) ────────────────────────────────────────────
+# Obligatoire hors mode dev. "open" = comportement actuel. Passer à "closed_loop"
+# est un ENGAGEMENT : au démarrage suivant le Coordinator l'écrit au DAG
+# (instantané), et en sortir coûte 45 jours de préavis. Le faire seulement quand
+# le simulateur ne dépend plus du faucet ni de l'on-ramp.
+[launch]
+profile = "open"

@@ -278,6 +278,8 @@ async fn test_automated_fee_distribution() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     // 5. Create Server with MockAdapter

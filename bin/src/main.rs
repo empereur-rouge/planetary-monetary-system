@@ -197,6 +197,21 @@ async fn main() -> Result<()> {
     let store = default_ledger.store.clone();
     let adapter = default_ledger.adapter.clone();
 
+    // 4b) Profil de lancement (0.35.0 A2) — refus AVANT tout réseau : ni P2P, ni
+    // sync, ni API interne, ni API HTTP n'ont démarré. Un DAG qui diverge du
+    // `[launch]` / `[features]` du TOML arrête le processus ici. L'adoption de
+    // `closed_loop` (qui forge des blocs de gouvernance) se fait dans `serve_api`,
+    // avant de servir HTTP.
+    {
+        use pms_storage::ConfigStorage;
+        let dag_cfg = store.get_runtime_config()?;
+        if let Err(reason) = pms_config::check_launch_expectations(&settings, &dag_cfg) {
+            eprintln!("❌ FATAL: refusing to start — launch profile check failed: {reason}");
+            tracing::error!(target = "pms_launch", "launch profile check failed: {reason}");
+            std::process::exit(1);
+        }
+    }
+
     // NOTE: bootstrap_once_for_production() (flush + full compaction) removed from
     // startup — too expensive on large DBs (971K+ blocks). Background maintenance
     // in server.rs already handles periodic flush (10min) and compaction (1h).
@@ -308,8 +323,9 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 8) Auto-Launch Dashboard
-    {
+    // 8) Auto-Launch Dashboard — skipped when `PMS_NO_BROWSER` is set
+    // (headless runs, CI, end-to-end harnesses).
+    if std::env::var_os("PMS_NO_BROWSER").is_none() {
         let scheme = if cfg.tls.is_some() { "https" } else { "http" };
         let url = format!("{}://{}/dashboard/", scheme, cfg.api_addr);
         eprintln!("🖥️  Launching Dashboard at {}", url);

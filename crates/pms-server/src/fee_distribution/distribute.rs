@@ -38,11 +38,7 @@ pub async fn perform_fee_distribution(
     let node_wallet = &state.node_wallet;
 
     // Only Coordinator can distribute
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true // Dev mode
-    };
+    let is_coordinator = state.is_coordinator();
 
     if !is_coordinator {
         // Not authorized, but we return success=false instead of logging error essentially

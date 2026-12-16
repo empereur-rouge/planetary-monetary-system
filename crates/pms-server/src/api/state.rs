@@ -159,6 +159,16 @@ impl AppState {
             .restricted_mode
     }
 
+    /// Ce nœud est-il le Coordinator (le seul qui forge les blocs de fond) ?
+    /// En dev, sans clé coordinateur configurée, tout nœud l'est.
+    pub fn is_coordinator(&self) -> bool {
+        use pms_wallet::SignerBackend;
+        match &self.settings.validation.coordinator_public_key {
+            Some(coord_pk) => self.node_wallet.encoded_public_key() == *coord_pk,
+            None => true,
+        }
+    }
+
     /// Pick the next coordinator-side address that should receive a
     /// transaction-fee output. Returns the appropriate shard address
     /// when sharding is configured, otherwise falls back to the legacy

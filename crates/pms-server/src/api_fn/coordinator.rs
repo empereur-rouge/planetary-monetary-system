@@ -67,11 +67,7 @@ pub async fn get_coordinator_info(
     let node_wallet = &st.node_wallet;
 
     // Vérifie si ce nœud est le Coordinateur
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true // Dev mode: pas de coordinateur défini
-    };
+    let is_coordinator = st.is_coordinator();
 
     // Retourne les clés du coordinateur définies dans settings,
     // ou celles du nœud local en fallback (Dev mode sans config explicite)

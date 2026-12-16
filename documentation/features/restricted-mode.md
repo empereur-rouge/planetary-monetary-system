@@ -1,7 +1,7 @@
 ---
 tags: [feature, security, governance]
 created: 2026-07-25
-updated: 2026-07-25
+updated: 2026-12-16
 version: v0.34.0
 ---
 
@@ -40,6 +40,12 @@ pourrait perdre — le desserrage n'est pas représentable.
 > Vouloir un actif fongible plus tard : en créer un **nouveau**, en `Open`.
 > L'ancien reste ce qu'il était — c'est précisément l'intérêt, on n'a pas menti
 > sur le premier.
+
+> **À ne pas confondre avec le profil `closed_loop` (v0.35.0, [[launch-profile]]).**
+> Le mode restreint limite les transferts aux accepteurs et ferme la custody ;
+> `closed_loop` garde les transferts entre wallets et ferme ce qui fait sortir de la
+> boucle (argent réel, prix, rémunération, votes). Ils se cumulent. Au lancement,
+> `closed_loop` est actif et le mode restreint éteint.
 
 ## Configuration
 

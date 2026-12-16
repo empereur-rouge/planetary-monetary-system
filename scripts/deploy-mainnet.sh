@@ -206,6 +206,18 @@ if ask_yes_no "   Enable RESTRICTED MODE (closed loop: no custody, no P2P, no br
     DO_RESTRICTED=true
 fi
 
+# Profil de lancement (0.35.0) : il n'est PAS demandé ici, il est DÉCLARÉ dans
+# le fichier de config déployé. Le rappeler pour que l'engagement soit visible
+# avant de continuer : au premier démarrage, le moteur l'écrit au DAG.
+LAUNCH_PROFILE=$(sed -n '/^\[launch\]/,/^\[/{s/^profile *= *"\(.*\)".*/\1/p;}' "$CONFIG_FILE" | head -1)
+echo -e "   Launch profile declared in ${BOLD}$CONFIG_FILE${NC}: ${BOLD}${LAUNCH_PROFILE:-<missing>}${NC}"
+if [ "$LAUNCH_PROFILE" = "closed_loop" ]; then
+    echo -e "   ${YELLOW}closed_loop: no fiat in/out, no market price, no holder rewards, no binding votes.${NC}"
+    echo -e "   ${YELLOW}The engine writes it to the DAG at first boot; leaving it takes 45 days of notice.${NC}"
+elif [ -z "$LAUNCH_PROFILE" ]; then
+    echo -e "   ${RED}[launch] profile is missing: the engine will refuse to start in mainnet mode.${NC}"
+fi
+
 # -----------------------------------------------------------------------------
 # 3. Local Build
 # -----------------------------------------------------------------------------

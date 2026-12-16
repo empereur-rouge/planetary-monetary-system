@@ -203,6 +203,8 @@ fn test_settings(db_path: &str, coordinator_pk: &str) -> pms_config::Settings {
         },
         health: pms_config::HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
         // NOTE: Both ledgers must use "pms-dev" as network_id because
         // CoreAdapter::persist_block() validates against the global config
         // loaded from etc/config/config.dev.toml (network_id = "pms-dev").

@@ -270,6 +270,22 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_acceptors: Option<u32>,
 
+    /// Profil de lancement (0.35.0 A2, cf. [`crate::LaunchProfile`]).
+    ///
+    /// Défaut `Open` : comme le mode restreint, `closed_loop` est un engagement
+    /// que l'opérateur PREND (entrée instantanée), jamais un état subi au
+    /// redémarrage. Le quitter coûte 45 jours (palier `Constitution`).
+    #[serde(default)]
+    pub launch_profile: crate::LaunchProfile,
+
+    /// Interrupteurs de fonctionnalités gouvernés (cf. [`crate::FeatureSet`]).
+    ///
+    /// Invariant vérifié par [`RuntimeConfig::apply_update`] : sous
+    /// `closed_loop`, aucun interrupteur de
+    /// [`crate::Feature::forbidden_by_closed_loop`] n'est allumé.
+    #[serde(default)]
+    pub features: crate::FeatureSet,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -353,6 +369,8 @@ impl Default for RuntimeConfig {
             // boucle fermée tout déploiement existant au premier redémarrage.
             restricted_mode: false,
             max_acceptors: None,
+            launch_profile: crate::LaunchProfile::Open,
+            features: crate::FeatureSet::default(),
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -376,7 +394,39 @@ impl RuntimeConfig {
     ) -> Result<Self, String> {
         let result = self.apply_update_inner(update, block_id, timestamp)?;
         result.validate_fee_config()?;
+        if let Some(feature) = result.closed_loop_violation() {
+            return Err(format!(
+                "feature '{}' is forbidden by the closed_loop launch profile",
+                feature.as_str()
+            ));
+        }
         Ok(result)
+    }
+
+    /// Premier interrupteur allumé que le profil courant interdit, s'il y en a
+    /// un. `None` hors `closed_loop`.
+    ///
+    /// C'est l'invariant du profil : [`RuntimeConfig::apply_update`] le vérifie
+    /// sur la config RÉSULTANTE, donc tout chemin qui applique une mise à jour
+    /// (bloc brut, enact, batch) y passe — y compris un `BatchUpdate` qui
+    /// allumerait un interrupteur interdit sans quitter le profil.
+    pub fn closed_loop_violation(&self) -> Option<crate::Feature> {
+        if self.launch_profile != crate::LaunchProfile::ClosedLoop {
+            return None;
+        }
+        crate::Feature::ALL
+            .into_iter()
+            .find(|f| f.forbidden_by_closed_loop() && self.features.get(*f))
+    }
+
+    /// L'interrupteur que `update` allumerait en violation du profil, évalué
+    /// sur la config résultante — pour refuser une proposition dès son annonce,
+    /// sans attendre l'enact. Une mise à jour invalide pour une autre raison
+    /// renvoie `None` (son refus vient d'ailleurs).
+    pub fn feature_forbidden_by(&self, update: &ConfigUpdate) -> Option<crate::Feature> {
+        self.apply_update_inner(update, "", 0)
+            .ok()?
+            .closed_loop_violation()
     }
 
     /// Applique les mutations sans validation globale (utilisé en interne par BatchUpdate).
@@ -503,6 +553,22 @@ impl RuntimeConfig {
                         .map_err(|_| format!("invalid max_multiplier: {}", mult_str))?;
                     new_config.max_fee_multiplier = mult;
                 }
+            }
+            ConfigUpdate::SetLaunchProfile { profile } => {
+                new_config.launch_profile = *profile;
+                // Entrer en boucle fermée éteint d'office tout ce qu'elle
+                // interdit : un seul bloc de resserrage suffit, et l'invariant
+                // de `apply_update` tient dès cet instant.
+                if *profile == crate::LaunchProfile::ClosedLoop {
+                    for f in crate::Feature::ALL {
+                        if f.forbidden_by_closed_loop() {
+                            new_config.features.set(f, false);
+                        }
+                    }
+                }
+            }
+            ConfigUpdate::SetFeature { feature, enabled } => {
+                new_config.features.set(*feature, *enabled);
             }
             ConfigUpdate::BatchUpdate(updates) => {
                 for u in updates {
@@ -650,6 +716,24 @@ pub enum ConfigUpdate {
     /// (protocole 2.9 §7). `None` = désactivée.
     SetGasFranchise { amount: Option<String> },
 
+    /// Changer le **profil de lancement** (0.35.0 A2).
+    ///
+    /// Palier `Constitution`. Entrer en `closed_loop` = resserrage ⇒
+    /// instantané, et éteint d'office les interrupteurs qu'il interdit ; le
+    /// quitter = desserrage ⇒ 45 jours de préavis public.
+    SetLaunchProfile { profile: crate::LaunchProfile },
+
+    /// Allumer ou éteindre un **interrupteur de fonctionnalité** (0.35.0 A2).
+    ///
+    /// Palier [`crate::Feature::governance_tier`]. Éteindre = resserrage
+    /// (instantané) ; allumer = desserrage (timelock plein). Sous
+    /// `closed_loop`, allumer un interrupteur interdit est refusé quel que soit
+    /// le palier (invariant de [`RuntimeConfig::apply_update`]).
+    SetFeature {
+        feature: crate::Feature,
+        enabled: bool,
+    },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -714,6 +798,12 @@ impl ConfigUpdate {
             } => format!(
                 "SetEmissionCorridor(ceiling={ceiling_bps}bps, floor={floor_bps}bps, target={target_bps}bps, epoch={epoch_duration_sec}s)"
             ),
+            Self::SetLaunchProfile { profile } => {
+                format!("SetLaunchProfile({})", profile.as_str())
+            }
+            Self::SetFeature { feature, enabled } => {
+                format!("SetFeature({}={})", feature.as_str(), enabled)
+            }
             Self::BatchUpdate(updates) => {
                 format!("BatchUpdate({} items)", updates.len())
             }
@@ -822,6 +912,110 @@ mod tests {
         );
         assert!(!parsed.restricted_mode);
         assert_eq!(parsed.fee_rate_bps, 300);
+    }
+
+    /// 0.35.0 A2 — une config persistée avant le profil se relit en `open`, avec
+    /// les interrupteurs par défaut : `fiat_onramp` et `fungible_market` restent
+    /// allumés (ils existaient), le reste est éteint. Justifie de ne pas bumper
+    /// `CURRENT_VER`.
+    #[test]
+    fn legacy_config_reads_open_profile_with_default_features() {
+        let legacy = serde_json::json!({
+            "fee_rate_bps": 300, "base_fee": "0.0000001", "coordinator_fee_bps": 6700,
+            "treasury_fee_bps": 3300, "min_pow_bits": 8, "max_mint_per_block": 1_000_000,
+            "mint_enabled": true, "burn_rate_bps": 0, "dynamic_fee_enabled": false,
+            "target_tps": 100, "max_fee_multiplier": 5.0,
+            "updated_at_block": "", "updated_at_timestamp": 0
+        });
+        let parsed: RuntimeConfig = serde_json::from_value(legacy).unwrap();
+        println!(
+            "legacy → profile={} features={:?}",
+            parsed.launch_profile.as_str(),
+            parsed.features
+        );
+        assert_eq!(parsed.launch_profile, crate::LaunchProfile::Open);
+        assert!(parsed.features.fiat_onramp && parsed.features.fungible_market);
+        assert!(!parsed.features.market_pools && !parsed.features.game_settlement);
+    }
+
+    /// 0.35.0 A2 — entrer en `closed_loop` éteint d'office ce qu'il interdit,
+    /// sans toucher aux interrupteurs permis.
+    #[test]
+    fn entering_closed_loop_turns_forbidden_features_off() {
+        let mut start = RuntimeConfig::default();
+        start.features.game_settlement = true;
+        let out = start
+            .apply_update(
+                &ConfigUpdate::SetLaunchProfile {
+                    profile: crate::LaunchProfile::ClosedLoop,
+                },
+                "b1",
+                1,
+            )
+            .unwrap();
+        println!("after entering closed_loop: {:?}", out.features);
+        assert_eq!(out.launch_profile, crate::LaunchProfile::ClosedLoop);
+        assert!(!out.features.fiat_onramp, "on-ramp forced off");
+        assert!(!out.features.fungible_market, "fungible market forced off");
+        assert!(out.features.game_settlement, "a permitted switch is left alone");
+        assert_eq!(out.closed_loop_violation(), None);
+    }
+
+    /// 0.35.0 A2 — sous `closed_loop`, aucun chemin d'application ne peut
+    /// allumer un interrupteur interdit : ni directement, ni caché dans un batch.
+    /// Le quitter d'abord, dans le même batch, est la seule façon — et ce batch
+    /// est un desserrage Constitution (45 j), cf. `governance_policy`.
+    #[test]
+    fn closed_loop_refuses_forbidden_features_on_every_path() {
+        let closed = RuntimeConfig::default()
+            .apply_update(
+                &ConfigUpdate::SetLaunchProfile {
+                    profile: crate::LaunchProfile::ClosedLoop,
+                },
+                "b1",
+                1,
+            )
+            .unwrap();
+        let onramp_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::FiatOnramp,
+            enabled: true,
+        };
+        let direct = closed.apply_update(&onramp_on, "b2", 2);
+        println!("direct SetFeature(fiat_onramp=true) → {direct:?}");
+        assert_eq!(
+            direct.unwrap_err(),
+            "feature 'fiat_onramp' is forbidden by the closed_loop launch profile"
+        );
+
+        let hidden = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetMintEnabled { enabled: false },
+            ConfigUpdate::SetFeature {
+                feature: crate::Feature::WeightedVotes,
+                enabled: true,
+            },
+        ]);
+        assert!(closed.apply_update(&hidden, "b3", 3).is_err(), "hidden in a batch");
+        assert_eq!(
+            closed.feature_forbidden_by(&hidden),
+            Some(crate::Feature::WeightedVotes),
+            "detectable at proposal time"
+        );
+
+        let game_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::GameSettlement,
+            enabled: true,
+        };
+        assert!(closed.apply_update(&game_on, "b4", 4).unwrap().features.game_settlement);
+
+        let leave_then_on = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetLaunchProfile {
+                profile: crate::LaunchProfile::Open,
+            },
+            onramp_on.clone(),
+        ]);
+        let reopened = closed.apply_update(&leave_then_on, "b5", 5).unwrap();
+        assert_eq!(reopened.launch_profile, crate::LaunchProfile::Open);
+        assert!(reopened.features.fiat_onramp);
     }
 
     #[test]

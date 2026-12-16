@@ -53,6 +53,12 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // matériellement le même acte que lever le mode. Même palier, sinon le
         // plafond deviendrait la porte de sortie à bas coût qu'on vient de fermer.
         ConfigUpdate::SetMaxAcceptors { .. } => GovernanceTier::Constitution,
+        // Le profil de lancement dit ce que la monnaie peut faire (argent réel,
+        // prix, rémunération, vote) : la classe inviolable. 45 jours pour le quitter.
+        ConfigUpdate::SetLaunchProfile { .. } => GovernanceTier::Constitution,
+        // Chaque interrupteur porte son palier (Constitution pour tout ce que
+        // `closed_loop` interdit, Policy pour les règlements de jeu).
+        ConfigUpdate::SetFeature { feature, .. } => feature.governance_tier(),
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -118,6 +124,19 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
                 Direction::Tighten
             } else {
                 Direction::Loosen
+            }
+        }
+        // Entrer en boucle fermée resserre (instantané) ; la quitter desserre.
+        ConfigUpdate::SetLaunchProfile { profile } => match profile {
+            crate::LaunchProfile::ClosedLoop => Direction::Tighten,
+            crate::LaunchProfile::Open => Direction::Loosen,
+        },
+        // Éteindre un interrupteur resserre (instantané) ; l'allumer desserre.
+        ConfigUpdate::SetFeature { enabled, .. } => {
+            if *enabled {
+                Direction::Loosen
+            } else {
+                Direction::Tighten
             }
         }
         // Poser un plafond là où il n'y en avait aucun, ou l'abaisser, RESSERRE
@@ -668,6 +687,47 @@ mod tests {
         println!(
             "direction: mint_off=Tighten, mint_on=Loosen, maxmint↓=Tighten, maxmint↑=Loosen, fee=Loosen ✓"
         );
+    }
+
+    #[test]
+    fn launch_profile_and_features_are_governed_asymmetrically() {
+        const DAY: u64 = 86_400_000;
+        let c = cfg();
+        let enter = ConfigUpdate::SetLaunchProfile {
+            profile: crate::LaunchProfile::ClosedLoop,
+        };
+        let leave = ConfigUpdate::SetLaunchProfile {
+            profile: crate::LaunchProfile::Open,
+        };
+        let pools_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::MarketPools,
+            enabled: true,
+        };
+        let pools_off = ConfigUpdate::SetFeature {
+            feature: crate::Feature::MarketPools,
+            enabled: false,
+        };
+        let game_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::GameSettlement,
+            enabled: true,
+        };
+        let t = |u: &ConfigUpdate| required_timelock_ms(u, &c, min_tier(u));
+        println!(
+            "enter={} leave={} pools_on={} pools_off={} game_on={} (ms)",
+            t(&enter),
+            t(&leave),
+            t(&pools_on),
+            t(&pools_off),
+            t(&game_on)
+        );
+        assert_eq!(min_tier(&enter), GovernanceTier::Constitution);
+        assert_eq!(t(&enter), 0, "entering closed_loop is instant");
+        assert_eq!(t(&leave), 45 * DAY, "leaving closed_loop costs 45 days");
+        assert_eq!(min_tier(&pools_on), GovernanceTier::Constitution);
+        assert_eq!(t(&pools_on), 45 * DAY, "a forbidden feature takes 45 days to turn on");
+        assert_eq!(t(&pools_off), 0, "turning a feature off is instant");
+        assert_eq!(min_tier(&game_on), GovernanceTier::Policy);
+        assert_eq!(t(&game_on), 15 * DAY, "game settlement is a Policy switch (15 days)");
     }
 
     #[test]
