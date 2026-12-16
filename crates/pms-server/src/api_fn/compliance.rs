@@ -467,7 +467,7 @@ pub async fn admin_reverse(
             .as_ref()
             .and_then(|s| serde_json::from_str::<PayloadEnvelope>(s).ok())
         {
-            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs })) => {
+            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, .. })) => {
                 outputs.get(inp.out.index as usize).cloned()
             }
             Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx))) => {

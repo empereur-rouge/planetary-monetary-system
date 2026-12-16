@@ -230,6 +230,29 @@ impl FeatureSet {
 pub struct LaunchSettings {
     /// Profil attendu. **Obligatoire** en mode testnet et mainnet.
     pub profile: Option<LaunchProfile>,
+    /// Allocation initiale ATTENDUE d'un réseau `closed_loop` (PMS natif,
+    /// chaîne décimale). À l'adoption, elle est enregistrée dans le DAG par
+    /// l'entrée en boucle (`SetLaunchProfile.genesis_supply`) ; le Coordinator
+    /// la minte ensuite UNE fois vers la trésorerie, et le consensus la vérifie
+    /// contre la valeur du DAG, pas contre ce fichier. Absente = pas
+    /// d'allocation initiale.
+    pub genesis_supply: Option<String>,
+}
+
+impl LaunchSettings {
+    /// `genesis_supply` lu en décimal strictement positif ; `Err` si la valeur
+    /// déclarée est illisible (le démarrage refuse alors).
+    pub fn genesis_supply(&self) -> Result<Option<rust_decimal::Decimal>, String> {
+        match self.genesis_supply.as_deref().map(str::trim) {
+            None => Ok(None),
+            Some(raw) => match rust_decimal::Decimal::from_str_exact(raw) {
+                Ok(v) if v > rust_decimal::Decimal::ZERO => Ok(Some(v)),
+                _ => Err(format!(
+                    "[launch] genesis_supply must be a positive decimal, got {raw:?}"
+                )),
+            },
+        }
+    }
 }
 
 /// État attendu des interrupteurs (`[features]` du TOML).
@@ -259,6 +282,8 @@ pub enum LaunchBootAction {
 /// 4. DAG `closed_loop` avec un interrupteur interdit allumé ⇒ refus (défense
 ///    en profondeur : `apply_update` l'empêche déjà).
 /// 5. Chaque clé de `[features]` doit égaler l'état du DAG.
+/// 6. Sous `closed_loop`, `[launch] genesis_supply` doit égaler l'allocation
+///    enregistrée dans le DAG à l'entrée.
 pub fn check_launch_expectations(
     settings: &crate::Settings,
     dag: &crate::RuntimeConfig,
@@ -277,6 +302,7 @@ fn check_parts(
     expected_features: &ExpectedFeatures,
     dag: &crate::RuntimeConfig,
 ) -> Result<LaunchBootAction, String> {
+    expected.genesis_supply()?;
     let deployed = !matches!(mode, crate::NetworkMode::Dev);
     match (expected.profile, dag.launch_profile) {
         (None, _) if deployed => {
@@ -300,6 +326,19 @@ fn check_parts(
             "feature '{}' is ON in the DAG while the launch profile is closed_loop",
             f.as_str()
         ));
+    }
+    // 6. Sous `closed_loop`, l'allocation initiale enregistrée dans le DAG doit
+    // égaler celle que le TOML déclare (le TOML ne peut ni l'ajouter après
+    // coup, ni la changer).
+    if dag.is_closed_loop() {
+        let toml = expected.genesis_supply()?;
+        if toml != dag.genesis_supply_amount() {
+            return Err(format!(
+                "[launch] genesis_supply = {} but the DAG recorded {}",
+                toml.map_or("none".to_string(), |v| v.to_string()),
+                dag.genesis_supply.as_deref().unwrap_or("none")
+            ));
+        }
     }
     for (feature, want) in expected_features {
         let have = dag.features.get(*feature);
@@ -395,7 +434,10 @@ mod tests {
     fn boot_check_follows_the_five_rules() {
         use crate::{NetworkMode, RuntimeConfig};
         let none = ExpectedFeatures::new();
-        let expect = |p| LaunchSettings { profile: Some(p) };
+        let expect = |p| LaunchSettings {
+            profile: Some(p),
+            genesis_supply: None,
+        };
         let open_dag = RuntimeConfig::default();
         let closed_dag = RuntimeConfig {
             launch_profile: LaunchProfile::ClosedLoop,

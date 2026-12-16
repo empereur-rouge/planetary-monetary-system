@@ -233,6 +233,7 @@ pub async fn action_make_mint(
 
     // 4) Payload Mint → TRANSPARENT (pas de chiffrement)
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(w.get_address(&hrp), amount.clone(), None)],
     };
 
@@ -465,6 +466,7 @@ pub async fn action_make_mint_headless(
     }
 
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(
             w.get_address(&hrp),
             amount_str.to_string(),

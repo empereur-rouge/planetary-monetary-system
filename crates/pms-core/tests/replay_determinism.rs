@@ -91,6 +91,7 @@ fn build_scenario(genesis_id: &str, meta: &WireMeta) -> Scenario {
 
     let mint = |to: &str, amt: &str| {
         Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![TxOutput::new(to, amt, None)],
         }))
     };

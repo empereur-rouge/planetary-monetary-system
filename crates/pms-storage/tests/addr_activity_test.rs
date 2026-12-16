@@ -23,6 +23,7 @@ fn sb_with_payload(id: &str, payload: PlainPayload) -> StoredBlock {
 
 fn mint_payload(addr: &str, amount: &str) -> PlainPayload {
     PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, amount, None)],
     }
 }
@@ -170,6 +171,7 @@ async fn addr_activity_multi_address_in_one_block() -> Result<()> {
 
     // A mint block with outputs for both alice and bob
     let payload = PlainPayload::Mint {
+        claim: None,
         outputs: vec![
             TxOutput::new("alice", "50", None),
             TxOutput::new("bob", "50", None),

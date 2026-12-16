@@ -1,4 +1,5 @@
 mod config;
+mod emission_budget;
 mod governance;
 mod governance_policy;
 mod launch;
@@ -7,6 +8,7 @@ mod settings;
 pub mod treasury_wallets;
 
 pub use config::*;
+pub use emission_budget::*;
 pub use governance::*;
 pub use governance_policy::*;
 pub use launch::*;

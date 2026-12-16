@@ -7,7 +7,8 @@
 #
 #   1. TOML `closed_loop` sur un DAG neuf  → le moteur démarre, a écrit
 #      l'entrée en boucle fermée au DAG (visible dans /v1/config et
-#      /v1/governance/history), refuse SetFeature(interdit) en 403/3073.
+#      /v1/governance/history), refuse SetFeature(interdit) en 403/3073,
+#      l'on-ramp en 3073 et le faucet en 3075, sans créer de supply (A3).
 #   2. Redémarrage, même TOML              → démarre, rien de réécrit.
 #   3. TOML `open` contre ce DAG           → REFUSE de démarrer (exit ≠ 0).
 #   4. TOML `closed_loop` + [features]
@@ -55,9 +56,9 @@ fail() { echo "   ❌ $1"; FAIL=$((FAIL + 1)); }
 # et la section [launch] / [features] voulue (arguments : profil, features TOML).
 write_config() {
     python3 -I - "$ROOT/etc/config/config.dev.toml" "$WORK/config.toml" "$WORK/rocks" \
-        "$API_PORT" "$P2P_CLIENT_PORT" "$P2P_PORT" "$1" "${2:-}" <<'PY'
+        "$API_PORT" "$P2P_CLIENT_PORT" "$P2P_PORT" "$1" "${2:-}" "${GENESIS_SUPPLY:-}" <<'PY'
 import re, sys
-src, dst, rocks, api, client, p2p, profile, features = sys.argv[1:9]
+src, dst, rocks, api, client, p2p, profile, features, genesis = sys.argv[1:10]
 text = open(src, encoding="utf-8").read()
 # Retire les tables [tls] (dev l'autorise) et toute [launch]/[features] existante.
 def drop_table(t, name):
@@ -65,10 +66,16 @@ def drop_table(t, name):
 for name in ("tls", "launch", "features"):
     text = drop_table(text, name)
 text = re.sub(r'(?m)^path = "data/pms-rocks"', f'path = "{rocks}"', text)
+# Le nœud de dev n'est pas dans admin.signer_pubkeys : en mode dev, une liste
+# vide laisse le Coordinator minter (genèse, émission de base). En production,
+# la clé Coordinator DOIT y figurer.
+text = re.sub(r'(?ms)^signer_pubkeys = \[.*?\]', 'signer_pubkeys = []', text, count=1)
 text = re.sub(r'(?m)^api_addr\s*=.*$', f'api_addr  = "127.0.0.1:{api}"', text)
 text = re.sub(r'(?m)^bind_addr = "127\.0\.0\.1:7001"', f'bind_addr = "127.0.0.1:{client}"', text)
 text = re.sub(r'(?m)^bind_addr = "127\.0\.0\.1:7002"', f'bind_addr = "127.0.0.1:{p2p}"', text)
 text += f'\n[launch]\nprofile = "{profile}"\n'
+if genesis:
+    text += f'genesis_supply = "{genesis}"\n'
 if features:
     text += "\n[features]\n" + features.replace(";", "\n") + "\n"
 open(dst, "w", encoding="utf-8").write(text)
@@ -137,7 +144,8 @@ count_launch_proposals() {
 
 json_get() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
 
-echo "── 1. first boot, [launch] profile = closed_loop, fresh DAG"
+echo "── 1. first boot, [launch] profile = closed_loop + genesis_supply, fresh DAG"
+export GENESIS_SUPPLY="2500000"
 write_config closed_loop
 start_engine
 if wait_ready_or_exit; then
@@ -159,6 +167,24 @@ if wait_ready_or_exit; then
     echo "   POST /admin/config SetFeature(market_pools=true) → $resp"
     echo "$resp" | grep -q '"code":3073' && echo "$resp" | grep -q 'HTTP=403' \
         && ok "forbidden switch refused 403/3073" || fail "forbidden switch not refused"
+    # 0.35.0 A3 — sous closed_loop : on-ramp 3073, faucet 3075, supply inchangée.
+    supply_before="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    echo "   native supply after first boot = $supply_before (genesis_supply = $GENESIS_SUPPLY)"
+    python3 -I -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) == D(sys.argv[2]) else 1)' "$supply_before" "$GENESIS_SUPPLY" \
+        && ok "genesis allocation minted exactly once at first boot" || fail "genesis allocation"
+    resp="$(curl -sS -X POST "$API/admin/onramp" -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H 'content-type: application/json' \
+        -d '{"to":"8e1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","amount":"5","payment_ref":"stripe:ch_x"}' -w ' HTTP=%{http_code}')"
+    echo "   POST /admin/onramp → $resp"
+    echo "$resp" | grep -q '"code":3073' && ok "on-ramp refused 403/3073" || fail "on-ramp not refused"
+    resp="$(curl -sS -X POST "$API/admin/faucet" -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H 'content-type: application/json' \
+        -d '{"to":"8e1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","amount":"5"}' -w ' HTTP=%{http_code}')"
+    echo "   POST /admin/faucet → $resp"
+    echo "$resp" | grep -q '"code":3075' && ok "faucet refused 403/3075" || fail "faucet not refused"
+    supply_after="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    echo "   native supply before=$supply_before after=$supply_after"
+    [ "$supply_before" = "$supply_after" ] && ok "no refused path created supply" || fail "supply changed"
     stop_engine
 else
     fail "engine did not start"; tail -30 "$WORK/engine.log"
@@ -171,6 +197,10 @@ if wait_ready_or_exit; then
     n="$(echo "$hist" | count_launch_proposals)"
     echo "   SetLaunchProfile proposals after restart: $n"
     [ "$n" = "1" ] && ok "restart is conforming, nothing rewritten" || fail "restart rewrote governance"
+    supply_restart="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    echo "   native supply after restart = $supply_restart"
+    python3 -I -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) == D(sys.argv[2]) else 1)' "$supply_restart" "$GENESIS_SUPPLY" \
+        && ok "no second genesis on restart" || fail "supply changed on restart"
     stop_engine
 else
     fail "engine did not restart"; tail -30 "$WORK/engine.log"

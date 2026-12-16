@@ -214,6 +214,12 @@ echo -e "   Launch profile declared in ${BOLD}$CONFIG_FILE${NC}: ${BOLD}${LAUNCH
 if [ "$LAUNCH_PROFILE" = "closed_loop" ]; then
     echo -e "   ${YELLOW}closed_loop: no fiat in/out, no market price, no holder rewards, no binding votes.${NC}"
     echo -e "   ${YELLOW}The engine writes it to the DAG at first boot; leaving it takes 45 days of notice.${NC}"
+    GENESIS_SUPPLY=$(sed -n '/^\[launch\]/,/^\[/{s/^genesis_supply *= *"\(.*\)".*/\1/p;}' "$CONFIG_FILE" | head -1)
+    if [ -n "$GENESIS_SUPPLY" ]; then
+        echo -e "   Genesis allocation: ${BOLD}$GENESIS_SUPPLY PMS${NC} minted once to the treasury at first boot."
+    else
+        echo -e "   ${YELLOW}No [launch] genesis_supply: a fresh closed_loop network starts and stays at 0 PMS.${NC}"
+    fi
 elif [ -z "$LAUNCH_PROFILE" ]; then
     echo -e "   ${RED}[launch] profile is missing: the engine will refuse to start in mainnet mode.${NC}"
 fi

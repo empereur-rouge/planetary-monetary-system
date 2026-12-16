@@ -195,3 +195,8 @@ interval_secs = 3600
 # Facultatif : [features] <nom> = true|false fait aussi vérifier un interrupteur.
 [launch]
 profile = "closed_loop"
+# Allocation initiale (PMS natif) mintée UNE fois vers la trésorerie au premier
+# démarrage. Sans elle, un réseau closed_loop neuf reste à 0 PMS (le budget
+# d'émission est un pourcentage de la supply). Tous les nœuds doivent déclarer la
+# même valeur ; la clé Coordinator doit figurer dans [admin] signer_pubkeys.
+# genesis_supply = "1000000"

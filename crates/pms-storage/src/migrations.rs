@@ -199,7 +199,22 @@ pub const CURRENT_VER: i64 = 17;
 // dès l'annonce. Inerte tant que le profil est `open` (le défaut). MINOR, pas de
 // wipe. (Mixed-version P2P : un nœud 3.27.x ne désérialise pas ces variantes —
 // upgrade coordonné AVANT d'entrer en `closed_loop`.)
-pub const DAG_VERSION: &str = "3.28.0";
+// 3.28.0 → 3.29.0 (0.35.0 phase A3, émission de PMS natif au consensus) :
+// champ additif `claim: Option<MintClaim>` sur `PlainPayload::Mint`
+// (`#[serde(default, skip_serializing_if = "Option::is_none")]` : un bloc
+// existant se relit sans voie et garde son id). Nouvelles RÈGLES DE CONSENSUS :
+// (1) tous profils — une voie budgétée est refusée si `mint_enabled = false` ;
+// (2) sous `closed_loop` — tout mint natif doit déclarer sa voie, l'émission
+// consomme le budget de la période et le recyclage ne peut rendre que ce que les
+// frais ont détruit (`ClosedLoopSupply`, clé `closed_loop_supply` du CF
+// `node_fee_pool` : CURRENT_VER reste 17) ; `Reward`, `EncryptedReward` et le
+// `Milestone` distributeur sont refusés ; (3) un `ContractRegister` avec refund en
+// PMS natif est refusé. Le plafond par bloc de mint devient
+// `RuntimeConfig::max_mint_per_block` (défaut identique, 1 000 000). Inerte hors
+// `closed_loop` sauf (1) et (3). MINOR, pas de wipe. (Mixed-version P2P : un nœud
+// 3.28.x ne connaît pas `claim` et accepterait des mints qu'un 3.29.x refuse —
+// upgrade coordonné.)
+pub const DAG_VERSION: &str = "3.29.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

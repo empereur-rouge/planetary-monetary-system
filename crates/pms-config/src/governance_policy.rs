@@ -127,7 +127,7 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
             }
         }
         // Entrer en boucle fermée resserre (instantané) ; la quitter desserre.
-        ConfigUpdate::SetLaunchProfile { profile } => match profile {
+        ConfigUpdate::SetLaunchProfile { profile, .. } => match profile {
             crate::LaunchProfile::ClosedLoop => Direction::Tighten,
             crate::LaunchProfile::Open => Direction::Loosen,
         },
@@ -695,9 +695,11 @@ mod tests {
         let c = cfg();
         let enter = ConfigUpdate::SetLaunchProfile {
             profile: crate::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
         };
         let leave = ConfigUpdate::SetLaunchProfile {
             profile: crate::LaunchProfile::Open,
+            genesis_supply: None,
         };
         let pools_on = ConfigUpdate::SetFeature {
             feature: crate::Feature::MarketPools,

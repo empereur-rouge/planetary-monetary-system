@@ -5,19 +5,19 @@ use pms_wire::WireBlock;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
-/// Pour l'instant : plafond "en dur" avec TODO pour la config.
-/// Ex: 1_000_000 unités max par bloc de mint (string décimale).
-const MAX_REWARD_PER_BLOCK_STR: &str = "1000000"; // TODO: déplacer en Settings
-
 /// Vérifie la politique de mint pour un PlainPayload::Reward.
 ///
 /// - `outputs` : les sorties du reward (PlainPayload::Reward { outputs }).
 /// - `wb` : le WireBlock d'origine (pour id + signer_pk_hex).
 /// - `settings` : config globale (on y lit les admins).
+/// - `max_per_block` : plafond du total minté par bloc, tous actifs confondus —
+///   `RuntimeConfig::max_mint_per_block`, gouverné (0.35.0 A3 ; était une
+///   constante de 1 000 000).
 pub fn validate_mint_policy(
     outputs: &[TxOutput],
     wb: &WireBlock,
     settings: &Settings,
+    max_per_block: u64,
 ) -> Result<(), ValidationError> {
     let signer = wb.signer_pk_hex.trim();
 
@@ -38,7 +38,7 @@ pub fn validate_mint_policy(
             }
 
             // OK → admin de test valide, on vérifie uniquement le montant
-            return check_mint_amount(outputs, &wb.id);
+            return check_mint_amount(outputs, &wb.id, max_per_block);
         }
     }
 
@@ -79,10 +79,14 @@ pub fn validate_mint_policy(
     // ============================================================
     // 2) Validation du montant total Mint
     // ============================================================
-    check_mint_amount(outputs, &wb.id)
+    check_mint_amount(outputs, &wb.id, max_per_block)
 }
 
-fn check_mint_amount(outputs: &[TxOutput], block_id: &str) -> Result<(), ValidationError> {
+fn check_mint_amount(
+    outputs: &[TxOutput],
+    block_id: &str,
+    max_per_block: u64,
+) -> Result<(), ValidationError> {
     let mut total = Decimal::ZERO;
 
     for out in outputs {
@@ -102,13 +106,10 @@ fn check_mint_amount(outputs: &[TxOutput], block_id: &str) -> Result<(), Validat
         })?;
     }
 
-    let max_reward =
-        Decimal::from_str(MAX_REWARD_PER_BLOCK_STR).expect("MAX_REWARD_PER_BLOCK_STR constant");
-
-    if total > max_reward {
+    if total > Decimal::from(max_per_block) {
         return Err(ValidationError::MintAmountTooHigh {
             id: block_id.to_string(),
-            max_allowed: MAX_REWARD_PER_BLOCK_STR.to_string(),
+            max_allowed: max_per_block.to_string(),
         });
     }
 

@@ -12174,3 +12174,138 @@ async fn test_raw_config_update_cannot_bypass_timelock() -> Result<()> {
     assert_eq!(mint_enabled, json!(false), "mint must be off");
     Ok(())
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A3 — émission de PMS natif sous `closed_loop`, moteur complet
+// ═══════════════════════════════════════════════════════════════════════════
+
+async fn native_supply(sandbox: &Sandbox) -> Result<Decimal> {
+    let s = sandbox.get_supply("main", None).await?;
+    Ok(Decimal::from_str(s["circulating_supply"].as_str().unwrap_or("0")).unwrap_or(Decimal::ZERO))
+}
+
+/// Sous `closed_loop`, les chemins honnêtes continuent de marcher et les
+/// émissions hors budget sont refusées au consensus :
+/// - transferts entre wallets (frais brûlés) puis distribution des frais :
+///   la supply ne dépasse jamais celle de l'entrée en boucle ;
+/// - conversion token → PMS (voie B) : passe, comptée comme émission ;
+/// - `Mint` brut sans voie, ou en voie faucet, soumis par `/submit/block` :
+///   refusé, même signé par le Coordinator.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_emission_end_to_end -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_emission_end_to_end() -> Result<()> {
+    use pms_types::{MintClaim, PayloadEnvelope, PlainPayload, TxOutput};
+    let sandbox = boot_sandbox().await?;
+
+    // ── profil open : supply de départ + une token « gold » convertible ──
+    let boot = Wallet::generate();
+    sandbox.faucet_mint(None, &boot.get_address("8e"), "1000000").await?;
+    let alice = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = Wallet::generate().get_address("8e");
+    sandbox.faucet_mint(None, &alice_addr, "1000").await?;
+    let (s, b) = sandbox
+        .admin_post(
+            "/admin/tokens/create",
+            json!({ "asset_id": "gold", "symbol": "GOLD", "name": "Gold", "decimals": 8, "max_supply": "1000000" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "token create: {s} {b}");
+    let (s, b) = sandbox
+        .admin_post("/admin/tokens/mint", json!({ "asset_id": "gold", "to": alice_addr, "amount": "1000" }))
+        .await;
+    anyhow::ensure!(s.is_success(), "token mint: {s} {b}");
+    let cid = sandbox
+        .register_contract(json!({
+            "name": "gold-to-pms",
+            "scope": "Global",
+            "trigger": { "OnTokenBurn": { "asset_id": "gold" } },
+            "actions": [{ "MintNative": { "rate_numerator": 3, "rate_denominator": 2 } }]
+        }))
+        .await?;
+    let (s, _) = sandbox
+        .admin_post(&format!("/admin/contracts/{cid}/toggle"), json!({ "enabled": true, "reason": "A3" }))
+        .await;
+    anyhow::ensure!(s.is_success(), "contract toggle: {s}");
+
+    // Des frais en attente AU MOMENT d'entrer en boucle : la distribution qui
+    // suit ne doit pas se bloquer (elle recycle ce qui tient sous le plafond).
+    for _ in 0..2 {
+        sandbox.send_simple(None, &alice.private_key_b64, &bob_addr, "10").await?;
+    }
+
+    // ── entrée en boucle fermée (resserrage instantané) ──
+    let (s, b) = sandbox
+        .admin_post("/admin/config", json!({ "SetLaunchProfile": { "profile": "closed_loop" } }))
+        .await;
+    anyhow::ensure!(s.is_success(), "enter closed_loop: {s} {b}");
+    sleep(Duration::from_millis(200)).await;
+    let entry = native_supply(&sandbox).await?;
+    println!("[entry] closed_loop, native supply = {entry}");
+
+    // ── transferts : des frais sont brûlés, puis redistribués ──
+    for _ in 0..3 {
+        sandbox.send_simple(None, &alice.private_key_b64, &bob_addr, "10").await?;
+    }
+    sleep(Duration::from_millis(300)).await;
+    let after_transfers = native_supply(&sandbox).await?;
+    let dist = sandbox.distribute_fees().await?;
+    sleep(Duration::from_millis(300)).await;
+    let after_distribution = native_supply(&sandbox).await?;
+    println!(
+        "[fees] after transfers = {after_transfers} ; distribution → {dist} ; after distribution = {after_distribution}"
+    );
+    assert!(after_transfers < entry, "transfer fees are burned");
+    assert!(
+        after_distribution <= entry,
+        "recycled fees never push supply above the entry level ({after_distribution} > {entry})"
+    );
+    assert_eq!(sandbox.get_balance("main", &bob_addr).await?, Decimal::from(50));
+    assert_eq!(dist["success"], json!(true), "distribution is not blocked by pre-entry fees");
+
+    // ── conversion voie B : émission budgétée, acceptée ──
+    let (s, body) = sandbox
+        .post(
+            None,
+            "/v1/wallet/token/burn",
+            json!({ "private_key_b64": alice.private_key_b64, "asset_id": "gold", "amount": "10" }),
+        )
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    let after_conversion = native_supply(&sandbox).await?;
+    println!("[voie B] burn 10 gold → {s} converted={} ; supply = {after_conversion}", body["converted_pms"]);
+    assert!(s.is_success(), "conversion under closed_loop: {s} {body}");
+    assert_eq!(body["converted_pms"].as_str(), Some("15"));
+    assert_eq!(after_conversion, after_distribution + Decimal::from(15));
+
+    // ── mints bruts signés Coordinator via /submit/block : refusés ──
+    for (label, claim) in [("no claim", None), ("Faucet", Some(MintClaim::Faucet))] {
+        let wb = forge_signed_wire_block_for_test(
+            sandbox.tips().await?,
+            &sandbox.wire_meta,
+            &sandbox.admin_wallet,
+            0,
+            Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+                outputs: vec![TxOutput::new(bob_addr.clone(), "1000".to_string(), None)],
+                claim,
+            })),
+        );
+        let (st, reason) = sandbox.submit_wire_block(&wb).await?;
+        println!("[raw] Mint 1000 ({label}) via /submit/block → {st} — {reason:?}");
+        assert!(!st.is_success(), "raw mint ({label}) must be refused");
+        assert!(reason.contains("closed_loop"), "refused by the closed_loop rule: {reason}");
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(native_supply(&sandbox).await?, after_conversion, "raw mints created nothing");
+
+    // ── faucet HTTP : 3075 ──
+    let (st, body) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": bob_addr, "amount": "5" }))
+        .await;
+    println!("[faucet] closed_loop → {st} {body}");
+    assert_eq!(body["code"], json!(3075));
+    Ok(())
+}

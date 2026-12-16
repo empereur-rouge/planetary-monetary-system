@@ -72,6 +72,8 @@ pub struct RocksStore {
         parking_lot::Mutex<Option<(std::time::Instant, pms_config::RuntimeConfig)>>,
     /// Rend `apply_config_update_checked` atomique (cf. sa doc sur le trait).
     pub(crate) config_write_lock: parking_lot::Mutex<()>,
+    /// Sérialise les mises à jour de l'état `closed_loop` du PMS natif.
+    pub(crate) closed_loop_supply_lock: parking_lot::Mutex<()>,
     /// Politique de sponsorisation **pré-parsée** par asset (protocole 2.9).
     ///
     /// Le chemin de facturation la lit à chaque transaction sponsorisée. Sans
@@ -449,6 +451,7 @@ impl RocksStore {
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
             config_write_lock: parking_lot::Mutex::new(()),
+            closed_loop_supply_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
@@ -628,6 +631,7 @@ impl RocksStore {
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
             config_write_lock: parking_lot::Mutex::new(()),
+            closed_loop_supply_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),

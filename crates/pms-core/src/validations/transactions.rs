@@ -68,7 +68,7 @@ pub fn utxo_sufficient_funds(dag: &Dag, tx: &Transaction) -> Result<(), Validati
             return Err(ValidationError::MissingInput);
         };
         let prev_out = match &prev_block.payload {
-            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs })) => outputs
+            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, .. })) => outputs
                 .get(inp.out.index as usize)
                 .ok_or(ValidationError::MissingOutput)?,
             Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(txp))) => txp

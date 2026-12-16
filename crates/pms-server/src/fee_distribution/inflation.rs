@@ -39,13 +39,7 @@ pub async fn perform_daily_inflation_mint(state: &AppState) -> Result<Distribute
 
     // Destinataires du split (résolus en amont, capturés par la closure).
     let coordinator_address = node_wallet.get_address("8e");
-    let treasury_addr = state
-        .treasury_wallets
-        .list
-        .first()
-        .cloned()
-        .or_else(|| settings.fees.treasury_addresses.first().cloned())
-        .unwrap_or_else(|| coordinator_address.clone());
+    let treasury_addr = state.treasury_address();
     let creator_pct = Decimal::from(settings.fees.creator_reward_percent);
     let treasury_pct = Decimal::from(settings.fees.treasury_reward_percent);
 

@@ -48,7 +48,7 @@ pub async fn gather_wallet_utxos_dec(
         };
 
         match p {
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()
@@ -186,7 +186,7 @@ pub async fn gather_address_utxos_dec(
         };
 
         match p {
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()

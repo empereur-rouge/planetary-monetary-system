@@ -209,6 +209,17 @@ n'atteint le disque que *plus tard*, via le pipeline de persist asynchrone). Don
 > bloc imposerait de rollback un bloc déjà validé, inséré en RAM DAG et broadcasté — bien plus
 > salissant que le mutex au forge, pour aucun gain (les mints sont rares). Cf. §4.2.
 
+> **Amendement v0.35.0 (phase A3).** Alpha laisse le budget hors du consensus :
+> la clé Coordinator pouvait signer un `Mint` natif hors budget et le soumettre par
+> `/submit/block` ou le P2P. Sous le profil `closed_loop`, le consensus applique
+> désormais sa propre règle (`ClosedLoopSupply::admit`, appelée par
+> `persist_block`) : voie obligatoire (`Mint.claim`), budget de la période et
+> plafond de supply. Le gate Alpha reste le pré-contrôle au moment de forger ; les
+> deux partagent la même formule (`pms_config::emission_budget`). Le compteur de
+> consensus suit la même discipline « counter-first » (écrit avant que le bloc ne
+> soit persisté : un bloc refusé plus loin ne peut causer qu'une sous-émission),
+> pas une écriture dans le WriteBatch du bloc. Cf. `documentation/features/budget-emission.md`.
+
 ### 3.3 Replay / boot — lu, jamais re-sommé
 
 - **Au boot :** `EmissionGate::load(&store)` lit `emission_epoch_state` depuis RocksDB → initialise le

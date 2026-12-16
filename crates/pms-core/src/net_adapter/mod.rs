@@ -14,6 +14,8 @@
 //! that delegates each method to the corresponding `do_*` helper.
 
 mod helpers;
+mod native_emission;
+pub use native_emission::closed_loop_admit;
 mod persist;
 mod query;
 mod supply;

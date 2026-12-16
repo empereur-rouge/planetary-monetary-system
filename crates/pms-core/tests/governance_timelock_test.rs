@@ -645,6 +645,7 @@ async fn closed_loop_rejects_forbidden_feature_proposal_at_consensus() -> anyhow
         genesis_id,
         ConfigUpdate::SetLaunchProfile {
             profile: pms_config::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
         },
     )
     .await?;
@@ -718,6 +719,7 @@ async fn closed_loop_blocks_enact_of_a_proposal_made_while_open() -> anyhow::Res
         prop_id,
         ConfigUpdate::SetLaunchProfile {
             profile: pms_config::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
         },
     )
     .await?;

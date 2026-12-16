@@ -60,7 +60,7 @@ fn make_valid_contract() -> Contract {
             nft_type: Some("cube".into()),
         },
         actions: vec![ContractAction::AccumulateRefund {
-            asset_id: None,
+            asset_id: Some("edenite".into()),
             formula: MintFormula::FixedRate {
                 rate_numerator: 1,
                 rate_denominator: 10,
@@ -104,6 +104,34 @@ fn test_contract_register_accepted_with_coordinator_signature() {
     println!("ContractRegister with coordinator sig: {:?}", result);
     assert!(result.is_ok());
     println!("ContractRegister accepted with coordinator signature: OK");
+}
+
+/// 0.35.0 A3 — même signé par le Coordinator, un contrat qui rembourse en PMS
+/// natif est refusé au consensus : ce serait du PMS créé hors budget.
+#[test]
+fn test_contract_register_native_refund_rejected_at_consensus() {
+    let dag = make_dag();
+    let policy = make_policy(Some(COORDINATOR_PK));
+    let mut contract = make_valid_contract();
+    contract.actions = vec![ContractAction::AccumulateRefund {
+        asset_id: None,
+        formula: MintFormula::FixedRate {
+            rate_numerator: 1,
+            rate_denominator: 10,
+        },
+    }];
+    let block = make_block(
+        vec!["genesis".into()],
+        PlainPayload::ContractRegister(contract),
+        Some(COORDINATOR_PK),
+    );
+    let result = validate_block(&dag, &block, &policy);
+    println!("ContractRegister with native refund: {:?}", result);
+    let err = result.expect_err("native refund contract must be rejected");
+    assert!(
+        format!("{err}").contains("native PMS refunds are not allowed"),
+        "rejected for the native-refund rule, got: {err}"
+    );
 }
 
 #[test]

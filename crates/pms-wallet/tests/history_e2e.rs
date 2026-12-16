@@ -60,6 +60,7 @@ async fn history_e2e_scan_decrypt_filter_by_address_rocks() -> Result<()> {
 
     // 1) Mint -> m'envoie 42 (encrypté pour moi)
     let plain_mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(my_addr.clone(), "42", None)],
     };
     let enc_mint = EncryptedPayload::encrypt_for_plain(&plain_mint, &[my_xpk.clone()])
@@ -163,7 +164,7 @@ async fn history_e2e_scan_decrypt_filter_by_address_rocks() -> Result<()> {
         "Seul le Mint doit passer le filtre (outputs -> mon adresse)"
     );
     match &dec[0].plain {
-        PlainPayload::Mint { outputs } => {
+        PlainPayload::Mint { outputs, .. } => {
             assert_eq!(outputs.len(), 1);
             assert_eq!(outputs[0].address, my_addr);
             assert_eq!(outputs[0].amount, "42");

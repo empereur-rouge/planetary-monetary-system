@@ -214,6 +214,16 @@ pub fn evaluate_nft_burn(
         for action in &contract.actions {
             match action {
                 ContractAction::AccumulateRefund { asset_id, formula } => {
+                    // 0.35.0 A3 — un refund en PMS natif minterait du PMS hors
+                    // budget. Interdit à l'enregistrement depuis l'audit B2 ; un
+                    // contrat enregistré AVANT ce correctif n'est plus honoré.
+                    if asset_id.is_none() {
+                        tracing::warn!(
+                            "ContractEngine: contract '{}' declares a native PMS refund — skipped",
+                            contract.name
+                        );
+                        continue;
+                    }
                     match evaluate_formula(formula, token_count, nft_metadata) {
                         Ok(amount) => {
                             if amount > Decimal::ZERO {
@@ -797,7 +807,7 @@ mod tests {
                 nft_type: Some("cube".into()),
             },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,
@@ -806,6 +816,26 @@ mod tests {
             enabled: true,
             version: 1,
         }
+    }
+
+    /// 0.35.0 A3 — un contrat de refund en PMS natif enregistré AVANT le
+    /// correctif B2 (donc présent en base) n'est plus honoré : il minterait du
+    /// PMS hors de tout budget d'émission.
+    #[test]
+    fn legacy_native_refund_contract_is_not_honored() {
+        let store = InMemoryContractStore::new();
+        let mut legacy = make_cube_contract(ContractScope::Global);
+        legacy.actions = vec![ContractAction::AccumulateRefund {
+            asset_id: None,
+            formula: MintFormula::FixedRate {
+                rate_numerator: 1,
+                rate_denominator: 10,
+            },
+        }];
+        store.put_contract(&legacy).unwrap();
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 5);
+        println!("legacy native refund contract → {} result(s)", results.len());
+        assert!(results.is_empty(), "no native refund may be produced, got {results:?}");
     }
 
     #[test]
@@ -821,7 +851,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].refund_amount, Decimal::from_str("0.1").unwrap());
         assert_eq!(results[0].refund_address, "pms1alice");
-        assert!(results[0].asset_id.is_none()); // PMS natif
+        assert_eq!(results[0].asset_id.as_deref(), Some("edenite"));
         println!(
             "Single cube burn → {} PMS refund: OK",
             results[0].refund_amount
@@ -992,7 +1022,7 @@ mod tests {
             scope: ContractScope::Global,
             trigger: ContractTrigger::OnNftBurn { nft_type: None }, // Wildcard
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedAmount {
                     amount: "0.01".into(),
                 },
@@ -1363,7 +1393,7 @@ mod tests {
                 nft_type: Some("cube".into()),
             },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,
@@ -1508,7 +1538,7 @@ mod tests {
                 nft_type: Some("cube".into()),
             },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,

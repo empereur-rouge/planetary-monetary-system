@@ -92,7 +92,8 @@ async fn boot_adopts_closed_loop_through_governance() -> anyhow::Result<()> {
     assert_eq!(
         p.update,
         ConfigUpdate::SetLaunchProfile {
-            profile: LaunchProfile::ClosedLoop
+            profile: LaunchProfile::ClosedLoop,
+            genesis_supply: None,
         }
     );
     assert_eq!(p.status, GovernanceStatus::Enacted);

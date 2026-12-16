@@ -333,17 +333,32 @@ pub struct FaucetResponse {
     pub amount: String,
 }
 
+/// `POST /admin/faucet` — mint de PMS natif de développement.
+///
+/// Disponible en mode réseau `dev` et `testnet`, **jamais** en `mainnet` ni sous
+/// le profil `closed_loop` (0.35.0 A3) : sinon `403` + code `3075`. Le consensus
+/// refuse de toute façon un mint `Faucet` sous `closed_loop`.
 pub async fn faucet_mint(
     State(state): State<AppState>,
     Json(req): Json<FaucetRequest>,
-) -> impl IntoResponse {
-    // 0) Dev/testnet only — reject on mainnet
+) -> axum::response::Response {
+    use crate::api_error::ApiError;
     if state._cfg.network.mode.is_prod() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "faucet is disabled on mainnet" })),
-        );
+        return ApiError::FaucetUnavailable {
+            reason: "network mode",
+        }
+        .into_response();
     }
+    if state.launch_profile() == pms_config::LaunchProfile::ClosedLoop {
+        return ApiError::FaucetUnavailable {
+            reason: "closed_loop",
+        }
+        .into_response();
+    }
+    faucet_mint_inner(state, req).await.into_response()
+}
+
+async fn faucet_mint_inner(state: AppState, req: FaucetRequest) -> impl IntoResponse {
 
     // 0.5) Kill-switch d'émission (gouvernance) — `mint_enabled = false` coupe
     // TOUTE émission de PMS natif, faucet inclus (c'est une voie de mint natif).
@@ -387,6 +402,7 @@ pub async fn faucet_mint(
     };
 
     let mint_payload = PlainPayload::Mint {
+        claim: Some(pms_types::MintClaim::Faucet),
         outputs: vec![mint_output.clone()],
     };
     let payload = Some(PayloadEnvelope::Plain(mint_payload));

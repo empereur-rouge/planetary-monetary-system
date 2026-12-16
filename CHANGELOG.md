@@ -172,6 +172,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > gouverné imposerait un timelock avant chaque chaîne de dev neuve) ; il sera lié
 > au mode réseau et au profil en A3.
 
+### Fixed (phase A3 — l'émission de PMS natif est bornée au consensus)
+
+- **fix(consensus,emission)**: le budget d'émission ne tenait qu'au moment de
+  forger (gate du serveur). Un `Mint` signé par le Coordinator et soumis par
+  `/submit/block` ou le P2P créait du PMS natif sans budget, plafonné seulement
+  par une constante de 1 000 000 par bloc. Désormais `persist_block` applique la
+  règle (`pms-core/src/net_adapter/native_emission.rs`) :
+  - **tous profils** : une voie budgétée est refusée si `mint_enabled = false`
+    (le kill-switch tient au consensus, plus seulement dans le gate) ;
+  - **sous `closed_loop`** : tout mint natif déclare sa voie
+    (`PlainPayload::Mint.claim`, nouveau `MintClaim`). `Baseline` et
+    `TokenConversion` consomment le budget de la période ; `FeeRecycle` ne
+    consomme rien mais ne peut rendre que ce que les frais ont détruit ;
+    `Faucet` et `OnRamp` (interrupteur `fiat_onramp`, interdit) sont refusés ;
+    un mint sans voie est refusé. Invariant tenu : `supply native ≤ supply à
+    l'entrée en boucle + Σ émissions budgétées` (`ClosedLoopSupply`, figé au bloc
+    qui fait entrer en `closed_loop`).
+  - **sous `closed_loop`** : `Reward`, `EncryptedReward` et le `Milestone` qui
+    distribue le pool de frais du store aux nœuds sont refusés.
+- **fix(consensus,emission)**: un verrou dédié des mints natifs (clé réservée de
+  `custodial_mint_locks`) est tenu de la règle jusqu'à l'application du delta
+  UTXO. Reproduit sans lui : huit recyclages parallèles portaient la supply à
+  111–125 pour un plafond de 100 (5 essais sur 5) ; avec, 97 à chaque fois.
+- **fix(contracts)**: un contrat `AccumulateRefund` en PMS natif est refusé au
+  consensus (`ContractRegister`), comme il l'était déjà côté HTTP, et n'est plus
+  honoré à l'évaluation (contrats enregistrés avant le correctif B2).
+- **fix(token)**: sous `closed_loop`, `admin_mint_token` n'ajoute plus la sortie
+  de frais de mint en PMS natif — elle était créée de rien (aucun input ne la
+  payait). Hors `closed_loop`, comportement inchangé (à corriger à part).
+- **refactor(emission)**: la formule du budget et la règle de rollover vivent
+  dans `pms_config::emission_budget` (pur), partagées par le gate et le
+  consensus. Le budget du consensus se calcule sur le plafond (≥ supply en
+  circulation) : un mint honnête passé par le gate n'est jamais refusé.
+- **changed(mint)**: le plafond par bloc de `validate_mint_policy` est
+  `RuntimeConfig::max_mint_per_block` (gouverné, même défaut 1 000 000) au lieu
+  d'une constante `TODO`.
+- **feat(api)**: `POST /admin/onramp` exige `fiat_onramp` (`3073` sous
+  `closed_loop`, nouveau **`3074` `FeatureDisabled`** en `open` éteint).
+  `POST /admin/faucet` est refusé en mode `mainnet` et sous `closed_loop`
+  (nouveau **`3075` `FaucetUnavailable`**). Les
+  blocs du serveur portent leur voie : inflation `Baseline`, voie B
+  `TokenConversion`, distribution des frais `FeeRecycle`, faucet `Faucet`.
+- **fix(simulator)**: le funder tente le faucet ; sur `3075` il finance les
+  agents sur le solde existant du coordinateur au lieu d'échouer.
+- **feat(launch)**: allocation initiale d'un réseau `closed_loop` —
+  `[launch] genesis_supply = "N"`. Sans elle, un réseau neuf restait à 0 PMS
+  pour toujours (budget = % de la supply). Le montant est ENREGISTRÉ DANS LE DAG
+  par l'entrée en boucle (`ConfigUpdate::SetLaunchProfile.genesis_supply` →
+  `RuntimeConfig.genesis_supply`) : tous les nœuds le lisent de là, pas de leur
+  TOML (qui n'est plus qu'une attente vérifiée au démarrage, règle 6). Le
+  Coordinator minte ensuite EXACTEMENT ce montant vers la trésorerie, voie
+  `MintClaim::Genesis` ; le consensus refuse tout autre montant, toute seconde
+  genèse (même après sortie et ré-entrée) et toute genèse après une émission
+  budgétée. Exempte du plafond par bloc SEULEMENT sous `closed_loop` avec des
+  sorties toutes natives. Prouvé en process (2 500 000 en trésorerie, rien au
+  redémarrage, TOML divergent ⇒ refus) et sur le vrai binaire.
+- **fix (revue de A3)** :
+  - les voies budgétées portent leur période (`MintClaim::Baseline { epoch }`,
+    etc., celle réservée par le gate) : le consensus ne dépend plus de
+    l'horloge du nœud pour choisir la période — rejouer l'historique plus tard
+    donne le même résultat. Une période close ou en avance de plus de 5 min
+    (`EPOCH_CLOCK_TOLERANCE_MS`) est refusée ;
+  - le kill-switch exempte SEULEMENT `FeeRecycle` : un mint sans voie n'y
+    échappe plus ;
+  - le verrou des mints natifs est tenu jusqu'à l'insertion dans le DAG et la
+    règle re-vérifie la présence du bloc : une seconde livraison simultanée ne
+    consomme pas le budget deux fois (scénario non reproduit en test, fenêtre
+    fermée par construction) ;
+  - le plafond figé à l'entrée attend un mint natif en cours (même verrou) ;
+  - le bridge déplace le plafond : `BridgeLock` natif le baisse, `BridgeMint`
+    natif le relève — APRÈS la claim anti-replay du bridge (un `BridgeMint`
+    rejoué en parallèle ne relève pas le plafond deux fois) ;
+  - verrou dédié `CoreAdapter::native_mint_lock` (au lieu d'une clé réservée
+    dans `custodial_mint_locks`) ; une seule fonction de règle,
+    `pms_core::net_adapter::closed_loop_admit`, partagée par le consensus et par
+    le pré-contrôle du serveur ; `MintClaim::Faucet` sans période (jamais
+    budgété) ; `AppState::treasury_address()` remplace deux copies ;
+  - la conversion voie B pré-vérifie la règle du consensus
+    (`AppState::closed_loop_admits`, même `admit` sur une copie) AVANT de
+    brûler les tokens ;
+  - le distributeur de frais ne recycle que ce qui tient sous le plafond
+    (`cap_native_outputs`) : des frais en attente au moment d'entrer en boucle
+    restent brûlés au lieu de bloquer la distribution à chaque cycle (sandbox :
+    0.90000029 recyclés pour 0.9000003 de place, supply sous le niveau
+    d'entrée) ;
+  - le faucet redevient disponible en testnet tant que le profil est `open`
+    (refusé en mainnet et sous `closed_loop`, code `3075`).
+- **DAG_VERSION 3.28.0 → 3.29.0** (MINOR, pas de wipe, upgrade coordonné),
+  **API_VERSION 57 → 58**. CURRENT_VER inchangé (17) : nouvel état sous une clé
+  du CF existant `node_fee_pool`, champ `claim` en `serde(default)`.
+- **test**: `pms-config` (`emission_budget` : golden 82.19178082, invariant,
+  budget consensus ≥ gate, round-trip) ;
+  `pms-core/tests/closed_loop_emission_test.rs` (6 tests au `persist_block`
+  réel : voies refusées, budget, recyclage borné, parallélisme, kill-switch,
+  plafond figé + payloads refusés) ; `contract_validation` (refund natif refusé) ;
+  `pms-contracts` (`legacy_native_refund_contract_is_not_honored`) ;
+  `pms-server/tests/closed_loop_emission_http.rs` (vraie inflation comptée par le
+  consensus, codes 3073/3074/3075) ; sandbox
+  `test_closed_loop_emission_end_to_end` (transferts + distribution : supply
+  revenue au niveau d'entrée, jamais au-dessus ; voie B +15 ; mints bruts refusés) ;
+  harnais réel `scripts/e2e-launch-profile.sh` étendu (13/13, genèse
+  comprise). Chaque garde
+  (règle, verrou, refus Reward/Milestone, plafond figé à l'entrée) a été
+  neutralisée pour voir ses tests rouges.
+- **docs**: [[budget-emission]] (règle au consensus), amendement §3.2 de
+  `pms-spec-emission-budget.md`, [[trust-model]] (pouvoir de mint du
+  Coordinator borné sous `closed_loop`), [[launch-profile]], [[simulator]],
+  `error-codes.md` (3074, 3075).
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

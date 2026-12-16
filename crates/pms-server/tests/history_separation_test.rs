@@ -33,6 +33,7 @@ async fn insert_plain_mint(
     addr: &str,
 ) -> anyhow::Result<()> {
     let payload = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, "100", None)],
     };
     let sb = StoredBlock {

@@ -51,3 +51,34 @@ impl RocksStore {
             .map(|v| String::from_utf8_lossy(&v).into_owned()))
     }
 }
+
+/// Clé de l'état de consensus `closed_loop` (même CF `node_fee_pool`).
+const CLOSED_LOOP_SUPPLY_KEY: &[u8] = b"closed_loop_supply";
+
+impl crate::ClosedLoopSupplyStorage for RocksStore {
+    fn closed_loop_supply(&self) -> Result<pms_config::ClosedLoopSupply> {
+        let cf = self.cf("node_fee_pool");
+        match self.db.get_cf(&cf, CLOSED_LOOP_SUPPLY_KEY)? {
+            None => Ok(pms_config::ClosedLoopSupply::default()),
+            Some(bytes) => {
+                pms_config::ClosedLoopSupply::from_json(&String::from_utf8_lossy(&bytes))
+                    .ok_or_else(|| anyhow::anyhow!("closed_loop supply state is unreadable"))
+            }
+        }
+    }
+
+    fn update_closed_loop_supply(
+        &self,
+        f: &mut dyn FnMut(&mut pms_config::ClosedLoopSupply) -> std::result::Result<(), String>,
+    ) -> Result<std::result::Result<(), String>> {
+        let _guard = self.closed_loop_supply_lock.lock();
+        let mut st = self.closed_loop_supply()?;
+        if let Err(reason) = f(&mut st) {
+            return Ok(Err(reason));
+        }
+        let cf = self.cf("node_fee_pool");
+        self.db
+            .put_cf(&cf, CLOSED_LOOP_SUPPLY_KEY, st.to_json().as_bytes())?;
+        Ok(Ok(()))
+    }
+}

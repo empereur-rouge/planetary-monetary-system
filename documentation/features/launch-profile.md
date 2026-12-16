@@ -36,14 +36,16 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 | `weighted_votes` | votes pondérés par les avoirs | éteint | **interdit** | Constitution |
 | `game_settlement` | règlements de jeu par lots (phase B1) | éteint | permis | Policy (15 j) |
 
-> **Phase A2 = le registre et ses règles.** Le branchement de chaque
-> interrupteur sur sa surface (refus de l'on-ramp, de `MarketSettle` fongible…)
-> arrive en A3/A4. La liste interdite est une **constante du code**
-> (`Feature::forbidden_by_closed_loop`), non gouvernable.
+> **Branchement des surfaces.** `fiat_onramp` : `POST /admin/onramp` refuse
+> (`3073` sous `closed_loop`, `3074` en `open` éteint) et le consensus refuse tout
+> mint `OnRamp` sous `closed_loop` (A3). `fungible_market` et les votes : A4. La
+> liste interdite est une **constante du code** (`Feature::forbidden_by_closed_loop`),
+> non gouvernable.
 >
-> Le **faucet** n'est pas un interrupteur : un interrupteur gouverné imposerait un
-> timelock de plusieurs jours avant chaque chaîne de dev neuve. Il sera lié au
-> mode réseau (dev uniquement) et au profil en A3.
+> Le **faucet** n'est pas un interrupteur : il n'existe qu'en mode réseau `dev`,
+> jamais sous `closed_loop` (`3075`), et le consensus refuse tout mint `Faucet`
+> sous `closed_loop` (A3). Voir [[budget-emission]] pour la règle d'émission au
+> consensus.
 
 ## Configuration
 
@@ -57,6 +59,15 @@ profile = "closed_loop"     # obligatoire en testnet / mainnet : "open" | "close
 [features]                  # facultatif : chaque clé présente est vérifiée
 game_settlement = false
 ```
+
+`[launch] genesis_supply = "N"` (facultatif) : allocation initiale d'un réseau
+`closed_loop`. À l'adoption, elle est **enregistrée dans le DAG** avec l'entrée
+(`SetLaunchProfile.genesis_supply`), puis mintée UNE fois vers la trésorerie
+(voie `MintClaim::Genesis`, montant vérifié par le consensus contre la valeur du
+DAG). Sans elle, un réseau neuf reste à 0 PMS. Un TOML qui déclare ensuite un
+autre montant fait refuser le démarrage. Clé Coordinator dans
+`[admin] signer_pubkeys` (sinon le mint de genèse est refusé et le démarrage
+aussi — observé sur le vrai binaire avec la config de dev).
 
 Au démarrage, en deux temps : `bin/main.rs` vérifie juste après l'ouverture de
 RocksDB, **avant tout réseau** (P2P, sync, API interne, API HTTP) ; puis

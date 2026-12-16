@@ -214,6 +214,19 @@ pub fn validate_payload_authority(
                     "ContractRegister: at least one action required",
                 ));
             }
+            // 0.35.0 A3 — même règle que `ContractAction::validate` côté HTTP, mais
+            // au consensus : un refund en PMS natif minterait du PMS hors de tout
+            // budget d'émission.
+            if contract.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    pms_types_contract::ContractAction::AccumulateRefund { asset_id: None, .. }
+                )
+            }) {
+                return Err(ValidationError::Other(
+                    "ContractRegister: native PMS refunds are not allowed",
+                ));
+            }
             Ok(())
         }
         PlainPayload::ContractUpdate { contract_id, .. } => {

@@ -311,6 +311,7 @@ async fn non_authorized_mint_is_rejected_by_persist() -> Result<()> {
     let addr = attacker.get_address("8e");
 
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, "1000".to_string(), None)],
     };
     // Parents from current tips (non-mutating). NOT dag.forge_block: it inserts
@@ -376,6 +377,7 @@ async fn signed_encrypted_mint_is_accepted() -> Result<()> {
     // 1) Payload Mint clair
     let addr = wallet.get_address(&settings.address.hrp);
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, "1000".to_string(), None)],
     };
 

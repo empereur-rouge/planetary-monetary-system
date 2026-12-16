@@ -66,6 +66,7 @@ async fn decrypt_and_filter_by_address_rocks() -> Result<()> {
 
     // 1) Bloc Mint -> m'envoie 42
     let plain_mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(my_addr.clone(), "42", None)],
     };
     let enc_mint = EncryptedPayload::encrypt_for_plain(&plain_mint, &[my_xpk.clone()])
@@ -130,7 +131,7 @@ async fn decrypt_and_filter_by_address_rocks() -> Result<()> {
         "Un seul bloc doit concerner mon adresse (le Mint)"
     );
     match &dec[0].plain {
-        PlainPayload::Mint { outputs } => {
+        PlainPayload::Mint { outputs, .. } => {
             assert_eq!(outputs.len(), 1);
             assert_eq!(outputs[0].address, my_addr);
             assert_eq!(outputs[0].amount, "42");
@@ -176,6 +177,7 @@ async fn wrong_recipient_key_cannot_decrypt() -> Result<()> {
 
     // Mint chiffré UNIQUEMENT pour A.
     let plain_mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(a_addr.clone(), "42", None)],
     };
     let enc = EncryptedPayload::encrypt_for_plain(&plain_mint, &[a_xpk])

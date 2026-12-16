@@ -13,6 +13,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
 
     // 2) Payload clair
     let mint_block = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(
             "wallet123".to_string(),
             "42.00000000".to_string(),

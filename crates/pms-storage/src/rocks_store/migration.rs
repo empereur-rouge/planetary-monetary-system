@@ -841,6 +841,7 @@ mod data_preservation_tests {
 
     async fn write_mint(store: &RocksStore, id: &str, parent: &str, addr: &str, amount: &str) {
         let payload = PlainPayload::Mint {
+            claim: None,
             outputs: vec![TxOutput::new(addr.to_string(), amount.to_string(), None)],
         };
         let sb = StoredBlock {

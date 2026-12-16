@@ -851,14 +851,64 @@ where
         }
         let t_parents = t_parents_start.elapsed();
 
+        // 1.w) PROFIL `closed_loop` (0.35.0 A3) — payloads qui créent du PMS natif
+        // hors de tout budget : `Reward` / `EncryptedReward` (montant libre, aucun
+        // producteur côté serveur) et le `Milestone` qui distribue le pool de
+        // frais du store aux nœuds (en double du distributeur de frais). Refusés
+        // sous `closed_loop` ; une config illisible vaut refus (fail-closed).
+        if let Some(PayloadEnvelope::Plain(p)) = &payload {
+            let unbudgeted = match p {
+                PlainPayload::Reward { .. } => Some("Reward"),
+                PlainPayload::EncryptedReward { .. } => Some("EncryptedReward"),
+                PlainPayload::Milestone {
+                    distribute_node_rewards: true,
+                    ..
+                } => Some("Milestone with node-reward distribution"),
+                _ => None,
+            };
+            if let Some(kind) = unbudgeted {
+                let closed = self
+                    .store
+                    .get_runtime_config()
+                    .map(|c| c.launch_profile == pms_config::LaunchProfile::ClosedLoop)
+                    .unwrap_or(true);
+                if closed {
+                    return Ok(PutResult::Rejected(format!(
+                        "closed_loop: {kind} creates native PMS outside the emission budget"
+                    )));
+                }
+            }
+        }
+
+        // Verrou des mints de PMS natif, tenu de la règle d'émission (1.x) jusqu'à
+        // `apply_diff` (section 5) : la supply en circulation lue par la règle
+        // inclut alors tout mint natif précédent. `None` pour tout autre bloc.
+        let mut native_mint_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+
         // 1.x) Politique de mint (PlainPayload::Mint seulement)
         //
         // - Plain + Mint = visible -> on peut appliquer les regles de montant et d'admin.
         // - EncryptedPayload::Mint reste pour l'instant traite comme "opaque",
         //   la politique de mint ne peut pas etre appliquee dessus.
-        if let Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs })) = &payload {
-            // Verification 1: Montant et politique generale
-            if let Err(e) = validate_mint_policy(outputs, wb, &self.settings) {
+        if let Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim })) = &payload {
+            // Verification 1: Montant et politique generale (plafond par bloc =
+            // `max_mint_per_block` gouverné ; config illisible ⇒ défaut).
+            // L'allocation initiale (`Genesis`) n'a pas de plafond par bloc : son
+            // montant exact est fixé par `[launch] genesis_supply` et vérifié par
+            // la règle `closed_loop` (Verification 4), qui la refuse sinon.
+            // Exemption SEULEMENT pour une genèse que la règle `closed_loop` va
+            // juger : profil fermé et sorties toutes natives. Ailleurs, une voie
+            // `Genesis` reste soumise au plafond par bloc.
+            let mint_cfg = self.store.get_runtime_config().unwrap_or_default();
+            let judged_genesis = *claim == Some(pms_types::MintClaim::Genesis)
+                && mint_cfg.is_closed_loop()
+                && outputs.iter().all(|o| o.asset_id.is_none());
+            let max_mint_per_block = if judged_genesis {
+                u64::MAX
+            } else {
+                mint_cfg.max_mint_per_block
+            };
+            if let Err(e) = validate_mint_policy(outputs, wb, &self.settings, max_mint_per_block) {
                 return Ok(PutResult::Rejected(format!("mint policy violated: {e}")));
             }
 
@@ -970,6 +1020,31 @@ where
                         );
                         return Ok(PutResult::Rejected(format!("token mint: {e}")));
                     }
+                }
+            }
+
+            // Verification 4: ÉMISSION DE PMS NATIF AU CONSENSUS (0.35.0 A3) —
+            // kill-switch `mint_enabled` sur les voies budgétées, et sous
+            // `closed_loop` : voie obligatoire, budget de la période, plafond de
+            // supply (cf. `native_emission`). En DERNIER dans l'arm : un mint
+            // refusé plus haut ne consomme pas de budget.
+            if outputs.iter().any(|o| o.asset_id.is_none()) {
+                native_mint_guard = Some(self.native_mint_lock().lock_owned().await);
+                // Une seconde livraison du MÊME bloc (re-gossip + soumission
+                // directe) attendait ce verrou pendant que la première allait
+                // jusqu'à l'insertion : elle ne doit pas re-consommer le budget.
+                if self.dag.contains_block(&wb.id) {
+                    return Ok(PutResult::AlreadyExists);
+                }
+                if let Err(reason) = self
+                    .check_native_mint(outputs, *claim, now_ms_for_signers.max(0) as u64)
+                    .await
+                {
+                    tracing::warn!(
+                        "🚫 Native mint refused on block {}: {reason}",
+                        &wb.id[..16.min(wb.id.len())]
+                    );
+                    return Ok(PutResult::Rejected(reason));
                 }
             }
         }
@@ -1331,7 +1406,12 @@ where
         if let Some(PayloadEnvelope::Plain(PlainPayload::ConfigUpdate(update))) = &payload {
             let now = now_ms_for_signers.max(0) as u64;
             let tier = pms_config::min_tier(update);
+            let was_closed = std::sync::atomic::AtomicBool::new(false);
             let tighten_only = |current: &pms_config::RuntimeConfig| {
+                was_closed.store(
+                    current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 pms_config::notice_elapsed(update, current, tier, now, now, now).map_err(|_| {
                     format!(
                         "raw ConfigUpdate must tighten; '{}' loosens and requires \
@@ -1352,6 +1432,11 @@ where
                     return Ok(PutResult::Rejected(reason));
                 }
                 Ok(new_config) => {
+                    self.note_launch_profile_change(
+                        was_closed.load(std::sync::atomic::Ordering::Relaxed),
+                        &new_config,
+                    )
+                        .await;
                     tracing::info!(
                         "✅ Config update applied: {} - fee_rate={}bps, coordinator={}bps, treasury={}bps",
                         update.description(),
@@ -1502,7 +1587,12 @@ where
             // l'annonce — une proposition instantanée devenue un desserrage parce
             // que la config a bougé doit être re-proposée. Évalué sous le verrou
             // d'écriture, sur la valeur exacte que l'enact modifie.
+            let was_closed = std::sync::atomic::AtomicBool::new(false);
             let notice_ok = |current: &pms_config::RuntimeConfig| {
+                was_closed.store(
+                    current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 pms_config::notice_elapsed(
                     &record.update,
                     current,
@@ -1533,7 +1623,13 @@ where
                 now_ms as i64,
                 &notice_ok,
             ) {
-                Ok(_) => {}
+                Ok(new_config) => {
+                    self.note_launch_profile_change(
+                        was_closed.load(std::sync::atomic::Ordering::Relaxed),
+                        &new_config,
+                    )
+                        .await;
+                }
                 Err(pms_storage::ConfigApplyError::Refused(reason)) => {
                     return Ok(PutResult::Rejected(reason));
                 }
@@ -3196,6 +3292,7 @@ where
             }
         }
 
+
         // TokenBurn (plan §3.1, voie B) : validation complète owner-signée +
         // conservation-burn (inputs = change + amount détruit). Hot path, comme
         // TxUtxo/BridgeLock.
@@ -3298,7 +3395,7 @@ where
             Some(d)
         } else {
             match &payload {
-            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs }))
+            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, .. }))
             | Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint { outputs, .. })) => {
                 // Mint / CustodialMint = create only (no inputs). Both stamp
                 // `created_at` via the system clock (anti-antidatage).
@@ -3505,6 +3602,44 @@ where
         {
             if !self.dag.try_consume_bridge_lock(lock_block_id) {
                 return Ok(bridge_replay_rejected(lock_block_id));
+            }
+        }
+
+        // 0.35.0 A3 — APRÈS la claim anti-replay du bridge : un `BridgeMint`
+        // rejoué en parallèle ne peut pas relever le plafond deux fois (un
+        // `BridgeLock` refusé plus loin pour double-dépense n'aura fait que le
+        // baisser — erreur conservatrice). Sous `closed_loop`, le PMS natif qui quitte ce ledger
+        // (`BridgeLock`) ou y revient (`BridgeMint`) déplace le plafond de supply
+        // avec la supply : sans cela, un aller-retour par le bridge ouvrirait de
+        // la place qu'un recyclage pourrait remplir, puis bloquerait l'émission au
+        // retour. Sous le même verrou que les mints natifs.
+        let bridge_native_delta: Option<rust_decimal::Decimal> = match &payload {
+            Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock {
+                amount,
+                asset_id: None,
+                ..
+            })) => match rust_decimal::Decimal::from_str_exact(amount.trim()) {
+                Ok(v) => Some(-v),
+                Err(_) => return Ok(PutResult::Rejected(format!("bridge lock amount: {amount}"))),
+            },
+            Some(PayloadEnvelope::Plain(PlainPayload::BridgeMint { outputs, .. })) => {
+                let mut total = rust_decimal::Decimal::ZERO;
+                for o in outputs.iter().filter(|o| o.asset_id.is_none()) {
+                    match rust_decimal::Decimal::from_str_exact(o.amount.trim()) {
+                        Ok(v) => total += v,
+                        Err(_) => {
+                            return Ok(PutResult::Rejected(format!("bridge mint amount: {}", o.amount)));
+                        }
+                    }
+                }
+                (!total.is_zero()).then_some(total)
+            }
+            _ => None,
+        };
+        if let Some(delta) = bridge_native_delta {
+            native_mint_guard = Some(self.native_mint_lock().lock_owned().await);
+            if let Err(reason) = self.note_native_bridge_move(delta).await {
+                return Ok(PutResult::Rejected(reason));
             }
         }
 
@@ -3811,6 +3946,11 @@ where
 
         // Lock-free insertion into concurrent DAG (block is moved in, not cloned).
         self.dag.insert_block(block);
+        // Verrou des mints natifs relâché APRÈS l'insertion dans le DAG (pas
+        // seulement après `apply_diff`) : une seconde livraison du même bloc qui
+        // l'attendait voit alors le bloc présent et ne re-consomme pas le budget
+        // (re-check sous verrou dans la règle d'émission).
+        drop(native_mint_guard);
 
         // Snapshot the post-insert children_count for each parent. The
         // consumer-side `append_blocks_batch` used to re-read these from

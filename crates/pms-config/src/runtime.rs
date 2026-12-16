@@ -286,6 +286,13 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub features: crate::FeatureSet,
 
+    /// Allocation initiale (PMS natif, chaîne décimale) autorisée par l'entrée
+    /// en `closed_loop` (0.35.0 A3) — enregistrée dans le DAG par
+    /// `ConfigUpdate::SetLaunchProfile`, donc identique sur tous les nœuds. Le
+    /// consensus n'accepte qu'UN mint `MintClaim::Genesis`, de ce montant exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_supply: Option<String>,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -371,6 +378,7 @@ impl Default for RuntimeConfig {
             max_acceptors: None,
             launch_profile: crate::LaunchProfile::Open,
             features: crate::FeatureSet::default(),
+            genesis_supply: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -403,6 +411,18 @@ impl RuntimeConfig {
         Ok(result)
     }
 
+    /// Le réseau est-il en profil `closed_loop` ?
+    pub fn is_closed_loop(&self) -> bool {
+        self.launch_profile == crate::LaunchProfile::ClosedLoop
+    }
+
+    /// Allocation initiale enregistrée, en décimal (`None` si aucune ou illisible).
+    pub fn genesis_supply_amount(&self) -> Option<Decimal> {
+        self.genesis_supply
+            .as_deref()
+            .and_then(|s| Decimal::from_str_exact(s.trim()).ok())
+    }
+
     /// Premier interrupteur allumé que le profil courant interdit, s'il y en a
     /// un. `None` hors `closed_loop`.
     ///
@@ -411,7 +431,7 @@ impl RuntimeConfig {
     /// (bloc brut, enact, batch) y passe — y compris un `BatchUpdate` qui
     /// allumerait un interrupteur interdit sans quitter le profil.
     pub fn closed_loop_violation(&self) -> Option<crate::Feature> {
-        if self.launch_profile != crate::LaunchProfile::ClosedLoop {
+        if !self.is_closed_loop() {
             return None;
         }
         crate::Feature::ALL
@@ -554,8 +574,22 @@ impl RuntimeConfig {
                     new_config.max_fee_multiplier = mult;
                 }
             }
-            ConfigUpdate::SetLaunchProfile { profile } => {
+            ConfigUpdate::SetLaunchProfile {
+                profile,
+                genesis_supply,
+            } => {
                 new_config.launch_profile = *profile;
+                if let Some(raw) = genesis_supply {
+                    if *profile != crate::LaunchProfile::ClosedLoop {
+                        return Err("genesis_supply is only valid when entering closed_loop".into());
+                    }
+                    match Decimal::from_str_exact(raw.trim()) {
+                        Ok(v) if v > Decimal::ZERO => {
+                            new_config.genesis_supply = Some(v.normalize().to_string());
+                        }
+                        _ => return Err(format!("invalid genesis_supply: {raw:?}")),
+                    }
+                }
                 // Entrer en boucle fermée éteint d'office tout ce qu'elle
                 // interdit : un seul bloc de resserrage suffit, et l'invariant
                 // de `apply_update` tient dès cet instant.
@@ -721,7 +755,13 @@ pub enum ConfigUpdate {
     /// Palier `Constitution`. Entrer en `closed_loop` = resserrage ⇒
     /// instantané, et éteint d'office les interrupteurs qu'il interdit ; le
     /// quitter = desserrage ⇒ 45 jours de préavis public.
-    SetLaunchProfile { profile: crate::LaunchProfile },
+    SetLaunchProfile {
+        profile: crate::LaunchProfile,
+        /// Allocation initiale autorisée à l'entrée en `closed_loop` (cf.
+        /// `RuntimeConfig::genesis_supply`). Absente des blocs antérieurs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        genesis_supply: Option<String>,
+    },
 
     /// Allumer ou éteindre un **interrupteur de fonctionnalité** (0.35.0 A2).
     ///
@@ -798,9 +838,13 @@ impl ConfigUpdate {
             } => format!(
                 "SetEmissionCorridor(ceiling={ceiling_bps}bps, floor={floor_bps}bps, target={target_bps}bps, epoch={epoch_duration_sec}s)"
             ),
-            Self::SetLaunchProfile { profile } => {
-                format!("SetLaunchProfile({})", profile.as_str())
-            }
+            Self::SetLaunchProfile {
+                profile,
+                genesis_supply,
+            } => match genesis_supply {
+                Some(g) => format!("SetLaunchProfile({}, genesis_supply={g})", profile.as_str()),
+                None => format!("SetLaunchProfile({})", profile.as_str()),
+            },
             Self::SetFeature { feature, enabled } => {
                 format!("SetFeature({}={})", feature.as_str(), enabled)
             }
@@ -948,6 +992,7 @@ mod tests {
             .apply_update(
                 &ConfigUpdate::SetLaunchProfile {
                     profile: crate::LaunchProfile::ClosedLoop,
+                    genesis_supply: None,
                 },
                 "b1",
                 1,
@@ -971,6 +1016,7 @@ mod tests {
             .apply_update(
                 &ConfigUpdate::SetLaunchProfile {
                     profile: crate::LaunchProfile::ClosedLoop,
+                    genesis_supply: None,
                 },
                 "b1",
                 1,
@@ -1010,6 +1056,7 @@ mod tests {
         let leave_then_on = ConfigUpdate::BatchUpdate(vec![
             ConfigUpdate::SetLaunchProfile {
                 profile: crate::LaunchProfile::Open,
+                genesis_supply: None,
             },
             onramp_on.clone(),
         ]);

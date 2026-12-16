@@ -212,7 +212,7 @@ pub async fn admin_mint_sft(
         amount.to_string(),
         Some(req.asset_id.clone()),
     )];
-    let block_id = forge_sft_block(&state, PlainPayload::Mint { outputs }, "SftMint").await?;
+    let block_id = forge_sft_block(&state, PlainPayload::Mint { outputs, claim: None }, "SftMint").await?;
     Ok(Json(json!({
         "status": "ok",
         "asset_id": req.asset_id,

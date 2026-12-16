@@ -37,7 +37,7 @@ pub async fn mint_to_wallet_and_get_inputs(
     let to_addr = to_wallet.get_address(hrp);
     let outputs = vec![TxOutput::new(to_addr, amount.to_string(), None)];
 
-    let payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim: None });
 
     // 3) Forge un WireBlock signé (utilise ton helper existant)
     // nonce = 1 (ou n’importe, tant que stable pour le test)

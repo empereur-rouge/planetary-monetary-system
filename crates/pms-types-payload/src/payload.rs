@@ -20,11 +20,58 @@ pub struct EncryptedRewardOutput {
     pub encrypted: EncryptedPayload,
 }
 
+/// Voie par laquelle un `PlainPayload::Mint` justifie le PMS **natif** qu'il
+/// crée (0.35.0 A3). Sous le profil `closed_loop`, le consensus exige une voie
+/// sur tout mint natif et applique la règle correspondante :
+///
+/// | Voie | Règle |
+/// |---|---|
+/// | `Genesis` | une seule fois, montant exact `[launch] genesis_supply` |
+/// | `Baseline`, `TokenConversion` | consomme le budget de la période `epoch` |
+/// | `FeeRecycle` | ne consomme rien, ne peut que remplir ce que les frais ont détruit |
+/// | `OnRamp` | exige l'interrupteur `fiat_onramp` (interdit sous `closed_loop`) |
+/// | `Faucet` | refusé sous `closed_loop` |
+///
+/// Les voies budgétées portent l'index de leur période (`epoch`, celui que le
+/// gate a réservé) : la validation ne dépend pas de l'horloge du nœud qui
+/// rejoue l'historique. Hors `closed_loop`, la voie est informative, sauf le
+/// kill-switch `mint_enabled` qui refuse toute voie autre que `FeeRecycle`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MintClaim {
+    /// Allocation initiale d'un réseau `closed_loop`, une seule fois.
+    Genesis,
+    /// Émission de base au taux cible (résidu du budget de la période).
+    Baseline {
+        /// Période dont le budget est consommé.
+        epoch: u64,
+    },
+    /// Émission contre une preuve de paiement en monnaie réelle (voie A).
+    OnRamp {
+        /// Période dont le budget est consommé.
+        epoch: u64,
+    },
+    /// Conversion token custom → PMS au taux du contrat (voie B, `MintNative`).
+    TokenConversion {
+        /// Période dont le budget est consommé.
+        epoch: u64,
+    },
+    /// Faucet de développement (jamais sous `closed_loop`).
+    Faucet,
+    /// Redistribution de frais déjà collectés (supply-neutre sur le cycle).
+    FeeRecycle,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlainPayload {
     Genesis,
     Mint {
         outputs: Vec<TxOutput>,
+        /// Voie revendiquée pour le PMS natif créé (cf. [`MintClaim`]). Absente
+        /// des blocs antérieurs à 0.35.0 et non sérialisée quand absente : l'id
+        /// d'un bloc existant ne change pas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim: Option<MintClaim>,
     },
     TxUtxo(Transaction),
     /// Brûle des tokens : destruction permanente (la supply baisse). Le burner
@@ -686,7 +733,7 @@ impl PlainPayload {
     pub fn outputs(&self) -> Option<Vec<TxOutput>> {
         match self {
             PlainPayload::TxUtxo(t) => Some(t.outputs.clone()),
-            PlainPayload::Mint { outputs } => Some(outputs.clone()),
+            PlainPayload::Mint { outputs, .. } => Some(outputs.clone()),
             // CustodialMint = create only (no inputs), like Mint. The minted UTXOs
             // MUST be visible to the indexer / lookup / balance scanner.
             PlainPayload::CustodialMint { outputs, .. } => Some(outputs.clone()),

@@ -43,6 +43,11 @@ pub async fn admin_onramp(
     State(state): State<AppState>,
     Json(req): Json<OnRampRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Interrupteur `fiat_onramp` (0.35.0 A3) : interdit sous `closed_loop`
+    // (3073), éteignable par gouvernance en profil `open` (3074). Le consensus
+    // refuse de toute façon un mint `OnRamp` sous `closed_loop`.
+    state.require_feature(pms_config::Feature::FiatOnramp)?;
+
     // Validation requête (2xxx — spécifique OK, pas d'info leak).
     let amount = match Decimal::from_str_exact(&req.amount) {
         Ok(d) if d > Decimal::ZERO => d,

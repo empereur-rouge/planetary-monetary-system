@@ -79,6 +79,7 @@ pub async fn try_mint_expect_failure(
 ) -> Result<String> {
     let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
     let mut block = Block::new(parents, payload, 0, None, compute_block_id).unwrap();
@@ -144,6 +145,7 @@ pub async fn mine_mint(
 ) -> Result<String> {
     let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
     let mut block = Block::new(parents, payload, 0, None, compute_block_id).unwrap();

@@ -186,9 +186,16 @@ DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
 
 ### Sur la monnaie native (PMS)
 
-- **Minter** des PMS de manière arbitraire (`PlainPayload::Mint`) — il peut
-  créer la quantité qu'il veut, à n'importe quelle adresse, à n'importe quel
-  moment.
+- **Minter** des PMS (`PlainPayload::Mint`). **En profil `open`**, il peut créer
+  la quantité qu'il veut, à n'importe quelle adresse, à n'importe quel moment (le
+  budget d'émission ne borne que ses propres handlers). **En profil
+  `closed_loop`** (v0.35.0), le consensus le borne : tout mint de PMS natif doit
+  déclarer sa voie ; l'émission consomme le budget de la période, le recyclage de
+  frais ne peut rendre que ce que les frais ont détruit, faucet et on-ramp sont
+  refusés, et `Reward` / `Milestone` distributeur aussi. La supply native ne peut
+  pas dépasser la supply à l'entrée en boucle plus les émissions budgétées depuis —
+  même par un bloc qu'il signe lui-même. Il garde le pouvoir de fixer le couloir
+  par la gouvernance (préavis 45 j pour toute hausse).
 - **Inverser une transaction** (`PlainPayload::Reverse`) — déplacer rétroactivement
   des UTXOs déjà créés, par exemple en cas de fraude détectée ou d'erreur
   identifiée.

@@ -161,6 +161,7 @@ async fn duplicate_block_is_idempotent_no_double_apply() -> anyhow::Result<()> {
     // DAG (→ persist #1 verrait AlreadyExists). Ici persist #1 doit être Inserted.
     let genesis_id = Block::genesis(compute_block_id).id;
     let mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr.clone(), "1000", None)],
     };
     let wb = signed_wire(
@@ -212,6 +213,7 @@ async fn block_with_unknown_parent_not_silently_applied() -> anyhow::Result<()> 
     // Parent bidon (n'existe ni en RAM ni dans le store).
     let ghost_parent = "f".repeat(64);
     let mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr.clone(), "500", None)],
     };
     let payload = Some(PayloadEnvelope::Plain(mint));

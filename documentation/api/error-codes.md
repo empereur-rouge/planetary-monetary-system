@@ -85,6 +85,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3071` | 409 | `GovernanceRejected { reason }` | (reason, **surfacée**) | (reason) |
 | `3072` | **403** | `RestrictedMode { surface }` | `{surface} surface is disabled: the network runs in restricted mode (closed loop)` (+ la voie de remplacement pour `custodial`) | `{surface} surface refused: restricted_mode=true` |
 | `3073` | **403** | `FeatureForbidden { feature }` | `the {feature} feature is forbidden by the network's closed_loop launch profile` | `feature {feature} refused: launch_profile=closed_loop` |
+| `3074` | **403** | `FeatureDisabled { feature }` | `the {feature} feature is turned off on this network` | `feature {feature} refused: off` |
+| `3075` | **403** | `FaucetUnavailable { reason }` | `the faucet is only available on a dev network outside closed_loop` | `faucet refused: {reason}` |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une

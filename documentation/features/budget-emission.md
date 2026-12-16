@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-06-14
-updated: 2026-06-14
-version: v0.14.0
+updated: 2026-12-16
+version: v0.35.0
 ---
 
 # Budget d'Émission Partagé
@@ -38,6 +38,55 @@ budget**. Synchrone dans le handler, **réserve-avant-burn** (atomicité / sûre
 des fonds). Le moteur ne hardcode jamais le token — le contrat porte la politique.
 Voies contribution/contenu à venir. Voir `pms-spec-emission-budget.md` (spec) et
 [[smart-contracts]] (le système de contrats).
+
+## Au consensus sous `closed_loop` (v0.35.0, phase A3)
+
+Jusqu'à 0.34.0, P1 ne tenait **qu'au moment de forger** (« Alpha », §3.2 de la
+spec) : un `Mint` signé par le Coordinator et soumis par `/submit/block` ou le
+P2P créait du PMS natif sans budget. Sous le profil [[launch-profile]]
+`closed_loop`, `persist_block` applique désormais la règle elle-même
+(`pms-core/src/net_adapter/native_emission.rs`).
+
+**Invariant :** `supply native en circulation ≤ supply à l'entrée en boucle +
+Σ émissions budgétées depuis` (état `ClosedLoopSupply`, clé
+`closed_loop_supply` du CF `node_fee_pool` — pas de nouveau CF).
+
+| Voie (`Mint.claim`) | Règle au consensus sous `closed_loop` |
+|---|---|
+| absente | **refusé** |
+| `Genesis` | une seule fois, montant exact `[launch] genesis_supply`, avant toute émission budgétée |
+| `Baseline { epoch }`, `TokenConversion { epoch }` | consomme le budget de la période **déclarée** (celle réservée par le gate ; période close ou en avance de > 5 min refusée) — même formule que le gate, calculée sur le plafond — et relève le plafond |
+| `FeeRecycle` | ne consomme rien ; ne peut que remplir ce que les frais ont détruit |
+| `OnRamp` | exige `fiat_onramp`, interdit par le profil → **refusé** |
+| `Faucet` | **refusé** |
+
+Dans **tous** les profils, une voie budgétée est refusée au consensus si
+`mint_enabled = false` (le kill-switch ne dépend plus du handler).
+
+Sous `closed_loop` sont aussi refusés au consensus : `Reward`, `EncryptedReward`
+et le `Milestone` qui distribue le pool de frais du store aux nœuds. Un contrat
+`AccumulateRefund` en PMS natif est refusé à l'enregistrement (consensus) et
+n'est plus honoré à l'évaluation (contrats antérieurs au correctif B2).
+
+Pourquoi le gate n'est jamais contredit : le budget du consensus se calcule sur
+le plafond, qui est ≥ la supply en circulation sur laquelle le gate calcule le
+sien ; un mint honnête passé par le gate tient toujours dans le budget du
+consensus. Le plafond est figé à la supply en circulation au bloc qui fait
+entrer le réseau en `closed_loop`.
+
+Concurrence : un verrou dédié (clé réservée de `custodial_mint_locks`) est tenu
+de la règle jusqu'à l'application du delta UTXO. Sans lui, huit recyclages
+parallèles poussaient la supply à 111–125 pour un plafond de 100 (reproduit,
+`parallel_recycles_cannot_overfill_the_room`).
+
+Le bridge déplace le plafond (`BridgeLock` natif le baisse, `BridgeMint` natif le
+relève). Le distributeur de frais ne recycle que la place sous le plafond
+(`cap_native_outputs`) ; la conversion voie B pré-vérifie la règle avant de
+brûler (`AppState::closed_loop_admits`).
+
+Le plafond par bloc de mint (`validate_mint_policy`) est désormais
+`RuntimeConfig::max_mint_per_block` (gouverné, défaut 1 000 000) au lieu d'une
+constante.
 
 ## Configuration
 

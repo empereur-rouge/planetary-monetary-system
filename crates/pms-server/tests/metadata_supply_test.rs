@@ -45,6 +45,7 @@ async fn test_metadata_persistence_and_supply() {
 
     let output = TxOutput::new("addr_test".to_string(), "100.0".to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
 

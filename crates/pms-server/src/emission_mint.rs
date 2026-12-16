@@ -59,24 +59,7 @@ pub fn params_from_runtime(
     settings: &pms_config::Settings,
     runtime: &RuntimeConfig,
 ) -> EmissionParams {
-    let bps_to_pct = |bps: u32| bps as f64 / 100.0;
-    EmissionParams {
-        target_pct: runtime
-            .emission_target_bps
-            .map(bps_to_pct)
-            .unwrap_or(settings.fees.annual_inflation_percent),
-        ceiling_pct: runtime
-            .emission_ceiling_bps
-            .map(bps_to_pct)
-            .unwrap_or(settings.fees.annual_ceiling_percent),
-        floor_pct: runtime
-            .emission_floor_bps
-            .map(bps_to_pct)
-            .unwrap_or(settings.fees.annual_floor_percent),
-        epoch_duration_sec: runtime
-            .emission_epoch_duration_sec
-            .unwrap_or(settings.fees.emission_epoch_duration_sec),
-    }
+    EmissionParams::from_config(&settings.fees, runtime)
 }
 
 /// Rafraîchit les jauges du budget depuis l'état courant du gate (appelé après
@@ -178,7 +161,10 @@ where
     };
 
     let num_outputs = outputs.len();
-    let payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let payload = PayloadEnvelope::Plain(PlainPayload::Mint {
+        outputs,
+        claim: Some(voie.claim(reservation.epoch_id)),
+    });
     let wb = match tx_helpers::forge_and_sign_block(
         Some(payload),
         parents,

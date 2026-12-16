@@ -76,6 +76,7 @@ pub trait EngineStorage:
     crate::DagStorage
     + crate::NftStorage
     + crate::ConfigStorage
+    + crate::ClosedLoopSupplyStorage
     + crate::GovernanceStorage
     + crate::NodeRewardsStorage
     + crate::ComplianceStorage
@@ -96,6 +97,7 @@ impl<T> EngineStorage for T where
     T: crate::DagStorage
         + crate::NftStorage
         + crate::ConfigStorage
+        + crate::ClosedLoopSupplyStorage
         + crate::GovernanceStorage
         + crate::NodeRewardsStorage
         + crate::ComplianceStorage

@@ -69,7 +69,7 @@ async fn mint_policy_enforced_on_admin_vs_non_admin() -> anyhow::Result<()> {
         "10".to_string(),
         None,
     )];
-    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim: None });
 
     // Parents = genesis
     let parents = vec![genesis.id.clone()];
@@ -204,7 +204,7 @@ async fn dev_mode_mint_signed_by_admin_is_accepted() -> anyhow::Result<()> {
         "10".to_string(),
         None,
     )];
-    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim: None });
 
     // Parents = genesis
     let parents = vec![genesis.id.clone()];
@@ -375,7 +375,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { .. }) => { /* OK */ }
         other => panic!("Mint non-admin en Mainnet devrait être UnauthorizedMint, got: {other:?}"),
@@ -528,7 +528,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { signer_pk_hex, .. }) => {
             assert!(
@@ -688,7 +688,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { signer_pk_hex, .. }) => {
             assert!(
@@ -848,7 +848,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     assert!(
         res.is_ok(),
         "Empty signer_pubkeys in Dev should bypass and allow mint, got: {res:?}"

@@ -314,6 +314,7 @@ async fn mint_on_ledger(
     };
 
     let payload = PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(address.to_string(), amount.to_string(), None)],
     });
 

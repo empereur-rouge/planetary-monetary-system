@@ -186,6 +186,10 @@ pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// par asset ; jamais purgé (un `Arc<Mutex<()>>` vide est négligeable et les
     /// assets mintés custodialement sont peu nombreux).
     pub(crate) custodial_mint_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Verrou des mouvements de PMS natif soumis à la règle `closed_loop`
+    /// (mints natifs, entrée en boucle, bridge natif), 0.35.0 A3. Tenu de la
+    /// règle jusqu'à l'insertion du bloc dans le DAG.
+    pub(crate) native_mint_lock: Arc<tokio::sync::Mutex<()>>,
     /// Locks async **par asset** sérialisant la fenêtre lecture-du-solde → apply
     /// d'un pool de sponsorisation (protocole 2.9). Sans eux, deux blocs
     /// concurrents touchant le MÊME pool liraient le même solde : un dépôt
@@ -265,6 +269,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
+            native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
         })
@@ -375,6 +380,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             custodial_mint_locks: dashmap::DashMap::new(),
+            native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
         })
@@ -455,7 +461,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             let b = r.value();
             let outputs_with_base_idx: Option<(Vec<pms_types::TxOutput>, u32)> = match &b.payload {
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::Mint {
-                    outputs,
+                    outputs, ..
                 })) => Some((outputs.clone(), 0)),
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::TxUtxo(tx))) => {
                     Some((tx.outputs.clone(), 0))

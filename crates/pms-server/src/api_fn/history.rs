@@ -180,7 +180,7 @@ pub async fn get_wallet_history(
         .into_iter()
         .map(|e| {
             let (payload_type, payload) = match &e.plain {
-                pms_types_payload::PlainPayload::Mint { outputs } => (
+                pms_types_payload::PlainPayload::Mint { outputs, .. } => (
                     "Mint".to_string(),
                     serde_json::json!({ "outputs": outputs }),
                 ),

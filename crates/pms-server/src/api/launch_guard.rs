@@ -31,6 +31,72 @@ use pms_storage::ConfigStorage;
 /// `settings` est passé à part (et non lu dans `state`) pour que les tests
 /// puissent exercer le vrai chemin avec une attente différente.
 pub async fn enforce_launch_profile(state: &AppState, settings: &Settings) -> Result<()> {
+    adopt_launch_profile(state, settings).await?;
+    ensure_genesis(state, settings).await
+}
+
+/// Allocation initiale d'un réseau `closed_loop` (0.35.0 A3) : si l'entrée en
+/// boucle a enregistré une `genesis_supply` dans le DAG et qu'elle n'a pas
+/// encore eu lieu, le Coordinator minte EXACTEMENT ce montant vers la
+/// trésorerie, une fois, voie `Genesis`. Le consensus vérifie le montant contre
+/// la même valeur du DAG et refuse toute seconde genèse.
+async fn ensure_genesis(state: &AppState, settings: &Settings) -> Result<()> {
+    use pms_storage::ClosedLoopSupplyStorage;
+    let cfg = state
+        .store
+        .get_runtime_config()
+        .context("genesis: runtime config unreadable")?;
+    let Some(amount) = cfg.genesis_supply_amount() else {
+        return Ok(());
+    };
+    if !cfg.is_closed_loop() || !state.is_coordinator() {
+        return Ok(());
+    }
+    if state
+        .store
+        .closed_loop_supply()
+        .context("genesis: closed_loop state unreadable")?
+        .genesis_done
+    {
+        return Ok(());
+    }
+    let treasury = state.treasury_address();
+    let parents = crate::api_fn::tx_helpers::get_block_parents(&state.store, settings)
+        .await
+        .map_err(|e| anyhow::anyhow!("genesis: parents: {e}"))?;
+    let wb = crate::api_fn::tx_helpers::forge_and_sign_block(
+        Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::Mint {
+            outputs: vec![pms_types::TxOutput::new(
+                treasury.clone(),
+                amount.normalize().to_string(),
+                None,
+            )],
+            claim: Some(pms_types::MintClaim::Genesis),
+        })),
+        parents,
+        &state.srv.adapter_arc(),
+        &state.node_wallet,
+        settings,
+        Some("closed_loop genesis allocation"),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("genesis: forge: {e}"))?;
+    match crate::api_fn::tx_helpers::persist_and_broadcast(state, &wb).await {
+        Ok(pms_storage::PutResult::Inserted) => {
+            tracing::info!(
+                target = "pms_launch",
+                amount = %amount,
+                treasury = %treasury,
+                block = %wb.id,
+                "closed_loop genesis allocation minted"
+            );
+            Ok(())
+        }
+        other => bail!("refusing to start — genesis allocation not accepted: {other:?}"),
+    }
+}
+
+async fn adopt_launch_profile(state: &AppState, settings: &Settings) -> Result<()> {
     let read = || {
         state
             .store
@@ -56,6 +122,13 @@ pub async fn enforce_launch_profile(state: &AppState, settings: &Settings) -> Re
         state,
         ConfigUpdate::SetLaunchProfile {
             profile: LaunchProfile::ClosedLoop,
+            // L'allocation initiale attendue est enregistrée dans le DAG avec
+            // l'entrée : tous les nœuds la liront de là.
+            genesis_supply: settings
+                .launch
+                .genesis_supply()
+                .map_err(|e| anyhow::anyhow!(e))?
+                .map(|v| v.normalize().to_string()),
         },
         GovernanceTier::Constitution,
         "boot: [launch] profile = closed_loop".to_string(),

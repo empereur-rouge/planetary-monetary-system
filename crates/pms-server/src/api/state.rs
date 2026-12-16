@@ -159,6 +159,101 @@ impl AppState {
             .restricted_mode
     }
 
+    /// Config runtime du ledger **main** : le profil de lancement et les
+    /// interrupteurs sont des propriétés du réseau, pas d'un ledger custom
+    /// (sur `/l/{id}/*`, `self.store` est le store de ce ledger).
+    fn main_runtime_config(&self) -> anyhow::Result<pms_config::RuntimeConfig> {
+        use pms_storage::ConfigStorage;
+        if self.ledger_id == "main" {
+            return self.store.get_runtime_config();
+        }
+        let main = self
+            .ledger_mgr
+            .as_ref()
+            .and_then(|m| m.get("main"))
+            .ok_or_else(|| anyhow::anyhow!("main ledger unavailable"))?;
+        main.store.get_runtime_config()
+    }
+
+    /// Profil de lancement du réseau. **Fail-closed** : une config illisible
+    /// vaut `closed_loop` (le profil le plus restrictif).
+    pub fn launch_profile(&self) -> pms_config::LaunchProfile {
+        self.main_runtime_config()
+            .map(|c| c.launch_profile)
+            .unwrap_or(pms_config::LaunchProfile::ClosedLoop)
+    }
+
+    /// Refuse (`3073` sous `closed_loop`, `3074` sinon) si l'interrupteur est
+    /// éteint. **Fail-closed** : une config illisible vaut « éteint, interdit ».
+    pub fn require_feature(
+        &self,
+        feature: pms_config::Feature,
+    ) -> Result<(), crate::api_error::ApiError> {
+        use crate::api_error::ApiError;
+        let Ok(cfg) = self.main_runtime_config() else {
+            return Err(ApiError::FeatureForbidden {
+                feature: feature.as_str(),
+            });
+        };
+        if cfg.features.get(feature) {
+            return Ok(());
+        }
+        Err(match cfg.launch_profile {
+            pms_config::LaunchProfile::ClosedLoop => ApiError::FeatureForbidden {
+                feature: feature.as_str(),
+            },
+            pms_config::LaunchProfile::Open => ApiError::FeatureDisabled {
+                feature: feature.as_str(),
+            },
+        })
+    }
+
+    /// Pré-vérification **sans écriture** de la règle d'émission `closed_loop`
+    /// du consensus pour un mint natif de `amount` en voie `claim` : la MÊME
+    /// fonction que le consensus (`pms_core::net_adapter::closed_loop_admit`),
+    /// sur une copie de l'état du ledger de ce store (le consensus de ce ledger
+    /// lit la même config). `Ok` hors `closed_loop`. À appeler avant une
+    /// opération irréversible qui précède le mint (le burn d'une conversion).
+    pub async fn closed_loop_admits(
+        &self,
+        claim: pms_types::MintClaim,
+        amount: rust_decimal::Decimal,
+    ) -> Result<(), String> {
+        use pms_storage::{ClosedLoopSupplyStorage, ConfigStorage};
+        let cfg = self
+            .store
+            .get_runtime_config()
+            .map_err(|e| format!("runtime config unavailable: {e}"))?;
+        if !cfg.is_closed_loop() {
+            return Ok(());
+        }
+        let (circulating, _) = self.srv.adapter_arc().circulating_supply().await;
+        let mut st = self
+            .store
+            .closed_loop_supply()
+            .map_err(|e| format!("closed_loop state unavailable: {e}"))?;
+        pms_core::net_adapter::closed_loop_admit(
+            &mut st,
+            Some(claim),
+            &cfg,
+            &self.settings.fees,
+            amount,
+            circulating,
+            pms_utils::ts_ms(),
+        )
+    }
+
+    /// Adresse de trésorerie : wallets signés d'abord, puis
+    /// `fees.treasury_addresses`, sinon l'adresse du nœud.
+    pub fn treasury_address(&self) -> String {
+        self.treasury_wallets
+            .list
+            .first()
+            .cloned()
+            .or_else(|| self.settings.fees.treasury_addresses.first().cloned())
+            .unwrap_or_else(|| self.node_wallet.get_address("8e"))
+    }
+
     /// Ce nœud est-il le Coordinator (le seul qui forge les blocs de fond) ?
     /// En dev, sans clé coordinateur configurée, tout nœud l'est.
     pub fn is_coordinator(&self) -> bool {

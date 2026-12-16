@@ -1,7 +1,7 @@
 pub use pms_types_block::{Block, BlockId, BlockMetadata};
 pub use pms_types_mint::Mint;
 pub use pms_types_payload::{
-    EncryptedPayload, GasSponsorMode, OwnershipTransferData, PayloadEnvelope, PlainPayload,
+    EncryptedPayload, GasSponsorMode, MintClaim, OwnershipTransferData, PayloadEnvelope, PlainPayload,
     ResolvedAssetPolicy, SPONSOR_POOL_PREFIX, SftClass, SponsorLimits, TokenMetadata,
     TransferPolicy, asset_transfer_policy_signing_message, custodial_mint_consumed_key,
     custodial_mint_signing_message, royalty_update_signing_message,

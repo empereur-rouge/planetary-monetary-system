@@ -166,7 +166,13 @@ use crate::api::AppState;
 /// `launch_profile` et `features` ; `POST /admin/governance/propose` et
 /// `POST /admin/config` acceptent `SetLaunchProfile` / `SetFeature` ; nouveau code
 /// `3073` `FeatureForbidden` (403) quand `closed_loop` interdit l'interrupteur.
-pub const API_VERSION: u32 = 57;
+///
+/// v58 (0.35.0 phase A3) : `POST /admin/onramp` refuse selon l'interrupteur
+/// `fiat_onramp` (`3073` sous `closed_loop`, nouveau `3074` `FeatureDisabled` en
+/// profil `open`) ; `POST /admin/faucet` n'existe plus qu'en mode `dev` hors
+/// `closed_loop` (nouveau `3075` `FaucetUnavailable`, au lieu d'un JSON ad hoc
+/// sur mainnet) ; `PlainPayload::Mint` porte `claim`.
+pub const API_VERSION: u32 = 58;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,6 +338,8 @@ mod tests {
         //          /v1/asset/transfer-policy{,/prepare}, plafond d'accepteurs).
         // v0.35.0: 56 → 57 (profil de lancement : SetLaunchProfile / SetFeature,
         //          champs launch_profile / features dans GET /v1/config, code 3073).
-        assert_eq!(parsed.api_version, 57);
+        // v0.35.0: 57 → 58 (A3 : on-ramp 3073/3074, faucet dev-only 3075,
+        //          `PlainPayload::Mint.claim`).
+        assert_eq!(parsed.api_version, 58);
     }
 }

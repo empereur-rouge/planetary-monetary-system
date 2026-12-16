@@ -146,6 +146,13 @@ pub enum ApiError {
     /// /v1/config`). `feature` est le nom stable de l'interrupteur
     /// (`"fiat_onramp"`, `"market_pools"`…).
     FeatureForbidden { feature: &'static str },
+    /// 3074 — Fonctionnalité éteinte par la gouvernance sur un réseau en profil
+    /// `open` (interrupteur à `false`). Public et explicite, comme 3073.
+    FeatureDisabled { feature: &'static str },
+    /// 3075 — Faucet indisponible : jamais en mode réseau `mainnet`, jamais sous
+    /// le profil `closed_loop` (0.35.0 A3). `reason` est une constante
+    /// (`"network mode"` / `"closed_loop"`).
+    FaucetUnavailable { reason: &'static str },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -234,6 +241,8 @@ impl ApiError {
             ApiError::GovernanceRejected { .. } => 3071,
             ApiError::RestrictedMode { .. } => 3072,
             ApiError::FeatureForbidden { .. } => 3073,
+            ApiError::FeatureDisabled { .. } => 3074,
+            ApiError::FaucetUnavailable { .. } => 3075,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -282,9 +291,10 @@ impl ApiError {
             // 403 et pas 404 : l'endpoint EXISTE, il est refusé par une politique
             // du réseau. Un 404 laisserait un intégrateur croire à une faute de
             // route et chercher au mauvais endroit.
-            ApiError::RestrictedMode { .. } | ApiError::FeatureForbidden { .. } => {
-                StatusCode::FORBIDDEN
-            }
+            ApiError::RestrictedMode { .. }
+            | ApiError::FeatureForbidden { .. }
+            | ApiError::FeatureDisabled { .. }
+            | ApiError::FaucetUnavailable { .. } => StatusCode::FORBIDDEN,
             // Crypto failures map to 401 instead of 400 to make timing
             // attacks against signature verification harder — same
             // status as a missing auth header so an attacker can't tell
@@ -367,6 +377,12 @@ impl ApiError {
             ApiError::FeatureForbidden { feature } => format!(
                 "the {feature} feature is forbidden by the network's closed_loop launch profile"
             ),
+            ApiError::FeatureDisabled { feature } => {
+                format!("the {feature} feature is turned off on this network")
+            }
+            ApiError::FaucetUnavailable { .. } => {
+                "the faucet is not available on mainnet or under closed_loop".into()
+            }
 
             // Crypto / security — always vague.
             ApiError::SignatureMismatch { .. } => "Authentication failed".into(),
@@ -443,6 +459,8 @@ impl ApiError {
             ApiError::FeatureForbidden { feature } => {
                 format!("feature {feature} refused: launch_profile=closed_loop")
             }
+            ApiError::FeatureDisabled { feature } => format!("feature {feature} refused: off"),
+            ApiError::FaucetUnavailable { reason } => format!("faucet refused: {reason}"),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -629,6 +647,14 @@ mod tests {
             .code(),
             ApiError::FeatureForbidden {
                 feature: "fiat_onramp",
+            }
+            .code(),
+            ApiError::FeatureDisabled {
+                feature: "fiat_onramp",
+            }
+            .code(),
+            ApiError::FaucetUnavailable {
+                reason: "closed_loop",
             }
             .code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),

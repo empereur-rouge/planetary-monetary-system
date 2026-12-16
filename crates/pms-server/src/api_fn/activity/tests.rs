@@ -47,6 +47,7 @@ fn parse_type_filter_multi() {
 #[test]
 fn classify_mint_for_recipient() {
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![out("alice", "100"), out("bob", "50")],
     };
     let items = classify_activity_sync(&plain, "alice");
@@ -59,6 +60,7 @@ fn classify_mint_for_recipient() {
 #[test]
 fn classify_mint_not_involved() {
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![out("alice", "100")],
     };
     let items = classify_activity_sync(&plain, "carol");
@@ -1057,6 +1059,7 @@ async fn classify_tx_transfer_self_async() {
 #[test]
 fn classify_mint_with_asset_id() {
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![out_asset("alice", "1000", "edenite")],
     };
     let items = classify_activity_sync(&plain, "alice");

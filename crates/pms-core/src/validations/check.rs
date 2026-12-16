@@ -300,7 +300,7 @@ pub fn validate_block(
         None => { /* MVP: bloc sans payload = OK si structure ok */ }
         Some(PayloadEnvelope::Plain(pp)) => match pp {
             PlainPayload::Genesis => genesis_rules(dag, b)?,
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 amounts_positive_outputs(outputs)?;
                 // Protocole 2.2 : les conditions portées par des outputs
                 // mintés doivent être bien formées (même règle que TxUtxo).

@@ -435,13 +435,21 @@ pub async fn admin_mint_token(
     // Add fee output if configured (fee always in PMS native token).
     // Routes through coord shards when sharding is enabled — see
     // AppState::fee_recipient_address.
-    if mint_fee_dec > Decimal::ZERO {
+    //
+    // Ce frais n'est PAS payé par un input : c'est du PMS natif créé de rien.
+    // Sous `closed_loop`, le consensus refuse tout PMS natif sans voie
+    // budgétée — on n'ajoute donc pas cette sortie (le mint de token passe, le
+    // frais n'est pas perçu). Hors `closed_loop`, comportement inchangé.
+    if mint_fee_dec > Decimal::ZERO
+        && state.launch_profile() != pms_config::LaunchProfile::ClosedLoop
+    {
         if let Some(addr) = state.fee_recipient_address() {
             outputs.push(TxOutput::new(addr, mint_fee_dec.to_string(), None));
         }
     }
 
     let mint_payload = PlainPayload::Mint {
+        claim: None,
         outputs: outputs.clone(),
     };
 

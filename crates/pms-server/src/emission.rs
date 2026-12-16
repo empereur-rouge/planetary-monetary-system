@@ -34,33 +34,18 @@
 use pms_storage::ConfigStorage;
 use pms_storage::rocks_store::store::RocksStore;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 use serde::{Deserialize, Serialize};
 
-/// Secondes par an — convention `/365` du moteur (cohérent avec l'inflation
-/// historique `supply × rate / 365`). 365 × 86 400.
-pub const SECONDS_PER_YEAR: u64 = 365 * 86_400;
+// La formule et la règle de rollover vivent dans `pms-config` : le consensus
+// (`persist_block`, profil `closed_loop`) applique EXACTEMENT les mêmes
+// (0.35.0 A3). Ré-exportées ici pour les appelants existants.
+pub use pms_config::{
+    EmissionEpochState, EmissionParams, SECONDS_PER_YEAR, compute_epoch_budget,
+    effective_rate_pct,
+};
 
-/// État du budget d'émission de la période courante. Singleton persisté
-/// (ancre de recovery au boot), miroir RAM = source de vérité runtime.
-// `Default` dérivé : tous les champs valent leur zéro (`u64`=0,
-// `Decimal::default()`==`Decimal::ZERO`). Pas de footgun derived-vs-serde ici —
-// la struct n'a aucun `#[serde(default=...)]` (la persistance passe par le DTO
-// `PersistedEmission`).
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct EmissionEpochState {
-    /// Index de la période courante = `now_ms / (epoch_duration_sec × 1000)`.
-    pub epoch_id: u64,
-    /// Supply native figée au début de la période (D1 : budget stable/auditable).
-    pub supply_ref: Decimal,
-    /// Budget de la période (calculé une fois au rollover).
-    pub budget: Decimal,
-    /// Cumul réservé/émis dans cette période (monotone croissant intra-epoch).
-    pub emitted: Decimal,
-}
-
-/// DTO de persistance — Decimal encodés en **string** pour un round-trip exact
-/// (même approche que `total_burned`, jamais de perte de précision float).
+/// DTO de persistance du gate — Decimal encodés en **string** pour un
+/// round-trip exact (même approche que `total_burned`).
 #[derive(Serialize, Deserialize)]
 struct PersistedEmission {
     epoch_id: u64,
@@ -69,46 +54,23 @@ struct PersistedEmission {
     emitted: String,
 }
 
-impl EmissionEpochState {
-    fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&PersistedEmission {
-            epoch_id: self.epoch_id,
-            supply_ref: self.supply_ref.to_string(),
-            budget: self.budget.to_string(),
-            emitted: self.emitted.to_string(),
-        })
-    }
-
-    fn from_json(s: &str) -> Option<Self> {
-        let p: PersistedEmission = serde_json::from_str(s).ok()?;
-        Some(Self {
-            epoch_id: p.epoch_id,
-            supply_ref: Decimal::from_str_exact(&p.supply_ref).ok()?,
-            budget: Decimal::from_str_exact(&p.budget).ok()?,
-            emitted: Decimal::from_str_exact(&p.emitted).ok()?,
-        })
-    }
-
-    /// Budget restant de la période (jamais négatif).
-    pub fn remaining(&self) -> Decimal {
-        (self.budget - self.emitted).max(Decimal::ZERO)
-    }
+fn state_to_json(st: &EmissionEpochState) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&PersistedEmission {
+        epoch_id: st.epoch_id,
+        supply_ref: st.supply_ref.to_string(),
+        budget: st.budget.to_string(),
+        emitted: st.emitted.to_string(),
+    })
 }
 
-/// Paramètres du couloir d'émission (issus de `FeesSettings`).
-#[derive(Debug, Clone, Copy)]
-/// Paramètres du couloir d'émission. **Gouvernés** via `RuntimeConfig` (P3,
-/// `ConfigUpdate::SetEmissionCorridor`) avec fallback sur le boot (`FeesSettings`).
-/// Construits par `emission_mint::params_from_runtime`.
-pub struct EmissionParams {
-    /// Taux cible (% / an) — `annual_inflation_percent` (boot) ou `emission_target_bps` (gouverné).
-    pub target_pct: f64,
-    /// Plafond DUR du couloir (% / an) — `annual_ceiling_percent`.
-    pub ceiling_pct: f64,
-    /// Plancher du couloir (% / an) — `annual_floor_percent`.
-    pub floor_pct: f64,
-    /// Durée d'une période (secondes) — `emission_epoch_duration_sec`.
-    pub epoch_duration_sec: u64,
+fn state_from_json(s: &str) -> Option<EmissionEpochState> {
+    let p: PersistedEmission = serde_json::from_str(s).ok()?;
+    Some(EmissionEpochState {
+        epoch_id: p.epoch_id,
+        supply_ref: Decimal::from_str_exact(&p.supply_ref).ok()?,
+        budget: Decimal::from_str_exact(&p.budget).ok()?,
+        emitted: Decimal::from_str_exact(&p.emitted).ok()?,
+    })
 }
 
 /// Voie de mint qui consomme le budget. Sert au labelling des métriques et à
@@ -127,6 +89,17 @@ pub enum Voie {
 }
 
 impl Voie {
+    /// Voie revendiquée dans le bloc de mint pour la période `epoch` réservée
+    /// (règle de consensus `closed_loop`).
+    pub fn claim(self, epoch: u64) -> pms_types::MintClaim {
+        match self {
+            Voie::Baseline => pms_types::MintClaim::Baseline { epoch },
+            Voie::OnRamp => pms_types::MintClaim::OnRamp { epoch },
+            Voie::TokenConversion => pms_types::MintClaim::TokenConversion { epoch },
+            Voie::Faucet => pms_types::MintClaim::Faucet,
+        }
+    }
+
     /// Label métrique stable.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -188,36 +161,14 @@ impl std::fmt::Display for EmissionError {
 
 impl std::error::Error for EmissionError {}
 
-/// Taux effectif borné au couloir `[plancher, plafond]`. **Pur.**
-///
-/// Le `clamp` est l'invariant de sécurité du couloir : quel que soit le taux
-/// cible configuré, le résultat est dans `[floor, ceiling]`. Robuste si la
-/// config a `floor > ceiling` (on prend l'intervalle normalisé).
-pub fn effective_rate_pct(target_pct: f64, ceiling_pct: f64, floor_pct: f64) -> f64 {
-    let lo = floor_pct.min(ceiling_pct).max(0.0);
-    let hi = ceiling_pct.max(floor_pct).max(0.0);
-    target_pct.clamp(lo, hi)
-}
-
-/// Budget d'émission d'une période. **Pur** — testable sans I/O.
-///
-/// `budget = supply_ref × (taux_effectif / 100) × (epoch / 1 an)`, arrondi à
-/// 8 décimales. `supply_ref` négative ou `epoch_duration_sec == 0` ⇒ budget 0.
-pub fn compute_epoch_budget(supply_ref: Decimal, p: EmissionParams) -> Decimal {
-    if p.epoch_duration_sec == 0 {
-        return Decimal::ZERO;
-    }
-    let eff = effective_rate_pct(p.target_pct, p.ceiling_pct, p.floor_pct);
-    let rate = Decimal::from_f64(eff).unwrap_or(Decimal::ZERO) / Decimal::from(100u32);
-    let frac_year = Decimal::from(p.epoch_duration_sec) / Decimal::from(SECONDS_PER_YEAR);
-    (supply_ref.max(Decimal::ZERO) * rate * frac_year).round_dp(8)
-}
-
 /// Réservation accordée par le gate — montant autorisé pour cette émission.
 #[derive(Debug, Clone)]
 pub struct Reservation {
     /// Montant que l'appelant peut minter (résidu pour la baseline).
     pub amount: Decimal,
+    /// Période dont le budget a été réservé — portée par le bloc de mint
+    /// (`MintClaim`) pour que le consensus juge la même période.
+    pub epoch_id: u64,
 }
 
 /// Gate d'émission — sérialise tous les forges de mint de PMS natif main et
@@ -241,7 +192,7 @@ impl EmissionGate {
             .latest_emission_epoch_state()
             .ok()
             .flatten()
-            .and_then(|s| EmissionEpochState::from_json(&s))
+            .and_then(|s| state_from_json(&s))
             .unwrap_or_default();
         Self::new(initial)
     }
@@ -293,14 +244,7 @@ impl EmissionGate {
         // Rollover FORWARD uniquement : une horloge qui recule ne réinitialise
         // jamais `emitted` (sinon ré-émission ⇒ dépassement). Le premier appel
         // (epoch_id=0) roule toujours (now_ms/epoch_dur ≫ 0).
-        let epoch_dur_ms = params.epoch_duration_sec.saturating_mul(1000).max(1);
-        let epoch = now_ms / epoch_dur_ms;
-        if epoch > st.epoch_id {
-            st.epoch_id = epoch;
-            st.supply_ref = current_supply.max(Decimal::ZERO);
-            st.budget = compute_epoch_budget(st.supply_ref, params);
-            st.emitted = Decimal::ZERO;
-        }
+        st.roll_forward(now_ms, current_supply, params);
 
         let remaining = st.remaining();
         let amount = match (voie, requested) {
@@ -312,6 +256,7 @@ impl EmissionGate {
         if amount <= Decimal::ZERO {
             return Ok(Reservation {
                 amount: Decimal::ZERO,
+                epoch_id: st.epoch_id,
             });
         }
         if amount > remaining {
@@ -334,7 +279,10 @@ impl EmissionGate {
             st.emitted -= amount; // rollback RAM
             return Err(EmissionError::Persist(e));
         }
-        Ok(Reservation { amount })
+        Ok(Reservation {
+            amount,
+            epoch_id: st.epoch_id,
+        })
     }
 
     /// Annule une réservation dont la persistance du bloc a échoué (rollback du
@@ -352,7 +300,7 @@ impl EmissionGate {
 
 /// Sérialise + persiste l'état (appelé sous le mutex du gate).
 fn persist_locked(store: &RocksStore, st: &EmissionEpochState) -> anyhow::Result<()> {
-    let json = st.to_json()?;
+    let json = state_to_json(st)?;
     store.record_emission_epoch_state(&json)
 }
 
@@ -450,9 +398,9 @@ mod tests {
             budget: dec("0.05479452"),
             emitted: dec("0.01234567"),
         };
-        let json = st.to_json().unwrap();
+        let json = state_to_json(&st).unwrap();
         println!("T_json persisted = {}", json);
-        let back = EmissionEpochState::from_json(&json).unwrap();
+        let back = state_from_json(&json).unwrap();
         assert_eq!(
             st, back,
             "le round-trip JSON doit être exact (Decimal en string)"
