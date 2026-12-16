@@ -70,3 +70,16 @@ docker_bin/
 
 # PMS
 pms-credentials.txt
+# Operator secrets and infra (repo is PUBLIC — v0.35.0 A0)
+# Everything under etc/pms/ is local except templates.
+etc/pms/*
+!etc/pms/*.template
+logs/
+*.p12
+id_rsa*
+id_ed25519*
+pms-testnet-*.json
+pms-mainnet-*.json
+admin_token
+test_output*.txt
+deploy.env

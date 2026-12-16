@@ -267,7 +267,7 @@ famille 2 en mode pré-signé.
 
 ## Single Point of Failure (SPOF)
 
-PMS aujourd'hui tourne sur **un seul VPS** (`87.106.50.82`, IONOS). Toutes les
+PMS aujourd'hui tourne sur **un seul VPS** (IONOS). Toutes les
 clés critiques y vivent. Cela définit nos points de rupture :
 
 | Évènement | Impact | Recovery time objective (RTO) | Recovery point objective (RPO) |

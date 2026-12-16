@@ -41,11 +41,10 @@
 
 ### Serveur
 - **Hébergeur** : IONOS VPS
-- **IP** : `87.106.50.82`
-- **User SSH** : `pms` (clé SSH : `~/.ssh/pms_vps`)
+- **IP, user SSH, clé SSH** : dans la note privée de l'opérateur, **hors git**. Les scripts les lisent dans `~/.config/pms/deploy.env` (cf. `scripts/lib/operator-env.sh`). Le repo est **public** : ne jamais y remettre l'IP, le user SSH, le nom de la clé ni le chemin des backups de clés.
 - **OS** : Debian 12 (kernel 6.1)
 - **Specs** : 8 vCores, 16 Go RAM, 480 Go NVMe SSD
-- **Pas d'accès sudo** — swap et opérations root impossibles depuis le user `pms`.
+- **Pas d'accès sudo** — swap et opérations root impossibles depuis le user SSH.
 
 ### Stack Docker (docker-compose.testnet.yml)
 | Service | Container | Image | Ports | Mem Limit |
@@ -59,10 +58,10 @@
 ### URLs
 - **API Testnet** : `https://testnet.pms-network.com`
 - **Dashboard** : `https://testnet.pms-network.com/dashboard/`
-- **Simulator** : `http://87.106.50.82:9090`
+- **Simulator** : `http://<VPS_IP>:9090`
 
 ### Accès & Secrets
-- **Backup local** : `/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key/pms-testnet-*.json` — contient admin token, coordinator keys, SDK API key, treasury keys.
+- **Backup local** : `$PMS_KEY_BACKUP_DIR/pms-testnet-*.json` (dossier privé hors git, déclaré dans `~/.config/pms/deploy.env`) — contient admin token, coordinator keys, SDK API key, treasury keys.
 - **NEVER hardcode secrets in code or config files committed to git.** Toujours utiliser `env:VAR` ou les fichiers secrets du VPS (`/opt/pms/etc/pms/`).
 
 ### Dimensionnement mémoire RocksDB (config.testnet.toml)
@@ -102,7 +101,7 @@ Deux procédures correctes :
 
 **(A) Wipe manuel + deploy non-interactif** (recommandé pour automation/CI) :
 ```bash
-ssh -i ~/.ssh/pms_vps pms@<IP> \
+ssh -i <SSH_KEY> <USER>@<IP> \
   'cd /opt/pms && PMS_ADMIN_TOKEN=$(cat etc/pms/admin_token) \
    docker compose -f docker-compose.testnet.yml down -v --remove-orphans'
 IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh --yes <IP>
@@ -113,7 +112,7 @@ IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh --yes <IP>
 IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh <IP>   # sans --yes
 ```
 
-⚠️ Le wipe est **destructif et irréversible** : RocksDB data + Caddy certs (re-générés au boot, ~30s) + Prometheus history (~30j de métriques perdues). Backup les coordinator/treasury keys avant si besoin (`/Volumes/Crutial X9 .../pms-key/pms-testnet-*.json` est censé déjà l'avoir).
+⚠️ Le wipe est **destructif et irréversible** : RocksDB data + Caddy certs (re-générés au boot, ~30s) + Prometheus history (~30j de métriques perdues). Backup les coordinator/treasury keys avant si besoin (`$PMS_KEY_BACKUP_DIR/pms-testnet-*.json` est censé déjà l'avoir).
 
 ### Opérations courantes (sur le VPS)
 ```bash
@@ -237,7 +236,7 @@ Identique au testnet **sauf** :
 - [ ] DNS `pms-network.com` → IP du VPS (TTL 300)
 - [ ] Channel Telegram "PMS Mainnet Alerts" créé + bot ajouté admin + chat_id récupéré
 - [ ] `chat_id` collé dans `etc/alertmanager/alertmanager.mainnet.yml` (deux fois : pager + notify)
-- [ ] Première exécution `IMAGE_VERSION=v0.7.21 scripts/deploy-mainnet.sh --yes <IP> pms ~/.ssh/pms_vps`
+- [ ] Première exécution `IMAGE_VERSION=v0.7.21 scripts/deploy-mainnet.sh --yes <IP> <USER> <SSH_KEY>`
 - [ ] Backup `pms-mainnet-*.json` sauvegardé sur le drive externe (jamais committé)
 - [ ] Test de paging via `amtool alert add` → confirmation Telegram reçue dans le bon channel
 - [ ] 24h stability run sans incidents avant ouverture aux vrais utilisateurs

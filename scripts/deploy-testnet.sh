@@ -11,9 +11,9 @@
 #               from the VPS (or generates one). Useful for CI/CD and AI-driven deploys.
 #
 # SSH key auth recommended to avoid password prompts during long builds:
-#   ssh-keygen -t ed25519 -f ~/.ssh/pms_vps
-#   ssh-copy-id -i ~/.ssh/pms_vps pms@<VPS_IP>
-#   ./deploy-testnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#   ssh-keygen -t ed25519 -f <SSH_KEY>
+#   ssh-copy-id -i <SSH_KEY> <USER>@<VPS_IP>
+#   ./deploy-testnet.sh <VPS_IP> <USER> <SSH_KEY>
 #
 # Architecture:
 #   Internet -> Caddy (80/443, Let's Encrypt testnet.pms-network.com)
@@ -38,9 +38,11 @@ for arg in "$@"; do
     esac
 done
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${POSITIONAL_ARGS[0]:-}"
-VPS_USER="${POSITIONAL_ARGS[1]:-pms}"
-SSH_KEY="${POSITIONAL_ARGS[2]:-}"
+VPS_USER="${POSITIONAL_ARGS[1]:-${PMS_VPS_USER:-}}"
+require_vps_user "$VPS_USER"
+SSH_KEY="${POSITIONAL_ARGS[2]:-${PMS_SSH_KEY:-}}"
 
 # SSH options: use key if provided, keep connection alive during long builds
 SSH_OPTS="-o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o ConnectTimeout=10"
@@ -64,8 +66,8 @@ NC='\033[0m'
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: $0 [--yes|-y] <VPS_IP> [USER] [SSH_KEY]"
-    echo "Example: $0 87.106.50.82 pms ~/.ssh/pms_vps"
-    echo "         $0 --yes 87.106.50.82 pms ~/.ssh/pms_vps  # non-interactive"
+    echo "Example: $0 <VPS_IP> <USER> <SSH_KEY>"
+    echo "         $0 --yes <VPS_IP> <USER> <SSH_KEY>  # non-interactive"
     exit 1
 fi
 
@@ -127,8 +129,11 @@ echo -e "${YELLOW}[1/7] Admin Token${NC}"
 if [ "$AUTO_YES" = "true" ]; then
     # Non-interactive: try to extract token from existing backup, else generate
     ADMIN_TOKEN=""
-    # Look for the most recent backup file (check external drive first, then local)
-    LATEST_BACKUP=$(ls -t "/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key/pms-testnet-"*.json 2>/dev/null | head -1)
+    # Look for the most recent backup file (operator folder first, then local backups/)
+    LATEST_BACKUP=""
+    if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+        LATEST_BACKUP=$(ls -t "$PMS_KEY_BACKUP_DIR/pms-testnet-"*.json 2>/dev/null | head -1)
+    fi
     if [ -z "$LATEST_BACKUP" ]; then
         LATEST_BACKUP=$(ls -t backups/pms-testnet-*.json 2>/dev/null | head -1)
     fi
@@ -861,10 +866,12 @@ if ask_yes_no "   Download Secure Backup (coordinator keys) locally?" "Y"; then
     BACKUP_FILE=""
 
     if [ "$AUTO_YES" = "true" ]; then
-        # Non-interactive: save to the operator's external drive
-        BACKUP_DIR="/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key"
-        mkdir -p "$BACKUP_DIR"
-        BACKUP_FILE="$BACKUP_DIR/$DEFAULT_FILENAME"
+        # Non-interactive: save to the operator backup folder (PMS_KEY_BACKUP_DIR,
+        # see scripts/lib/operator-env.sh); when unset, fall back to backups/ below.
+        if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+            mkdir -p "$PMS_KEY_BACKUP_DIR"
+            BACKUP_FILE="$PMS_KEY_BACKUP_DIR/$DEFAULT_FILENAME"
+        fi
     elif command -v osascript &>/dev/null; then
         BACKUP_FILE=$(osascript -e "set fileName to choose file name with prompt \"Save PMS Testnet Backup:\" default name \"$DEFAULT_FILENAME\" default location (path to desktop folder)" -e "POSIX path of fileName" 2>/dev/null)
     fi

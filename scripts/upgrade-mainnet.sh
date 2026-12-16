@@ -3,7 +3,7 @@
 # PMS Mainnet Upgrade — Update code without touching data
 # =============================================================================
 # Usage: ./upgrade-mainnet.sh <VPS_IP> [USER] [SSH_KEY]
-#        IMAGE_VERSION=v0.7.22 ./upgrade-mainnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#        IMAGE_VERSION=v0.7.22 ./upgrade-mainnet.sh <VPS_IP> <USER> <SSH_KEY>
 #
 # Env vars:
 #   IMAGE_VERSION    Tag semver pour les nouvelles images (défaut: v0.7.21).
@@ -26,9 +26,11 @@
 
 set -e
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${1:-}"
-VPS_USER="${2:-pms}"
-SSH_KEY="${3:-}"
+VPS_USER="${2:-${PMS_VPS_USER:-}}"
+require_vps_user "$VPS_USER"
+SSH_KEY="${3:-${PMS_SSH_KEY:-}}"
 
 SSH_OPTS="-o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o ConnectTimeout=10"
 if [ -n "$SSH_KEY" ]; then
@@ -52,7 +54,7 @@ NC='\033[0m'
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: $0 <VPS_IP> [USER] [SSH_KEY]"
-    echo "       IMAGE_VERSION=v0.7.22 $0 87.106.x.y pms ~/.ssh/pms_vps"
+    echo "       IMAGE_VERSION=v0.7.22 $0 <VPS_IP> <USER> <SSH_KEY>"
     echo ""
     echo "Env IMAGE_VERSION = tag semver Docker (défaut: v0.7.21)"
     exit 1

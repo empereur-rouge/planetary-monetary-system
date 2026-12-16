@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.35.0] - Unreleased — Profil de lancement `closed_loop`
+
+> Cible de merge `0.35.0` (le bump `Cargo.toml` se fait dans le dernier commit de
+> la branche `feature/closed-loop-profile`). Objectif : un profil de lancement
+> **`closed_loop`** qui rend vérifiable, et refuse de démarrer sinon, l'absence de
+> tout ce qui ferait sortir la monnaie de la boucle (fiat, chaîne externe, prix,
+> intérêt, vote contraignant, lecture publique, mint hors budget). Distinct du mode
+> restreint 2.10 (qui reste disponible, éteint au lancement). Plan en phases A0→A8.
+
+### Infrastructure (phase A0 — hygiène du repo public)
+
+- **chore(scripts)**: les scripts `deploy*`, `upgrade*`, `check_caddy_logs`,
+  `debug_*` ne contiennent plus ni IP du VPS, ni user SSH par défaut, ni nom de
+  clé SSH, ni chemin du dossier de backup des clés. Ils chargent
+  `scripts/lib/operator-env.sh`, qui lit un fichier **hors git**
+  (`~/.config/pms/deploy.env`, ou `PMS_DEPLOY_ENV`) : `PMS_VPS_USER`,
+  `PMS_SSH_KEY`, `PMS_KEY_BACKUP_DIR`. Sans user SSH (ni argument, ni variable),
+  le script s'arrête avec un message clair au lieu de supposer un compte. Sans
+  `PMS_KEY_BACKUP_DIR`, les backups `--yes` retombent sur `backups/` (git-ignoré),
+  comme avant quand le disque externe était absent.
+- **chore(docs)**: IP, user SSH, nom de clé et chemin de backup retirés de
+  `CLAUDE.md`, `documentation/trust-model.md`,
+  `documentation/runbooks/alerting.md`,
+  `documentation/features/deployment-operations.md` et d'une entrée historique de
+  ce CHANGELOG ; remplacés par `<VPS_IP>`, `<USER>`, `<SSH_KEY>`,
+  `$PMS_KEY_BACKUP_DIR`. Les valeurs vivent dans la note privée de l'opérateur.
+- **chore(git)**: `.gitignore` couvre désormais tout `etc/pms/` sauf les
+  `*.template`, `logs/`, `*.p12`, `id_rsa*`, `id_ed25519*`,
+  `pms-{testnet,mainnet}-*.json`, `admin_token`, `test_output*.txt`, `deploy.env`.
+- **security(report)**: scan complet de l'historique git (404 commits, toutes
+  branches). Des clés privées, mnémoniques et un token admin hexadécimal
+  apparaissent dans des commits **anciens déjà poussés** (aucun dans HEAD sauf des
+  fixtures de dev). L'historique n'a **pas** été réécrit : décision laissée au
+  propriétaire (réécriture + force-push + purge du cache GitHub). Détail dans la
+  note privée de l'opérateur, pas ici.
+
+---
+
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)
 
 > `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
@@ -4450,7 +4488,7 @@ _See git log for full details (commit bf33f90)._
 
 ### Added
 - **feat(server)**: TPS logger — periodic throughput recording for production diagnostics. Spawns a background task that writes a JSONL line every 10 minutes to `{data_dir}/tps_log.jsonl`. Each deployment gets a unique UUID so operators can distinguish restarts from sustained runs. Fields: `ts`, `epoch_ms`, `deployment_id`, `ledger`, `tps_60s`, `block_count`, `circulating_supply`, `total_burned`, `node_pk`, `uptime_min`.
-- **feat(deploy)**: `deploy-testnet.sh` now supports `--yes`/`-y` non-interactive mode for CI/CD and AI-driven deploys. Auto-answers prompts with defaults, reuses admin token from backup, skips macOS file picker dialog. Backup saved to external drive (`/Volumes/.../pms-key/`) in auto mode.
+- **feat(deploy)**: `deploy-testnet.sh` now supports `--yes`/`-y` non-interactive mode for CI/CD and AI-driven deploys. Auto-answers prompts with defaults, reuses admin token from backup, skips macOS file picker dialog. Backup saved to the operator backup folder in auto mode.
 - **feat(test)**: DAG Sandbox (`dag_sandbox.rs`) — production-like in-process PMS engine for integration tests. Boots full LedgerManager + EventBus + ContractListener + fee distribution on a random port with tempdir RocksDB. Reusable `boot_sandbox()` returns a `Sandbox` struct with helpers: `create_ledger()`, `deposit_gas_pool()`, `faucet_mint()`, `send_simple()`, `get_balance()`, `distribute_fees()`. First test: `test_coordinator_receives_eden_fees` verifies coordinator receives fee revenue from eden transactions via immediate Reward blocks.
 - **feat(test)**: Local TPS Benchmark (`local_bench.rs`) — in-process benchmark simulating 6 vCores (VPS constraint). Achieves ~9,000 TPS locally vs 2,000 TPS on VPS. Dev mode config generation (no coordinator key enforcement).
 - **change(api)**: `FeePoolRefundSink` made `pub` in `api.rs` for integration test wiring.

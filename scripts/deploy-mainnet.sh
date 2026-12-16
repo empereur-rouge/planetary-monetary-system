@@ -3,7 +3,7 @@
 # Script de deploiement PMS Mainnet (Engine + Gateway + Caddy + Observability)
 # =============================================================================
 # Usage: ./deploy-mainnet.sh <VPS_IP> [USER] [SSH_KEY]
-#        IMAGE_VERSION=v0.7.21 ./deploy-mainnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#        IMAGE_VERSION=v0.7.21 ./deploy-mainnet.sh <VPS_IP> <USER> <SSH_KEY>
 #        ./deploy-mainnet.sh --yes <VPS_IP> [USER] [SSH_KEY]
 #
 # Options:
@@ -17,9 +17,9 @@
 #                          (`IMAGE_VERSION=v0.7.20 ./scripts/upgrade-mainnet.sh`).
 #
 # SSH key auth recommandée :
-#   ssh-keygen -t ed25519 -f ~/.ssh/pms_vps
-#   ssh-copy-id -i ~/.ssh/pms_vps pms@<VPS_IP>
-#   ./deploy-mainnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#   ssh-keygen -t ed25519 -f <SSH_KEY>
+#   ssh-copy-id -i <SSH_KEY> <USER>@<VPS_IP>
+#   ./deploy-mainnet.sh <VPS_IP> <USER> <SSH_KEY>
 #
 # Architecture:
 #   Internet -> Caddy (80/443, Let's Encrypt pms-network.com)
@@ -33,7 +33,7 @@
 #   - Domaine: pms-network.com (root) au lieu de testnet.pms-network.com
 #   - Image tags: semver via IMAGE_VERSION env (vs `:testnet` mutable)
 #   - Pas de build/transfer/start du simulateur
-#   - Backup paths: backups/mainnet/ + Misc/pms-key/pms-mainnet-*.json
+#   - Backup paths: backups/mainnet/ + $PMS_KEY_BACKUP_DIR/pms-mainnet-*.json
 #   - Container suffix: -mainnet
 #   - Compose file: docker-compose.mainnet.yml
 #   - Config file: etc/config/config.mainnet.toml
@@ -55,9 +55,11 @@ for arg in "$@"; do
     esac
 done
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${POSITIONAL_ARGS[0]:-}"
-VPS_USER="${POSITIONAL_ARGS[1]:-pms}"
-SSH_KEY="${POSITIONAL_ARGS[2]:-}"
+VPS_USER="${POSITIONAL_ARGS[1]:-${PMS_VPS_USER:-}}"
+require_vps_user "$VPS_USER"
+SSH_KEY="${POSITIONAL_ARGS[2]:-${PMS_SSH_KEY:-}}"
 
 SSH_OPTS="-o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o ConnectTimeout=10"
 if [ -n "$SSH_KEY" ]; then
@@ -82,7 +84,7 @@ NC='\033[0m'
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: $0 [--yes|-y] <VPS_IP> [USER] [SSH_KEY]"
-    echo "       IMAGE_VERSION=v0.7.21 $0 87.106.x.y pms ~/.ssh/pms_vps"
+    echo "       IMAGE_VERSION=v0.7.21 $0 <VPS_IP> <USER> <SSH_KEY>"
     echo ""
     echo "Env IMAGE_VERSION = tag semver Docker (défaut: v0.7.21)"
     exit 1
@@ -145,7 +147,10 @@ echo -e "${YELLOW}[1/7] Admin Token${NC}"
 
 if [ "$AUTO_YES" = "true" ]; then
     ADMIN_TOKEN=""
-    LATEST_BACKUP=$(ls -t "/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key/pms-mainnet-"*.json 2>/dev/null | head -1)
+    LATEST_BACKUP=""
+    if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+        LATEST_BACKUP=$(ls -t "$PMS_KEY_BACKUP_DIR/pms-mainnet-"*.json 2>/dev/null | head -1)
+    fi
     if [ -z "$LATEST_BACKUP" ]; then
         LATEST_BACKUP=$(ls -t backups/mainnet/pms-mainnet-*.json 2>/dev/null | head -1)
     fi
@@ -712,9 +717,12 @@ if ask_yes_no "   Download Secure Backup (coordinator keys) locally?" "Y"; then
     BACKUP_FILE=""
 
     if [ "$AUTO_YES" = "true" ]; then
-        BACKUP_DIR="/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key"
-        mkdir -p "$BACKUP_DIR"
-        BACKUP_FILE="$BACKUP_DIR/$DEFAULT_FILENAME"
+        # Non-interactive: save to the operator backup folder (PMS_KEY_BACKUP_DIR,
+        # see scripts/lib/operator-env.sh); when unset, fall back to backups/mainnet/ below.
+        if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+            mkdir -p "$PMS_KEY_BACKUP_DIR"
+            BACKUP_FILE="$PMS_KEY_BACKUP_DIR/$DEFAULT_FILENAME"
+        fi
     elif command -v osascript &>/dev/null; then
         BACKUP_FILE=$(osascript -e "set fileName to choose file name with prompt \"Save PMS Mainnet Backup:\" default name \"$DEFAULT_FILENAME\" default location (path to desktop folder)" -e "POSIX path of fileName" 2>/dev/null)
     fi
