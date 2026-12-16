@@ -43,6 +43,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   propriétaire (réécriture + force-push + purge du cache GitHub). Détail dans la
   note privée de l'opérateur, pas ici.
 
+### Fixed (phase A1 — le timelock n'était pas protocolaire)
+
+- **fix(consensus,governance)**: un bloc `PlainPayload::ConfigUpdate` **brut**
+  signé par le Coordinator était appliqué par `persist_block` sans aucun délai,
+  quel que soit son sens. Soumis via `/submit/block` ou le P2P, il contournait
+  tout le cycle `GovernanceProposal` → timelock → `GovernanceEnact` : la clé
+  Coordinator pouvait **lever le mode restreint** (45 j de préavis promis) ou
+  **changer les frais** (7 j) instantanément. Reproduit avant le correctif :
+  `202 Accepted` puis `restricted_mode = false` ; frais 300 → 1 bps.
+  Désormais l'arm 1.z de `persist_block` n'admet un `ConfigUpdate` brut que si
+  `governance_policy::direction(update, current) == Tighten` (couper le mint,
+  fermer la boucle, baisser un plafond) ; tout autre changement est rejeté
+  (`raw ConfigUpdate must tighten…`). Un `BatchUpdate` mixte est rejeté en bloc ;
+  une config illisible vaut refus. L'historique de config est horodaté avec la
+  même horloge que le reste de la validation du bloc (`now_ms_for_signers`).
+- **fix(storage)**: `apply_config_update` faisait lecture → modification →
+  écriture **sans verrou** : deux mises à jour concurrentes partaient de la même
+  config et la plus lente écrasait l'autre. Nouveau
+  `ConfigStorage::apply_config_update_checked(update, …, check)` : la
+  vérification et l'écriture se font sous le verrou d'écriture de `RocksStore`,
+  sur la valeur exacte que la mise à jour modifie ; un refus renvoie
+  `ConfigApplyError::Refused` et n'écrit rien. Le `ConfigUpdate` brut et le
+  `GovernanceEnact` l'utilisent tous les deux, avec **une seule règle** :
+  `pms_config::notice_elapsed` (`now ≥ max(enact_after, annonce + préavis requis
+  par la config courante)` ; un bloc brut = annonce à l'instant). Prouvé par contention réelle
+  (8 threads, 320 tentatives) : sans le verrou, 313 mises à jour acceptées mais
+  seulement 67 valeurs de départ distinctes (≈ 246 validées contre une valeur
+  périmée) ; avec, 281 acceptées et 281 distinctes.
+- **fix(governance)**: une proposition « resserrante » (timelock 0) laissée en
+  attente pouvait être enactée **après** que la config avait bougé au point d'en
+  faire un desserrage (plafond d'accepteurs proposé à 50, abaissé à 5, puis
+  enact du 50 → 5 → 50 sans les 45 jours). L'enact exige désormais aussi que le
+  préavis requis **par la config courante** soit écoulé depuis l'annonce
+  (`required_timelock_ms` re-dérivé sous le verrou) ; sinon rejet
+  (`the config changed since the proposal … re-propose it`). Bug antérieur à
+  0.35.0, révélé par la revue de A1.
+- **fix(governance)**: `direction(SetEmissionCorridor)` ne comparait que
+  `ceiling_bps` et `target_bps`. Hausser le **plancher** (qui clampe le taux
+  effectif vers le haut) ou changer la **durée d'epoch** (qui déplace l'index
+  d'epoch, donc peut ouvrir un budget neuf) passait pour un resserrage —
+  instantané en proposition comme, depuis A1, en bloc brut. Les quatre champs
+  sont maintenant comparés ; un couloir partiellement posé vaut desserrage.
+- **test(api)**: `test_version_response_serialization` et
+  `get_v1_version_returns_full_version_payload` attendaient encore
+  `API_VERSION = 52` alors que 0.34.0 l'a porté à 56 — rouges sur la branche
+  parente, réalignés.
+- **DAG_VERSION 3.26.0 → 3.27.0** (nouvelles règles de consensus, MINOR, pas de
+  wipe, upgrade coordonné des nœuds). CURRENT_VER inchangé (17), API inchangée.
+- **test**: `raw_config_update_{tighten_still_applies_instantly,
+  cannot_lift_restricted_mode, fee_change_is_rejected, mixed_batch_is_rejected_whole}`
+  (`crates/pms-core/tests/governance_timelock_test.rs`, chemin `persist_block`
+  réel), `stale_instant_proposal_cannot_loosen_at_enact` (même fichier),
+  `concurrent_tighten_only_updates_are_serialized`
+  (`crates/pms-storage/tests/config_write_lock_test.rs`), les cas plancher /
+  epoch de `emission_corridor_is_constitution_and_directional`, et
+  `test_raw_config_update_cannot_bypass_timelock` (sandbox, HTTP
+  `/submit/block`). Chaque test de garde a été vu ROUGE avec son correctif
+  neutralisé, puis vert.
+- **docs**: `trust-model`, `gouvernance-timelock`, `config-system` ne décrivent
+  plus le `ConfigUpdate` brut comme un hot-swap instantané.
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

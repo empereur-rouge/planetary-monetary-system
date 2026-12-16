@@ -1319,20 +1319,38 @@ where
             );
         }
 
-        // 1.z) Validation ConfigUpdate (PlainPayload::ConfigUpdate)
+        // 1.z) ConfigUpdate BRUT — appliqué sans annonce, donc admis seulement
+        // s'il RESSERRE. C'est `pms_config::notice_elapsed` avec une annonce à
+        // l'instant : tout desserrage passe par proposition → timelock → enact.
+        // Évalué sous le verrou d'écriture de config, sur la valeur exacte que la
+        // mise à jour modifie ; une config illisible vaut refus.
         //
-        // - Applique la mise a jour de configuration
-        // - Persiste dans le store
-        // - Emet un evenement
+        // Limite assumée (comme l'arm `GovernanceProposal`) : la décision dépend
+        // de la config du nœud qui valide. Le single-writer ordonne les blocs et
+        // les suiveurs les rejouent dans l'ordre DAG.
         if let Some(PayloadEnvelope::Plain(PlainPayload::ConfigUpdate(update))) = &payload {
-            // Timestamp actuel
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-
-            // Appliquer la mise a jour au store
-            match self.store.apply_config_update(update, &wb.id, timestamp) {
+            let now = now_ms_for_signers.max(0) as u64;
+            let tier = pms_config::min_tier(update);
+            let tighten_only = |current: &pms_config::RuntimeConfig| {
+                pms_config::notice_elapsed(update, current, tier, now, now, now).map_err(|_| {
+                    format!(
+                        "raw ConfigUpdate must tighten; '{}' loosens and requires \
+                         GovernanceProposal + timelock + GovernanceEnact",
+                        update.description()
+                    )
+                })
+            };
+            // L'historique de config est horodaté avec la même horloge que le
+            // reste de la validation de ce bloc (les blocs ne portent pas de ts).
+            match self.store.apply_config_update_checked(
+                update,
+                &wb.id,
+                now_ms_for_signers,
+                &tighten_only,
+            ) {
+                Err(pms_storage::ConfigApplyError::Refused(reason)) => {
+                    return Ok(PutResult::Rejected(reason));
+                }
                 Ok(new_config) => {
                     tracing::info!(
                         "✅ Config update applied: {} - fee_rate={}bps, coordinator={}bps, treasury={}bps",
@@ -1351,7 +1369,7 @@ where
 
         // 1.gov) Gouvernance timelock (plan §4). Proposal → stocke le record
         // (Pending) ; Enact → vérifie timelock écoulé + statut Pending puis
-        // applique le ConfigUpdate (réutilise apply_config_update) ; Cancel →
+        // applique le ConfigUpdate (apply_config_update_checked) ; Cancel →
         // marque Cancelled. Les checks statut + timelock rendent l'enact
         // idempotent ET inviolable (rejet avant expiration → aucun bloc forgé).
         if let Some(PayloadEnvelope::Plain(PlainPayload::GovernanceProposal {
@@ -1450,10 +1468,7 @@ where
         if let Some(PayloadEnvelope::Plain(PlainPayload::GovernanceEnact { proposal_id, .. })) =
             &payload
         {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+            let now_ms = now_ms_for_signers.max(0) as u64;
             let record = match self.store.get_governance_proposal(proposal_id) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
@@ -1473,20 +1488,51 @@ where
                     record.status.as_str()
                 )));
             }
-            // INVARIANT TIMELOCK (G2) — refus tant que le délai n'est pas écoulé.
-            if now_ms < record.enact_after_ms {
-                return Ok(PutResult::Rejected(format!(
-                    "governance enact: timelock not elapsed (now={now_ms}, enact_after={})",
-                    record.enact_after_ms
-                )));
-            }
-            if let Err(e) = self
-                .store
-                .apply_config_update(&record.update, &wb.id, now_ms as i64)
-            {
-                return Ok(PutResult::Rejected(format!(
-                    "governance enact apply failed: {e}"
-                )));
+            // TIMELOCK (G2) + préavis re-dérivé : `pms_config::notice_elapsed`
+            // exige `enact_after` ET le préavis que la config COURANTE impose depuis
+            // l'annonce — une proposition instantanée devenue un desserrage parce
+            // que la config a bougé doit être re-proposée. Évalué sous le verrou
+            // d'écriture, sur la valeur exacte que l'enact modifie.
+            let notice_ok = |current: &pms_config::RuntimeConfig| {
+                pms_config::notice_elapsed(
+                    &record.update,
+                    current,
+                    record.tier,
+                    record.announced_at_ms,
+                    record.enact_after_ms,
+                    now_ms,
+                )
+                .map_err(|short| {
+                    if now_ms < record.enact_after_ms {
+                        format!(
+                            "governance enact: timelock not elapsed (now={now_ms}, enact_after={})",
+                            record.enact_after_ms
+                        )
+                    } else {
+                        format!(
+                            "governance enact: the config changed since the proposal; this \
+                             update now needs {}ms of notice from announcement \
+                             (now={now_ms}, due={}) — re-propose it",
+                            short.required_ms, short.due_ms
+                        )
+                    }
+                })
+            };
+            match self.store.apply_config_update_checked(
+                &record.update,
+                &wb.id,
+                now_ms as i64,
+                &notice_ok,
+            ) {
+                Ok(_) => {}
+                Err(pms_storage::ConfigApplyError::Refused(reason)) => {
+                    return Ok(PutResult::Rejected(reason));
+                }
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "governance enact apply failed: {e}"
+                    )));
+                }
             }
             if let Err(e) = self.store.set_governance_status(
                 proposal_id,

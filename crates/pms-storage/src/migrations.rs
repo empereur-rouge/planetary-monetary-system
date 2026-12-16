@@ -178,7 +178,17 @@ pub const CURRENT_VER: i64 = 17;
 // alors que le mode réseau, lui, se lève en 45 jours. Additif → MINOR, migration
 // auto, pas de wipe. (Mixed-version P2P : un nœud 3.23.x n'applique pas la
 // politique par actif — upgrade coordonné requis AVANT toute gravure.)
-pub const DAG_VERSION: &str = "3.26.0";
+// 3.26.0 → 3.27.0 (0.35.0 phase A1, fermeture du contournement du timelock) :
+// nouvelle RÈGLE DE CONSENSUS — un `PlainPayload::ConfigUpdate` BRUT n'est admis
+// que s'il RESSERRE (`governance_policy::direction == Tighten` : couper le mint,
+// fermer la boucle, baisser un plafond). Tout desserrage doit passer par
+// `GovernanceProposal` → timelock → `GovernanceEnact`. Aucun payload ni CF
+// nouveau (CURRENT_VER reste 17). Le serveur ne forge plus de `ConfigUpdate` brut
+// depuis v0.16.0 (`/admin/config` → propose/enact) et, avant, les changements de
+// config ne passaient pas par le DAG : aucun bloc brut de desserrage n'est attendu
+// dans un historique existant. MINOR, pas de wipe. (Mixed-version P2P : un nœud
+// 3.26.x ACCEPTERAIT un desserrage brut qu'un 3.27.x rejette — upgrade coordonné.)
+pub const DAG_VERSION: &str = "3.27.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

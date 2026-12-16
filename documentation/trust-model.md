@@ -1,8 +1,8 @@
 ---
 tags: [security, governance, trust-model]
 created: 2026-04-25
-updated: 2026-07-25
-version: v0.34.0
+updated: 2026-12-16
+version: v0.35.0
 ---
 
 # Trust Model — PMS Engine
@@ -196,9 +196,15 @@ DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
   d'envoyer ou de recevoir des fonds. Le freeze peut être levé via `Unfreeze`.
 - **Saisir des fonds** (`PlainPayload::Seize`) — transférer des UTXOs d'une
   adresse vers une adresse de la trésorerie.
-- **Modifier la politique de frais** (`PlainPayload::ConfigUpdate`) — changer
-  `fee_rate_bps`, `treasury_fee_bps`, `coordinator_fee_bps`, le seuil PoW, etc.
-  Hot-swap : prend effet immédiatement sur les blocs suivants.
+- **Modifier la politique de frais** (`fee_rate_bps`, `treasury_fee_bps`,
+  `coordinator_fee_bps`, le seuil PoW, etc.) — **uniquement par la gouvernance**
+  : `GovernanceProposal` annoncée, timelock (7/15/45 j selon le palier), puis
+  `GovernanceEnact`. Depuis v0.35.0 (phase A1), un bloc `PlainPayload::ConfigUpdate`
+  **brut** n'est accepté au consensus que s'il **resserre** (couper le mint,
+  fermer la boucle, baisser un plafond) ; tout desserrage brut est rejeté par
+  `persist_block`, donc aussi via `/submit/block` et le P2P. Avant cette version,
+  la clé Coordinator pouvait appliquer n'importe quel changement instantanément
+  par un bloc brut, timelock compris.
 - **Distribuer ou retenir les frais** — `perform_fee_distribution` est piloté
   par le Coordinator. Il peut, en théorie, ne jamais déclencher la distribution
   et accumuler les frais indéfiniment.

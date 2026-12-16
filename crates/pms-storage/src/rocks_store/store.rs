@@ -70,6 +70,8 @@ pub struct RocksStore {
     /// on every `persist_block()` call. Write-through on `set_runtime_config()`.
     pub(crate) runtime_config_cache:
         parking_lot::Mutex<Option<(std::time::Instant, pms_config::RuntimeConfig)>>,
+    /// Rend `apply_config_update_checked` atomique (cf. sa doc sur le trait).
+    pub(crate) config_write_lock: parking_lot::Mutex<()>,
     /// Politique de sponsorisation **pré-parsée** par asset (protocole 2.9).
     ///
     /// Le chemin de facturation la lit à chaque transaction sponsorisée. Sans
@@ -446,6 +448,7 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            config_write_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
@@ -624,6 +627,7 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            config_write_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),

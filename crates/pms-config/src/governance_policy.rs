@@ -143,13 +143,28 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
         // Si le couloir n'est pas encore gouverné (valeurs `None`, on retombe sur
         // le boot), on traite par défaut comme un DESSERRAGE : le premier passage
         // sous gouvernance prend le timelock plein (conservateur).
+        //
+        // Les QUATRE champs comptent (0.35.0 A1) : hausser le PLANCHER force une
+        // émission minimale plus forte (le taux effectif est clampé vers le haut),
+        // et changer la DURÉE d'epoch déplace l'index d'epoch — ce qui peut ouvrir
+        // un budget neuf immédiatement. Seul un couloir dont aucune borne ne monte
+        // ET dont l'epoch est inchangé est un resserrage.
         ConfigUpdate::SetEmissionCorridor {
             ceiling_bps,
+            floor_bps,
             target_bps,
-            ..
-        } => match (current.emission_ceiling_bps, current.emission_target_bps) {
-            (Some(cur_ceiling), Some(cur_target))
-                if *ceiling_bps <= cur_ceiling && *target_bps <= cur_target =>
+            epoch_duration_sec,
+        } => match (
+            current.emission_ceiling_bps,
+            current.emission_target_bps,
+            current.emission_floor_bps,
+            current.emission_epoch_duration_sec,
+        ) {
+            (Some(cur_ceiling), Some(cur_target), Some(cur_floor), Some(cur_epoch))
+                if *ceiling_bps <= cur_ceiling
+                    && *target_bps <= cur_target
+                    && *floor_bps <= cur_floor
+                    && *epoch_duration_sec == cur_epoch =>
             {
                 Direction::Tighten
             }
@@ -227,6 +242,51 @@ pub fn required_timelock_ms(
     }
 }
 
+/// Préavis manquant pour appliquer un changement maintenant (cf. [`notice_elapsed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeShortfall {
+    /// Préavis exigé par la config COURANTE (ms) — 0 si le changement resserre.
+    pub required_ms: u64,
+    /// Instant à partir duquel le changement pourra s'appliquer (ms epoch).
+    pub due_ms: u64,
+}
+
+/// LA règle d'application d'un changement de config, partagée par le bloc
+/// `ConfigUpdate` brut et le `GovernanceEnact` : un changement ne s'applique à
+/// `now_ms` que si le préavis exigé **par la config courante** est écoulé depuis
+/// son annonce, et jamais avant l'`enact_after` figé à la proposition.
+///
+/// `due = max(enact_after_ms, announced_at_ms + required_timelock_ms(update, current, tier))`
+///
+/// - **Bloc brut** : annoncé à l'instant (`announced_at = enact_after = now`),
+///   palier `min_tier(update)`. Comme chaque palier a une durée non nulle, il ne
+///   passe que si le changement **resserre** (préavis requis 0).
+/// - **Enact** : valeurs de la proposition. Une proposition instantanée devenue
+///   un desserrage parce que la config a bougé exige désormais le préavis plein
+///   depuis son annonce.
+///
+/// L'appelant évalue cette règle sur la config exacte qu'il va modifier, sous le
+/// verrou d'écriture (`ConfigStorage::apply_config_update_checked`).
+pub fn notice_elapsed(
+    update: &ConfigUpdate,
+    current: &RuntimeConfig,
+    tier: GovernanceTier,
+    announced_at_ms: u64,
+    enact_after_ms: u64,
+    now_ms: u64,
+) -> Result<(), NoticeShortfall> {
+    let required_ms = required_timelock_ms(update, current, tier);
+    let due_ms = enact_after_ms.max(announced_at_ms.saturating_add(required_ms));
+    if now_ms >= due_ms {
+        Ok(())
+    } else {
+        Err(NoticeShortfall {
+            required_ms,
+            due_ms,
+        })
+    }
+}
+
 /// Valide que le palier déclaré respecte le minimum du paramètre (table §2).
 ///
 /// Retourne `Err(message)` si `declared_tier < min_tier(update)` — le message
@@ -296,13 +356,53 @@ mod tests {
 
         // Direction : avec un couloir déjà gouverné (ceiling 1000, target 200) —
         // baisser ceiling ET target = tighten ; toute hausse = loosen.
+        // Un couloir gouverné a toujours ses QUATRE champs posés
+        // (`SetEmissionCorridor` les écrit ensemble).
         let mut c = cfg();
         c.emission_ceiling_bps = Some(1000);
         c.emission_target_bps = Some(200);
+        c.emission_floor_bps = Some(0);
+        c.emission_epoch_duration_sec = Some(86_400);
         assert_eq!(
             direction(&corridor(500, 100), &c),
             Direction::Tighten,
             "baisse ceiling+target = tighten"
+        );
+        // 0.35.0 A1 — hausser le PLANCHER force plus d'émission : desserrage,
+        // même si ceiling et target ne bougent pas (le taux effectif est clampé
+        // vers le haut par le plancher).
+        let raise_floor = ConfigUpdate::SetEmissionCorridor {
+            ceiling_bps: 1000,
+            floor_bps: 200,
+            target_bps: 200,
+            epoch_duration_sec: 86_400,
+        };
+        assert_eq!(
+            direction(&raise_floor, &c),
+            Direction::Loosen,
+            "hausse floor = loosen"
+        );
+        // Changer la durée d'epoch déplace l'index d'epoch (budget neuf possible
+        // tout de suite) : desserrage, même vers une durée plus longue.
+        let other_epoch = ConfigUpdate::SetEmissionCorridor {
+            ceiling_bps: 500,
+            floor_bps: 0,
+            target_bps: 100,
+            epoch_duration_sec: 172_800,
+        };
+        assert_eq!(
+            direction(&other_epoch, &c),
+            Direction::Loosen,
+            "changement d'epoch = loosen"
+        );
+        // Un couloir partiellement posé (champ manquant) ne peut pas être comparé
+        // borne à borne : défaut conservateur = loosen.
+        let mut partial = c.clone();
+        partial.emission_floor_bps = None;
+        assert_eq!(
+            direction(&corridor(500, 100), &partial),
+            Direction::Loosen,
+            "floor inconnu = loosen"
         );
         assert_eq!(
             direction(&corridor(2000, 200), &c),
@@ -324,7 +424,7 @@ mod tests {
             "first governance set = loosen"
         );
         println!(
-            "corridor: min_tier=Constitution; lower=Tighten, raise=Loosen, first-set=Loosen ✓"
+            "corridor: min_tier=Constitution; lower=Tighten, raise ceiling/target/floor=Loosen, epoch change=Loosen, first-set=Loosen ✓"
         );
     }
 
@@ -567,6 +667,53 @@ mod tests {
         );
         println!(
             "direction: mint_off=Tighten, mint_on=Loosen, maxmint↓=Tighten, maxmint↑=Loosen, fee=Loosen ✓"
+        );
+    }
+
+    #[test]
+    fn notice_elapsed_is_the_single_application_rule() {
+        const T: u64 = 1_800_000_000_000; // instant arbitraire (ms)
+        const DAY: u64 = 86_400_000;
+        let c = cfg();
+
+        // Bloc brut = annoncé à l'instant, palier minimum.
+        let raw = |u: &ConfigUpdate| notice_elapsed(u, &c, min_tier(u), T, T, T);
+        let mint_off = ConfigUpdate::SetMintEnabled { enabled: false };
+        let fee = ConfigUpdate::SetFeeRate { bps: 1 };
+        assert_eq!(raw(&mint_off), Ok(()), "raw tighten applies now");
+        assert_eq!(
+            raw(&fee),
+            Err(NoticeShortfall {
+                required_ms: 7 * DAY,
+                due_ms: T + 7 * DAY
+            }),
+            "raw loosen needs the Operator notice (7 d)"
+        );
+
+        // Enact d'un desserrage : refusé à J+6, accepté à J+7 pile.
+        let at = |now| notice_elapsed(&fee, &c, GovernanceTier::Operator, T, T + 7 * DAY, now);
+        assert!(at(T + 6 * DAY).is_err(), "before the timelock");
+        assert_eq!(at(T + 7 * DAY), Ok(()), "exactly at enact_after");
+
+        // Proposition instantanée (plafond posé à 50) devenue desserrage
+        // parce que la config a été abaissée à 5 : exige 45 j depuis l'annonce,
+        // même si son enact_after figé vaut l'annonce.
+        let mut lowered = cfg();
+        lowered.max_acceptors = Some(5);
+        let cap50 = ConfigUpdate::SetMaxAcceptors { max: Some(50) };
+        let stale = notice_elapsed(&cap50, &lowered, GovernanceTier::Constitution, T, T, T + DAY);
+        assert_eq!(
+            stale,
+            Err(NoticeShortfall {
+                required_ms: 45 * DAY,
+                due_ms: T + 45 * DAY
+            }),
+            "stale instant proposal now needs the full Constitution notice"
+        );
+        println!(
+            "notice_elapsed: raw tighten=Ok, raw fee={:?}, stale cap=50 → {:?} ✓",
+            raw(&fee),
+            stale
         );
     }
 

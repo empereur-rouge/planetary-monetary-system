@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-06-14
-updated: 2026-06-14
-version: v0.17.0
+updated: 2026-12-16
+version: v0.35.0
 ---
 
 # Gouvernance Timelock
@@ -38,6 +38,34 @@ Trois propriétés :
 **Seam clé** : un chemin DAG-ancré existait déjà (`PlainPayload::ConfigUpdate` →
 bloc → `apply_config_update` keyé par block id). La gouvernance le réutilise :
 `enact` appelle le **même** `apply_config_update` après expiration du délai.
+
+**Le chemin brut ne contourne plus le timelock (v0.35.0, phase A1).** Jusqu'à
+3.26.0, un `PlainPayload::ConfigUpdate` brut signé Coordinator était appliqué
+sans annonce ni délai : soumis via `/submit/block` ou le P2P, il levait le mode
+restreint ou changeait les frais instantanément. Désormais `persist_block`
+(arm 1.z) ne l'admet que si `governance_policy::direction(update, current) ==
+Tighten` — la même fonction qui fixe le timelock d'une proposition. Un desserrage
+brut est rejeté (`raw ConfigUpdate must tighten…`), un `BatchUpdate` mixte est
+rejeté en bloc, et une config illisible vaut refus (fail-closed). Les contrôles
+d'urgence (couper le mint, fermer la boucle) restent instantanés en brut.
+
+**Une seule règle d'application (v0.35.0) : `pms_config::notice_elapsed`.** Un
+changement s'applique à `now` seulement si
+`now ≥ max(enact_after, announced_at + required_timelock_ms(update, config_courante, tier))`.
+Le bloc brut est le cas « annoncé à l'instant, palier minimum » : comme chaque
+palier a une durée non nulle, il ne passe que s'il resserre. L'enact utilise les
+valeurs de la proposition : une proposition instantanée devenue un desserrage
+(la config a bougé entre-temps) doit être re-proposée. Les deux arms de
+`persist_block` évaluent cette règle dans
+`ConfigStorage::apply_config_update_checked`, qui fait lecture → contrôle →
+écriture → historique sous le verrou d'écriture de `RocksStore` ; un refus
+(`ConfigApplyError::Refused`) n'écrit rien.
+
+**Couloir d'émission.** `direction(SetEmissionCorridor)` compare les quatre
+champs : un plafond, une cible **ou un plancher** qui monte, ou une durée
+d'epoch qui change, est un desserrage.
+Tests : `raw_config_update_*` (`crates/pms-core/tests/governance_timelock_test.rs`)
+et `test_raw_config_update_cannot_bypass_timelock` (sandbox, via HTTP).
 
 **État (v0.15.0)** : P1a (cœur protocole + storage) + P1b (endpoints + e2e) livrés.
 À venir : P2 (asymétrie tighten-now/loosen-later + table palier-min par paramètre +

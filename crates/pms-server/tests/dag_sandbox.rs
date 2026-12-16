@@ -7504,6 +7504,24 @@ impl Sandbox {
             })
             .unwrap_or_default())
     }
+
+    /// POST un bloc déjà forgé sur `/submit/block` — le chemin sans handler
+    /// métier, même chokepoint que le P2P. Renvoie `(statut, raison)` : l'endpoint
+    /// répond en texte brut.
+    async fn submit_wire_block(
+        &self,
+        wb: &pms_wire::WireBlock,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        let resp = self
+            .client
+            .post(format!("{}/submit/block", self.base_url))
+            .json(wb)
+            .send()
+            .await
+            .context("submit/block")?;
+        let status = resp.status();
+        Ok((status, resp.text().await.unwrap_or_default()))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -12075,5 +12093,84 @@ async fn test_nft_transfer_accepts_equivalent_address_forms() -> Result<()> {
     );
 
     println!("\n✅ formes équivalentes acceptées, tiers toujours refusé");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A1 — un `ConfigUpdate` BRUT ne contourne plus le timelock
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Soumet un `ConfigUpdate` brut signé Coordinator via `/submit/block`.
+async fn submit_raw_config_update(
+    sandbox: &Sandbox,
+    update: pms_config::ConfigUpdate,
+) -> Result<(reqwest::StatusCode, String)> {
+    use pms_types::{PayloadEnvelope, PlainPayload};
+    let wb = forge_signed_wire_block_for_test(
+        sandbox.tips().await?,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet, // le Coordinator : la seule clé autorisée
+        0,
+        Some(PayloadEnvelope::Plain(PlainPayload::ConfigUpdate(update))),
+    );
+    sandbox.submit_wire_block(&wb).await
+}
+
+/// La clé Coordinator ne peut plus lever le mode restreint (45 j de préavis) ni
+/// changer les frais (7 j) par un bloc brut ; elle peut toujours COUPER le mint
+/// instantanément (contrôle d'urgence).
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_raw_config_update_cannot_bypass_timelock -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_raw_config_update_cannot_bypass_timelock() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+
+    // 1. Fermer la boucle par la vraie voie de gouvernance (resserrage, 0 ms).
+    enable_restricted_mode(&sandbox).await?;
+    let (_, acc) = sandbox.public_get("/v1/acceptors").await;
+    println!("[1] after governed close : restricted_mode = {}", acc["restricted_mode"]);
+    anyhow::ensure!(acc["restricted_mode"] == json!(true), "restricted mode must be on: {acc}");
+
+    // 2. Tenter de la rouvrir par un bloc brut → refusé, état inchangé.
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetRestrictedMode { enabled: false },
+    )
+    .await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, acc) = sandbox.public_get("/v1/acceptors").await;
+    println!("[2] raw lift             : {st} — {reason:?} ; restricted_mode = {}", acc["restricted_mode"]);
+    assert!(!st.is_success(), "raw lift must be refused, got {st}");
+    assert!(
+        reason.contains("raw ConfigUpdate must tighten"),
+        "refused for the timelock rule, got {reason:?}"
+    );
+    assert_eq!(acc["restricted_mode"], json!(true), "restricted mode must stay ON");
+
+    // 3. Tenter de changer les frais par un bloc brut → refusé, 300 bps gardés.
+    let (st, reason) =
+        submit_raw_config_update(&sandbox, pms_config::ConfigUpdate::SetFeeRate { bps: 1 }).await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, cfg) = sandbox.public_get("/v1/config").await;
+    let fee_bps = cfg["fee_rate_bps"].clone();
+    println!("[3] raw fee change       : {st} — {reason:?} ; fee_rate_bps = {fee_bps}");
+    assert!(!st.is_success(), "raw fee change must be refused, got {st}");
+    assert!(reason.contains("raw ConfigUpdate must tighten"), "got {reason:?}");
+    assert_eq!(fee_bps, json!(300), "fee rate must keep its default");
+
+    // 4. Couper le mint par un bloc brut → accepté (urgence instantanée).
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetMintEnabled { enabled: false },
+    )
+    .await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, cfg) = sandbox.public_get("/v1/config").await;
+    let mint_enabled = cfg["mint_enabled"].clone();
+    println!("[4] raw mint kill-switch : {st} — {reason:?} ; mint_enabled = {mint_enabled}");
+    assert!(st.is_success(), "an emergency tighten must be accepted, got {st} — {reason}");
+    assert_eq!(mint_enabled, json!(false), "mint must be off");
     Ok(())
 }

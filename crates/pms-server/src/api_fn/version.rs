@@ -321,6 +321,10 @@ mod tests {
         //          GET /v1/sponsor/allowlist/{asset_id} répond 404 sur un asset
         //          inconnu au lieu d'un « 200 count:0 » ; les mutations de
         //          politique apparaissent dans l'activité du pool).
-        assert_eq!(parsed.api_version, 52);
+        // v0.34.0: 52 → 56 (protocole 2.10 phases 2–5 : surface custodiale
+        //          fermée en mode restreint (code 3072), registre d'accepteurs
+        //          POST /admin/acceptors + GET /v1/acceptors, gravure
+        //          /v1/asset/transfer-policy{,/prepare}, plafond d'accepteurs).
+        assert_eq!(parsed.api_version, 56);
     }
 }
