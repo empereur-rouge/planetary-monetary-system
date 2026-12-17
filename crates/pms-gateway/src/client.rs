@@ -28,11 +28,25 @@ use serde::de::DeserializeOwned;
 /// déploiement (`scripts/deploy-*.sh`, garde `deploy_scripts_overwrite_xff`).
 /// Le gateway n'étant joignable QUE via Caddy (public) et le simulateur
 /// (interne, de confiance), forwarder le XFF est sûr sous cette condition.
-const FORWARDED_HEADERS: [HeaderName; 3] = [
+///
+/// 0.35.0 A5c : `X-Admin-Token` (seconde forme du token opérateur) et la preuve
+/// de propriétaire `X-PMS-Owner-{Pubkey,Ts,Sig}` sont transmis — sans eux,
+/// aucune lecture d'adresse ne passait sous `closed_loop`.
+const FORWARDED_HEADERS: [HeaderName; 7] = [
     AUTHORIZATION,
     HeaderName::from_static("x-api-key"),
+    HeaderName::from_static("x-admin-token"),
     HeaderName::from_static("x-forwarded-for"),
+    HeaderName::from_static(OWNER_PROOF_HEADERS[0]),
+    HeaderName::from_static(OWNER_PROOF_HEADERS[1]),
+    HeaderName::from_static(OWNER_PROOF_HEADERS[2]),
 ];
+
+/// Noms des en-têtes de la preuve de propriétaire des lectures `closed_loop`
+/// (engine : `api::read_gate::OWNER_*_HEADER`). Partagés par le forward et le
+/// CORS.
+pub(crate) const OWNER_PROOF_HEADERS: [&str; 3] =
+    ["x-pms-owner-pubkey", "x-pms-owner-ts", "x-pms-owner-sig"];
 
 /// Recopie sur `req` uniquement les headers de la whitelist [`FORWARDED_HEADERS`]
 /// présents dans `headers`. Tout autre header entrant (Cookie, Host client,
@@ -99,15 +113,6 @@ impl EngineClient {
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, reqwest::Error> {
         let url = format!("{}{}", self.base_url, path);
         self.http.get(&url).send().await?.json().await
-    }
-
-    pub async fn post<B: serde::Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T, reqwest::Error> {
-        let url = format!("{}{}", self.base_url, path);
-        self.http.post(&url).json(body).send().await?.json().await
     }
 
     /// Generic proxy — forwards any HTTP method to Engine.

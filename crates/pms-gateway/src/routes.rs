@@ -1,10 +1,9 @@
 use crate::health_checker::ServicesSnapshot;
 use crate::GatewayState;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::Json;
 use http::StatusCode;
-use pms_wire::WireBlock;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -30,135 +29,32 @@ pub async fn healthz(State(state): State<GatewayState>) -> impl IntoResponse {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct TipsResp {
-    tips: Vec<String>,
-}
-
-pub async fn get_tips(State(state): State<GatewayState>) -> impl IntoResponse {
-    match state.engine_client.get::<TipsResp>("/internal/tips").await {
-        Ok(resp) => (StatusCode::OK, Json(resp)),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(TipsResp { tips: vec![] })),
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct UtxoItem {
-    txid: String,
-    index: u32,
-    amount: String,
-    address: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct UtxosResp {
-    utxos: Vec<UtxoItem>,
-}
-
-pub async fn get_utxos(
-    State(state): State<GatewayState>,
-    Path(address): Path<String>,
-) -> impl IntoResponse {
-    let path = format!("/internal/utxos/{}", address);
-    match state.engine_client.get::<UtxosResp>(&path).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(UtxosResp { utxos: vec![] })),
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct BlockResp {
-    id: String,
-    parents: Vec<String>,
-    payload_json: Option<String>,
-    nonce: u64,
-}
-
-pub async fn get_block(
-    State(state): State<GatewayState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let path = format!("/internal/block/{}", id);
-    match state.engine_client.get::<Option<BlockResp>>(&path).await {
-        Ok(Some(resp)) => (StatusCode::OK, Json(Some(resp))),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(None)),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(None)),
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SubmitBlockReq {
-    block: WireBlock,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SubmitBlockResp {
-    status: String,
-    id: String,
-    reason: Option<String>,
-}
-
-pub async fn submit_block(
-    State(state): State<GatewayState>,
-    Json(req): Json<SubmitBlockReq>,
-) -> impl IntoResponse {
-    match state
-        .engine_client
-        .post::<_, SubmitBlockResp>("/internal/submit_block", &req)
-        .await
-    {
-        Ok(resp) => {
-            let status = match resp.status.as_str() {
-                "inserted" => StatusCode::CREATED,
-                "duplicate" => StatusCode::CONFLICT,
-                "rejected" => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(resp))
-        }
-        Err(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(SubmitBlockResp {
-                status: "gateway_error".into(),
-                id: String::new(),
-                reason: Some("Engine unreachable".into()),
-            }),
-        ),
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ConfigResp {
-    fee_rate_bps: u32,
-    base_fee: String,
-    coordinator_fee_bps: u32,
-    treasury_fee_bps: u32,
-}
-
-pub async fn get_config(State(state): State<GatewayState>) -> impl IntoResponse {
-    match state
-        .engine_client
-        .get::<ConfigResp>("/internal/config")
-        .await
-    {
-        Ok(resp) => (StatusCode::OK, Json(resp)),
-        Err(_) => (
-            StatusCode::BAD_GATEWAY,
-            Json(ConfigResp {
-                fee_rate_bps: 0,
-                base_fee: "0".into(),
-                coordinator_fee_bps: 0,
-                treasury_fee_bps: 0,
-            }),
-        ),
-    }
-}
-
 /// Returns the cached snapshot of all monitored infrastructure services.
 /// The snapshot is updated by the background health checker every ~20s.
 pub async fn services_status(State(state): State<GatewayState>) -> Json<ServicesSnapshot> {
     let snapshot = state.services_cache.read().await;
     Json(snapshot.clone())
+}
+
+/// Chemin que le gateway refuse de proxifier (0.35.0 A5c) : l'API interne de
+/// l'engine (`/internal/*`, sans auth, jamais destinée au public) et tout
+/// chemin à segment `.`/`..` ou encodé (`%2e`, `%2f`), qu'un client HTTP
+/// normaliserait vers `/internal/…` après notre contrôle.
+pub(crate) fn forbidden_upstream_path(path_and_query: &str) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or("");
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains('\\') {
+        return true;
+    }
+    if lower.split('/').any(|seg| seg == "." || seg == "..") {
+        return true;
+    }
+    let first = lower.trim_start_matches('/').split('/').next().unwrap_or("");
+    first == "internal"
+}
+
+fn not_found() -> axum::response::Response {
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
 /// Catch-all fallback: proxies any unmatched request to Engine.
@@ -175,6 +71,9 @@ pub async fn proxy_fallback(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or(original_uri.path());
+    if forbidden_upstream_path(path) {
+        return not_found();
+    }
 
     match state
         .engine_client
@@ -205,16 +104,19 @@ pub async fn proxy_stream(
     State(state): State<GatewayState>,
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     headers: http::HeaderMap,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let path = original_uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or(original_uri.path());
 
+    if forbidden_upstream_path(path) {
+        return not_found();
+    }
     match state.engine_client.proxy_stream(path, headers).await {
         Ok((status, body, content_type)) => {
             let ct = content_type.unwrap_or_else(|| "text/event-stream".to_string());
-            (status, [(http::header::CONTENT_TYPE, ct)], body)
+            (status, [(http::header::CONTENT_TYPE, ct)], body).into_response()
         }
         Err(e) => {
             tracing::warn!("Proxy STREAM {} failed: {:?}", path, e);
@@ -224,6 +126,7 @@ pub async fn proxy_stream(
                 [(http::header::CONTENT_TYPE, "text/plain".to_string())],
                 body,
             )
+                .into_response()
         }
     }
 }

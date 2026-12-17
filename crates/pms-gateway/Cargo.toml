@@ -35,4 +35,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 http = "1"
-pms-wire = { path = "../pms-wire" }
+
+[dev-dependencies]
+# Test de bout en bout du gateway devant le VRAI routeur engine sous
+# `closed_loop` (0.35.0 A5c) — pas de mock du boundary engine.
+pms-server = { path = "../pms-server" }
+pms-testkit = { path = "../pms-testkit" }
+pms-config = { path = "../pms-config" }
+pms-wallet = { path = "../pms-wallet" }
+pms-utils = { path = "../pms-utils" }

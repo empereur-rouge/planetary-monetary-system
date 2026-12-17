@@ -463,6 +463,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: [[p2p-network]] (authentification, correctif mTLS, `HelloAuth`),
   [[launch-profile]].
 
+### Fixed (phase A5c — le gateway ne sert plus de données lui-même)
+
+- **fix(gateway,security)**: `/v1/tips`, `/v1/utxos/{a}`, `/v1/blocks/{id}`,
+  `/submit/block` et `/v1/config` étaient servies par le gateway via
+  `/internal/*`, **sans transmettre aucun en-tête** : pointé sur le port
+  interne (sans auth), il donnait à n'importe qui les UTXOs d'une adresse et
+  les blocs bruts, hors de toute garde ; pointé sur le port public (compose
+  actuels), ces routes répondaient 502. Retirées : elles passent par le
+  fallback vers les routes publiques de l'engine, derrière ses gardes
+  (`/v1/blocks/{id}`, `/submit/block`, `/v1/config` à l'identique ; UTXOs :
+  `/v1/wallet/{a}/utxos` ; tips : `POST /v1/dag/tips`).
+- **fix(gateway)**: le fallback refuse (`404`, sans appel amont) `/internal/*`
+  et tout chemin à segment `.`/`..` ou encodé (`%2e`, `%2f`) — revue de A5c :
+  le fallback proxifiait aussi `/internal/*`, ouvert à tous avec
+  `docker-compose.vps.yml` (`ENGINE_URL` = port interne). Test
+  `internal_api_is_never_proxied` (l'engine compte ses requêtes : une seule,
+  `/v1/supply`, l'atteint).
+- **fix(gateway)**: `FORWARDED_HEADERS` transmet `X-Admin-Token` et la preuve
+  `X-PMS-Owner-{Pubkey,Ts,Sig}` ; le CORS restreint autorise `X-API-Key` et ces
+  en-têtes. Sans eux, aucune lecture d'adresse ne passait le gateway sous
+  `closed_loop`.
+- **chore(scripts)**: `verify_vps.sh`, `docker_test.sh` sondent
+  `/v1/governance/pending` (public dans tous les profils) au lieu de
+  `/v1/tips`.
+- **test**: `gateway_keeps_closed_loop_reads_gated` — le VRAI `build_app`
+  devant le VRAI routeur engine en `closed_loop` servi sur TCP : `1001`,
+  `1040`, `1060` transmis, alias UTXO retiré (`404`), preuve de propriétaire
+  traversant le proxy (`200`).
+- **docs**: [[gateway]].
+
+### Changed (revue `/simplify` de A5)
+
+- **refactor(api)**: cache anti-rejeu à plat (unicité en O(1) toutes clés
+  confondues, compteur par clé, purge des expirées toutes les 30 s au lieu d'un
+  balayage par requête) ; la garde reprend le `ReadPrincipal` posé par
+  `require_api_key` sans le cloner et n'authentifie plus en copiant les
+  en-têtes ; `LEDGER_READ_SCOPE` vit dans `api_keys` (une seule constante) ;
+  les lectures globales (nœuds, pairs, ledgers, bridge, debug) sont sous UNE
+  garde — une route ajoutée au groupe en hérite.
+- **refactor(p2p)**: une seule prise en charge de `HelloAuth` (avant comme
+  après la poignée de main).
+- **refactor(gateway)**: noms des en-têtes de preuve partagés entre le forward
+  et le CORS ; `EngineClient::post` et la dépendance `pms-wire`, devenus
+  morts, retirés. `nft/transfer/prepare` d'un token inconnu rend `404/3040`.
+- **docs(rustdoc)**: `api_keys::resolve_scope` (bloc `text`), lien privé de
+  `read_gate`. `pms-server` garde 10 liens cassés antérieurs, hors A5.
+- **non retenu** : passer l'attente `closed_loop` du TOML à `Server::new`
+  (≈ 15 sites d'appel), un amont distinct pour la santé du gateway, des
+  helpers testkit communs aux tests A5, un helper de hachage partagé avec
+  `/v1/register` et le bridge — à reprendre hors de cette phase.
+
 ### Fixed (les ledgers custom suivent `closed_loop` — trou commun à A3 et A4)
 
 - **fix(launch)**: les règles `closed_loop` du consensus lisent le profil dans la
