@@ -248,6 +248,14 @@ pub struct P2pConfig {
     pub allowed_peer_ips: Vec<String>,
     #[serde(default)]
     pub strict_whitelist: bool,
+    /// Clés publiques de nœud (secp256k1 SEC1 hex, celles que chaque nœud
+    /// annonce comme `node_id`) autorisées à se connecter en P2P **sous le
+    /// profil `closed_loop`** (0.35.0 A5b). Le pair doit PROUVER qu'il détient
+    /// la clé (`NetMsg::HelloAuth`, défi signé). Sous `closed_loop`, une liste
+    /// vide refuse tout pair (fail-closed) : un nœud isolé ne sert aucun bloc.
+    /// Sans effet en profil `open`.
+    #[serde(default)]
+    pub allowed_node_keys: Vec<String>,
 
     // ── Scaling limits (configurable since v0.5.9) ─────────────────────
     /// Maximum concurrent inbound P2P peer connections.
@@ -302,6 +310,7 @@ impl Default for P2pConfig {
             bind_addr: None,
             allowed_peer_ips: Vec::new(),
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: default_max_connections(),
             per_peer_queue_cap: default_per_peer_queue_cap(),
             max_orphans: default_max_orphans(),

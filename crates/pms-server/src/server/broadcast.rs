@@ -80,8 +80,11 @@ impl Server {
 
         // Send only to INBOUND peers - those are the connections where remotes are reading
         // Outbound connections are where WE read from, sending there would go nowhere
+        // Jamais avant la poignée de main ; sous `closed_loop`, jamais à un pair
+        // non prouvé (0.35.0 A5b).
+        let auth_required = self.p2p_auth_required();
         for pe in self.peers.iter() {
-            if pe.is_inbound {
+            if pe.is_inbound && pe.receives_broadcasts(auth_required) {
                 let _ = pe.tx.send(line.clone()).await;
             }
         }
@@ -98,8 +101,9 @@ impl Server {
         // Serialize once, share Arc<str> to all peers (O(1) clone per peer)
         let line: Arc<str> = serde_json::to_string(msg)?.into();
 
+        let auth_required = self.p2p_auth_required();
         for pe in self.peers.iter() {
-            if pe.key() == skip || !pe.is_inbound {
+            if pe.key() == skip || !pe.is_inbound || !pe.receives_broadcasts(auth_required) {
                 continue;
             }
             let _ = pe.tx.send(line.clone()).await;

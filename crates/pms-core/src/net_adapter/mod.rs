@@ -110,6 +110,10 @@ where
         let _ = self.ledger_id.set(ledger_id);
     }
 
+    fn closed_loop_status(&self) -> Result<bool> {
+        Ok(self.store.get_runtime_config()?.is_closed_loop())
+    }
+
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {
         self.do_top_tips(limit).await
     }

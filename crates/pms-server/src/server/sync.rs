@@ -116,6 +116,7 @@ impl Server {
                     node_id: self.node_id.clone(),
                     nonce: random::<u64>(),
                     ping_ms: PING_EVERY_MS,
+                    wants_auth: true,
                 },
             )
             .await;

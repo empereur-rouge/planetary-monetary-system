@@ -404,6 +404,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `1060`), [[trust-model]] (vérifiable publiquement en `open` seulement),
   [[payment-rail-integration]].
 
+### Added (phase A5b — le P2P n'est plus une seconde voie de lecture)
+
+- **fix(p2p,security)**: le `Hello` n'était pas signé (`node_id` simplement
+  déclaré), un `HelloAck{ok:true}` envoyé sans `Hello` suffisait à passer la
+  poignée de main, et toute socket entrante recevait les blocs diffusés, même
+  avant la poignée de main, jusqu'au timeout d'inactivité (60 s). Le serveur
+  TLS P2P n'exige pas de certificat client (pas de mTLS, contrairement à ce
+  que disait [[p2p-network]]).
+- **feat(p2p)**: preuve de possession de la clé de nœud.
+  `Hello.wants_auth` (`serde(default)`) demande au pair un
+  `NetMsg::HelloAuth { sig }` : sa signature sur
+  `server::p2p_auth_message(network_id, nonce de NOTRE Hello, son node_id,
+  NOTRE node_id)` — défi frais par connexion, vérifieur désigné, preuve
+  mutuelle. **Le dialer prouve le premier** ; le côté entrant ne signe
+  qu'après avoir vérifié la preuve du dialer. Revue de A5b : sans cet ordre ni
+  le vérifieur dans le message, un nœud autorisé signait le défi de n'importe
+  quel pair entrant et servait d'oracle — un attaquant relayait le défi d'une
+  victime et s'y faisait passer pour lui (test `a_relayed_proof_is_useless`,
+  rouge avec l'ancien ordre). Au plus 2 vérifications de preuve par
+  connexion (anti-DoS ECDSA) ; le statut `closed_loop` est relu au plus une
+  fois par seconde côté P2P (un passage en boucle fermée s'applique aux pairs
+  ≤ 1 s plus tard ; au démarrage, le TOML le couvre). Sous `closed_loop` (DAG du main,
+  ou TOML qui l'attend — `Server::expect_closed_loop`, posé par `bin/main.rs` ;
+  illisible ⇒ oui) : la clé doit figurer dans le nouveau
+  **`[p2p] allowed_node_keys`** (`HelloAck{ok:false, "node key not allowed"}`
+  sinon), la poignée de main ne s'achève que sur une preuve valide, une liste
+  vide refuse tout pair (fail-closed), et un pair non prouvé qui envoie autre
+  chose que `Ping`/`Pong` est déconnecté — y compris si le profil change
+  après sa connexion.
+- **fix(p2p)** (tous profils): aucune diffusion à un pair avant sa poignée de
+  main (`PeerState::{handshaked, authenticated}`,
+  `receives_broadcasts`) ; avant la poignée de main, le délai de lecture est
+  le délai de handshake (1,5 s).
+- **feat(interface)**: `NetDagAdapter::closed_loop_status` (défaut
+  `Ok(false)`, implémenté par `CoreAdapter` sur la config de son store).
+- **compat**: en profil `open`, la poignée de main historique (sans
+  `wants_auth`, ni preuve) est inchangée ; un nœud ancien qui reçoit
+  `HelloAuth` n'y voit qu'une ligne non parsée (tolérée). `Hello.proto` reste
+  `1` et `Network.protocol_version` n'est **pas** bumpé : il est aussi porté
+  par chaque bloc (`WireMeta`) et le changer invaliderait l'historique ; le
+  changement de message est additif.
+- **chore(config)**: `allowed_node_keys = []` documenté dans
+  `config.mainnet.toml` et `config.prod.template.toml` (Coordinator seul :
+  aucun pair, c'est voulu).
+- **résidus connus (hors A5b)** : le listener TLS ne consulte pas
+  `strict_whitelist` (IP) ; `max_connections` n'est pas réellement appliqué
+  (permis relâché dès les tâches lancées) ; l'état des pairs est indexé par
+  `SocketAddr` (deux connexions vers la même adresse partagent une entrée) ;
+  `GetBlocks` ne plafonne pas le nombre d'ids servis — tous antérieurs, à
+  traiter avec B7.
+- **test**: `pms-server/tests/p2p_closed_loop.rs` (8 tests, vrai `Server::run`
+  sur TCP et RocksDB, entrée en `closed_loop` par un `ConfigUpdate` brut signé
+  Coordinator, clients bruts message par message). `p2p_auth_required`
+  neutralisé ⇒ 4 tests sur 6 rouges (les deux autres prouvent ce qui vaut dans
+  tous les profils). Nouveau helper testkit `spawn_node_rocks_with_p2p`
+  (config `[p2p]` imposée).
+- **docs**: [[p2p-network]] (authentification, correctif mTLS, `HelloAuth`),
+  [[launch-profile]].
+
 ### Fixed (les ledgers custom suivent `closed_loop` — trou commun à A3 et A4)
 
 - **fix(launch)**: les règles `closed_loop` du consensus lisent le profil dans la

@@ -114,8 +114,11 @@ une **classe**, posée une seule fois dans `build_ledger_scoped_routes` /
   clé API (`PMS_API_KEY`) et, pour les données d'un utilisateur, soit signer la
   preuve avec la clé de cet utilisateur, soit détenir une clé `ledger_read` —
   ce qui en fait un opérateur.
-- **Ce que A5a ne ferme pas encore** : le P2P (A5b) et les routes typées du
-  gateway (A5c).
+- **P2P (A5b)** : sous `closed_loop`, seuls les nœuds de
+  `[p2p] allowed_node_keys` qui prouvent leur clé (`HelloAuth`, défi signé)
+  reçoivent ou demandent des blocs ; liste vide = aucun pair. Voir
+  [[p2p-network]].
+- **Ce que A5b ne ferme pas encore** : les routes typées du gateway (A5c).
 
 ### Ledgers custom
 
@@ -257,6 +260,7 @@ curl -X POST /admin/governance/propose -d '{
 | `test_boot_guard_aligns_a_ledger_left_open` | `pms-server/tests/dag_sandbox.rs` | ledger jamais aligné sous un main fermé : le vrai garde de démarrage l'aligne, second passage sans effet |
 | `genesis_is_refused_outside_the_main_ledger` | `pms-core/tests/closed_loop_emission_test.rs` | même bloc : refusé sur eden, accepté sur main |
 | `closed_loop_gates_public_and_raw_reads`, `closed_loop_per_address_reads_need_the_owner`, `dev_empty_key_store_opens_nothing_under_closed_loop`, `open_profile_keeps_reads_as_before` | `pms-server/tests/closed_loop_reads.rs` | vrai routeur, vraies clés : codes 1001/1002/1040/1060/4001/4002/1050, profil `open` inchangé |
+| `p2p_closed_loop` (8 tests) | `pms-server/tests/p2p_closed_loop.rs` | vrai serveur P2P : clé hors liste, usurpation, relais de défi, raccourci `HelloAck`, socket muette, preuve mutuelle, liste vide, deux vrais nœuds |
 | `test_closed_loop_reads_over_http` | `pms-server/tests/dag_sandbox.rs` | vrai serveur TCP, `/l/eden/…` : preuve signée sur le chemin interne refusée, bonne preuve → les 7 EDN / 10 PMS |
 
 ### Vérification de bout en bout sur le vrai binaire

@@ -268,6 +268,7 @@ async fn test_automated_fee_distribution() {
             bind_addr: Some("127.0.0.1:0".to_string()),
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,

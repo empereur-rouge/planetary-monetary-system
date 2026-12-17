@@ -51,6 +51,11 @@ allow_insecure_tls = true
 known_peers = ""
 allowed_peer_ips = []
 strict_whitelist = false
+# Sous [launch] profile = "closed_loop" (0.35.0 A5b) : seuls ces nœuds, qui
+# PROUVENT détenir leur clé (HelloAuth), sont servis en P2P. Vide = aucun pair
+# (fail-closed) — normal pour un Coordinator seul. Valeur : la clé publique de
+# nœud (hex SEC1) que chaque suiveur annonce comme node_id.
+allowed_node_keys = []
 max_connections = 256
 per_peer_queue_cap = 2000
 max_orphans = 2000

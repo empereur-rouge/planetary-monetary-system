@@ -49,6 +49,17 @@ pub struct Server {
     pub(super) broadcast_tx: mpsc::Sender<String>,
     pub(super) allowed_peer_ips: Vec<String>,
     pub(super) strict_whitelist: bool,
+    /// Clés de nœud autorisées sous `closed_loop` (minuscules), cf.
+    /// `P2pConfig::allowed_node_keys` et [`Server::p2p_auth_required`].
+    pub(super) allowed_node_keys: Vec<String>,
+    /// Le TOML attend `closed_loop` (`[launch] profile`) : l'authentification
+    /// des pairs est exigée avant même que le DAG l'ait adopté (suiveur pas
+    /// encore synchronisé). Posé par [`Server::expect_closed_loop`].
+    expect_closed_loop: std::sync::atomic::AtomicBool,
+    /// Dernière lecture du statut `closed_loop` du DAG (instant, valeur) :
+    /// [`Server::p2p_auth_required`] est appelé à chaque message d'un pair non
+    /// prouvé et à chaque diffusion ; relu au plus une fois par seconde.
+    auth_status_cache: parking_lot::Mutex<Option<(Instant, bool)>>,
     /// Multi-ledger manager (optional). When present, P2P routes blocks
     /// to the correct ledger based on `network_id` in WireBlock metadata.
     pub(super) ledger_mgr: Option<Arc<pms_ledger::LedgerManager>>,
@@ -78,6 +89,18 @@ pub(super) struct PeerState {
     pub(super) parse_errors: u32,
     /// True if peer connected to us (inbound), false if we connected to them (outbound)
     pub(super) is_inbound: bool,
+    /// Poignée de main terminée. Avant, le pair ne reçoit AUCUNE diffusion
+    /// (0.35.0 A5b : une socket muette recevait les blocs jusqu'au timeout).
+    pub(super) handshaked: bool,
+    /// Le pair a prouvé détenir une clé de `allowed_node_keys` (`HelloAuth`).
+    pub(super) authenticated: bool,
+}
+
+impl PeerState {
+    /// Ce pair doit-il recevoir les diffusions de blocs ?
+    pub(super) fn receives_broadcasts(&self, auth_required: bool) -> bool {
+        self.handshaked && (self.authenticated || !auth_required)
+    }
 }
 
 impl Server {
@@ -112,6 +135,9 @@ impl Server {
             broadcast_tx,
             allowed_peer_ips: p2p_config.allowed_peer_ips.clone(),
             strict_whitelist: p2p_config.strict_whitelist,
+            allowed_node_keys: normalize_node_keys(&p2p_config.allowed_node_keys),
+            expect_closed_loop: std::sync::atomic::AtomicBool::new(false),
+            auth_status_cache: parking_lot::Mutex::new(None),
             ledger_mgr,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections)),
             max_connections,
@@ -163,6 +189,9 @@ impl Server {
             broadcast_tx,
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
+            expect_closed_loop: std::sync::atomic::AtomicBool::new(false),
+            auth_status_cache: parking_lot::Mutex::new(None),
             ledger_mgr: None,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(defaults.max_connections)),
             max_connections: defaults.max_connections,
@@ -283,6 +312,40 @@ impl Server {
         self.peers.iter().map(|p| p.key().to_string()).collect()
     }
 
+    /// Sous le profil `closed_loop`, tout pair doit prouver une clé de
+    /// `allowed_node_keys` avant de recevoir ou demander un bloc (0.35.0 A5b).
+    /// Lu sur le ledger de l'adapter du serveur (le main) ; une config
+    /// illisible vaut `closed_loop` (fail-closed).
+    pub(super) fn p2p_auth_required(&self) -> bool {
+        if self.expect_closed_loop.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let mut cache = self.auth_status_cache.lock();
+        if let Some((at, v)) = *cache {
+            if at.elapsed() < AUTH_STATUS_TTL {
+                return v;
+            }
+        }
+        // Illisible ⇒ exigé (fail-closed).
+        let v = self.adapter.closed_loop_status().unwrap_or(true);
+        *cache = Some((Instant::now(), v));
+        v
+    }
+
+    /// Déclare que le TOML attend `closed_loop` : le P2P exige alors la preuve
+    /// des pairs dès le démarrage, quel que soit l'état du DAG. À appeler avant
+    /// `run` (`bin/main.rs`).
+    pub fn expect_closed_loop(&self, expected: bool) {
+        self.expect_closed_loop
+            .store(expected, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `node_key` figure-t-elle dans `allowed_node_keys` (casse ignorée) ?
+    pub(super) fn node_key_allowed(&self, node_key: &str) -> bool {
+        let k = node_key.trim().to_ascii_lowercase();
+        self.allowed_node_keys.iter().any(|a| *a == k)
+    }
+
     pub(super) fn is_peer_allowed(&self, addr: &SocketAddr) -> bool {
         if self.allowed_peer_ips.is_empty() {
             return true;
@@ -292,4 +355,50 @@ impl Server {
             .iter()
             .any(|allowed| allowed == &ip_str || allowed == "*")
     }
+}
+
+/// Durée de validité de la lecture du statut `closed_loop` côté P2P : un
+/// passage en boucle fermée s'applique aux pairs au plus 1 s plus tard.
+const AUTH_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Clés de nœud normalisées (minuscules, sans espaces, vides retirées).
+fn normalize_node_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// Message que signe un nœud pour prouver détenir la clé `node_id` qu'il
+/// annonce (`NetMsg::HelloAuth`, 0.35.0 A5b). Lie le réseau, le défi (`nonce`
+/// du `Hello` envoyé par le VÉRIFIEUR, frais à chaque connexion), la clé
+/// prouvée ET le vérifieur : une preuve ne se rejoue ni sur une autre
+/// connexion, ni sur un autre réseau, ni auprès d'un autre nœud.
+///
+/// # Examples
+///
+/// ```
+/// use pms_server::server::p2p_auth_message;
+/// let a = p2p_auth_message("pms-testnet-v1", 7, "04ab", "04cd");
+/// assert_ne!(a, p2p_auth_message("pms-testnet-v1", 8, "04ab", "04cd"), "the challenge is bound");
+/// assert_ne!(a, p2p_auth_message("pms-testnet-v1", 7, "04ab", "04ef"), "the verifier is bound");
+/// assert_eq!(a.len(), 64);
+/// ```
+pub fn p2p_auth_message(
+    network_id: &str,
+    challenge_nonce: u64,
+    prover_id: &str,
+    verifier_id: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"PMS_P2P_AUTH_v1|");
+    h.update(network_id.as_bytes());
+    h.update(b"|");
+    h.update(challenge_nonce.to_le_bytes());
+    h.update(b"|");
+    h.update(prover_id.trim().to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update(verifier_id.trim().to_ascii_lowercase().as_bytes());
+    hex::encode(h.finalize())
 }

@@ -351,4 +351,14 @@ pub trait NetDagAdapter: Send + Sync {
     /// seule affectation : un second appel est ignoré. Non appelé = moteur à un
     /// seul ledger, donc le main. No-op par défaut pour les mocks.
     fn set_ledger_id(&self, _ledger_id: String) {}
+
+    /// Le ledger de cet adapter est-il sous le profil `closed_loop` ?
+    ///
+    /// Lu par le serveur P2P pour exiger l'authentification des pairs
+    /// (0.35.0 A5b). Une erreur doit être traitée comme `closed_loop`
+    /// (fail-closed) par l'appelant. Défaut `Ok(false)` pour les adapters de
+    /// test qui n'ont pas de config.
+    fn closed_loop_status(&self) -> Result<bool> {
+        Ok(false)
+    }
 }

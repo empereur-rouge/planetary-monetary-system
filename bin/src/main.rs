@@ -225,6 +225,10 @@ async fn main() -> Result<()> {
         &settings.p2p,
         Some(ledger_mgr.clone()),
     );
+    // 0.35.0 A5b : sous `closed_loop`, seuls les pairs de
+    // `[p2p] allowed_node_keys` qui PROUVENT leur clé sont servis. Le TOML qui
+    // attend `closed_loop` suffit (suiveur pas encore synchronisé).
+    srv.expect_closed_loop(settings.launch.profile == Some(pms_config::LaunchProfile::ClosedLoop));
 
     // Capture admin_token before move
     let admin_api_token = settings.auth.admin_api_token.clone();
