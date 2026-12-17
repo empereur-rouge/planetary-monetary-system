@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
 use pms_server::api::{
     AppState, FeePoolRefundSink, build_api_router, spawn_fee_distributor_task,
-    spawn_sponsor_settlement_task,
+    spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use pms_server::stats::Stats;
 use pms_server::{Server, resolve_admin_token};
@@ -83,6 +83,10 @@ struct Sandbox {
     p2p_addr: Option<String>,
     /// Cluster index (0 = coordinator, ≥1 = follower). `None` for single-engine.
     cluster_idx: Option<usize>,
+    /// L'`AppState` du ledger main, pour appeler en direct une fonction du
+    /// moteur que seul le démarrage ou une tâche de fond invoque
+    /// (ex. `launch_guard::enforce_launch_profile`).
+    state: AppState,
 }
 
 impl Sandbox {
@@ -210,7 +214,7 @@ impl Sandbox {
         network_id: &str,
         prefix: &str,
         symbol: &str,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let (status, body) = self
             .admin_post(
                 "/admin/ledgers/create",
@@ -230,7 +234,7 @@ impl Sandbox {
             status,
             body
         );
-        Ok(())
+        Ok(body)
     }
 
     /// Deposit PMS into a ledger's gas pool.
@@ -639,6 +643,7 @@ async fn boot_sandbox() -> Result<Sandbox> {
     // ── 11. Spawn fee distributor task (2s interval) ─────────────────
     spawn_fee_distributor_task(state.clone());
     spawn_sponsor_settlement_task(state.clone());
+    spawn_ledger_profile_sync_task(state.clone());
 
     // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
     if let Some(bus) = main_event_bus {
@@ -659,7 +664,7 @@ async fn boot_sandbox() -> Result<Sandbox> {
     }
 
     // ── 13. Build router + bind to random port ───────────────────────
-    let app = build_api_router(state, &settings);
+    let app = build_api_router(state.clone(), &settings);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let base_url = format!("http://{}", addr);
@@ -729,6 +734,7 @@ async fn boot_sandbox() -> Result<Sandbox> {
     println!();
 
     Ok(Sandbox {
+        state,
         base_url,
         client,
         admin_wallet,
@@ -4022,6 +4028,7 @@ async fn boot_one_engine(
     if idx == 0 {
         spawn_fee_distributor_task(state.clone());
         spawn_sponsor_settlement_task(state.clone());
+        spawn_ledger_profile_sync_task(state.clone());
         if let Some(bus) = main_event_bus {
             // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
             // Sans elle, la 2e requête d'activité sur une adresse renvoie la
@@ -4038,7 +4045,7 @@ async fn boot_one_engine(
         }
     }
 
-    let app = build_api_router(state, &settings);
+    let app = build_api_router(state.clone(), &settings);
     let api_listener = tokio::net::TcpListener::bind(&format!("127.0.0.1:{api_port}")).await?;
     let bound = api_listener.local_addr()?;
     let base_url = format!("http://{}", bound);
@@ -4085,6 +4092,7 @@ async fn boot_one_engine(
     );
 
     Ok(Sandbox {
+        state,
         base_url,
         client,
         admin_wallet: admin_wallet.clone(),
@@ -7493,7 +7501,12 @@ impl Sandbox {
 
     /// Current DAG tips (parents for a hand-forged block).
     async fn tips(&self) -> Result<Vec<String>> {
-        let (st, body) = self.post(None, "/v1/dag/tips", json!({ "limit": 1 })).await;
+        self.tips_on(None).await
+    }
+
+    /// Tips du ledger `ledger` (`None` = main).
+    async fn tips_on(&self, ledger: Option<&str>) -> Result<Vec<String>> {
+        let (st, body) = self.post(ledger, "/v1/dag/tips", json!({ "limit": 1 })).await;
         anyhow::ensure!(st.is_success(), "tips failed: {st} {body}");
         Ok(body
             .as_array()
@@ -7510,11 +7523,16 @@ impl Sandbox {
     /// répond en texte brut.
     async fn submit_wire_block(
         &self,
+        ledger: Option<&str>,
         wb: &pms_wire::WireBlock,
     ) -> Result<(reqwest::StatusCode, String)> {
+        let url = match ledger {
+            Some(lid) => format!("{}/l/{lid}/submit/block", self.base_url),
+            None => format!("{}/submit/block", self.base_url),
+        };
         let resp = self
             .client
-            .post(format!("{}/submit/block", self.base_url))
+            .post(url)
             .json(wb)
             .send()
             .await
@@ -12115,14 +12133,24 @@ async fn submit_raw_plain(
     sandbox: &Sandbox,
     payload: pms_types::PlainPayload,
 ) -> Result<(reqwest::StatusCode, String)> {
+    submit_raw_plain_on(sandbox, None, payload).await
+}
+
+/// [`submit_raw_plain`] sur le ledger `ledger` (`None` = main), au-dessus de
+/// ses tips. L'endpoint attend le `network_id` du nœud.
+async fn submit_raw_plain_on(
+    sandbox: &Sandbox,
+    ledger: Option<&str>,
+    payload: pms_types::PlainPayload,
+) -> Result<(reqwest::StatusCode, String)> {
     let wb = forge_signed_wire_block_for_test(
-        sandbox.tips().await?,
+        sandbox.tips_on(ledger).await?,
         &sandbox.wire_meta,
         &sandbox.admin_wallet, // le Coordinator : la seule clé autorisée
         0,
         Some(pms_types::PayloadEnvelope::Plain(payload)),
     );
-    sandbox.submit_wire_block(&wb).await
+    sandbox.submit_wire_block(ledger, &wb).await
 }
 
 /// Fait entrer le réseau en `closed_loop` (resserrage instantané, par
@@ -12458,5 +12486,160 @@ async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> 
         reason.contains("not another registered internal ledger"),
         "refused by the internal-bridge rule: {reason}"
     );
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 — les ledgers custom suivent le `closed_loop` du main, dans leur DAG
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Profil de lancement lu sur `/l/{ledger}/v1/config` (la config de CE ledger).
+async fn ledger_launch_profile(sandbox: &Sandbox, ledger: &str) -> String {
+    let (_, body) = sandbox.public_get(&format!("/l/{ledger}/v1/config")).await;
+    body["launch_profile"].as_str().unwrap_or("?").to_string()
+}
+
+/// Attend (≤ 5 s) que `ledger` soit en `closed_loop` : l'alignement est fait par
+/// la tâche du Coordinator, réveillée par l'événement du consensus.
+async fn wait_ledger_closed(sandbox: &Sandbox, ledger: &str) -> String {
+    let mut profile = String::new();
+    for _ in 0..50 {
+        profile = ledger_launch_profile(sandbox, ledger).await;
+        if profile == "closed_loop" {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    profile
+}
+
+/// Quand le main entre en `closed_loop` (par `/admin/config` ou par un
+/// `ConfigUpdate` BRUT, sans handler), chaque ledger custom y entre aussi, par un
+/// bloc de gouvernance dans SON propre DAG ; ses règles de consensus
+/// s'appliquent alors aux blocs bruts. Un ledger créé ensuite naît en
+/// `closed_loop`.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_custom_ledgers_follow_closed_loop -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_custom_ledgers_follow_closed_loop() -> Result<()> {
+    use pms_types::{PlainPayload, Transaction, TxOutput};
+    let sandbox = boot_sandbox().await?;
+    let someone = Wallet::generate().get_address("8e");
+    let unclaimed_mint = || PlainPayload::Mint {
+        outputs: vec![TxOutput::new(someone.clone(), "5".to_string(), None)],
+        claim: None,
+    };
+
+    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    let before = ledger_launch_profile(&sandbox, "eden").await;
+    println!("[before] main open → eden launch_profile = {before}");
+    assert_eq!(before, "open");
+
+    // Un ledger encore ouvert accepte un mint natif brut sans voie.
+    let (st, reason) = submit_raw_plain_on(&sandbox, Some("eden"), unclaimed_mint()).await?;
+    println!("[before] raw Mint 5 (no claim) on eden → {st} {reason:?}");
+    assert!(st.is_success(), "an open ledger accepts it: {st} {reason}");
+
+    // ── le main entre en boucle fermée par un bloc BRUT : eden suit ──
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetLaunchProfile {
+            profile: pms_config::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
+        },
+    )
+    .await?;
+    println!("[raw] SetLaunchProfile(closed_loop) on main via /submit/block → {st} {reason:?}");
+    assert!(st.is_success(), "{st} {reason}");
+    let after = wait_ledger_closed(&sandbox, "eden").await;
+    println!("[after] main closed_loop → eden launch_profile = {after}");
+    assert_eq!(after, "closed_loop");
+    let (_, eden_history) = sandbox.public_get("/l/eden/v1/governance/history").await;
+    println!("[after] eden governance history = {eden_history}");
+    assert_eq!(
+        eden_history["history"][0]["update"]["SetLaunchProfile"]["profile"],
+        json!("closed_loop"),
+        "eden's own DAG records the governance block"
+    );
+    assert_eq!(eden_history["history"][0]["status"], json!("enacted"));
+
+    // ── les règles closed_loop s'appliquent aux blocs bruts d'eden ──
+    let (st, reason) = submit_raw_plain_on(&sandbox, Some("eden"), unclaimed_mint()).await?;
+    println!("[after] raw Mint 5 (no claim) on eden → {st} {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("must declare its emission claim"), "{reason}");
+
+    let (st, reason) = submit_raw_plain_on(
+        &sandbox,
+        Some("eden"),
+        PlainPayload::MarketSettle {
+            tx: Transaction { inputs: vec![], outputs: vec![], fee: "0".into(), unlocks: vec![] },
+            asset_sold: "edenite".into(),
+            quantity: "1".into(),
+            price_asset: None,
+            price: "1".into(),
+            seller: someone.clone(),
+            buyer: someone.clone(),
+        },
+    )
+    .await?;
+    println!("[after] raw fungible MarketSettle on eden → {st} {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("may only sell items"), "{reason}");
+
+    // ── un ledger créé sous closed_loop naît fermé ──
+    let body = sandbox.create_ledger("late", "late-net", "late", "LTE").await?;
+    println!("[create] ledger 'late' under closed_loop → {body}");
+    assert_eq!(body["ledger"]["launch_profile"], json!("closed_loop"));
+    assert_eq!(ledger_launch_profile(&sandbox, "late").await, "closed_loop");
+    Ok(())
+}
+
+/// Un ledger présent dans le gestionnaire mais jamais aligné (cas d'un ledger
+/// restauré au démarrage, ou d'un événement perdu) alors que le main est déjà
+/// en `closed_loop` : le vrai garde de démarrage (`enforce_launch_profile`,
+/// celui de `serve_api`) l'y fait entrer ; un second passage ne forge plus rien.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_boot_guard_aligns_a_ledger_left_open -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_boot_guard_aligns_a_ledger_left_open() -> Result<()> {
+    use pms_server::api::launch_guard::{enforce_launch_profile, sync_ledger_profiles};
+    let sandbox = boot_sandbox().await?;
+    enter_closed_loop(&sandbox).await?;
+
+    // Ajout direct au gestionnaire : ni handler de création, ni événement.
+    let mgr = sandbox.state.ledger_mgr.clone().context("multi-ledger sandbox")?;
+    mgr.add_ledger(pms_config::LedgerDef {
+        id: "restored".into(),
+        network_id: "restored-net".into(),
+        prefix: "restored".into(),
+        protocol_version: 1,
+        tip_limit: None,
+        fees: None,
+        validation: None,
+        owner_pubkey: None,
+        owner_x25519_pubkey: None,
+        symbol: Some("RST".into()),
+    })
+    .await?;
+    let before = ledger_launch_profile(&sandbox, "restored").await;
+    println!("[before] main closed_loop, ledger added without alignment → {before}");
+    assert_eq!(before, "open");
+
+    // Le démarrage, avec un TOML qui attend `closed_loop`.
+    let mut settings = (*sandbox.state.settings).clone();
+    settings.launch.profile = Some(pms_config::LaunchProfile::ClosedLoop);
+    enforce_launch_profile(&sandbox.state, &settings).await?;
+    let after = ledger_launch_profile(&sandbox, "restored").await;
+    println!("[boot] enforce_launch_profile → restored = {after}");
+    assert_eq!(after, "closed_loop");
+
+    let again = sync_ledger_profiles(&sandbox.state).await?;
+    println!("[again] sync_ledger_profiles → adopted={:?} waiting={:?}", again.adopted, again.waiting);
+    assert!(again.adopted.is_empty() && again.waiting.is_empty());
     Ok(())
 }

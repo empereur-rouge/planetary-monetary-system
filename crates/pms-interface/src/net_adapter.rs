@@ -344,4 +344,11 @@ pub trait NetDagAdapter: Send + Sync {
     /// resolver wired rejects them (fail-closed; see `CoreAdapter`).
     /// (audit rang 3, B3)
     fn set_bridge_resolver(&self, _resolver: Arc<dyn BridgeLockResolver>, _ledger_id: String) {}
+
+    /// Donne à l'adapter l'identifiant de SON ledger, à la construction
+    /// (`LedgerInstance::bootstrap`), avant tout bloc. Les règles de consensus
+    /// propres au ledger main (genèse `closed_loop`, 0.35.0) en dépendent. Une
+    /// seule affectation : un second appel est ignoré. Non appelé = moteur à un
+    /// seul ledger, donc le main. No-op par défaut pour les mocks.
+    fn set_ledger_id(&self, _ledger_id: String) {}
 }

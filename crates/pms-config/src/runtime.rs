@@ -232,7 +232,7 @@ pub struct RuntimeConfig {
     /// que les régimes d'exclusion regardent (réseau limité, actif en boucle
     /// fermée) : le **droit du porteur**, pas l'état d'un serveur à un instant t.
     ///
-    /// D'où l'asymétrie, câblée dans [`crate::governance_policy`] :
+    /// D'où l'asymétrie, câblée dans `governance_policy` :
     /// - **activer** le mode restreint = resserrage ⇒ **instantané** ;
     /// - **le lever** = desserrage ⇒ palier `Constitution`, soit **45 jours**
     ///   de préavis public, ancré dans le DAG, que le protocole refuse

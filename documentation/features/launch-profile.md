@@ -68,6 +68,29 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 - **Pas de rémunération de la détention.** Le démurrage est opt-in par actif et
   vaut `None` par défaut (tokens et classes SFT) ; `holder_rewards` est interdit.
 
+### Ledgers custom
+
+Chaque ledger porte son profil dans **son propre DAG**, et son consensus ne lit
+que celui-là (un suiveur qui rejoue un ledger obtient le même verdict, quel que
+soit l'état courant du main). Quand le main est en `closed_loop`, le Coordinator
+y fait entrer chaque ledger custom par la même voie que le main — proposition
+`Constitution` + enact sur ce ledger, visibles dans
+`GET /l/{id}/v1/governance/history` :
+
+| Quand | Où |
+|---|---|
+| au démarrage, après l'adoption du main ; refus de démarrer si un ledger ne peut pas suivre | `enforce_launch_profile` → `sync_ledger_profiles` |
+| dès que le profil du main change, par n'importe quel chemin (`ConfigUpdate` brut, enact, synchro) | événement `PmsEvent::LaunchProfileChanged` (émis par `CoreAdapter::note_launch_profile_change`) → `spawn_ledger_profile_sync_task` |
+| à la création d'un ledger (`POST /admin/ledgers/create` renvoie `ledger.launch_profile` ; `500` si l'alignement échoue) | `admin_create_ledger` → `align_ledger_profile` |
+| toutes les 30 s (événement perdu, échec à retenter) | `spawn_ledger_profile_sync_task` |
+
+Un suiveur ne forge rien : il reçoit ces blocs par la synchronisation (et le
+journalise au démarrage). Sous `closed_loop`, chaque ledger custom a son propre
+plafond et son propre budget (voir [[budget-emission]]) ; la genèse n'a lieu que
+sur le main. Les ledgers custom n'exposent ni gouvernance ni `/admin/config` par
+HTTP : quitter la boucle sur l'un d'eux exigerait des blocs bruts et 45 jours de
+préavis, et le démarrage suivant le referait entrer.
+
 ## Configuration
 
 L'état vit dans le DAG (`RuntimeConfig.launch_profile`, `RuntimeConfig.features`,
@@ -135,7 +158,10 @@ curl -X POST /admin/governance/propose -d '{
 | `pms-config` | [`src/governance_policy.rs`](../../crates/pms-config/src/governance_policy.rs) | paliers et sens (entrer/éteindre = resserrage) |
 | `pms-config` | [`src/settings.rs`](../../crates/pms-config/src/settings.rs) | `Settings.launch`, `Settings.features` (attendu TOML) |
 | `pms-core` | [`src/net_adapter/persist.rs`](../../crates/pms-core/src/net_adapter/persist.rs) | refus d'une proposition interdite dès l'annonce |
-| `pms-server` | [`src/api/launch_guard.rs`](../../crates/pms-server/src/api/launch_guard.rs) | `enforce_launch_profile` (garde de démarrage, adoption) |
+| `pms-server` | [`src/api/launch_guard.rs`](../../crates/pms-server/src/api/launch_guard.rs) | `enforce_launch_profile` (garde de démarrage, adoption), `sync_ledger_profiles` / `align_ledger_profile` (ledgers custom) |
+| `pms-server` | [`src/api/tasks.rs`](../../crates/pms-server/src/api/tasks.rs) | `spawn_ledger_profile_sync_task` (alignement périodique, Coordinator) |
+| `pms-server` | [`src/api/state.rs`](../../crates/pms-server/src/api/state.rs) | `AppState::for_ledger` (état ciblant un ledger custom, partagé avec le routage `/l/{id}/*`) |
+| `pms-core` | [`src/net_adapter/native_emission.rs`](../../crates/pms-core/src/net_adapter/native_emission.rs) | `is_main_ledger` (identité fixée par `set_ledger_id` au bootstrap) : genèse refusée hors du main ; émission de `LaunchProfileChanged` |
 | `pms-server` | [`src/api_fn/governance.rs`](../../crates/pms-server/src/api_fn/governance.rs) | `do_propose` → `3073` |
 | `pms-server` | [`src/api_error.rs`](../../crates/pms-server/src/api_error.rs) | `FeatureForbidden` (`3073`, 403) |
 
@@ -171,6 +197,9 @@ curl -X POST /admin/governance/propose -d '{
 | `boot_adopts_closed_loop_through_governance` et 4 autres | `pms-server/tests/launch_profile_guard.rs` | vrai `enforce_launch_profile`, vrai routeur, codes `3073` |
 | `only_the_bridge_reaches_another_ledger_and_nothing_leaves_the_engine`, `demurrage_is_opt_in_per_asset` | `pms-types-payload/tests/closed_loop_guards.rs` | classification exhaustive, démurrage `None` par défaut |
 | `test_closed_loop_market_items_only_and_internal_bridge` | `pms-server/tests/dag_sandbox.rs` | item vendu, token fongible refusé (`3073` HTTP + bloc brut), `BridgeLock` vers un ledger inconnu refusé |
+| `test_custom_ledgers_follow_closed_loop` | `pms-server/tests/dag_sandbox.rs` | eden suit le main (bloc dans son DAG), ses blocs bruts sont jugés par `closed_loop`, un ledger créé ensuite naît fermé |
+| `test_boot_guard_aligns_a_ledger_left_open` | `pms-server/tests/dag_sandbox.rs` | ledger jamais aligné sous un main fermé : le vrai garde de démarrage l'aligne, second passage sans effet |
+| `genesis_is_refused_outside_the_main_ledger` | `pms-core/tests/closed_loop_emission_test.rs` | même bloc : refusé sur eden, accepté sur main |
 
 ### Vérification de bout en bout sur le vrai binaire
 

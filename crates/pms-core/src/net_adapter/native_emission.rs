@@ -15,8 +15,14 @@
 //!   refusé ; `OnRamp` exige l'interrupteur `fiat_onramp`, interdit par le
 //!   profil.
 //!
-//! Le profil est lu dans la config du store de CE ledger : le PMS natif vit sur
-//! le ledger main, où le profil est posé ; un ledger custom a sa propre économie.
+//! Le profil est lu dans la config du store de CE ledger, donc dans son propre
+//! DAG : la validation d'un ledger ne dépend jamais de l'état courant d'un autre
+//! (un suiveur qui rejoue l'historique d'un ledger obtient le même verdict). Le
+//! Coordinator aligne chaque ledger custom sur le main
+//! (`pms_server::api::launch_guard::sync_ledger_profiles`) : sous `closed_loop`,
+//! chaque ledger a son propre plafond et son propre budget, et le bridge déplace
+//! le plafond avec le PMS. L'allocation initiale (`Genesis`) n'a lieu que sur le
+//! ledger main.
 
 use std::str::FromStr;
 
@@ -83,6 +89,15 @@ impl<S> CoreAdapter<S>
 where
     S: pms_storage::EngineStorage,
 {
+    /// CE ledger est-il le ledger main ? Fixé à la construction
+    /// (`set_ledger_id`, appelé par `LedgerInstance::bootstrap`). Un adapter
+    /// sans identifiant est un moteur à un seul ledger : le main.
+    pub(super) fn is_main_ledger(&self) -> bool {
+        self.ledger_id
+            .get()
+            .is_none_or(|id| id == pms_config::MAIN_LEDGER_ID)
+    }
+
     /// Verrou des mouvements de PMS natif soumis à la règle `closed_loop`
     /// (mints, entrée en boucle, bridge).
     pub(super) fn native_mint_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -144,6 +159,13 @@ where
         if !cfg.is_closed_loop() {
             return Ok(());
         }
+        // La genèse est celle du RÉSEAU : sur le ledger main seulement. Sinon un
+        // `SetLaunchProfile` brut (resserrage, donc instantané) déclarant une
+        // `genesis_supply` sur un ledger custom permettrait un mint hors budget,
+        // que le bridge porterait ensuite vers le main.
+        if claim == Some(MintClaim::Genesis) && !self.is_main_ledger() {
+            return Err("closed_loop: the genesis allocation happens on the main ledger only".into());
+        }
         let (circulating, _) = self.utxos.circulating_supply().await;
         let fees = &self.settings.fees;
         self.store
@@ -157,9 +179,20 @@ where
     /// arms de config : la config est déjà appliquée, donc un échec ici ne
     /// rejette pas le bloc — le plafond sera alors initialisé au premier mint
     /// natif (repli de `ClosedLoopSupply::admit`).
+    ///
+    /// Point unique de tous les chemins qui changent le profil (`ConfigUpdate`
+    /// brut, enact, bloc reçu par la synchro) : émet aussi
+    /// [`pms_event::PmsEvent::LaunchProfileChanged`], que le Coordinator écoute
+    /// sur le bus du main pour aligner les ledgers custom sans délai.
     pub(super) async fn note_launch_profile_change(&self, was_closed: bool, after: &RuntimeConfig) {
         if let Err(e) = self.on_launch_profile_applied(was_closed, after.launch_profile).await {
             tracing::error!(target = "pms_launch", "{e}");
+        }
+        if was_closed != after.is_closed_loop() {
+            self.event_bus.emit(pms_event::PmsEvent::LaunchProfileChanged {
+                block_id: after.updated_at_block.clone(),
+                profile: after.launch_profile.as_str().to_string(),
+            });
         }
     }
 

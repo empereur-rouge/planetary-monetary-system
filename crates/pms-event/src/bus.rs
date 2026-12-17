@@ -6,7 +6,7 @@
 //! - Backpressure automatique (les subscribers lents perdent des events)
 //!
 //! ## Voir aussi
-//! - Tokio broadcast documentation : https://docs.rs/tokio/latest/tokio/sync/broadcast/
+//! - Tokio broadcast documentation : <https://docs.rs/tokio/latest/tokio/sync/broadcast/>
 
 use crate::PmsEvent;
 use tokio::sync::broadcast;
@@ -43,7 +43,7 @@ impl EventBus {
     ///
     /// # Voir aussi
     /// Chapitre 16 du Rust Book : Fearless Concurrency
-    /// https://doc.rust-lang.org/book/ch16-00-concurrency.html
+    /// <https://doc.rust-lang.org/book/ch16-00-concurrency.html>
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
         Self { sender }

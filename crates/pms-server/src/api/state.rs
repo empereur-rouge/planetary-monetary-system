@@ -159,18 +159,41 @@ impl AppState {
             .restricted_mode
     }
 
+    /// Copie de cet état ciblant le ledger `instance` : adapter, store, id,
+    /// pool de frais et frais effectifs de ce ledger. Le reste (wallet du nœud,
+    /// gestionnaire de ledgers, stores partagés) est commun. Source unique du
+    /// routage `/l/{id}/*` et des actions du Coordinator sur un ledger custom.
+    pub fn for_ledger(&self, instance: &pms_ledger::LedgerInstance) -> AppState {
+        let mut ledger_state = self.clone();
+        ledger_state.srv = crate::Server::api_only(
+            instance.adapter.clone(),
+            &instance.def.network_id,
+            instance.def.protocol_version,
+            self.node_wallet.clone(),
+            Some(self.srv.broadcast_sender()),
+        );
+        ledger_state.store = instance.store.clone();
+        ledger_state.ledger_id = instance.id.clone();
+        ledger_state.fee_pool = self.fee_pool_registry.get_or_create(&instance.id);
+        ledger_state.effective_fees = Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
+            &self.settings.fees,
+            instance.def.fees.as_ref(),
+        ));
+        ledger_state
+    }
+
     /// Config runtime du ledger **main** : le profil de lancement et les
     /// interrupteurs sont des propriétés du réseau, pas d'un ledger custom
     /// (sur `/l/{id}/*`, `self.store` est le store de ce ledger).
-    fn main_runtime_config(&self) -> anyhow::Result<pms_config::RuntimeConfig> {
+    pub(crate) fn main_runtime_config(&self) -> anyhow::Result<pms_config::RuntimeConfig> {
         use pms_storage::ConfigStorage;
-        if self.ledger_id == "main" {
+        if self.ledger_id == pms_config::MAIN_LEDGER_ID {
             return self.store.get_runtime_config();
         }
         let main = self
             .ledger_mgr
             .as_ref()
-            .and_then(|m| m.get("main"))
+            .and_then(|m| m.get(pms_config::MAIN_LEDGER_ID))
             .ok_or_else(|| anyhow::anyhow!("main ledger unavailable"))?;
         main.store.get_runtime_config()
     }

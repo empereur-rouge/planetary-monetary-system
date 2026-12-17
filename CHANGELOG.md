@@ -331,6 +331,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rouge : sans la garde du bridge, un `BridgeLock` vers `some-outside-chain` est
   **accepté** (`202`).
 
+### Fixed (les ledgers custom suivent `closed_loop` — trou commun à A3 et A4)
+
+- **fix(launch)**: les règles `closed_loop` du consensus lisent le profil dans la
+  config de CHAQUE ledger, et un ledger custom restait en `open` quand le main
+  entrait en boucle fermée. Un bloc brut signé Coordinator sur `/l/{id}/…`
+  échappait donc au budget d'émission (A3) — puis le bridge portait ce PMS vers le
+  main en relevant son plafond — et à la règle « items seulement » du marché (A4).
+  Reproduit en sandbox : sur eden encore ouvert, un mint natif brut sans voie est
+  accepté (`202`).
+- **fix(launch)**: chaque ledger porte désormais son profil dans **son propre
+  DAG** (pas de lecture du main au consensus, qui rendrait le rejeu d'un suiveur
+  dépendant de l'état courant d'un autre ledger). Le Coordinator fait entrer
+  chaque ledger custom en `closed_loop` par proposition `Constitution` + enact sur
+  ce ledger (`launch_guard::sync_ledger_profiles` / `align_ledger_profile`, même
+  helper `enter_closed_loop_by_governance` que l'adoption du main) : au
+  démarrage (refus de démarrer si un ledger ne peut pas suivre), dès que le profil
+  du main change — nouvel événement `PmsEvent::LaunchProfileChanged`, émis par
+  `CoreAdapter::note_launch_profile_change`, le point unique de TOUS les chemins
+  (`ConfigUpdate` brut, enact, synchro), donc sans fenêtre —, à la création d'un
+  ledger (`POST /admin/ledgers/create` renvoie `ledger.launch_profile`, `500` si
+  l'alignement échoue), et en reprise toutes les 30 s (événement perdu, échec à
+  retenter). Une seule tâche, `spawn_ledger_profile_sync_task` (Coordinator
+  seulement, en pause sous read-only, spawnée dans `serve.rs` et les deux sites de
+  la sandbox), écoute l'événement et le minuteur. Un suiveur ne forge rien et
+  attend la synchro.
+- **fix(consensus)**: sous `closed_loop`, un mint `Genesis` n'est admis que sur le
+  ledger main (`CoreAdapter::is_main_ledger`) : un `SetLaunchProfile` brut avec
+  `genesis_supply` sur un ledger custom n'ouvre plus de mint hors budget.
+  L'identité du ledger est donnée à l'adapter à sa construction
+  (`NetDagAdapter::set_ledger_id`, appelé par `LedgerInstance::bootstrap` avant
+  tout bloc), indépendamment du câblage du bridge.
+- **refactor(api)**: `AppState::for_ledger` construit l'état ciblant un ledger
+  custom ; le routage `/l/{id}/*`, le distributeur de frais et l'alignement
+  l'utilisent (le distributeur en avait une copie manuscrite).
+  `pms_config::MAIN_LEDGER_ID` remplace le littéral `"main"` sur ces chemins
+  (`tasks.rs`, `state.rs`, `LedgerManager::default_ledger`).
+- **docs**: [[launch-profile]] (section « Ledgers custom »), [[budget-emission]]
+  (plafond et budget par ledger, genèse sur le main ; la description du verrou
+  natif, périmée depuis A3, est corrigée), [[multi-ledger]].
+- **DAG_VERSION 3.30.0 → 3.31.0** (MINOR, règle de genèse), **API_VERSION 59 →
+  60**. CURRENT_VER inchangé (17).
+- **test**: `genesis_is_refused_outside_the_main_ledger` (pms-core : même bloc
+  refusé sur eden, accepté sur main) ; sandbox
+  `test_custom_ledgers_follow_closed_loop` (eden ouvert accepte le mint brut ;
+  après l'entrée du main PAR UN BLOC BRUT, eden est `closed_loop` dans son propre
+  historique de gouvernance, son mint brut sans voie et sa vente fongible brute
+  sont refusés ; un ledger créé ensuite naît `closed_loop`) et
+  `test_boot_guard_aligns_a_ledger_left_open` (ledger ajouté sans alignement sous
+  un main fermé : le vrai `enforce_launch_profile` l'aligne, un second passage ne
+  forge rien). L'émission de l'événement a été neutralisée pour voir le premier
+  test rouge (eden reste `open`). La sandbox garde son `AppState`
+  (`Sandbox::state`) ; ses helpers `tips_on` / `submit_wire_block(ledger, …)` /
+  `submit_raw_plain_on` visent un ledger custom.
+- **docs(rustdoc)**: liens de doc cassés corrigés dans `pms-event` (URLs nues),
+  `pms-config` (`[rocks]`/`[network]`, lien vers un module privé) — ces crates
+  passent `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`. `pms-core` et
+  `pms-server` gardent une dette rustdoc antérieure (≈ 25 liens, hors de ce
+  changement).
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

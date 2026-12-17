@@ -55,7 +55,7 @@ pub fn spawn_fee_distributor_task(state: AppState) {
                 // 2. Distribute each custom ledger from the registry
                 if let Some(ref mgr) = state_distrib.ledger_mgr {
                     for lid in mgr.list_ids() {
-                        if lid == "main" {
+                        if lid == pms_config::MAIN_LEDGER_ID {
                             continue;
                         }
 
@@ -65,26 +65,9 @@ pub fn spawn_fee_distributor_task(state: AppState) {
                             continue;
                         }
 
-                        // Build per-ledger AppState with correct adapter/store/pool
+                        // Per-ledger AppState with correct adapter/store/pool
                         if let Some(instance) = mgr.get(&lid) {
-                            let mut ledger_state = state_distrib.clone();
-                            ledger_state.srv = crate::Server::api_only(
-                                instance.adapter.clone(),
-                                &instance.def.network_id,
-                                instance.def.protocol_version,
-                                state_distrib.node_wallet.clone(),
-                                Some(state_distrib.srv.broadcast_sender()),
-                            );
-                            ledger_state.store = instance.store.clone();
-                            ledger_state.ledger_id = lid.clone();
-                            ledger_state.fee_pool = pool;
-                            ledger_state.effective_fees =
-                                Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
-                                    &state_distrib.settings.fees,
-                                    instance.def.fees.as_ref(),
-                                ));
-
-                            distribute_for_ledger(&ledger_state).await;
+                            distribute_for_ledger(&state_distrib.for_ledger(&instance)).await;
                         }
                     }
                 }
@@ -262,6 +245,73 @@ pub fn spawn_governance_enact_task(state: AppState) {
                 continue;
             }
             governance_enact_tick(&st).await;
+        }
+    });
+}
+
+/// Période de la tâche d'alignement des profils de lancement des ledgers custom.
+pub const LEDGER_PROFILE_SYNC_SECS: u64 = 30;
+
+/// Spawns la tâche d'alignement des ledgers custom sur le profil `closed_loop`
+/// du main (0.35.0).
+///
+/// Réveillée par [`pms_event::PmsEvent::LaunchProfileChanged`] sur le bus du
+/// main — émis par le consensus quel que soit le chemin du changement
+/// (`ConfigUpdate` brut, enact, synchro) —, donc sans délai ; et toutes les 30 s
+/// (`LEDGER_PROFILE_SYNC_SECS`) pour reprendre un alignement qui a échoué ou un
+/// événement perdu (bus saturé). Le démarrage et la création d'un ledger
+/// alignent aussi, directement. Coordinator seulement (un suiveur reçoit les
+/// blocs par la synchro).
+///
+/// CRITICAL: produit des blocs → check `read_only.is_armed()` à chaque passage.
+pub fn spawn_ledger_profile_sync_task(state: AppState) {
+    if !state.is_coordinator() {
+        return;
+    }
+    // Abonnement AVANT le spawn : un changement de profil juste après ne peut
+    // pas être manqué.
+    let mut events = state.srv.adapter_arc().event_bus().map(|bus| bus.subscribe());
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(LEDGER_PROFILE_SYNC_SECS));
+        interval.tick().await; // consume immediate first tick
+        loop {
+            match events.as_mut() {
+                Some(rx) => tokio::select! {
+                    _ = interval.tick() => {}
+                    ev = rx.recv() => match ev {
+                        Ok(pms_event::PmsEvent::LaunchProfileChanged { .. }) => {}
+                        Ok(_) => continue,
+                        // Retard : des événements ont été perdus, on aligne.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            events = None;
+                            continue;
+                        }
+                    },
+                },
+                None => {
+                    interval.tick().await;
+                }
+            }
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "pms_launch",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping ledger profile sync: engine is read-only"
+                );
+                continue;
+            }
+            match crate::api::launch_guard::sync_ledger_profiles(&state).await {
+                Ok(sync) if !sync.adopted.is_empty() => {
+                    tracing::info!(
+                        target = "pms_launch",
+                        ledgers = ?sync.adopted,
+                        "custom ledgers aligned on the main ledger's closed_loop"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::error!(target = "pms_launch", "{e:#}"),
+            }
         }
     });
 }
@@ -463,7 +513,7 @@ pub fn spawn_metrics_sampler_task(state: AppState) {
             // ---- custom ledgers from the registry ------------------
             if let Some(ref mgr) = state.ledger_mgr {
                 for lid in mgr.list_ids() {
-                    if lid == "main" {
+                    if lid == pms_config::MAIN_LEDGER_ID {
                         continue;
                     }
                     let Some(instance) = mgr.get(&lid) else {

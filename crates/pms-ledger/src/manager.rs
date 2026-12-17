@@ -141,7 +141,7 @@ impl LedgerManager {
     /// Retourne le ledger par défaut ("main").
     /// Fallback: retourne le premier ledger disponible.
     pub fn default_ledger(&self) -> Option<Arc<LedgerInstance>> {
-        self.get("main")
+        self.get(pms_config::MAIN_LEDGER_ID)
             .or_else(|| self.ledgers.iter().next().map(|r| r.value().clone()))
     }
 

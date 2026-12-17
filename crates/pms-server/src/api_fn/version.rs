@@ -177,7 +177,12 @@ use crate::api::AppState;
 /// classe SFT passe par l'interrupteur `fungible_market` (`3073` sous
 /// `closed_loop`, `3074` en `open` éteint) ; `/submit/block` rejette un
 /// `BridgeLock` vers un ledger non enregistré.
-pub const API_VERSION: u32 = 59;
+///
+/// v60 (0.35.0) : `POST /admin/ledgers/create` fait entrer le nouveau ledger en
+/// `closed_loop` si le main y est, renvoie `ledger.launch_profile`, et répond
+/// `500` si cet alignement échoue ; `/l/{id}/v1/config` d'un ledger custom
+/// suit le profil du main.
+pub const API_VERSION: u32 = 60;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -347,6 +352,8 @@ mod tests {
         //          `PlainPayload::Mint.claim`).
         // v0.35.0: 58 → 59 (A4 : market/settle fongible derrière
         //          `fungible_market`, BridgeLock vers ledger interne seulement).
-        assert_eq!(parsed.api_version, 59);
+        // v0.35.0: 59 → 60 (ledgers custom alignés sur closed_loop, création de
+        //          ledger renvoie `launch_profile`).
+        assert_eq!(parsed.api_version, 60);
     }
 }

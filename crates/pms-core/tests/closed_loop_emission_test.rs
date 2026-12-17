@@ -514,3 +514,38 @@ async fn genesis_without_declaration_is_refused() -> anyhow::Result<()> {
     assert_eq!(e.supply().await, Decimal::ZERO);
     Ok(())
 }
+
+/// La genèse est celle du réseau : sous `closed_loop`, même avec une
+/// `genesis_supply` déclarée par un `SetLaunchProfile` brut (resserrage, donc
+/// instantané), un ledger custom ne peut pas minter de genèse. Le même bloc
+/// passe sur le ledger main. L'adapter connaît son ledger par `set_ledger_id`
+/// (appelé par `LedgerInstance::bootstrap`).
+#[tokio::test]
+async fn genesis_is_refused_outside_the_main_ledger() -> anyhow::Result<()> {
+    let treasury = Wallet::from_seed(&[17u8; 32], None).unwrap().get_address("8e");
+    for ledger in ["eden", "main"] {
+        let mut e = Engine::new(&format!("genesis-{ledger}")).await?;
+        e.adapter.set_ledger_id(ledger.to_string());
+        let r = e
+            .raw_config(ConfigUpdate::SetLaunchProfile {
+                profile: LaunchProfile::ClosedLoop,
+                genesis_supply: Some("1000".to_string()),
+            })
+            .await?;
+        anyhow::ensure!(matches!(r, PutResult::Inserted), "{ledger}: enter closed_loop: {r:?}");
+        let (r, _) = e.mint(&treasury, "1000", Some(MintClaim::Genesis)).await?;
+        let supply = e.supply().await;
+        println!("[{ledger}] closed_loop + genesis_supply=1000, Genesis mint 1000 → {r:?} ; supply = {supply}");
+        if ledger == "main" {
+            assert!(matches!(r, PutResult::Inserted), "main: {r:?}");
+            assert_eq!(supply, d("1000"));
+        } else {
+            assert!(
+                rejected_for(&r, "the genesis allocation happens on the main ledger only"),
+                "{ledger}: {r:?}"
+            );
+            assert_eq!(supply, Decimal::ZERO);
+        }
+    }
+    Ok(())
+}

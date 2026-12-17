@@ -222,7 +222,14 @@ pub const CURRENT_VER: i64 = 17;
 // — un `MarketSettle` ne vend qu'une classe SFT (item). CURRENT_VER reste 17. MINOR, pas de wipe.
 // (Mixed-version P2P : un nœud 3.29.x accepterait ces blocs qu'un 3.30.x refuse
 // — upgrade coordonné.)
-pub const DAG_VERSION: &str = "3.30.0";
+// 3.30.0 → 3.31.0 (0.35.0, les ledgers custom suivent `closed_loop`) : chaque
+// ledger porte son profil dans SON DAG (le Coordinator y forge la même
+// proposition + enact que pour le main) ; nouvelle RÈGLE DE CONSENSUS : sous
+// `closed_loop`, un mint `Genesis` n'est admis que sur le ledger main (sinon un
+// `SetLaunchProfile` brut avec `genesis_supply` sur un ledger custom ouvrirait un
+// mint hors budget, porté au main par le bridge). Aucun format changé,
+// CURRENT_VER reste 17. MINOR, pas de wipe, upgrade coordonné.
+pub const DAG_VERSION: &str = "3.31.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

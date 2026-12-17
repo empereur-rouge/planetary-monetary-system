@@ -6,7 +6,7 @@ use super::tasks::{
     spawn_activity_backfill_task, spawn_activity_retention_task, spawn_consolidation_task,
     spawn_fee_distributor_task, spawn_governance_enact_task, spawn_inflation_mint_task,
     spawn_metrics_sampler_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,
-    spawn_sponsor_settlement_task,
+    spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use crate::Server;
 use crate::api_keys;
@@ -381,6 +381,8 @@ pub async fn serve_api(
     // Auto-enact de gouvernance (plan §4) — applique les propositions dont le
     // timelock est écoulé. Check read-only intégré.
     spawn_governance_enact_task(state.clone());
+    // Alignement des ledgers custom sur le profil `closed_loop` du main (0.35.0).
+    spawn_ledger_profile_sync_task(state.clone());
 
     // ═══════════════════════════════════════════════════════════════════════
     // ACTIVITY ITEMS BACKFILL (one-time, 30s delayed)

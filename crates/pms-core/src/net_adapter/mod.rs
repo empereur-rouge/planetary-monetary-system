@@ -106,6 +106,10 @@ where
         *self.bridge_resolver.write() = Some((resolver, ledger_id));
     }
 
+    fn set_ledger_id(&self, ledger_id: String) {
+        let _ = self.ledger_id.set(ledger_id);
+    }
+
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {
         self.do_top_tips(limit).await
     }

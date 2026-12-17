@@ -9,7 +9,6 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use std::sync::Arc;
 use tower::ServiceExt as _;
 
 /// Dynamic handler for per-ledger routes: `/l/{ledger_id}/{*rest}`
@@ -44,21 +43,7 @@ pub(super) async fn dynamic_ledger_handler(
     };
 
     // Build per-ledger AppState
-    let mut ledger_state = state.clone();
-    ledger_state.srv = crate::Server::api_only(
-        instance.adapter.clone(),
-        &instance.def.network_id,
-        instance.def.protocol_version,
-        state.node_wallet.clone(),
-        Some(state.srv.broadcast_sender()),
-    );
-    ledger_state.store = instance.store.clone();
-    ledger_state.ledger_id = ledger_id.clone();
-    ledger_state.fee_pool = state.fee_pool_registry.get_or_create(&ledger_id);
-    ledger_state.effective_fees = Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
-        &state.settings.fees,
-        instance.def.fees.as_ref(),
-    ));
+    let ledger_state = state.for_ledger(&instance);
 
     // Build a router with ledger-scoped routes + per-ledger admin routes.
     //

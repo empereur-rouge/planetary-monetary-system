@@ -177,6 +177,10 @@ pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// never allow a silent, unreconciled bridge mint).
     pub(crate) bridge_resolver:
         Arc<RwLock<Option<(Arc<dyn pms_interface::BridgeLockResolver>, String)>>>,
+    /// Identifiant du ledger de CET adapter, fixé à la construction par
+    /// `LedgerInstance::bootstrap` (`set_ledger_id`). Vide = moteur à un seul
+    /// ledger (le main). Indépendant du câblage du bridge.
+    pub(crate) ledger_id: std::sync::OnceLock<String>,
     /// Locks async **par asset** sérialisant la fenêtre lecture-cap → apply d'un
     /// `CustodialMint` (protocole 2.8, anti-TOCTOU d'inflation). Sans ça, deux
     /// mints custodiaux concurrents du MÊME asset (nonces distincts) liraient la
@@ -268,6 +272,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             wire_meta,
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
+            ledger_id: std::sync::OnceLock::new(),
             custodial_mint_locks: dashmap::DashMap::new(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
@@ -379,6 +384,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             wire_meta,
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
+            ledger_id: std::sync::OnceLock::new(),
             custodial_mint_locks: dashmap::DashMap::new(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),

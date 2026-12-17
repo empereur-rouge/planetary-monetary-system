@@ -74,8 +74,8 @@ sien ; un mint honnête passé par le gate tient toujours dans le budget du
 consensus. Le plafond est figé à la supply en circulation au bloc qui fait
 entrer le réseau en `closed_loop`.
 
-Concurrence : un verrou dédié (clé réservée de `custodial_mint_locks`) est tenu
-de la règle jusqu'à l'application du delta UTXO. Sans lui, huit recyclages
+Concurrence : un verrou dédié (`CoreAdapter::native_mint_lock`) est tenu de la
+règle jusqu'à l'insertion du bloc dans le DAG. Sans lui, huit recyclages
 parallèles poussaient la supply à 111–125 pour un plafond de 100 (reproduit,
 `parallel_recycles_cannot_overfill_the_room`).
 
@@ -83,6 +83,15 @@ Le bridge déplace le plafond (`BridgeLock` natif le baisse, `BridgeMint` natif 
 relève). Le distributeur de frais ne recycle que la place sous le plafond
 (`cap_native_outputs`) ; la conversion voie B pré-vérifie la règle avant de
 brûler (`AppState::closed_loop_admits`).
+
+**Ledgers custom.** Chaque ledger a son propre état `ClosedLoopSupply` (plafond
+et budget de période), et sa règle lit le profil dans **son propre DAG** :
+rejouer l'historique d'un ledger donne le même verdict quel que soit l'état des
+autres. Le Coordinator fait entrer chaque ledger custom en `closed_loop` quand le
+main y est (voir [[launch-profile]]) ; le plafond d'un ledger custom est figé à
+son entrée. L'allocation `Genesis` n'est admise que sur le ledger main (un
+`SetLaunchProfile` brut avec `genesis_supply` sur un ledger custom ne permet pas
+de minter : `the genesis allocation happens on the main ledger only`).
 
 Le plafond par bloc de mint (`validate_mint_policy`) est désormais
 `RuntimeConfig::max_mint_per_block` (gouverné, défaut 1 000 000) au lieu d'une

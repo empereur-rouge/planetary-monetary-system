@@ -27,5 +27,6 @@ pub use tasks::{
     distribute_for_ledger, governance_enact_tick, spawn_activity_backfill_task,
     spawn_activity_retention_task, spawn_consolidation_task, spawn_fee_distributor_task,
     spawn_governance_enact_task, spawn_inflation_mint_task, spawn_metrics_sampler_task,
-    spawn_reserve_snapshot_task, spawn_resource_guard_task, spawn_sponsor_settlement_task,
+    spawn_ledger_profile_sync_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,
+    spawn_sponsor_settlement_task,
 };

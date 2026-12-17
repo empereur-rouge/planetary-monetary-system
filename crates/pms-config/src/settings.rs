@@ -36,7 +36,7 @@ pub struct Settings {
     #[serde(default)]
     pub reserves: ReservesSettings,
     /// Multi-ledger definitions. Si absent, un seul ledger "main" est créé
-    /// automatiquement à partir de [rocks] et [network].
+    /// automatiquement à partir de `[rocks]` et `[network]`.
     #[serde(default)]
     pub ledgers: Vec<LedgerDef>,
     /// Profil de lancement ATTENDU (`[launch]`, 0.35.0 A2). L'état réel vit dans
@@ -49,14 +49,18 @@ pub struct Settings {
     pub features: crate::ExpectedFeatures,
 }
 
+/// Identifiant du ledger principal : celui qui porte le PMS natif émis, la
+/// genèse et le profil de lancement de référence du réseau.
+pub const MAIN_LEDGER_ID: &str = "main";
+
 impl Settings {
     /// Retourne les définitions de ledgers effectives.
     /// Si aucun `[[ledgers]]` n'est défini dans la config, génère automatiquement
-    /// un seul ledger "main" à partir de [rocks] et [network] (rétrocompatibilité).
+    /// un seul ledger "main" à partir de `[rocks]` et `[network]` (rétrocompatibilité).
     pub fn effective_ledgers(&self) -> Vec<LedgerDef> {
         if self.ledgers.is_empty() {
             vec![LedgerDef {
-                id: "main".to_string(),
+                id: MAIN_LEDGER_ID.to_string(),
                 network_id: self.network.network_id.clone(),
                 prefix: self.rocks.prefix.clone(),
                 protocol_version: self.network.protocol_version,

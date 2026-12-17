@@ -291,6 +291,28 @@ pub async fn admin_create_ledger(
                 }
             }
 
+            // Profil de lancement (0.35.0) : si le main est en `closed_loop`, le
+            // nouveau ledger y entre tout de suite, par un bloc de gouvernance
+            // dans son propre DAG. Échec ⇒ le ledger existe mais reste ouvert :
+            // on le dit (500) ; la tâche d'alignement retentera.
+            let launch_profile = match crate::api::launch_guard::align_ledger_profile(
+                &state, &instance,
+            )
+            .await
+            {
+                Ok(alignment) => alignment.resulting_profile().as_str(),
+                Err(e) => {
+                    tracing::error!(target = "pms_launch", ledger = %req.id, "{e:#}");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": "ledger created, but it could not enter the network's closed_loop launch profile yet",
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+
             (
                 StatusCode::CREATED,
                 Json(json!({
@@ -302,6 +324,7 @@ pub async fn admin_create_ledger(
                         "protocol_version": instance.def.protocol_version,
                         "block_count": instance.dag.len(),
                         "owner_pubkey": instance.def.owner_pubkey,
+                        "launch_profile": launch_profile,
                     },
                     "message": "Ledger created. API routes available at /l/{id}/..., P2P routing active immediately."
                 })),

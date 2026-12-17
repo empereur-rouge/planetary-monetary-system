@@ -189,6 +189,9 @@ impl LedgerInstance {
         // Adapter + UTXO bootstrap from RocksDB utxo CF (authoritative, never pruned)
         let core_adapter =
             CoreAdapter::new(dag.clone(), store.clone(), max_utxos, Some(utxo_fallback));
+        // Identité du ledger, avant tout bloc : les règles propres au main
+        // (genèse `closed_loop`) en dépendent.
+        pms_interface::NetDagAdapter::set_ledger_id(core_adapter.as_ref(), def.id.clone());
         {
             use std::sync::mpsc;
 
