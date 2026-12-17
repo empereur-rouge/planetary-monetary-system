@@ -78,6 +78,12 @@ pub enum ApiError {
     /// (privilege tier) — this is a per-resource ownership/authorizer check.
     /// Public message stays vague; the internal `reason` is logged.
     Forbidden { reason: String },
+    /// 1060 — Sous le profil `closed_loop`, la route sert les données d'une
+    /// adresse : il faut une preuve de son propriétaire (en-têtes
+    /// `X-PMS-Owner-{Pubkey,Ts,Sig}`) ou une clé d'opérateur `ledger_read`
+    /// (0.35.0 A5, cf. `api::read_gate`). Message public explicite : il dit au
+    /// client QUOI fournir, sans rien révéler de l'adresse.
+    OwnerProofRequired,
 
     // ── 2xxx request validation (specific public OK) ──────────────
     /// 2001 — JSON body malformed or didn't parse against the
@@ -225,6 +231,7 @@ impl ApiError {
             ApiError::IpNotAllowed { .. } => 1030,
             ApiError::InsufficientScope { .. } => 1040,
             ApiError::Forbidden { .. } => 1050,
+            ApiError::OwnerProofRequired => 1060,
             ApiError::MalformedJson(_) => 2001,
             ApiError::InvalidAddress { .. } => 2010,
             ApiError::InvalidAmount { .. } => 2020,
@@ -263,7 +270,9 @@ impl ApiError {
     /// HTTP status code paired with this error.
     pub fn http_status(&self) -> StatusCode {
         match self {
-            ApiError::MissingAuth | ApiError::InvalidAuth => StatusCode::UNAUTHORIZED,
+            ApiError::MissingAuth | ApiError::InvalidAuth | ApiError::OwnerProofRequired => {
+                StatusCode::UNAUTHORIZED
+            }
             ApiError::AdminRequired
             | ApiError::IpNotAllowed { .. }
             | ApiError::InsufficientScope { .. }
@@ -323,6 +332,9 @@ impl ApiError {
             ApiError::AdminRequired => "Insufficient privileges".into(),
             ApiError::IpNotAllowed { .. } => "Insufficient privileges".into(),
             ApiError::Forbidden { .. } => "Operation forbidden".into(),
+            ApiError::OwnerProofRequired => {
+                "This read needs the owner's signature (X-PMS-Owner-Pubkey, X-PMS-Owner-Ts, X-PMS-Owner-Sig) or an operator key".into()
+            }
             ApiError::InsufficientScope { required, .. } => {
                 // Scope is OK to expose — the SDK needs to know which
                 // scope to request, and listing required vs granted is
@@ -426,6 +438,9 @@ impl ApiError {
                 required, granted
             ),
             ApiError::Forbidden { reason } => reason.clone(),
+            ApiError::OwnerProofRequired => {
+                "closed_loop: per-address read without owner proof or ledger_read scope".into()
+            }
             ApiError::ReadOnly { reason } => format!("read-only mode armed (reason: {})", reason),
             ApiError::MalformedJson(reason) => reason.clone(),
             ApiError::InvalidAddress { addr } => format!("address={}", addr),
@@ -601,6 +616,7 @@ mod tests {
             }
             .code(),
             ApiError::Forbidden { reason: "x".into() }.code(),
+            ApiError::OwnerProofRequired.code(),
             ApiError::MalformedJson("x".into()).code(),
             ApiError::InvalidAddress { addr: "x".into() }.code(),
             ApiError::InvalidAmount { reason: "x".into() }.code(),

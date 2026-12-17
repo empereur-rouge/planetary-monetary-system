@@ -182,7 +182,17 @@ use crate::api::AppState;
 /// `closed_loop` si le main y est, renvoie `ledger.launch_profile`, et répond
 /// `500` si cet alignement échoue ; `/l/{id}/v1/config` d'un ledger custom
 /// suit le profil du main.
-pub const API_VERSION: u32 = 60;
+///
+/// v61 (0.35.0 phase A5) : sous `closed_loop`, toute lecture hors
+/// `/livez`, `/live`, `/healthz`, `/ready`, `/v1/governance/{pending,history}`
+/// et `/v1/acceptors` exige une clé API (`1001`) ; le registre brut
+/// (`/v1/blocks/*`, `/v1/transaction/*`, `/blocks/stream`, `/v1/history/*`)
+/// exige le scope `ledger_read` (`1040`) ; les données d'une adresse
+/// (`/v1/wallet/{a}/{utxos,nfts,activity…}`, `/v1/activity/stream`,
+/// `/v1/balance`, `/wallet/{balance,history}`, `/v1/tx/prepare`) exigent la
+/// preuve du propriétaire `X-PMS-Owner-{Pubkey,Ts,Sig}` (`1060` absente) ou
+/// `ledger_read`. Profil `open` inchangé.
+pub const API_VERSION: u32 = 61;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -354,6 +364,8 @@ mod tests {
         //          `fungible_market`, BridgeLock vers ledger interne seulement).
         // v0.35.0: 59 → 60 (ledgers custom alignés sur closed_loop, création de
         //          ledger renvoie `launch_profile`).
-        assert_eq!(parsed.api_version, 60);
+        // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
+        //          ledger_read, preuve de propriétaire, code 1060).
+        assert_eq!(parsed.api_version, 61);
     }
 }

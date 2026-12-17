@@ -331,6 +331,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rouge : sans la garde du bridge, un `BridgeLock` vers `some-outside-chain` est
   **accepté** (`202`).
 
+### Added (phase A5a — qui lit quoi sous `closed_loop`)
+
+- **feat(api,security)**: sous `closed_loop`, la lecture n'est plus publique.
+  Chaque route de lecture a une classe (`api::read_gate::ReadClass`), posée une
+  seule fois dans `build_ledger_scoped_routes` / `build_api_router` par
+  `closed_loop_read_gate` — donc identique sur `/l/{id}/*`. Profil lu sur le
+  main, **fail-closed** (illisible ⇒ `closed_loop`). En profil `open`, rien ne
+  change.
+  - **publiques** : `/livez`, `/live`, `/healthz`, `/ready`,
+    `/v1/governance/{pending,history}`, `/v1/acceptors` ;
+  - **clé API** (`1001` sans, `1002` inconnue) : tout le reste — supply,
+    config, version, tokens, SFT, sponsor, dag status/tips, estimate-fee,
+    nodes, peers, ledgers, bridge, coordinator info, NFT par id, `…/prepare` ;
+  - **registre brut** — `/v1/blocks/{id}`, `/v1/blocks/range`,
+    `/v1/transaction/{id}`, `/blocks/stream`, `/v1/history/{plain,encrypted}` :
+    nouveau scope d'opérateur **`ledger_read`** (`403/1040` sinon). Il s'ajoute
+    au scope de la route ; le joker `"*"` (scope par défaut d'une clé neuve) ne
+    le contient pas (`api_keys::has_ledger_read`). C'est ce qui garde un
+    `MarketSettle` hors de vue des tiers ;
+  - **données d'une adresse** — `/v1/wallet/{a}/{utxos,nfts,activity,
+    activity/stream}`, `/v1/activity/stream?addresses=`, `/v1/balance`,
+    `/wallet/{balance,history}`, `/v1/tx/prepare` (le brouillon renvoie les
+    UTXOs de l'expéditeur) : `ledger_read`, ou une clé API **plus la preuve du
+    propriétaire** — en-têtes `X-PMS-Owner-{Pubkey,Ts,Sig}` sur
+    `owner_read_signing_message` (réseau, méthode, chemin + query **tels
+    qu'envoyés**, SHA-256 du corps, pubkey, ts). Fenêtre ±5 min ; une preuve ne
+    sert qu'une fois (cache indexé par le message signé, pas par la signature
+    ECDSA malléable) ; la clé doit contrôler CHAQUE adresse désignée (chemin,
+    `addresses=` — toutes ses occurrences —, `address`, `public_key_hex`,
+    `bech32_addr`, `from`). Nouveau code **`1060` `OwnerProofRequired`** (401) ;
+    `4001` signature, `4002` périmée ou rejouée, `1050` clé étrangère.
+- **feat(api)**: le store de clés vide du mode Dev (qui laisse tout passer en
+  `open`) n'ouvre aucune lecture gardée sous `closed_loop` : seul le token admin
+  ou une vraie clé passe.
+- **refactor(api)**: `middleware::authenticate_api_key` est la source unique de
+  l'authentification par clé ; `require_api_key` pose son `ReadPrincipal` en
+  extension, que la garde relit sans ré-authentifier.
+- **fix(api)**: `/l/{id}/*` transmet l'URI envoyée (`OriginalUri`) au routeur
+  interne — la preuve signe le chemin que le client a réellement envoyé.
+- **fix (revue de A5a)** :
+  - `/v1/nft/transfer/prepare` re-chiffrait les métadonnées de N'IMPORTE QUEL
+    NFT vers une clé X25519 choisie par l'appelant, pour toute clé API. Le
+    handler exige désormais que `from_address` soit le propriétaire actuel
+    (`403/1050`, dans les deux profils) ; sous `closed_loop`, la preuve doit en
+    plus couvrir `from_address`. `/v1/nft/{id}` (propriétaire d'un token, la
+    recherche inverse d'une route d'adresse) passe en classe registre brut ;
+  - le flux `/v1/wallet/{a}/activity/stream?x25519_sk_hex=…` émettait chaque
+    enveloppe chiffrée indéchiffrable du ledger, soit le fil global des blocs
+    chiffrés : il n'émet plus que celles qui concernent l'adresse ;
+  - le cache anti-rejeu est partitionné par clé API (20 000 preuves par clé) :
+    une clé ne peut plus le saturer pour toutes les autres. Avance maximale
+    d'une preuve : 1 min (5 min dans le passé) ;
+  - un TOML `[launch] profile = "closed_loop"` garde les lectures avant que le
+    DAG l'ait adopté (suiveur pas encore synchronisé, config absente = `open`) ;
+  - `/debug/slow` exige une clé sous `closed_loop` ; le CORS de l'engine
+    autorise les en-têtes de preuve.
+- **API_VERSION 60 → 61**. DAG_VERSION et CURRENT_VER inchangés (aucune règle
+  de consensus, aucun schéma).
+- **test**: `pms-server/tests/closed_loop_reads.rs` (4 tests, vrai routeur et
+  vraies clés : codes exacts, rejeu, preuve d'un autre chemin, clé étrangère,
+  sujet caché dans le corps ou dans une query multi-adresses, profil `open`
+  inchangé, store Dev vide). Garde neutralisée ⇒ 3 tests sur 4 rouges. Sandbox
+  `test_closed_loop_reads_over_http` (vrai serveur TCP, clé créée par
+  `/admin/api-keys`, `/l/eden/…` : preuve signée sur le chemin interne
+  refusée `4001`, bonne preuve → 7 EDN sur eden, 10 PMS sur main). Les helpers
+  de solde de la sandbox (`get_balance`, `get_supply`, `get_utxos`,
+  `get_utxo_refs`) lisent au token opérateur. Harnais réel
+  `scripts/e2e-launch-profile.sh` étendu (lectures A5 sur le vrai binaire).
+- **docs**: [[launch-profile]] (section « Qui lit quoi »),
+  [[api-key-authentication]] (scope `ledger_read`), `error-codes.md` (`1050`,
+  `1060`), [[trust-model]] (vérifiable publiquement en `open` seulement),
+  [[payment-rail-integration]].
+
 ### Fixed (les ledgers custom suivent `closed_loop` — trou commun à A3 et A4)
 
 - **fix(launch)**: les règles `closed_loop` du consensus lisent le profil dans la

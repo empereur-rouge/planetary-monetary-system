@@ -22,7 +22,10 @@ version: v0.35.0
 ## Résumé en une phrase
 
 PMS est un **moteur monétaire centralisé sur un seul opérateur (le Coordinator)**
-dont les actes sont **publiquement vérifiables** dans un DAG signé. Ce n'est pas
+dont les actes sont **vérifiables** dans un DAG signé — publiquement en profil
+`open` ; sous `closed_loop` (0.35.0 A5), par l'opérateur et les auditeurs munis
+d'une clé `ledger_read`, plus la preuve de passif publiée (B5), seules les
+annonces de gouvernance et les accepteurs restant publics. Ce n'est pas
 une blockchain décentralisée : le Coordinator peut faire défaut, mais il ne peut
 pas mentir sans laisser de trace. **La majorité de la surface API est
 custodiale** : le client y transmet sa clé privée et le serveur signe pour lui

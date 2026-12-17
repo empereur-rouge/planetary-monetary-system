@@ -8,10 +8,12 @@
 // - ledger_dispatch: Dynamic per-ledger request routing
 // - tasks:           Background tasks (fee distribution, inflation mint)
 // - launch_guard:    Boot check of the launch profile (TOML vs DAG)
+// - read_gate:       Read classes under the closed_loop profile (A5)
 
 pub mod launch_guard;
 mod ledger_dispatch;
 mod middleware;
+pub mod read_gate;
 mod routes;
 pub(crate) mod serve;
 mod state;

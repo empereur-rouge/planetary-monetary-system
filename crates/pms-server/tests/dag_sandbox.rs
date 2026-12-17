@@ -334,7 +334,9 @@ impl Sandbox {
             "address": address,
             "ledger_id": ledger_id,
         });
-        let (status, resp) = self.post(None, "/v1/balance", body).await;
+        // Token opérateur : sous `closed_loop`, un solde ne se lit plus sans
+        // preuve du propriétaire (A5) ; ce helper contrôle les soldes.
+        let (status, resp) = self.admin_post("/v1/balance", body).await;
         anyhow::ensure!(
             status.is_success(),
             "Balance query failed: {} — {}",
@@ -1688,9 +1690,13 @@ impl Sandbox {
             "main" => format!("{}/v1/wallet/{}/utxos", self.base_url, address),
             lid => format!("{}/l/{}/v1/wallet/{}/utxos", self.base_url, lid, address),
         };
+        // Token opérateur : sous `closed_loop`, les UTXOs d'une adresse ne se
+        // lisent plus sans preuve du propriétaire (A5). Ces helpers servent au
+        // contrôle des soldes, pas à tester l'accès.
         let resp = self
             .client
             .get(&url)
+            .bearer_auth(&self.admin_token)
             .send()
             .await
             .context("GET utxos failed")?;
@@ -1819,6 +1825,7 @@ impl Sandbox {
         let resp = self
             .client
             .get(&url)
+            .bearer_auth(&self.admin_token) // lecture gardée sous closed_loop (A5)
             .send()
             .await
             .context("GET supply failed")?;
@@ -7452,9 +7459,13 @@ impl Sandbox {
             "main" => format!("{}/v1/wallet/{}/utxos", self.base_url, address),
             lid => format!("{}/l/{}/v1/wallet/{}/utxos", self.base_url, lid, address),
         };
+        // Token opérateur : sous `closed_loop`, les UTXOs d'une adresse ne se
+        // lisent plus sans preuve du propriétaire (A5). Ces helpers servent au
+        // contrôle des soldes, pas à tester l'accès.
         let resp = self
             .client
             .get(&url)
+            .bearer_auth(&self.admin_token)
             .send()
             .await
             .context("GET utxos failed")?;
@@ -7506,7 +7517,11 @@ impl Sandbox {
 
     /// Tips du ledger `ledger` (`None` = main).
     async fn tips_on(&self, ledger: Option<&str>) -> Result<Vec<String>> {
-        let (st, body) = self.post(ledger, "/v1/dag/tips", json!({ "limit": 1 })).await;
+        // Token opérateur : `/v1/dag/tips` exige une clé sous `closed_loop` (A5).
+        let (st, body) = match ledger {
+            Some(lid) => self.admin_post_ledger(lid, "/v1/dag/tips", json!({ "limit": 1 })).await,
+            None => self.admin_post("/v1/dag/tips", json!({ "limit": 1 })).await,
+        };
         anyhow::ensure!(st.is_success(), "tips failed: {st} {body}");
         Ok(body
             .as_array()
@@ -12495,7 +12510,8 @@ async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> 
 
 /// Profil de lancement lu sur `/l/{ledger}/v1/config` (la config de CE ledger).
 async fn ledger_launch_profile(sandbox: &Sandbox, ledger: &str) -> String {
-    let (_, body) = sandbox.public_get(&format!("/l/{ledger}/v1/config")).await;
+    // `/v1/config` exige une clé sous `closed_loop` (A5) : lecture opérateur.
+    let (_, body) = sandbox.admin_get(&format!("/l/{ledger}/v1/config")).await;
     body["launch_profile"].as_str().unwrap_or("?").to_string()
 }
 
@@ -12641,5 +12657,122 @@ async fn test_boot_guard_aligns_a_ledger_left_open() -> Result<()> {
     let again = sync_ledger_profiles(&sandbox.state).await?;
     println!("[again] sync_ledger_profiles → adopted={:?} waiting={:?}", again.adopted, again.waiting);
     assert!(again.adopted.is_empty() && again.waiting.is_empty());
+    Ok(())
+}
+
+// ============================================================================
+// 0.35.0 A5 — lectures sous `closed_loop`, moteur complet, vrai serveur TCP
+// ============================================================================
+
+/// Sous `closed_loop`, sur le vrai serveur HTTP et sur un ledger custom :
+/// - les annonces de gouvernance restent publiques, `/v1/supply` exige une clé ;
+/// - le registre brut exige `ledger_read` (la clé `"*"` créée par
+///   `/admin/api-keys` ne l'a pas) ;
+/// - les UTXOs d'une adresse exigent la preuve de son propriétaire, signée sur
+///   le chemin TEL QU'ENVOYÉ (`/l/eden/…`) : la même preuve signée sur le chemin
+///   interne (`/v1/…`, préfixe retiré) est refusée ; la bonne rend les fonds.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_reads_over_http -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_reads_over_http() -> Result<()> {
+    use pms_server::api::read_gate::owner_read_signing_message;
+    let sandbox = boot_sandbox().await?;
+    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    let owner = Wallet::generate();
+    let addr = owner.get_address("8e");
+    sandbox.faucet_mint(Some("eden"), &addr, "7").await?;
+    sandbox.faucet_mint(None, &addr, "10").await?;
+    sleep(Duration::from_millis(300)).await;
+
+    let (st, created) = sandbox
+        .admin_post("/admin/api-keys", json!({ "label": "game-app" }))
+        .await;
+    println!("[key] POST /admin/api-keys → {st} scopes={}", created["scopes"]);
+    assert_eq!(st, reqwest::StatusCode::CREATED);
+    assert_eq!(created["scopes"], json!(["*"]), "default scope");
+    let app_key = created["key"].as_str().unwrap().to_string();
+
+    enter_closed_loop(&sandbox).await?;
+    assert_eq!(wait_ledger_closed(&sandbox, "eden").await, "closed_loop");
+
+    let net = sandbox.state.settings.network.network_id.clone();
+    let get = |path: String, key: Option<String>, proof: Option<(i64, String)>| {
+        let client = sandbox.client.clone();
+        let url = format!("{}{}", sandbox.base_url, path);
+        let pk = owner.public_key_hex.clone();
+        async move {
+            let mut rb = client.get(url);
+            if let Some(k) = key {
+                rb = rb.header("X-API-Key", k);
+            }
+            if let Some((ts, sig)) = proof {
+                rb = rb
+                    .header("X-PMS-Owner-Pubkey", pk)
+                    .header("X-PMS-Owner-Ts", ts.to_string())
+                    .header("X-PMS-Owner-Sig", sig);
+            }
+            let resp = rb.send().await.expect("GET");
+            let st = resp.status();
+            (st, resp.json::<Value>().await.unwrap_or(json!({})))
+        }
+    };
+    let sign = |path: &str, ts: i64| {
+        let msg = owner_read_signing_message(&net, "GET", path, b"", &owner.public_key_hex, ts);
+        (ts, owner.sign(&msg).expect("sign"))
+    };
+
+    let (st, body) = get("/l/eden/v1/governance/pending".into(), None, None).await;
+    println!("[public] GET /l/eden/v1/governance/pending (anonymous) → {st}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    let (st, body2) = get("/l/eden/v1/supply".into(), None, None).await;
+    println!("[gated] GET /l/eden/v1/supply (anonymous) → {st} {body2}");
+    assert_eq!(body2["code"], json!(1001));
+    let _ = body;
+    let (st, _) = get("/l/eden/v1/supply".into(), Some(app_key.clone()), None).await;
+    println!("[gated] GET /l/eden/v1/supply (app key) → {st}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+
+    let (st, body) = get("/l/eden/v1/blocks/range?limit=5".into(), Some(app_key.clone()), None).await;
+    println!("[raw] GET /l/eden/v1/blocks/range (app key) → {st} {body}");
+    assert_eq!(body["code"], json!(1040));
+
+    let sent = format!("/l/eden/v1/wallet/{addr}/utxos");
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), None).await;
+    println!("[owner] GET {sent} (no proof) → {st} code={}", body["code"]);
+    assert_eq!(body["code"], json!(1060));
+
+    let inner = format!("/v1/wallet/{addr}/utxos");
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), Some(sign(&inner, pms_utils::ts_ms() as i64))).await;
+    println!("[owner] proof signed on the inner path → {st} code={}", body["code"]);
+    assert_eq!(body["code"], json!(4001), "the proof binds the path as sent");
+
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), Some(sign(&sent, pms_utils::ts_ms() as i64 + 1))).await;
+    let eden_total: Decimal = body["utxos"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| u["amount"].as_str().and_then(|s| Decimal::from_str(s).ok()))
+                .sum()
+        })
+        .unwrap_or_default();
+    println!("[owner] GET {sent} (owner proof) → {st} eden total = {eden_total}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(eden_total, Decimal::from(7), "the faucet's 7 on eden");
+
+    let main_path = format!("/v1/wallet/{addr}/utxos");
+    let (st, body) = get(main_path.clone(), Some(app_key.clone()), Some(sign(&main_path, pms_utils::ts_ms() as i64 + 2))).await;
+    let main_total: Decimal = body["utxos"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| u["amount"].as_str().and_then(|s| Decimal::from_str(s).ok()))
+                .sum()
+        })
+        .unwrap_or_default();
+    println!("[owner] GET {main_path} (owner proof) → {st} main total = {main_total}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(main_total, Decimal::from(10), "the faucet's 10 on main");
     Ok(())
 }

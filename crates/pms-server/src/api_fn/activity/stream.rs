@@ -85,7 +85,9 @@ pub async fn stream_wallet_activity(
                     };
 
                     // If address not in involved_addresses and payload is not encrypted
-                    // (or no key provided), skip
+                    // (or no key provided), skip. An encrypted block that
+                    // does not concern the address is only kept for a decrypt
+                    // attempt: if decryption fails it is dropped below (A5).
                     let is_encrypted = matches!(&env,
                         PayloadEnvelope::Encrypted(_) |
                         PayloadEnvelope::Plain(PlainPayload::EncryptedReward { .. })
@@ -113,6 +115,14 @@ pub async fn stream_wallet_activity(
                             Some(sk) => match enc.decrypt_as_payload(sk) {
                                 // Trust involved_addresses from event: no involves_address check
                                 Ok(decrypted) => decrypted,
+                                _ if !addr_match => {
+                                    // Ni déchiffrable ni concernant l'adresse :
+                                    // rien à signaler. (Avant 0.35.0 A5, chaque
+                                    // enveloppe chiffrée du ledger sortait ici,
+                                    // soit le flux global des blocs chiffrés
+                                    // pour qui passait une clé quelconque.)
+                                    continue;
+                                }
                                 _ => {
                                     // Decryption failed — emit encrypted fallback
                                     let item = ActivityItem {

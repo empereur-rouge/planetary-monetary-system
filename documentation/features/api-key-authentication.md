@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-20
-updated: 2026-07-10
-version: v0.30.3
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # API Key Authentication
@@ -141,7 +141,7 @@ X-API-Key: pk_a1b2c3d4e5f6...
 
 ## Scopes
 
-Le système définit 8 scopes dans la constante `KNOWN_SCOPES` :
+Le système définit 9 scopes dans la constante `KNOWN_SCOPES` :
 
 | Scope | Endpoints couverts | Description |
 |-------|--------------------|-------------|
@@ -153,6 +153,7 @@ Le système définit 8 scopes dans la constante `KNOWN_SCOPES` :
 | `tokens` | `/v1/tokens`, `/v1/tokens/{id}` | Listing et consultation des tokens custom |
 | `history` | `/v1/history/*`, `/wallet/history` | Historique des transactions (chiffré et en clair) |
 | `coordinator` | `/v1/coordinator/*` | Endpoints réservés au coordinateur |
+| `ledger_read` | (s'ajoute au scope de la route) | Capacité d'opérateur sous `closed_loop` : registre brut et données de toute adresse. Jamais impliquée par `*` (`has_ledger_read`). Voir [[launch-profile]] « Qui lit quoi » |
 
 En plus des scopes nommés, un **path exact** peut être utilisé comme scope pour une granularité individuelle (ex: `"/v1/nft/mint"` autorise uniquement le minting NFT, sans accès au reste du scope `nft`).
 
@@ -174,6 +175,13 @@ Pour chaque requête, le middleware vérifie dans l'ordre :
 1. La clé a-t-elle le scope `"*"` ? -> accès total
 2. La clé a-t-elle le scope du groupe correspondant au path ? -> accès au groupe
 3. Le path demandé commence-t-il par un des scopes de la clé ? -> accès par path exact
+
+### Sous le profil `closed_loop` (0.35.0 A5)
+
+`authenticate_api_key` (`api/middleware.rs`) est la source unique : il rend un
+`ReadPrincipal` (admin, clé avec ou sans `ledger_read`, anonyme Dev) que
+`require_api_key` pose en extension et que la garde `read_gate` relit. Sous
+`closed_loop`, l'anonyme Dev (store vide) n'ouvre aucune lecture gardée.
 
 ## Interactions
 

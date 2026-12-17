@@ -55,6 +55,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `1020` | 503 | `ReadOnly { reason }` | `Service temporarily unavailable (<reason>): retry in 30s` | `read-only mode armed (reason: <r>)` |
 | `1030` | 403 | `IpNotAllowed { ip }` | `Insufficient privileges` | `IP not in admin allowlist: <ip>` |
 | `1040` | 403 | `InsufficientScope { required, granted }` | `Insufficient permissions (required: <scope>)` | `insufficient scope: required=<r> granted=<g>` |
+| `1050` | 403 | `Forbidden { reason }` | `Operation forbidden` | (reason — ex. `owner proof key does not control <addr>`) |
+| `1060` | 401 | `OwnerProofRequired` | `This read needs the owner's signature (X-PMS-Owner-Pubkey, X-PMS-Owner-Ts, X-PMS-Owner-Sig) or an operator key` | `closed_loop: per-address read without owner proof or ledger_read scope` |
 
 ### 2xxx — Validation (spécifique OK)
 

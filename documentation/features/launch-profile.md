@@ -68,6 +68,55 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 - **Pas de rémunération de la détention.** Le démurrage est opt-in par actif et
   vaut `None` par défaut (tokens et classes SFT) ; `holder_rewards` est interdit.
 
+### Qui lit quoi (A5)
+
+Le profil `open` ne change rien. Sous `closed_loop`, chaque route de lecture a
+une **classe**, posée une seule fois dans `build_ledger_scoped_routes` /
+`build_api_router` par `read_gate::closed_loop_read_gate` (même règle sur
+`/l/{id}/*`, profil lu sur le main, illisible ⇒ `closed_loop`) :
+
+| Classe | Routes | Qui passe | Refus |
+|---|---|---|---|
+| publique | `/livez`, `/live`, `/healthz`, `/ready`, `/v1/governance/{pending,history}`, `/v1/acceptors` | tout le monde | — |
+| clé API | tout le reste : `/v1/supply`, `/v1/config`, `/v1/version`, `/v1/tokens*`, `/v1/sft/*`, `/v1/sponsor/*`, `/v1/dag/*`, `/v1/estimate-fee`, `/v1/nodes`, `/v1/peers`, `/v1/ledgers`, `/v1/bridge/*`, `/v1/coordinator/info`, `/v1/nft/{id}`, les `…/prepare` | token admin ou clé valide (scope de la route) | `1001` / `1002` / `1040` |
+| registre brut | `/v1/blocks/{id}`, `/v1/blocks/range`, `/v1/transaction/{id}`, `/blocks/stream`, `/v1/history/{plain,encrypted}`, `/v1/nft/{id}` (propriétaire d'un token) | token admin ou clé portant **aussi** `ledger_read` | `1040` (`scope_required: ledger_read`) |
+| adresse | `/v1/wallet/{a}/{utxos,nfts,activity,activity/stream}`, `/v1/activity/stream?addresses=`, `/v1/balance`, `/wallet/balance`, `/wallet/history`, `/v1/tx/prepare`, `/v1/nft/transfer/prepare` (`from_address`, qui doit aussi être le propriétaire du token) | token admin, clé `ledger_read`, ou clé + **preuve du propriétaire** de chaque adresse | `1060` sans preuve, `4001` signature, `4002` périmée/rejouée, `1050` clé étrangère |
+
+- **`ledger_read`** est une capacité d'opérateur qui *s'ajoute* au scope de la
+  route (`["*", "ledger_read"]`, `["dag", "ledger_read"]`) ; le joker `"*"` —
+  scope par défaut d'une clé neuve — ne la contient pas. C'est ce qui garde un
+  `MarketSettle` (bloc en clair) hors de vue des tiers : les parties voient
+  leurs ventes par leurs routes d'activité, signées.
+- **Preuve du propriétaire** : en-têtes `X-PMS-Owner-Pubkey` (SEC1 hex),
+  `X-PMS-Owner-Ts` (ms) et `X-PMS-Owner-Sig` (ECDSA DER base64) sur
+  `read_gate::owner_read_signing_message(network_id, méthode, chemin+query tels
+  qu'envoyés, corps, pubkey, ts)`. Fenêtre ±5 min, une preuve ne sert qu'une
+  fois (cache indexé par le message, pas par la signature malléable). La clé
+  doit contrôler CHAQUE adresse désignée (chemin, `addresses=`, champs
+  `address` / `public_key_hex` / `bech32_addr` / `from`). Une adresse multisig
+  ne se lit que par l'opérateur.
+- **Le store de clés vide du mode Dev n'ouvre rien** sous `closed_loop` : seul
+  le token admin ou une vraie clé passe.
+- **Le TOML suffit** : `[launch] profile = "closed_loop"` garde les lectures (et
+  le P2P) avant même que le DAG l'ait adopté — suiveur pas encore synchronisé,
+  DAG sans config écrite (dont le défaut est `open`).
+- **Anti-rejeu par clé API** : 5 min dans le passé, 1 min dans le futur ; au
+  plus 20 000 preuves retenues par clé (au-delà, `5001` pour CETTE clé
+  seulement — une clé ne peut pas saturer le cache des autres). Une preuve est
+  liée au réseau, pas au nœud : capturée, elle peut servir une fois sur chaque
+  autre nœud du même réseau pendant sa fenêtre.
+- **Scopes étroits** : sous `closed_loop`, les routes dont le scope est
+  `unknown` (`/v1/version`, `/v1/reserves/latest`, `/v1/governance/blocks`,
+  `/v1/estimate-fee`, `/v1/sponsor/*`, `/v1/nodes`, `/v1/peers`, `/v1/ledgers`,
+  `/v1/bridge/*`) ne s'ouvrent qu'aux clés `"*"`.
+- **Clients** : le dashboard embarqué (`/dashboard`) envoie le token admin et
+  continue de marcher. Un proxy tiers (ex. le backend Heshima) doit porter une
+  clé API (`PMS_API_KEY`) et, pour les données d'un utilisateur, soit signer la
+  preuve avec la clé de cet utilisateur, soit détenir une clé `ledger_read` —
+  ce qui en fait un opérateur.
+- **Ce que A5a ne ferme pas encore** : le P2P (A5b) et les routes typées du
+  gateway (A5c).
+
 ### Ledgers custom
 
 Chaque ledger porte son profil dans **son propre DAG**, et son consensus ne lit
@@ -163,7 +212,10 @@ curl -X POST /admin/governance/propose -d '{
 | `pms-server` | [`src/api/state.rs`](../../crates/pms-server/src/api/state.rs) | `AppState::for_ledger` (état ciblant un ledger custom, partagé avec le routage `/l/{id}/*`) |
 | `pms-core` | [`src/net_adapter/native_emission.rs`](../../crates/pms-core/src/net_adapter/native_emission.rs) | `is_main_ledger` (identité fixée par `set_ledger_id` au bootstrap) : genèse refusée hors du main ; émission de `LaunchProfileChanged` |
 | `pms-server` | [`src/api_fn/governance.rs`](../../crates/pms-server/src/api_fn/governance.rs) | `do_propose` → `3073` |
-| `pms-server` | [`src/api_error.rs`](../../crates/pms-server/src/api_error.rs) | `FeatureForbidden` (`3073`, 403) |
+| `pms-server` | [`src/api_error.rs`](../../crates/pms-server/src/api_error.rs) | `FeatureForbidden` (`3073`, 403), `OwnerProofRequired` (`1060`, 401) |
+| `pms-server` | [`src/api/read_gate.rs`](../../crates/pms-server/src/api/read_gate.rs) | classes de lecture `closed_loop`, preuve de propriétaire, cache anti-rejeu |
+| `pms-server` | [`src/api/middleware.rs`](../../crates/pms-server/src/api/middleware.rs) | `authenticate_api_key` (principal partagé par `require_api_key` et la garde) |
+| `pms-server` | [`src/api/ledger_dispatch.rs`](../../crates/pms-server/src/api/ledger_dispatch.rs) | transmet l'URI envoyée (`OriginalUri`) au routeur interne de `/l/{id}/*` |
 
 ## Fonctions Clés
 
@@ -177,12 +229,16 @@ curl -X POST /admin/governance/propose -d '{
 | `enforce_launch_profile` | `launch_guard.rs` | Applique ces règles avant de servir ; adopte `closed_loop` par gouvernance |
 | `AppState::is_coordinator` | `api/state.rs` | Seul le Coordinator forge l'adoption ; un suiveur attend la synchronisation (source unique, aussi utilisée par les tâches de fond) |
 | vérification précoce | `bin/src/main.rs` (étape 4b) | Refus avant tout réseau |
+| `closed_loop_read_gate` | `api/read_gate.rs` | Classe de lecture d'une route sous `closed_loop` (sans effet en `open`) |
+| `owner_read_signing_message` | `api/read_gate.rs` | Message canonique que signe le propriétaire d'une adresse |
+| `authenticate_api_key` | `api/middleware.rs` | Admin / clé (avec `ledger_read`) / anonyme Dev |
+| `api_keys::has_ledger_read` | `api_keys.rs` | Scope d'opérateur, jamais impliqué par `"*"` |
 
 ## Endpoints API
 
 | Méthode | Path | Effet |
 |---------|------|-------|
-| GET | `/v1/config` | expose `launch_profile` et `features` |
+| GET | `/v1/config` | expose `launch_profile` et `features` (clé API requise sous `closed_loop`) |
 | POST | `/admin/governance/propose` | accepte `SetLaunchProfile` / `SetFeature` ; `3073` si interdit |
 | POST | `/admin/config` | idem (palier auto-assigné, resserrage enacté immédiatement) |
 
@@ -200,6 +256,8 @@ curl -X POST /admin/governance/propose -d '{
 | `test_custom_ledgers_follow_closed_loop` | `pms-server/tests/dag_sandbox.rs` | eden suit le main (bloc dans son DAG), ses blocs bruts sont jugés par `closed_loop`, un ledger créé ensuite naît fermé |
 | `test_boot_guard_aligns_a_ledger_left_open` | `pms-server/tests/dag_sandbox.rs` | ledger jamais aligné sous un main fermé : le vrai garde de démarrage l'aligne, second passage sans effet |
 | `genesis_is_refused_outside_the_main_ledger` | `pms-core/tests/closed_loop_emission_test.rs` | même bloc : refusé sur eden, accepté sur main |
+| `closed_loop_gates_public_and_raw_reads`, `closed_loop_per_address_reads_need_the_owner`, `dev_empty_key_store_opens_nothing_under_closed_loop`, `open_profile_keeps_reads_as_before` | `pms-server/tests/closed_loop_reads.rs` | vrai routeur, vraies clés : codes 1001/1002/1040/1060/4001/4002/1050, profil `open` inchangé |
+| `test_closed_loop_reads_over_http` | `pms-server/tests/dag_sandbox.rs` | vrai serveur TCP, `/l/eden/…` : preuve signée sur le chemin interne refusée, bonne preuve → les 7 EDN / 10 PMS |
 
 ### Vérification de bout en bout sur le vrai binaire
 
@@ -212,8 +270,11 @@ Démarre `bin` sur une base RocksDB jetable et des ports dédiés
 (`E2E_API_PORT`, défaut 18480), sans navigateur (`PMS_NO_BROWSER=1`), et vérifie
 par HTTP et par le code de sortie : adoption au premier démarrage (visible dans
 `/v1/config` et `/v1/governance/history`), refus `403/3073` d'un interrupteur
-interdit, redémarrage conforme sans réécriture, refus de démarrer (exit 1) si le
-TOML dit `open` contre un DAG fermé ou si `[features]` diverge.
+interdit, lectures gardées (anonyme `401/1001`, annonces de gouvernance
+publiques, registre brut `403/1040` avec une clé `"*"` et lisible au token
+admin, adresse sans preuve `401/1060`), redémarrage conforme sans réécriture,
+refus de démarrer (exit 1) si le TOML dit `open` contre un DAG fermé ou si
+`[features]` diverge.
 
 ## Interactions
 

@@ -8,6 +8,7 @@
 #   1. TOML `closed_loop` sur un DAG neuf  → le moteur démarre, a écrit
 #      l'entrée en boucle fermée au DAG (visible dans /v1/config et
 #      /v1/governance/history), refuse SetFeature(interdit) en 403/3073,
+#      garde les lectures (A5 : anonyme 1001, registre brut 1040, adresse 1060),
 #      l'on-ramp en 3073 et le faucet en 3075, sans créer de supply (A3).
 #   2. Redémarrage, même TOML              → démarre, rien de réécrit.
 #   3. TOML `open` contre ce DAG           → REFUSE de démarrer (exit ≠ 0).
@@ -149,7 +150,7 @@ export GENESIS_SUPPLY="2500000"
 write_config closed_loop
 start_engine
 if wait_ready_or_exit; then
-    cfg="$(curl -fsS "$API/v1/config")"
+    cfg="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/config")"
     profile="$(echo "$cfg" | json_get 'd["launch_profile"]')"
     onramp="$(echo "$cfg" | json_get 'd["features"]["fiat_onramp"]')"
     fungible="$(echo "$cfg" | json_get 'd["features"]["fungible_market"]')"
@@ -168,7 +169,7 @@ if wait_ready_or_exit; then
     echo "$resp" | grep -q '"code":3073' && echo "$resp" | grep -q 'HTTP=403' \
         && ok "forbidden switch refused 403/3073" || fail "forbidden switch not refused"
     # 0.35.0 A3 — sous closed_loop : on-ramp 3073, faucet 3075, supply inchangée.
-    supply_before="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    supply_before="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/supply" | json_get 'd["circulating_supply"]')"
     echo "   native supply after first boot = $supply_before (genesis_supply = $GENESIS_SUPPLY)"
     python3 -I -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) == D(sys.argv[2]) else 1)' "$supply_before" "$GENESIS_SUPPLY" \
         && ok "genesis allocation minted exactly once at first boot" || fail "genesis allocation"
@@ -182,9 +183,28 @@ if wait_ready_or_exit; then
         -d '{"to":"8e1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","amount":"5"}' -w ' HTTP=%{http_code}')"
     echo "   POST /admin/faucet → $resp"
     echo "$resp" | grep -q '"code":3075' && ok "faucet refused 403/3075" || fail "faucet not refused"
-    supply_after="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    supply_after="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/supply" | json_get 'd["circulating_supply"]')"
     echo "   native supply before=$supply_before after=$supply_after"
     [ "$supply_before" = "$supply_after" ] && ok "no refused path created supply" || fail "supply changed"
+    # 0.35.0 A5 — lectures sous closed_loop.
+    resp="$(curl -sS "$API/v1/supply" -w ' HTTP=%{http_code}')"
+    echo "   GET /v1/supply (anonymous) → $resp"
+    echo "$resp" | grep -q '"code":1001' && echo "$resp" | grep -q 'HTTP=401' \
+        && ok "anonymous read refused 401/1001" || fail "anonymous read not refused"
+    code="$(curl -sS -o /dev/null -w '%{http_code}' "$API/v1/governance/pending")"
+    echo "   GET /v1/governance/pending (anonymous) → HTTP=$code"
+    [ "$code" = "200" ] && ok "governance announcements stay public" || fail "governance pending not public"
+    key="$(curl -fsS -X POST "$API/admin/api-keys" -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H 'content-type: application/json' -d '{"label":"e2e-app"}' | json_get 'd["key"]')"
+    resp="$(curl -sS "$API/v1/blocks/range?limit=1" -H "X-API-Key: $key" -w ' HTTP=%{http_code}')"
+    echo "   GET /v1/blocks/range (default '*' key) → ${resp:0:160}"
+    echo "$resp" | grep -q '"code":1040' && ok "raw blocks need the ledger_read scope (403/1040)" || fail "raw blocks readable with a '*' key"
+    code="$(curl -sS -o /dev/null -w '%{http_code}' "$API/v1/blocks/range?limit=1" -H "Authorization: Bearer $ADMIN_TOKEN")"
+    echo "   GET /v1/blocks/range (admin token) → HTTP=$code"
+    [ "$code" = "200" ] && ok "the operator reads raw blocks" || fail "operator cannot read raw blocks"
+    resp="$(curl -sS "$API/v1/wallet/8e1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq/utxos" -H "X-API-Key: $key" -w ' HTTP=%{http_code}')"
+    echo "   GET /v1/wallet/{addr}/utxos (key, no owner proof) → $resp"
+    echo "$resp" | grep -q '"code":1060' && ok "per-address read needs the owner's proof (401/1060)" || fail "per-address read without proof"
     stop_engine
 else
     fail "engine did not start"; tail -30 "$WORK/engine.log"
@@ -197,7 +217,7 @@ if wait_ready_or_exit; then
     n="$(echo "$hist" | count_launch_proposals)"
     echo "   SetLaunchProfile proposals after restart: $n"
     [ "$n" = "1" ] && ok "restart is conforming, nothing rewritten" || fail "restart rewrote governance"
-    supply_restart="$(curl -fsS "$API/v1/supply" | json_get 'd["circulating_supply"]')"
+    supply_restart="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/supply" | json_get 'd["circulating_supply"]')"
     echo "   native supply after restart = $supply_restart"
     python3 -I -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) == D(sys.argv[2]) else 1)' "$supply_restart" "$GENESIS_SUPPLY" \
         && ok "no second genesis on restart" || fail "supply changed on restart"

@@ -80,6 +80,13 @@ pub(super) async fn dynamic_ledger_handler(
     // (ledger_id, rest) into the inner router. Without this, handlers like
     // `get_utxos_by_address(Path(address))` see 3 params instead of 1 → 500.
     let (mut parts, body) = req.into_parts();
+    // L'URI telle que le client l'a envoyée (`/l/{id}/…`) : la preuve de
+    // propriétaire des lectures `closed_loop` signe CE chemin (read_gate).
+    let sent_uri = parts
+        .extensions
+        .get::<axum::extract::OriginalUri>()
+        .map(|o| o.0.clone())
+        .unwrap_or_else(|| parts.uri.clone());
     let query = parts
         .uri
         .query()
@@ -90,6 +97,7 @@ pub(super) async fn dynamic_ledger_handler(
         .parse()
         .unwrap_or_else(|_| http::Uri::from_static("/"));
     parts.extensions = http::Extensions::new();
+    parts.extensions.insert(axum::extract::OriginalUri(sent_uri));
     let forwarded = Request::from_parts(parts, body);
 
     match router.oneshot(forwarded).await {

@@ -41,8 +41,8 @@ async fn get_v1_version_returns_full_version_payload() {
     // api_version : valeur réelle exposée par le handler (pas un self-compare).
     assert_eq!(
         json["api_version"].as_u64(),
-        Some(60),
-        "GET /v1/version must expose API_VERSION = 60 (0.35.0, ledgers alignés)"
+        Some(61),
+        "GET /v1/version must expose API_VERSION = 61 (0.35.0 A5, lectures closed_loop)"
     );
 
     // software_version = CARGO_PKG_VERSION (non vide, format X.Y.Z).
