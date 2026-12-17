@@ -37,6 +37,17 @@ pub trait BridgeLockResolver: Send + Sync {
         source_ledger_id: &str,
         lock_block_id: &str,
     ) -> Result<Option<BridgeLockInfo>>;
+
+    /// Un `BridgeLock` émis sur `from_ledger_id` peut-il viser `dest_ledger_id` ?
+    /// Oui seulement si la destination est un AUTRE ledger interne enregistré de
+    /// ce moteur (0.35.0 A4) : le bridge ne relie que des ledgers internes, et des
+    /// fonds verrouillés vers une destination inconnue n'auraient aucune
+    /// contrepartie. Méthode requise : chaque implémentation doit trancher.
+    ///
+    /// Le registre est celui du nœud (comme pour la réconciliation d'un
+    /// `BridgeMint`, qui exige déjà le ledger source) : les nœuds d'un réseau
+    /// doivent porter le même jeu de ledgers.
+    fn is_internal_bridge_destination(&self, from_ledger_id: &str, dest_ledger_id: &str) -> bool;
 }
 
 /// Trait que le serveur réseau utilisera pour interagir avec le core.
@@ -182,7 +193,7 @@ pub trait NetDagAdapter: Send + Sync {
     async fn last_milestone(&self) -> Option<String> {
         None
     }
-    /// [DEPRECATED] PoW is disabled for Private DAG. Returns 0.
+    /// \[DEPRECATED\] PoW is disabled for Private DAG. Returns 0.
     /// Kept for API compatibility, will be removed in a future version.
     fn min_pow_leading_zero_bits(&self) -> u8;
 

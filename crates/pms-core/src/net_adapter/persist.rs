@@ -2995,6 +2995,36 @@ where
         })) = &block.payload
         {
             use crate::validations::market;
+            // 0. Interrupteur `fungible_market` (0.35.0 A4, interdit par le profil
+            // `closed_loop`) — éteint, un règlement ne vend qu'un ITEM (classe
+            // SFT) : vendre un token fongible contre une autre monnaie ferait
+            // apparaître un prix entre deux monnaies. Même règle que
+            // `POST /v1/market/settle`. Fail-closed : config ou registre
+            // illisible ⇒ refus. La config est lue une fois pour tout l'arm.
+            let settle_cfg = match self.store.get_runtime_config() {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "MarketSettle: runtime config unavailable: {e}"
+                    )));
+                }
+            };
+            if !settle_cfg.features.get(pms_config::Feature::FungibleMarket) {
+                match self.store.get_sft_class(asset_sold) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "MarketSettle may only sell items (SFT classes) while fungible_market \
+                             is off; '{asset_sold}' is a fungible asset"
+                        )));
+                    }
+                    Err(e) => {
+                        return Ok(PutResult::Rejected(format!(
+                            "MarketSettle: asset lookup failed: {e}"
+                        )));
+                    }
+                }
+            }
             // 1. Validation UTXO complète (source unique partagée avec TxUtxo).
             //    Retourne les UTXOs dépensés résolus (adresse propriétaire + asset)
             //    nécessaires au binding de rôle vendeur/acheteur.
@@ -3075,7 +3105,7 @@ where
             // payer, ni en faire payer une plus qu'elle ne doit.
             if let Some(price_a) = price_asset.as_deref() {
                 use rust_decimal::Decimal;
-                let rc = self.store.get_runtime_config().unwrap_or_default();
+                let rc = &settle_cfg;
                 let floor = Decimal::from_str_exact(&rc.base_fee).unwrap_or_default();
                 let ratio = Decimal::from(rc.fee_rate_bps) / Decimal::from(10_000);
                 // FAIL-CLOSED, comme la royalty du même arm (audit F5) : une
@@ -3196,9 +3226,25 @@ where
             inputs,
             amount,
             asset_id,
+            dest_ledger_id,
             ..
         })) = &block.payload
         {
+            // 0.35.0 A4 — le bridge ne relie que des ledgers INTERNES de ce
+            // moteur : la destination doit être un autre ledger enregistré. Sans
+            // registre câblé, rien ne prouve qu'elle existe ⇒ refus (des fonds
+            // verrouillés vers nulle part seraient détruits). Contrôle synchrone,
+            // fait avant la lecture des inputs.
+            let internal = self
+                .bridge_resolver
+                .read()
+                .as_ref()
+                .is_some_and(|(r, me)| r.is_internal_bridge_destination(me, dest_ledger_id));
+            if !internal {
+                return Ok(PutResult::Rejected(format!(
+                    "bridge lock: destination '{dest_ledger_id}' is not another registered internal ledger"
+                )));
+            }
             use crate::validations::transactions::validate_bridge_lock_async;
             if let Err(e) = validate_bridge_lock_async(&self.utxos, inputs, amount, asset_id).await
             {
@@ -3206,10 +3252,6 @@ where
                     "bridge lock utxo validation failed: {e}"
                 )));
             }
-        }
-        if let Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock { inputs, .. })) =
-            &block.payload
-        {
             for inp in inputs {
                 if let Some(out) = self.utxos.get(&inp.out).await {
                     if self.store.is_frozen(&out.address).unwrap_or(false) {

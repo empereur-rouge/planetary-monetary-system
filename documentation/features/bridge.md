@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-13
-updated: 2026-03-13
-version: v0.1.0
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # Bridge (Transferts Cross-Ledger)
@@ -211,6 +211,26 @@ La CF `bridge_consumed` empêche un `BridgeLock` d'être utilisé deux fois pour
 - Chaque input existe dans l'UTXO set
 - L'`asset_id` de chaque input correspond à celui du transfert
 - La somme des inputs est >= au montant demandé
+
+### Destination interne uniquement (v0.35.0 A4)
+
+Le bridge relie des ledgers **internes** du même moteur ; aucune chaîne externe
+n'est branchée (aucune crate de chaîne dans le workspace). C'est désormais une
+règle de consensus, quel que soit le profil : avant même la validation UTXO,
+`persist_block` rejette un `BridgeLock` dont `dest_ledger_id` n'est pas un **autre**
+ledger enregistré (`BridgeLockResolver::is_internal_bridge_destination`, méthode
+requise, implémentée par `LedgerStoreResolver` sur le registre de ledgers du
+nœud — les nœuds d'un réseau doivent porter le même jeu de ledgers, comme pour la
+réconciliation d'un `BridgeMint`). Sans registre câblé, rien ne
+prouve que la destination existe : rejet (des fonds verrouillés vers nulle part
+seraient détruits). Raison : `bridge lock: destination '…' is not another
+registered internal ledger`.
+
+Le type `PlainPayload` porte aussi la classification `value_reach()` (match
+exhaustif, sans joker) : seuls `BridgeLock` / `BridgeMint` sont
+`OtherInternalLedger`, tout le reste `WithinLedger`. Une future variante de
+paiement sortant ne peut pas compiler sans être classée
+(`crates/pms-types-payload/tests/closed_loop_guards.rs`).
 
 ### Vérification de gel ([[compliance|Compliance]])
 

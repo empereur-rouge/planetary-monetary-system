@@ -281,6 +281,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Coordinator borné sous `closed_loop`), [[launch-profile]], [[simulator]],
   `error-codes.md` (3074, 3075).
 
+### Added (phase A4 — garde-fous : pas de rachat, pas de chaîne externe, pas de prix)
+
+- **feat(consensus)**: tant que l'interrupteur `fungible_market` est éteint — ce
+  qu'impose `closed_loop` —, un `MarketSettle` ne vend qu'un **item** : un
+  `asset_sold` qui n'est pas une classe SFT enregistrée est rejeté au
+  `persist_block` (`MarketSettle may only sell items …`), y compris en bloc brut
+  ou P2P. Même règle que le handler, dans les deux profils. Fail-closed si la
+  config ou le registre est illisible. Les items se vendent comme avant, royalty
+  comprise. Profil `open` par défaut (interrupteur allumé) inchangé. La config
+  est lue une seule fois par bloc `MarketSettle` (réutilisée pour le frais
+  sponsorisé).
+- **feat(api)**: `POST /v1/market/settle` d'un actif fongible passe par
+  `require_feature(FungibleMarket)` : `403` `3073` sous `closed_loop`, `3074` en
+  `open` si l'interrupteur est éteint.
+- **feat(consensus)**: la destination d'un `BridgeLock` doit être un **autre
+  ledger interne enregistré**, quel que soit le profil
+  (`BridgeLockResolver::is_internal_bridge_destination`, méthode requise,
+  implémentée par `LedgerStoreResolver` sur le registre de ledgers du nœud).
+  Sans registre câblé : rejet. Contrôle fait avant la lecture des inputs ; les
+  trois contrôles du `BridgeLock` sont regroupés en un seul bras. Avant, seul le handler (`BridgeEngine`) vérifiait
+  la destination ; un `BridgeLock` brut signé Coordinator vers un identifiant
+  inconnu passait le consensus, sans contrepartie possible pour les fonds.
+- **feat(types)**: `PlainPayload::value_reach()` → `ValueReach::{WithinLedger,
+  OtherInternalLedger}`, match exhaustif sans joker sur les 35 variantes : seuls
+  `BridgeLock` / `BridgeMint` atteignent un autre ledger (interne) ; une future
+  variante de paiement sortant ne compile pas sans être classée. La doc de
+  `PlainPayload` énonce que les soldes ne sont pas rachetables.
+- **docs**: les interrupteurs `binding_votes` / `weighted_votes` sont déclarés
+  sans code de vote existant (tout futur vote passera par eux) ;
+  [[launch-profile]] (section « Ce que la monnaie ne fait pas », ligne faucet
+  corrigée : disponible en testnet tant que le profil est `open`), [[bridge]],
+  [[marketplace-royalty]].
+- **DAG_VERSION 3.29.0 → 3.30.0** (MINOR, deux règles de consensus nouvelles,
+  upgrade coordonné), **API_VERSION 58 → 59** (`/v1/market/settle` peut renvoyer
+  `3073`/`3074`). CURRENT_VER inchangé (17).
+- **test**: `pms-types-payload/tests/closed_loop_guards.rs` (classification,
+  démurrage `None` par défaut pour tokens et classes SFT) ; sandbox
+  `test_closed_loop_market_items_only_and_internal_bridge` (vrai moteur : item
+  vendu sous `closed_loop`, token fongible refusé en `3073` sans mouvement de
+  solde, même vente en bloc brut rejetée avec sa raison, `BridgeLock` vers un
+  ledger inconnu rejeté).
+- **docs(rustdoc)**: deux liens de doc cassés corrigés (`pms-types-payload` :
+  `NftMetadata` ; `pms-interface` : `[DEPRECATED]` échappé) —
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` passe sur les crates touchées.
+- **test**: `activity_bridge_lock_in_appears` câble désormais un registre de
+  ledgers (le `BridgeLock` vers `side-ledger` est refusé sans). Chaque garde
+  (marché, destination du bridge) a été neutralisée pour voir le test sandbox
+  rouge : sans la garde du bridge, un `BridgeLock` vers `some-outside-chain` est
+  **accepté** (`202`).
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

@@ -1672,6 +1672,19 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
         ctx.store.utxo_apply_tx_atomic(&ua).await?;
     }
 
+    // Depuis 0.35.0 A4, la destination d'un `BridgeLock` doit être un autre
+    // ledger interne enregistré : le test câble un registre qui connaît
+    // `side-ledger` (sans registre, le consensus refuse le lock).
+    ctx.srv.adapter_arc().set_bridge_resolver(
+        std::sync::Arc::new(FixedBridgeResolver(pms_interface::BridgeLockInfo {
+            amount: "100.00".to_string(),
+            asset_id: None,
+            dest_ledger_id: "side-ledger".to_string(),
+            dest_address: addr.clone(),
+        })),
+        "main".to_string(),
+    );
+
     let tips = get_tips(&ctx).await;
 
     let bridge_lock = PlainPayload::BridgeLock {
@@ -1749,6 +1762,11 @@ impl pms_interface::BridgeLockResolver for FixedBridgeResolver {
         _lock_block_id: &str,
     ) -> anyhow::Result<Option<pms_interface::BridgeLockInfo>> {
         Ok(Some(self.0.clone()))
+    }
+
+    /// La seule destination connue de ce resolver de test est celle de son lock.
+    fn is_internal_bridge_destination(&self, from_ledger_id: &str, dest_ledger_id: &str) -> bool {
+        from_ledger_id != dest_ledger_id && dest_ledger_id == self.0.dest_ledger_id
     }
 }
 

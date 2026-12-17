@@ -274,6 +274,22 @@ pub async fn market_settle(
         });
     }
 
+    // 2b) Interrupteur `fungible_market` (0.35.0 A4) : vendre un token
+    // FONGIBLE contre une autre monnaie fait apparaître un prix entre deux
+    // monnaies. Sans l'interrupteur (interdit sous `closed_loop`), seuls les items
+    // (classes SFT) se vendent : 3073 sous `closed_loop`, 3074 en profil `open`.
+    // Le consensus applique la même règle (arm `MarketSettle` de `persist_block`).
+    let is_item = state
+        .store
+        .get_sft_class(&req.asset_sold)
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?
+        .is_some();
+    if !is_item {
+        state.require_feature(pms_config::Feature::FungibleMarket)?;
+    }
+
     // 3) Politique royalty de l'ASSET VENDU (registre) → montant + bénéficiaire.
     //    Pas de politique → royalty 0 (swap atomique pur). Décimales du prix
     //    résolues via le MÊME chemin que le validateur (aucune divergence).

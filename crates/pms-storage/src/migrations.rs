@@ -214,7 +214,15 @@ pub const CURRENT_VER: i64 = 17;
 // `closed_loop` sauf (1) et (3). MINOR, pas de wipe. (Mixed-version P2P : un nœud
 // 3.28.x ne connaît pas `claim` et accepterait des mints qu'un 3.29.x refuse —
 // upgrade coordonné.)
-pub const DAG_VERSION: &str = "3.29.0";
+// 3.29.0 → 3.30.0 (0.35.0 phase A4, garde-fous de boucle fermée) : deux
+// RÈGLES DE CONSENSUS, aucun format changé. (1) Tous profils — la destination
+// d'un `BridgeLock` doit être un AUTRE ledger interne enregistré
+// (`BridgeLockResolver::is_internal_bridge_destination`) ; sans registre câblé,
+// rejet. (2) Interrupteur `fungible_market` éteint (toujours sous `closed_loop`)
+// — un `MarketSettle` ne vend qu'une classe SFT (item). CURRENT_VER reste 17. MINOR, pas de wipe.
+// (Mixed-version P2P : un nœud 3.29.x accepterait ces blocs qu'un 3.30.x refuse
+// — upgrade coordonné.)
+pub const DAG_VERSION: &str = "3.30.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

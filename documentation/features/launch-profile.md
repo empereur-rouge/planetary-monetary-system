@@ -1,7 +1,7 @@
 ---
 tags: [feature, governance, security]
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 version: v0.35.0
 ---
 
@@ -38,14 +38,35 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 
 > **Branchement des surfaces.** `fiat_onramp` : `POST /admin/onramp` refuse
 > (`3073` sous `closed_loop`, `3074` en `open` éteint) et le consensus refuse tout
-> mint `OnRamp` sous `closed_loop` (A3). `fungible_market` et les votes : A4. La
+> mint `OnRamp` sous `closed_loop` (A3). `fungible_market` (A4) :
+> `POST /v1/market/settle` d'un actif qui n'est pas une classe SFT refuse (`3073`
+> / `3074`), et le consensus rejette tout `MarketSettle` d'un actif fongible tant
+> que l'interrupteur est éteint (toujours sous `closed_loop`) — les items (classes SFT) se
+> vendent normalement, royalty comprise. `binding_votes` / `weighted_votes` : aucun
+> code de vote n'existe ; les interrupteurs sont déclarés pour que tout futur code
+> de vote passe par eux. La
 > liste interdite est une **constante du code** (`Feature::forbidden_by_closed_loop`),
 > non gouvernable.
 >
-> Le **faucet** n'est pas un interrupteur : il n'existe qu'en mode réseau `dev`,
-> jamais sous `closed_loop` (`3075`), et le consensus refuse tout mint `Faucet`
-> sous `closed_loop` (A3). Voir [[budget-emission]] pour la règle d'émission au
-> consensus.
+> Le **faucet** n'est pas un interrupteur : refusé en mainnet et sous
+> `closed_loop` (`3075`), disponible en dev et testnet tant que le profil est
+> `open` ; le consensus refuse tout mint `Faucet` sous `closed_loop` (A3). Voir
+> [[budget-emission]] pour la règle d'émission au consensus.
+
+### Ce que la monnaie ne fait pas (A4)
+
+- **Pas de rachat.** Aucun payload, route ni tâche ne convertit un solde en
+  monnaie fiat ou en actif d'une autre chaîne. La doc de `PlainPayload` le dit, et
+  `PlainPayload::value_reach()` classe chaque variante par un match exhaustif
+  (sans joker) : la valeur reste dans le ledger (`WithinLedger`) ou passe à un
+  **autre ledger interne** (`OtherInternalLedger` : `BridgeLock`, `BridgeMint`).
+  Ajouter une variante oblige à la classer.
+- **Pas de chaîne externe.** La destination d'un `BridgeLock` doit être un autre
+  ledger enregistré de ce moteur, au consensus (voir [[bridge]]).
+- **Pas de prix entre monnaies.** `MarketSettle` ne vend que des items sous
+  `closed_loop` (voir [[marketplace-royalty]]).
+- **Pas de rémunération de la détention.** Le démurrage est opt-in par actif et
+  vaut `None` par défaut (tokens et classes SFT) ; `holder_rewards` est interdit.
 
 ## Configuration
 
@@ -148,6 +169,8 @@ curl -X POST /admin/governance/propose -d '{
 | `boot_check_follows_the_five_rules` | `launch.rs` | les 5 règles de démarrage |
 | `closed_loop_rejects_forbidden_feature_proposal_at_consensus`, `closed_loop_blocks_enact_of_a_proposal_made_while_open` | `pms-core/tests/governance_timelock_test.rs` | la règle tient au consensus, sans handler |
 | `boot_adopts_closed_loop_through_governance` et 4 autres | `pms-server/tests/launch_profile_guard.rs` | vrai `enforce_launch_profile`, vrai routeur, codes `3073` |
+| `only_the_bridge_reaches_another_ledger_and_nothing_leaves_the_engine`, `demurrage_is_opt_in_per_asset` | `pms-types-payload/tests/closed_loop_guards.rs` | classification exhaustive, démurrage `None` par défaut |
+| `test_closed_loop_market_items_only_and_internal_bridge` | `pms-server/tests/dag_sandbox.rs` | item vendu, token fongible refusé (`3073` HTTP + bloc brut), `BridgeLock` vers un ledger inconnu refusé |
 
 ### Vérification de bout en bout sur le vrai binaire
 

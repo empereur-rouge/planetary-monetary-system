@@ -12105,15 +12105,35 @@ async fn submit_raw_config_update(
     sandbox: &Sandbox,
     update: pms_config::ConfigUpdate,
 ) -> Result<(reqwest::StatusCode, String)> {
-    use pms_types::{PayloadEnvelope, PlainPayload};
+    submit_raw_plain(sandbox, pms_types::PlainPayload::ConfigUpdate(update)).await
+}
+
+/// Forge un bloc brut `payload` signé par le Coordinator (la clé la plus
+/// privilégiée) et le soumet par `/submit/block` : le chemin qui ne passe par
+/// aucun handler, seulement par le consensus.
+async fn submit_raw_plain(
+    sandbox: &Sandbox,
+    payload: pms_types::PlainPayload,
+) -> Result<(reqwest::StatusCode, String)> {
     let wb = forge_signed_wire_block_for_test(
         sandbox.tips().await?,
         &sandbox.wire_meta,
         &sandbox.admin_wallet, // le Coordinator : la seule clé autorisée
         0,
-        Some(PayloadEnvelope::Plain(PlainPayload::ConfigUpdate(update))),
+        Some(pms_types::PayloadEnvelope::Plain(payload)),
     );
     sandbox.submit_wire_block(&wb).await
+}
+
+/// Fait entrer le réseau en `closed_loop` (resserrage instantané, par
+/// `/admin/config`, donc par la voie de gouvernance).
+async fn enter_closed_loop(sandbox: &Sandbox) -> Result<()> {
+    let (s, b) = sandbox
+        .admin_post("/admin/config", json!({ "SetLaunchProfile": { "profile": "closed_loop" } }))
+        .await;
+    anyhow::ensure!(s.is_success(), "enter closed_loop: {s} {b}");
+    sleep(Duration::from_millis(200)).await;
+    Ok(())
 }
 
 /// La clé Coordinator ne peut plus lever le mode restreint (45 j de préavis) ni
@@ -12197,7 +12217,7 @@ async fn native_supply(sandbox: &Sandbox) -> Result<Decimal> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore]
 async fn test_closed_loop_emission_end_to_end() -> Result<()> {
-    use pms_types::{MintClaim, PayloadEnvelope, PlainPayload, TxOutput};
+    use pms_types::{MintClaim, PlainPayload, TxOutput};
     let sandbox = boot_sandbox().await?;
 
     // ── profil open : supply de départ + une token « gold » convertible ──
@@ -12238,11 +12258,7 @@ async fn test_closed_loop_emission_end_to_end() -> Result<()> {
     }
 
     // ── entrée en boucle fermée (resserrage instantané) ──
-    let (s, b) = sandbox
-        .admin_post("/admin/config", json!({ "SetLaunchProfile": { "profile": "closed_loop" } }))
-        .await;
-    anyhow::ensure!(s.is_success(), "enter closed_loop: {s} {b}");
-    sleep(Duration::from_millis(200)).await;
+    enter_closed_loop(&sandbox).await?;
     let entry = native_supply(&sandbox).await?;
     println!("[entry] closed_loop, native supply = {entry}");
 
@@ -12283,17 +12299,14 @@ async fn test_closed_loop_emission_end_to_end() -> Result<()> {
 
     // ── mints bruts signés Coordinator via /submit/block : refusés ──
     for (label, claim) in [("no claim", None), ("Faucet", Some(MintClaim::Faucet))] {
-        let wb = forge_signed_wire_block_for_test(
-            sandbox.tips().await?,
-            &sandbox.wire_meta,
-            &sandbox.admin_wallet,
-            0,
-            Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        let (st, reason) = submit_raw_plain(
+            &sandbox,
+            PlainPayload::Mint {
                 outputs: vec![TxOutput::new(bob_addr.clone(), "1000".to_string(), None)],
                 claim,
-            })),
-        );
-        let (st, reason) = sandbox.submit_wire_block(&wb).await?;
+            },
+        )
+        .await?;
         println!("[raw] Mint 1000 ({label}) via /submit/block → {st} — {reason:?}");
         assert!(!st.is_success(), "raw mint ({label}) must be refused");
         assert!(reason.contains("closed_loop"), "refused by the closed_loop rule: {reason}");
@@ -12307,5 +12320,143 @@ async fn test_closed_loop_emission_end_to_end() -> Result<()> {
         .await;
     println!("[faucet] closed_loop → {st} {body}");
     assert_eq!(body["code"], json!(3075));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A4 — sous `closed_loop`, le marché vend des items, le bridge reste interne
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Sous `closed_loop` (`fungible_market` éteint) :
+/// - vendre un item (classe SFT) contre du PMS : accepté ;
+/// - vendre un token fongible : `403` + `3073` par HTTP, refusé au consensus en
+///   bloc brut (`/submit/block`) ;
+/// - un `BridgeLock` vers un ledger inconnu : refusé au consensus.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_market_items_only_and_internal_bridge -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> {
+    use pms_types::{PlainPayload, Transaction, TxInput};
+    let sandbox = boot_sandbox().await?;
+    let seller = Wallet::generate();
+    let buyer = Wallet::generate();
+    let seller_addr = seller.get_address("8e");
+    let buyer_addr = buyer.get_address("8e");
+
+    // ── profil open : un item SFT et un token fongible au vendeur ──
+    let (st, b) = sandbox
+        .admin_post(
+            "/admin/sft/classes",
+            json!({ "collection_id": "studio", "class_id": "ticket", "name": "Ticket", "decimals": 0, "max_supply": "10" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "create class: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post("/admin/sft/mint", json!({ "asset_id": "studio:ticket", "to": seller_addr, "amount": "1" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint ticket: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post(
+            "/admin/tokens/create",
+            json!({ "asset_id": "gold", "symbol": "GOLD", "name": "Gold", "decimals": 8, "max_supply": "1000000" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post("/admin/tokens/mint", json!({ "asset_id": "gold", "to": seller_addr, "amount": "100" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token mint: {st} {b}");
+    sandbox.faucet_mint(None, &buyer_addr, "1000").await?;
+    sleep(Duration::from_millis(200)).await;
+
+    // ── entrée en boucle fermée ──
+    enter_closed_loop(&sandbox).await?;
+
+    // ── item : accepté ──
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold": "studio:ticket", "quantity": "1", "price": "100",
+            }),
+        )
+        .await;
+    println!("[item] settle studio:ticket for 100 PMS → {st} — {body}");
+    assert!(st.is_success(), "item sale under closed_loop: {st} {body}");
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        sandbox.get_asset_balance("main", &buyer_addr, Some("studio:ticket")).await?,
+        Decimal::ONE
+    );
+
+    // ── token fongible par HTTP : 3073 ──
+    let gold_before = sandbox.get_asset_balance("main", &seller_addr, Some("gold")).await?;
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold": "gold", "quantity": "10", "price": "50",
+            }),
+        )
+        .await;
+    println!("[fungible] settle 10 gold for 50 PMS → {st} — {body}");
+    assert_eq!(st, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], json!(3073));
+    assert_eq!(
+        sandbox.get_asset_balance("main", &seller_addr, Some("gold")).await?,
+        gold_before,
+        "no gold moved"
+    );
+
+    // ── token fongible en bloc brut : refusé au consensus ──
+    let (st, reason) = submit_raw_plain(
+        &sandbox,
+        PlainPayload::MarketSettle {
+            tx: Transaction { inputs: vec![], outputs: vec![], fee: "0".into(), unlocks: vec![] },
+            asset_sold: "gold".into(),
+            quantity: "10".into(),
+            price_asset: None,
+            price: "50".into(),
+            seller: seller_addr.clone(),
+            buyer: buyer_addr.clone(),
+        },
+    )
+    .await?;
+    println!("[raw fungible] MarketSettle gold via /submit/block → {st} — {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("may only sell items"), "refused by the closed_loop market rule: {reason}");
+
+    // ── bridge vers un ledger inconnu : refusé au consensus ──
+    let refs = sandbox.get_utxo_refs("main", &buyer_addr).await?;
+    let (oid, _, _) = refs
+        .iter()
+        .find(|(_, a, _)| a.is_none())
+        .cloned()
+        .context("buyer has a PMS UTXO")?;
+    let (st, reason) = submit_raw_plain(
+        &sandbox,
+        PlainPayload::BridgeLock {
+            inputs: vec![TxInput { out: oid }],
+            amount: "1".into(),
+            asset_id: None,
+            dest_ledger_id: "some-outside-chain".into(),
+            dest_address: "0xdeadbeef".into(),
+        },
+    )
+    .await?;
+    println!("[bridge] BridgeLock → some-outside-chain via /submit/block → {st} — {reason:?}");
+    assert!(!st.is_success());
+    assert!(
+        reason.contains("not another registered internal ledger"),
+        "refused by the internal-bridge rule: {reason}"
+    );
     Ok(())
 }

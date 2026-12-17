@@ -169,10 +169,15 @@ use crate::api::AppState;
 ///
 /// v58 (0.35.0 phase A3) : `POST /admin/onramp` refuse selon l'interrupteur
 /// `fiat_onramp` (`3073` sous `closed_loop`, nouveau `3074` `FeatureDisabled` en
-/// profil `open`) ; `POST /admin/faucet` n'existe plus qu'en mode `dev` hors
+/// profil `open`) ; `POST /admin/faucet` est refusé en mainnet et sous
 /// `closed_loop` (nouveau `3075` `FaucetUnavailable`, au lieu d'un JSON ad hoc
 /// sur mainnet) ; `PlainPayload::Mint` porte `claim`.
-pub const API_VERSION: u32 = 58;
+///
+/// v59 (0.35.0 phase A4) : `POST /v1/market/settle` d'un actif qui n'est pas une
+/// classe SFT passe par l'interrupteur `fungible_market` (`3073` sous
+/// `closed_loop`, `3074` en `open` éteint) ; `/submit/block` rejette un
+/// `BridgeLock` vers un ledger non enregistré.
+pub const API_VERSION: u32 = 59;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -340,6 +345,8 @@ mod tests {
         //          champs launch_profile / features dans GET /v1/config, code 3073).
         // v0.35.0: 57 → 58 (A3 : on-ramp 3073/3074, faucet dev-only 3075,
         //          `PlainPayload::Mint.claim`).
-        assert_eq!(parsed.api_version, 58);
+        // v0.35.0: 58 → 59 (A4 : market/settle fongible derrière
+        //          `fungible_market`, BridgeLock vers ledger interne seulement).
+        assert_eq!(parsed.api_version, 59);
     }
 }

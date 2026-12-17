@@ -62,6 +62,10 @@ pub enum MintClaim {
     FeeRecycle,
 }
 
+/// Charges utiles en clair d'un bloc.
+///
+/// Le PMS natif et les actifs de ce moteur ne sont **pas remboursables** : aucune
+/// variante ne paie vers l'extérieur (cf. [`PlainPayload::value_reach`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlainPayload {
     Genesis,
@@ -716,7 +720,70 @@ impl PayloadEnvelope {
     }
 }
 
+/// Jusqu'où une charge utile peut porter de la valeur (0.35.0 A4).
+///
+/// **Le PMS n'est pas remboursable.** Aucune charge utile ne paie, ne rachète
+/// ni ne convertit des avoirs en monnaie réelle ou vers une chaîne extérieure :
+/// la valeur reste dans ce ledger, ou passe dans un AUTRE ledger interne de ce
+/// moteur par le bridge (dont le consensus vérifie que la destination est un
+/// ledger enregistré). Il n'existe volontairement pas de troisième catégorie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueReach {
+    /// La valeur reste dans ce ledger.
+    WithinLedger,
+    /// La valeur passe dans un autre ledger interne de ce moteur (bridge).
+    OtherInternalLedger,
+}
+
 impl PlainPayload {
+    /// Classe chaque charge utile selon [`ValueReach`]. Le `match` est
+    /// exhaustif et SANS bras générique : ajouter une variante oblige à la
+    /// classer ici, donc à décider explicitement qu'elle ne fait pas sortir de
+    /// valeur du moteur — une charge utile de rachat ou de paiement externe ne
+    /// peut pas être ajoutée sans passer par ce point de revue. C'est une
+    /// décision forcée par le compilateur, documentée dans le code — pas une
+    /// preuve : la règle de consensus du bridge reste la garde.
+    pub fn value_reach(&self) -> ValueReach {
+        match self {
+            PlainPayload::BridgeLock { .. } | PlainPayload::BridgeMint { .. } => {
+                ValueReach::OtherInternalLedger
+            }
+            PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::CustodialMint { .. }
+            | PlainPayload::EncryptedReward { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::MarketSettle { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Mint { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::Reverse { .. }
+            | PlainPayload::Reward { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::Seize { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorDeposit { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::SponsorWithdraw { .. }
+            | PlainPayload::TokenBurn { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::TxUtxo { .. }
+            | PlainPayload::Unfreeze { .. } => ValueReach::WithinLedger,
+        }
+    }
+
     /// Returns the outputs created by this payload, in the same order as
     /// they're indexed when forming `OutputId.index`. Used by every site
     /// that needs to resolve a UTXO to its `(address, amount, asset_id)` —
@@ -1529,7 +1596,7 @@ impl TokenMetadata {
 /// le PMS natif (`asset_id = None`). Les soldes vivent dans le moteur UTXO, donc
 /// la classe hérite gratuitement du time-lock, du demurrage et des spend-conditions.
 ///
-/// Contrairement aux [`crate::NftMetadata`] (par-instance, chiffrées), les
+/// Contrairement aux [`pms_types_nft::NftMetadata`] (par-instance, chiffrées), les
 /// métadonnées de classe sont **un catalogue partagé par N détenteurs** → en clair.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SftClass {
@@ -1976,6 +2043,7 @@ mod royalty_tests {
         );
     }
 }
+
 
 #[cfg(test)]
 mod sponsor_tests {

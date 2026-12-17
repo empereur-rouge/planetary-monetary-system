@@ -71,6 +71,10 @@ fn lock_info_from_payload(payload: &PayloadEnvelope) -> Option<BridgeLockInfo> {
 
 #[async_trait]
 impl BridgeLockResolver for LedgerStoreResolver {
+    fn is_internal_bridge_destination(&self, from_ledger_id: &str, dest_ledger_id: &str) -> bool {
+        from_ledger_id != dest_ledger_id && self.sources.contains_key(dest_ledger_id)
+    }
+
     async fn resolve_bridge_lock(
         &self,
         source_ledger_id: &str,
