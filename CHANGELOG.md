@@ -783,9 +783,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > de conversion EDN → PMS « fixé par la gouvernance ». Le taux R vit dans un
 > contrat `OnTokenBurn` → `MintNative` que l'opérateur enregistre ; le changer
 > ne passe par aucun préavis. La page publique le dit tel quel.
-> **Non fait** : la reformulation de `CLAUDE.md` et `plan.md` (wording « moteur
-> bancaire crypto », « Stripe / fiat on-ramp activé », « Phase 1 : achat
-> direct », « monnaie de réserve ») — proposée, appliquée seulement après accord.
+
+- **docs(CLAUDE.md, plan.md)**: wording aligné sur `closed_loop`, après accord
+  de l'utilisateur. `CLAUDE.md` décrit un moteur de ledger custodial à opérateur
+  unique sans entrée ni sortie d'argent réel (au lieu de « moteur bancaire
+  crypto ») ; la checklist mainnet vérifie le profil au premier démarrage au
+  lieu de « Stripe / fiat on-ramp activé ». `plan.md` : « monnaie de réserve »
+  → « monnaie du réseau », valeur « adossée à la demande » → « ne s'échange pas
+  contre de l'argent réel ; quantité bornée par le budget d'émission » ; la
+  Phase 1 (§3.2 et roadmap) devient genèse + émission de base budgétée, la voie A
+  étant interdite tant que le profil est `closed_loop` (45 j de préavis pour en
+  sortir).
 
 ---
 

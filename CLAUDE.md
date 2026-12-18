@@ -2,7 +2,7 @@
 
 ## Nature du Projet — Crypto Banking Engine
 
-**CRITICAL: Ce projet est un moteur bancaire crypto dont l'objectif est l'indépendance vis-à-vis des banques traditionnelles. Toute contribution DOIT respecter les exigences suivantes :**
+**CRITICAL: Ce projet est un moteur de ledger custodial à opérateur unique. Au lancement il tourne en profil `closed_loop` : la monnaie se détient et circule entre wallets, sans entrée ni sortie d'argent réel (voir `docs/CLOSED_LOOP.md`). Toute contribution DOIT respecter les exigences suivantes :**
 
 ### Performance
 - Le code doit être optimisé pour la production à grande échelle. Pas de compromis sur la performance.
@@ -240,7 +240,7 @@ Identique au testnet **sauf** :
 - [ ] Backup `pms-mainnet-*.json` sauvegardé sur le drive externe (jamais committé)
 - [ ] Test de paging via `amtool alert add` → confirmation Telegram reçue dans le bon channel
 - [ ] 24h stability run sans incidents avant ouverture aux vrais utilisateurs
-- [ ] Stripe / fiat on-ramp activé (étape suivante, hors scope deploy)
+- [ ] Profil `closed_loop` vérifié au premier démarrage (`GET /v1/config` → `launch_profile`, genèse, `[launch.limits]`, `allowed_node_keys`). L'on-ramp fiat est interdit sous ce profil.
 
 ### Boot-resiliency mainnet
 Mêmes invariants que testnet (compose.yaml symlink, no stale containers, --remove-orphans avoided), juste avec `-mainnet` au lieu de `-testnet`. `scripts/{deploy,upgrade}-mainnet.sh` les portent automatiquement.
