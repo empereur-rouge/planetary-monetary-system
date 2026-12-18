@@ -720,6 +720,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > comptés sur des jours différents ; un suiveur ne voit pas les payloads
 > chiffrés — même classe que la validation chiffrée elle-même.
 
+### Added (phase A7 — la page publique et les docs disent ce que fait le code)
+
+- **docs**: nouvelle page publique **`docs/CLOSED_LOOP.md`** (anglais simple,
+  sans affirmation juridique) : ce qu'on peut faire sous `closed_loop`, ce que
+  le moteur refuse et avec quel code, les 7 interrupteurs, comment le profil
+  tient (DAG, 45 j de préavis pour sortir, refus de démarrer, `ConfigUpdate`
+  brut resserrant seulement, ledgers custom), la borne de l'émission, qui lit
+  quoi, les limites de transfert, ce que le profil ne change PAS (un seul
+  opérateur, gel / saisie / inversion, surface custodiale, règles appliquées
+  par le logiciel que l'opérateur exécute, vérification réservée aux détenteurs
+  d'une clé `ledger_read`) et comment vérifier. Lien depuis `README.md`.
+- **test(docs)**: `crates/pms-config/tests/closed_loop_doc.rs` (3 tests) —
+  échoue si la page emploie un vocabulaire de placement ou juridique (listes
+  `BANNED_WORD_STARTS` / `BANNED_PHRASES` ; le détecteur est sondé sur 10
+  formes, dont une expression coupée par un retour à la ligne), si un interrupteur de `Feature::ALL` manque au tableau ou y porte
+  un autre statut que `Feature::forbidden_by_closed_loop`, ou si un fichier cité
+  n'existe plus. Chacune des trois gardes a été vue rouge (mot interdit
+  ajouté, `game_settlement` marqué interdit, chemin renommé), puis verte.
+- **fix(storage,ledger)**: `[rocks] checkpoint_interval_secs` n'était lu
+  nulle part : `LedgerInstance::bootstrap` passait `None` à
+  `RocksStore::from_shared_db`, donc l'engine faisait un checkpoint toutes les
+  24 h quel que soit le TOML (`config.{mainnet,testnet}.toml` déclarent 3600).
+  La valeur est maintenant transmise par `LedgerManager` (démarrage et
+  `add_ledger`). Le défaut a une seule source,
+  `pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS` (24 h, utilisé par les deux
+  constructeurs de `RocksStore`) ; la rétention est nommée (`CHECKPOINTS_KEPT`
+  = 3). **Effet au déploiement** : un engine testnet/mainnet passe de 1 à 24
+  checkpoints par jour (liens physiques RocksDB, 3 gardés). Test
+  `checkpoint_interval_from_settings_reaches_every_store` (pms-ledger), vu rouge
+  avec le `None` remis (86400 s au lieu de 3600 s).
+- **test(docs)**: `crates/pms-server/tests/doc_versions.rs` compare le tableau
+  « Versions » du MOC à `CARGO_PKG_VERSION`, `CURRENT_VER`, `DAG_VERSION` et
+  `API_VERSION` (vu rouge sur une valeur périmée). La copie des numéros dans
+  `storage-rocksdb` est remplacée par un renvoi au MOC.
+- **docs(trust-model)**: la section « Backups » annonçait un cron quotidien à
+  03:00 UTC, un volume séparé et 30 jours de rétention. Le code fait un
+  checkpoint toutes les `checkpoint_interval_secs` (1 h en testnet/mainnet
+  depuis le correctif ci-dessus, 24 h si absent ; toujours 24 h avant 0.35.0),
+  garde les **3 derniers**, sur le **même volume** que la base, et aucun script
+  ne copie hors du VPS — corrigé, ainsi que le RPO du tableau SPOF. La comparaison Bitcoin/Ethereum (« mint arbitraire », « tout le DAG
+  est public ») et le paragraphe CGV distinguent désormais `open` et
+  `closed_loop` (le paragraphe CGV reste à faire relire par un conseil). La
+  preuve de passif est dite prévue (B5), pas publiée.
+- **docs**: `storage-rocksdb` (défaut réel du checkpoint et rétention), rustdoc de
+  `Rocks::checkpoint_interval_secs` (« défaut 21600 » était faux : 86400),
+  MOC (tableau des versions réaligné :
+  il annonçait 0.33.0 / 16 / 3.21.0 / 52), `WHITEPAPER.md` §4.3 (la config
+  n'est plus « hot-swappable » depuis A1 : resserrage instantané, le reste par
+  proposition + préavis), [[launch-profile]] (page publique, test, taux de
+  conversion voie B).
+- **docs(journey-map)**: nouveau `journey-map.html` à la racine (skill
+  `journey-mapper`) — 5 acteurs, 11 parcours, 35 moments : wallet et premiers
+  fonds, envoi, lecture signée par une app, jeu des cubes et conversion EDN,
+  vente d'item, lancement `closed_loop`, gouvernance, gel/saisie/inversion,
+  audit `ledger_read`, sortie du read-only, nœud suiveur. Les colonnes
+  « thinking / pain / opportunity » sont des hypothèses (`[Assumption]`),
+  « evidence » est vide. Vérifié dans un navigateur (rendu, aucune erreur
+  console).
+
+> **Écart constaté (non corrigé en A7)** : la décision 4 du plan voulait un taux
+> de conversion EDN → PMS « fixé par la gouvernance ». Le taux R vit dans un
+> contrat `OnTokenBurn` → `MintNative` que l'opérateur enregistre ; le changer
+> ne passe par aucun préavis. La page publique le dit tel quel.
+> **Non fait** : la reformulation de `CLAUDE.md` et `plan.md` (wording « moteur
+> bancaire crypto », « Stripe / fiat on-ramp activé », « Phase 1 : achat
+> direct », « monnaie de réserve ») — proposée, appliquée seulement après accord.
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

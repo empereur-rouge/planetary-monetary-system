@@ -39,6 +39,7 @@ impl LedgerInstance {
         max_dag_blocks: usize,
         max_spent_outpoints: usize,
         max_utxos: usize,
+        checkpoint_interval_secs: Option<u64>,
     ) -> Result<Self> {
         let tip_limit = def.tip_limit.unwrap_or(global_tip_limit);
 
@@ -47,7 +48,7 @@ impl LedgerInstance {
             shared_db,
             &def.prefix,
             tip_limit,
-            None,
+            checkpoint_interval_secs,
         ));
 
         // Ensure all column families exist (handles schema upgrades adding new CFs)

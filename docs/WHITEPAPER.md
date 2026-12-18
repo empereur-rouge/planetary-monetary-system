@@ -342,25 +342,26 @@ Configuration is loaded in priority order (later sources override earlier):
 | `[p2p]` | `known_peers`, `allowed_peer_ips`, `strict_whitelist` | P2P networking |
 | `[[ledgers]]` | `id`, `prefix`, `network_id` | Multi-ledger definitions |
 
-### 4.3 Runtime Config (Hot-Swappable)
+### 4.3 Runtime Config (Governed)
 
 **File:** `crates/pms-config/src/runtime.rs`
 
-Some parameters can be changed at runtime via `PlainPayload::ConfigUpdate` blocks:
+Some parameters live in the DAG as a `RuntimeConfig` and change only through
+signed blocks. Since 0.35.0 a change that makes the rules **stricter** (lower a
+cap, turn minting off, enter `closed_loop`) can take effect at once, as a raw
+`PlainPayload::ConfigUpdate`. Every other change must be announced as a
+`GovernanceProposal` and waits its tier's notice period (7, 15 or 45 days)
+before a `GovernanceEnact` applies it; the engine rejects a raw block that
+tries to loosen anything.
 
-```rust
-struct RuntimeConfig {
-    fee_rate_bps:         u32,   // Fee rate in basis points
-    base_fee:             String,// Minimum base fee
-    coordinator_fee_bps:  u32,   // Coordinator's fee share (bps)
-    treasury_fee_bps:     u32,   // Treasury's fee share (bps)
-    min_pow_bits:         u8,    // PoW difficulty
-    max_mint_per_block:   String,// Max mint amount per block
-    mint_enabled:         bool,  // Whether minting is enabled
-    updated_at_block:     String,// Block ID of last update
-    updated_at_timestamp: i64,   // Unix timestamp of last update
-}
-```
+Main fields: fee rate and shares (`fee_rate_bps`, `base_fee`,
+`coordinator_fee_bps`, `treasury_fee_bps`, `burn_rate_bps`), `max_mint_per_block`
+(`u64`), `mint_enabled`, the emission corridor (`emission_ceiling_bps`,
+`emission_floor_bps`, `emission_target_bps`, `emission_epoch_duration_sec`),
+`restricted_mode`, `launch_profile` (`open` | `closed_loop`), `features`
+(governed switches), `genesis_supply`, `transfer_limits`, and the
+`updated_at_block` / `updated_at_timestamp` of the last change. See
+`docs/CLOSED_LOOP.md` for what the `closed_loop` profile enforces.
 
 ### 4.4 Multi-Ledger Config
 

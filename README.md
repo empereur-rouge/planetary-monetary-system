@@ -29,6 +29,15 @@ Le système est **custodial par design** : l'autorité de validation et de gouve
 | 3 | **Performance** | Faible latence, haut débit, simplicité opérationnelle |
 | 4 | **Architecture** | Séparation stricte des responsabilités (Gateway, Engine, Storage) |
 
+### 🔒 Profil de lancement `closed_loop`
+
+Un réseau lancé en profil `closed_loop` : la monnaie se détient et se transfère
+entre wallets, mais rien ne la relie à l'extérieur (pas d'émission contre de
+l'argent réel, pas de rachat, pas de chaîne externe, pas de prix entre
+monnaies, pas de rémunération de la détention, pas de vote contraignant). Ce que
+le moteur refuse, et comment le vérifier : [docs/CLOSED_LOOP.md](docs/CLOSED_LOOP.md)
+(anglais) ; fiche opérateur : [documentation/features/launch-profile.md](documentation/features/launch-profile.md).
+
 ### ⚠️ Principes Non Négociables
 - Le **serveur est l'autorité finale** de validation (Single Writer).
 - Le DAG n'est **jamais exposé directement au public**.

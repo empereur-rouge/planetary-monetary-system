@@ -153,7 +153,7 @@ Un CF present dans l'une mais absent de l'autre provoque un crash RocksDB au dem
 | `max_dag_blocks` | `usize` | `50_000` | Blocs max en RAM (ConcurrentDag). 0 = illimite |
 | `max_spent_outpoints` | `usize` | `500_000` | Outpoints depenses max en RAM (double-spend detection) |
 | `max_utxos` | `usize` | `2_000_000` | UTXOs max dans le cache LRU RAM. Cache miss -> RocksDB |
-| `checkpoint_interval_secs` | `Option<u64>` | `21600` (6h) | Intervalle entre les checkpoints de backup |
+| `checkpoint_interval_secs` | `Option<u64>` | `86400` (24 h) si absent ; `3600` dans `config.{mainnet,testnet}.toml` | Intervalle entre les checkpoints de backup. Seuls les **3 derniers** sont gardés (`CHECKPOINTS_KEPT`), dans `<parent de db_path>/backups/pms` ou `PMS_BACKUP_ROOT`. Transmis à chaque store par `LedgerManager` → `LedgerInstance::bootstrap` depuis 0.35.0 (avant : clé ignorée, toujours 24 h) |
 | `write_buffer_size_mb` | `usize` | `16` | Taille du memtable par CF, en MB. **CRITIQUE multi-ledger** : `N_CFs × max_write_buffer × write_buffer = memtable RAM` (v0.7.1: 128→16) |
 | `max_write_buffer_number` | `i32` | `3` | Nombre max de memtables par CF avant flush |
 | `block_cache_size_mb` | `usize` | `512` | Cache LRU partage entre toutes les CFs, en MB. **Seul cache de lecture avec Direct I/O (v0.5.21)** |
@@ -244,7 +244,7 @@ Appliques a **toutes** les 33 CFs (pas seulement aux CFs d'index) :
 | `pms-storage` | `src/rocks_store/config_storage.rs` | `ConfigStorage` : runtime config (cached 500ms), config history |
 | `pms-storage` | `src/rocks_store/token_registry.rs` | Token registry : register, get, list tokens custom (multi-asset) |
 | `pms-storage` | `src/rocks_store/contract_storage.rs` | `ContractStorage` : CRUD contrats, recherche par trigger (scan complet, nombre faible) |
-| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER` (**16**), `DAG_VERSION` (**"3.21.0"**), type `MigError` — cf. le tableau de versions du [[../MOC\|MOC]], seule source à jour |
+| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER`, `DAG_VERSION`, type `MigError` — valeurs dans le tableau de versions du [[../MOC\|MOC]] (vérifié par un test) |
 | `pms-storage` | `src/sponsor_pool_store.rs` | `SponsorPoolStorage` : comptabilité des réserves de sponsorisation, CF `sponsor_pools` (v0.33.0) |
 | `pms-storage` | `src/sponsor_allowlist_store.rs` | `SponsorAllowlistStorage` : allowlist par asset, CF `sponsor_allowlist` (v0.33.0) |
 | `pms-storage` | `src/lib.rs` | `DagSemVer`, `VersionCheck`, `check_dag_compatibility()` |

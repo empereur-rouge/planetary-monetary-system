@@ -284,7 +284,7 @@ impl RocksStore {
         let prefix = prefix.into();
         // Défaut 24h si None
         let checkpoint_interval =
-            Duration::from_secs(checkpoint_interval_secs.unwrap_or(24 * 3600));
+            Duration::from_secs(checkpoint_interval_secs.unwrap_or(pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS));
 
         let path = PathBuf::from(path);
         tracing::info!(path = %path.display(), "RocksDB init");
@@ -620,7 +620,7 @@ impl RocksStore {
         checkpoint_interval_secs: Option<u64>,
     ) -> Self {
         let checkpoint_interval =
-            Duration::from_secs(checkpoint_interval_secs.unwrap_or(24 * 3600));
+            Duration::from_secs(checkpoint_interval_secs.unwrap_or(pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS));
         let prefix = prefix.into();
         let cf_names = Self::build_cf_names(&prefix);
         let db_path = db.path().to_path_buf();

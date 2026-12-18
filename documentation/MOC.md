@@ -1,6 +1,6 @@
 ---
 tags: [index]
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # PMS Engine — Map of Content
@@ -16,7 +16,7 @@ updated: 2026-12-16
 | [[trust-model]] | Modèle de confiance : **custody de la surface API (3 familles)**, ce que le Coordinator peut/ne peut pas, SPOF, RTO/RPO, comparaison Bitcoin/Ethereum, résumé pour CGV |
 | [[gouvernance-timelock]] | Gouvernance timelock : propose→timelock→enact ancré DAG, paliers 7/15/45 j, annonce publique, délai inviolable au protocole |
 | [[restricted-mode]] | Mode restreint « boucle fermée » (2.10) : surface custodiale + bridge fermés, transferts limités aux accepteurs inscrits au CONSENSUS, et politique de transfert **irréversible** par actif |
-| [[launch-profile]] | Profil de lancement `closed_loop` (0.35.0) : interrupteurs gouvernés (on-ramp, marché fongible, pools, récompenses, votes), interdits non rallumables sous le profil, garde de démarrage TOML ↔ DAG |
+| [[launch-profile]] | Profil de lancement `closed_loop` (0.35.0) : interrupteurs gouvernés (on-ramp, marché fongible, pools, récompenses, votes), interdits non rallumables sous le profil, garde de démarrage TOML ↔ DAG. Page publique en anglais : `docs/CLOSED_LOOP.md` (gardée par un test) |
 | [[transfer-limits]] | Limites de transfert gouvernées (0.35.0 A6) : plafond par transfert, nombre par jour du DAG (`ChainDay`), délai d'adresse neuve — au consensus, par adresse |
 
 ---
@@ -119,15 +119,16 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.33.0` |
-| Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `16` |
-| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.21.0` |
+| Software | `Cargo.toml` (workspace) | `0.34.0` |
+| Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
+| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.32.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `52` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `62` |
 
-> Ce tableau avait dérivé de très loin (il annonçait `0.8.0` / `CURRENT_VER 10` /
-> `DAG_VERSION 2.0.0` / `API_VERSION 12`). Le vérifier fait partie de la
-> checklist de fin de conversation, au même titre que le CHANGELOG.
+> Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
+> `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,
+> `CURRENT_VER`, `DAG_VERSION`, `API_VERSION`) : un bump sans mise à jour d'ici
+> fait échouer la suite. `protocol_version` reste à vérifier à la main.
 
 Voir [[../../CHANGELOG|CHANGELOG.md]] pour l'historique complet des versions.
 

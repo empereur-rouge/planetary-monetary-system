@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
+/// Nombre de checkpoints RocksDB gardés par la rotation (les plus récents).
+const CHECKPOINTS_KEPT: usize = 3;
+
 impl RocksStore {
     /// Walk the `by_time` CF newest-first and feed up to `limit` block
     /// IDs into the recent-blocks Bloom filter, then mark it warmed.
@@ -362,7 +365,8 @@ impl RocksStore {
     /// - flush WAL périodique
     /// - compaction périodique
     /// - log des stats RocksDB
-    /// - checkpoint + rotation (snapshots) 1 fois / 24h
+    /// - checkpoint toutes les `checkpoint_interval` (`[rocks] checkpoint_interval_secs`,
+    ///   24 h si absent), rotation aux 3 derniers (`CHECKPOINTS_KEPT`)
     ///
     /// Elle s'arrête proprement quand `cancel.cancel()` est appelé.
     pub fn spawn_background_maintenance(
@@ -446,7 +450,7 @@ impl RocksStore {
                     _ = checkpoint_tick.tick() => {
                         if let Err(e) = self.create_checkpoint(&backup_root) {
                             tracing::error!("[rocks] create_checkpoint failed: {e:#}");
-                        } else if let Err(e) = rotate_checkpoints(&backup_root, 3) {
+                        } else if let Err(e) = rotate_checkpoints(&backup_root, CHECKPOINTS_KEPT) {
                             tracing::error!("[rocks] rotate_checkpoints failed: {e:#}");
                         }
                     }

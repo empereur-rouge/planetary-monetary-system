@@ -17,6 +17,9 @@ pub struct LedgerManager {
     global_max_dag_blocks: usize,
     global_max_spent_outpoints: usize,
     global_max_utxos: usize,
+    /// `[rocks] checkpoint_interval_secs`, transmis à chaque store (seul le
+    /// store du ledger main lance la maintenance qui fait les checkpoints).
+    global_checkpoint_interval_secs: Option<u64>,
     /// Shared `ledger_id -> (dag, store)` map backing the cross-ledger
     /// [`LedgerStoreResolver`] used for `BridgeMint` reconciliation (audit rang 3,
     /// B3). Holds DAGs + stores only (no adapters) → no `Arc` cycle. Updated in
@@ -74,6 +77,7 @@ impl LedgerManager {
             global_max_dag_blocks: settings.rocks.max_dag_blocks,
             global_max_spent_outpoints: settings.rocks.max_spent_outpoints,
             global_max_utxos: settings.rocks.max_utxos,
+            global_checkpoint_interval_secs: settings.rocks.checkpoint_interval_secs,
             bridge_sources,
             bridge_resolver,
         };
@@ -87,6 +91,7 @@ impl LedgerManager {
                 settings.rocks.max_dag_blocks,
                 settings.rocks.max_spent_outpoints,
                 settings.rocks.max_utxos,
+                settings.rocks.checkpoint_interval_secs,
             )
             .await
             .with_context(|| format!("bootstrapping ledger '{}'", def.id))?;
@@ -207,6 +212,7 @@ impl LedgerManager {
             self.global_max_dag_blocks,
             self.global_max_spent_outpoints,
             self.global_max_utxos,
+            self.global_checkpoint_interval_secs,
         )
         .await
         .with_context(|| format!("bootstrapping ledger '{}'", def.id))?;

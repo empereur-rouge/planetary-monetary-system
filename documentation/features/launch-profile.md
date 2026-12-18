@@ -21,6 +21,13 @@ rallumés** : aucune mise à jour de config, par aucun chemin (bloc brut, enact,
 batch, `/admin/config`), ne passe. Pour en rallumer un, il faut d'abord quitter le
 profil — une proposition `Constitution` annoncée publiquement 45 jours à l'avance.
 
+**Page publique** (anglais, sans affirmation juridique) :
+[`docs/CLOSED_LOOP.md`](../../docs/CLOSED_LOOP.md). Le test
+`crates/pms-config/tests/closed_loop_doc.rs` échoue si elle omet un
+interrupteur, lui donne un autre statut que le code, cite un fichier absent ou
+emploie un vocabulaire de placement ou juridique (listes `BANNED_WORD_STARTS` /
+`BANNED_PHRASES` du test).
+
 Distinct du [[restricted-mode]] (2.10) : le mode restreint limite les transferts
 aux accepteurs inscrits et ferme la surface custodiale. `closed_loop` garde les
 transferts entre wallets et la custody ; il ferme ce qui fait sortir de la boucle.
@@ -67,6 +74,12 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
   `closed_loop` (voir [[marketplace-royalty]]).
 - **Pas de rémunération de la détention.** Le démurrage est opt-in par actif et
   vaut `None` par défaut (tokens et classes SFT) ; `holder_rewards` est interdit.
+- **Conversion token → PMS à taux fixe (voie B).** Elle reste permise : le taux
+  R est un nombre écrit dans un contrat `OnTokenBurn` → `MintNative` que
+  l'opérateur enregistre ; il ne suit ni l'offre ni la demande, et chaque
+  conversion consomme le budget d'émission. **Écart à la décision 4 du plan**
+  (« taux fixé par la gouvernance ») : changer R = enregistrer un nouveau
+  contrat, sans préavis de gouvernance. Dit tel quel dans `docs/CLOSED_LOOP.md`.
 
 ### Qui lit quoi (A5)
 
@@ -270,6 +283,7 @@ curl -X POST /admin/governance/propose -d '{
 | `test_boot_guard_aligns_a_ledger_left_open` | `pms-server/tests/dag_sandbox.rs` | ledger jamais aligné sous un main fermé : le vrai garde de démarrage l'aligne, second passage sans effet |
 | `genesis_is_refused_outside_the_main_ledger` | `pms-core/tests/closed_loop_emission_test.rs` | même bloc : refusé sur eden, accepté sur main |
 | `closed_loop_gates_public_and_raw_reads`, `closed_loop_per_address_reads_need_the_owner`, `dev_empty_key_store_opens_nothing_under_closed_loop`, `open_profile_keeps_reads_as_before` | `pms-server/tests/closed_loop_reads.rs` | vrai routeur, vraies clés : codes 1001/1002/1040/1060/4001/4002/1050, profil `open` inchangé |
+| `closed_loop_doc` (3 tests) | `pms-config/tests/closed_loop_doc.rs` | `docs/CLOSED_LOOP.md` : interrupteurs et statuts lus du code, fichiers cités existants, aucun mot interdit (détecteur sondé) |
 | `p2p_closed_loop` (8 tests) | `pms-server/tests/p2p_closed_loop.rs` | vrai serveur P2P : clé hors liste, usurpation, relais de défi, raccourci `HelloAck`, socket muette, preuve mutuelle, liste vide, deux vrais nœuds |
 | `gateway_keeps_closed_loop_reads_gated` | `pms-gateway/src/main.rs` | vrai `build_app` devant le vrai routeur engine : `1001`/`1040`/`1060` transmis, preuve traversant le proxy |
 | `test_closed_loop_reads_over_http` | `pms-server/tests/dag_sandbox.rs` | vrai serveur TCP, `/l/eden/…` : preuve signée sur le chemin interne refusée, bonne preuve → les 7 EDN / 10 PMS |

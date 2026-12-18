@@ -1,7 +1,7 @@
 ---
 tags: [security, governance, trust-model]
 created: 2026-04-25
-updated: 2026-12-16
+updated: 2026-12-18
 version: v0.35.0
 ---
 
@@ -24,7 +24,8 @@ version: v0.35.0
 PMS est un **moteur monétaire centralisé sur un seul opérateur (le Coordinator)**
 dont les actes sont **vérifiables** dans un DAG signé — publiquement en profil
 `open` ; sous `closed_loop` (0.35.0 A5), par l'opérateur et les auditeurs munis
-d'une clé `ledger_read`, plus la preuve de passif publiée (B5), seules les
+d'une clé `ledger_read` (une preuve de passif publiée est prévue en B5, pas
+encore construite), seules les
 annonces de gouvernance et les accepteurs restant publics. Ce n'est pas
 une blockchain décentralisée : le Coordinator peut faire défaut, mais il ne peut
 pas mentir sans laisser de trace. **La majorité de la surface API est
@@ -289,10 +290,10 @@ clés critiques y vivent. Cela définit nos points de rupture :
 | Évènement | Impact | Recovery time objective (RTO) | Recovery point objective (RPO) |
 |-----------|--------|-------------------------------|--------------------------------|
 | **Crash process** | Service down | < 1 min (Docker restart) | 0 (RocksDB WAL atomique) |
-| **Crash VPS (panne hardware)** | Service down jusqu'au redéploiement | ~30 min (restore depuis backup) | < 1 jour (snapshot quotidien) |
+| **Crash VPS (panne hardware)** | Service down jusqu'au redéploiement | ~30 min **si** une copie hors du VPS existe | Dernière copie hors VPS (aucune n'est automatisée, voir « Backups ») |
 | **Perte de la clé Coordinator** | **Game over**. Plus aucun bloc signé possible. | Jamais — il faut redémarrer un nouveau réseau. | N/A |
 | **Fuite de la clé Coordinator** | **Game over**. L'attaquant peut minter / saisir / geler. | Détection des actes anormaux + annonce publique. | N/A |
-| **Corruption RocksDB** | Service down | ~1 h (restore + replay des blocs depuis backup) | < 1 jour |
+| **Corruption RocksDB** | Service down | ~1 h (restore d'un checkpoint local + replay) | ≤ intervalle de checkpoint (1 h en testnet/mainnet), si le checkpoint lui-même est sain |
 | **Disque plein** | Persist queue stalle, `/healthz` passe en 503 | < 30 min (extension volume ou purge backups) | 0 (back-pressure préserve les blocs) |
 
 ### Pourquoi un seul VPS ?
@@ -315,12 +316,22 @@ production hardening).
 
 ### Snapshots RocksDB
 
-- Fréquence : **quotidienne** (cron job sur le VPS, à 03:00 UTC).
+- Fréquence : `[rocks] checkpoint_interval_secs` — **1 h** dans
+  `config.{mainnet,testnet}.toml`, 24 h si la clé est absente. C'est la tâche de
+  maintenance de l'engine (`spawn_background_maintenance`), pas un cron.
+  **Avant 0.35.0, la clé n'était pas lue** : tout engine déployé avant cette
+  version fait un checkpoint toutes les 24 h, quel que soit son TOML.
 - Mécanisme : `RocksStore::create_checkpoint()` (atomic hard-link checkpoint
   via `rocksdb::checkpoint::Checkpoint`). Voir
   [[features/storage-rocksdb#Checkpoints]].
-- Destination : volume séparé du VPS (à terme : S3 chiffré côté client).
-- Rétention : 30 jours.
+- Destination : `<parent de db_path>/backups/pms` (ou `PMS_BACKUP_ROOT`) — le
+  **même volume** que la base. Une panne du disque ou du VPS emporte les
+  checkpoints avec la base.
+- Rétention : les **3 derniers** checkpoints (`CHECKPOINTS_KEPT`), soit
+  environ 3 h d'historique à 1 h d'intervalle (3 jours avant 0.35.0).
+- **Copie hors du VPS : non automatisée.** Aucun script du repo ne copie un
+  checkpoint ailleurs. Tant que l'opérateur ne le fait pas, la perte du VPS est
+  la perte du ledger (hors suiveurs P2P à jour).
 
 ### Clé Coordinator — protection au repos (v0.7.4)
 
@@ -371,9 +382,9 @@ capable de continuer la chaîne signée.
 | **Consensus** | Signature du Coordinator | PoW (Bitcoin) / PoS (Ethereum) |
 | **Tolérance aux pannes** | 0 (single writer) | Byzantine Fault Tolerance |
 | **Censure** | Possible par le Coordinator | Coûteuse (faut posséder la majorité) |
-| **Mint arbitraire** | Possible par le Coordinator | Impossible (règle de consensus) |
+| **Mint arbitraire** | Possible par le Coordinator en profil `open` ; sous `closed_loop`, borné au consensus par le budget d'émission (A3) | Impossible (règle de consensus) |
 | **Clés utilisateur** | **Transmises au serveur** sur la majorité des endpoints (familles 1 et 2) | Ne quittent jamais le wallet |
-| **Auditabilité** | Tout le DAG signé est public | Toute la chaîne est publique |
+| **Auditabilité** | En profil `open`, tout le DAG signé est public ; sous `closed_loop`, il n'est lisible que par l'opérateur et les détenteurs d'une clé `ledger_read` (A5) | Toute la chaîne est publique |
 | **Compliance (freeze/seize)** | Native, signée par le Coordinator | Pas dans le protocole (USDC le fait au niveau du contrat) |
 | **Frais transactions** | Configurables, distribués/burnés selon politique | Marché libre (gas / mempool) |
 | **Performance** | 10K+ TPS prouvée en local | 7 TPS (Bitcoin) / 15-30 TPS (Ethereum L1) |
@@ -398,9 +409,14 @@ Le DAG sert à rendre les actes du Coordinator **vérifiables a posteriori**, pa
 > « le Coordinator »). Le Coordinator détient l'autorité de créer des EDN, de
 > distribuer les frais, de geler ou saisir des comptes en cas de fraude
 > détectée, et d'inverser une transaction erronée. Tous ses actes sont
-> enregistrés dans un journal cryptographique (le DAG) public et signé : un
-> utilisateur peut donc à tout moment **vérifier** ce qui a été fait sur son
-> compte, mais doit **faire confiance** au Coordinator pour ne pas en abuser.
+> enregistrés dans un journal cryptographique (le DAG) signé : un utilisateur
+> peut donc à tout moment **vérifier** ce qui a été fait sur son compte, mais
+> doit **faire confiance** au Coordinator pour ne pas en abuser.
+> *(Profil `open` : le journal est public. Profil `closed_loop` : le journal
+> n'est lisible que par l'opérateur et les auditeurs qu'il désigne ; chaque
+> utilisateur lit son propre compte en signant sa demande avec sa clé. Choisir
+> la variante qui correspond au profil réellement actif — à faire relire par un
+> conseil, cf. l'avertissement ci-dessus.)*
 >
 > **Détention de vos clés.** *(Ce paragraphe décrit le mode OUVERT. Si le réseau
 > est exploité en mode restreint, aucune clé n'est transmise — adapter le texte,

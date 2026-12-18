@@ -51,6 +51,10 @@ fn default_max_open_files() -> i32 {
     512
 }
 
+/// Intervalle entre deux checkpoints RocksDB quand
+/// `[rocks] checkpoint_interval_secs` est absent : 24 heures.
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 24 * 3600;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Rocks {
     pub path: String,
@@ -72,8 +76,10 @@ pub struct Rocks {
     /// Default: 2 000 000 (~64 MB RAM with CompactOutput ~32 bytes).
     #[serde(default = "default_max_utxos")]
     pub max_utxos: usize,
-    /// Intervalle entre chaque backup (checkpoint) en secondes.
-    /// Défaut: 21600 (6 heures).
+    /// Intervalle entre chaque backup (checkpoint) en secondes, pour la base
+    /// partagée de tous les ledgers. Absent : [`DEFAULT_CHECKPOINT_INTERVAL_SECS`].
+    /// Les checkpoints vont sur le même volume que la base ; la rétention est
+    /// fixée par le moteur de stockage (3 derniers).
     #[serde(default)]
     pub checkpoint_interval_secs: Option<u64>,
 
