@@ -253,10 +253,13 @@ pub async fn wallet_send_tx(
             StatusCode::CONFLICT,
             Json(json!({ "id": wb.id, "status": "duplicate" })),
         ),
-        Ok(PutResult::Rejected(reason)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "status": "rejected", "reason": reason })),
-        ),
+        Ok(PutResult::Rejected(reason)) => match crate::api_error::ApiError::from_consensus_rejection(&reason) {
+            Some(e) => e.into_json_reply(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "rejected", "reason": reason })),
+            ),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),

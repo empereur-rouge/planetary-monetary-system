@@ -15,7 +15,7 @@ use thiserror::Error;
 
 /// Version logique du schéma attendu par ce binaire.
 /// Incrémentez lorsqu'une nouvelle migration est introduite.
-pub const CURRENT_VER: i64 = 17;
+pub const CURRENT_VER: i64 = 18;
 
 /// Version du protocole DAG (SemVer).
 /// - MAJOR : changement incompatible (refus de démarrer, migration manuelle requise)
@@ -229,7 +229,19 @@ pub const CURRENT_VER: i64 = 17;
 // `SetLaunchProfile` brut avec `genesis_supply` sur un ledger custom ouvrirait un
 // mint hors budget, porté au main par le bridge). Aucun format changé,
 // CURRENT_VER reste 17. MINOR, pas de wipe, upgrade coordonné.
-pub const DAG_VERSION: &str = "3.31.0";
+// 3.31.0 → 3.32.0 (0.35.0 phase A6, limites de transfert) : nouveau payload
+// `PlainPayload::ChainDay { day }` (Coordinator seulement, jour strictement
+// croissant, jamais en avance de plus de 5 min sur l'horloge du validateur) et
+// variante `ConfigUpdate::SetTransferLimits`. Nouveau CF `transfer_limits`
+// (CURRENT_VER 17→18, `mig_17_to_18`, additif). Nouvelle RÈGLE DE CONSENSUS :
+// quand `RuntimeConfig::transfer_limits` est actif, un transfert (TxUtxo clair ou
+// chiffré, MarketSettle, SponsorDeposit, BridgeLock) qui dépasse le plafond par
+// transfert, le nombre de transferts du jour du DAG ou le délai d'adresse neuve
+// est rejeté au persist. Inerte tant qu'aucune limite n'est posée (le défaut) :
+// aucun bloc existant ne devient invalide. MINOR, pas de wipe. (Mixed-version
+// P2P : un nœud 3.31.x ne désérialise pas `ChainDay` et n'applique pas la règle —
+// upgrade coordonné AVANT de poser une limite.)
+pub const DAG_VERSION: &str = "3.32.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

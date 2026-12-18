@@ -207,6 +207,9 @@ pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// `sponsor_pool_locks` de l'asset. Cf. [`crate::sponsor_quota`] pour le
     /// pourquoi de la RAM et ce que ça coûte.
     pub sponsor_quota: Arc<crate::sponsor_quota::SponsorQuota>,
+    /// Limites de transfert (0.35.0 A6) : jour du DAG, compteurs du jour,
+    /// premiers crédits récents — autorité RAM, cf. [`crate::transfer_limits`].
+    pub transfer_limits: Arc<crate::transfer_limits::TransferLimitState>,
 }
 
 impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
@@ -260,6 +263,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
         // are logged but don't abort startup — a fresh DB has no
         // history and the default empty Vec is correct.
         let key_rotation_state = Self::initial_key_rotation_state(&p, &store);
+        let transfer_limits = Self::initial_transfer_limits(&store);
 
         Arc::new(Self {
             dag,
@@ -277,7 +281,20 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
+            transfer_limits,
         })
+    }
+
+    /// État des limites de transfert au démarrage : le jour du DAG persisté
+    /// (0 si aucun `ChainDay`). Illisible ⇒ 0 : les compteurs s'accumulent
+    /// alors sur un jour figé jusqu'au prochain `ChainDay` — plus strict,
+    /// jamais plus lâche.
+    fn initial_transfer_limits(store: &Arc<S>) -> Arc<crate::transfer_limits::TransferLimitState> {
+        let chain_day = store.chain_day().unwrap_or_else(|e| {
+            tracing::error!(target = "pms_limits", "chain day unreadable at boot: {e}");
+            0
+        });
+        Arc::new(crate::transfer_limits::TransferLimitState::new(chain_day))
     }
 
     fn initial_key_rotation_state(
@@ -372,6 +389,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
         let event_bus = EventBus::new(4096);
 
         let key_rotation_state = Self::initial_key_rotation_state(&policy, &store);
+        let transfer_limits = Self::initial_transfer_limits(&store);
 
         Arc::new(Self {
             dag,
@@ -389,6 +407,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
+            transfer_limits,
         })
     }
 

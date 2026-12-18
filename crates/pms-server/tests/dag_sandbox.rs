@@ -26,8 +26,8 @@
 use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
 use pms_server::api::{
-    AppState, FeePoolRefundSink, build_api_router, spawn_fee_distributor_task,
-    spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
+    AppState, FeePoolRefundSink, build_api_router, spawn_chain_day_task,
+    spawn_fee_distributor_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use pms_server::stats::Stats;
 use pms_server::{Server, resolve_admin_token};
@@ -646,6 +646,7 @@ async fn boot_sandbox() -> Result<Sandbox> {
     spawn_fee_distributor_task(state.clone());
     spawn_sponsor_settlement_task(state.clone());
     spawn_ledger_profile_sync_task(state.clone());
+    spawn_chain_day_task(state.clone());
 
     // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
     if let Some(bus) = main_event_bus {
@@ -4036,6 +4037,7 @@ async fn boot_one_engine(
         spawn_fee_distributor_task(state.clone());
         spawn_sponsor_settlement_task(state.clone());
         spawn_ledger_profile_sync_task(state.clone());
+        spawn_chain_day_task(state.clone());
         if let Some(bus) = main_event_bus {
             // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
             // Sans elle, la 2e requête d'activité sur une adresse renvoie la

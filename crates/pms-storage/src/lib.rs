@@ -29,6 +29,7 @@ pub mod sponsor_pool_store;
 pub mod store;
 pub mod token_store;
 pub mod traits;
+pub mod transfer_limit_store;
 
 pub use acceptor_store::*;
 pub use activity_item::*;
@@ -48,6 +49,7 @@ pub use sponsor_pool_store::*;
 pub use store::*;
 pub use token_store::*;
 pub use traits::*;
+pub use transfer_limit_store::*;
 pub use utxo::*;
 
 pub use checkpoint_rocks::*;

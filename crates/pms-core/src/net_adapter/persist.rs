@@ -592,14 +592,18 @@ where
 
         // Charger la RuntimeConfig depuis le store (Hot-Swap)
         // et mettre a jour la policy avec les parametres dynamiques
-        if let Ok(runtime_config) = self.store.get_runtime_config() {
-            policy.update_from_runtime_config(&runtime_config);
+        let runtime_cfg = self.store.get_runtime_config();
+        if let Ok(runtime_config) = &runtime_cfg {
+            policy.update_from_runtime_config(runtime_config);
             tracing::trace!(
                 "RuntimeConfig applied: coordinator_fee={}bps, pow_bits={}",
                 runtime_config.coordinator_fee_bps,
                 runtime_config.min_pow_bits
             );
         }
+        // Le delta vient-il du handler (payload chiffré) ? Capturé avant que
+        // `external_delta` ne soit consommé.
+        let delta_is_external = external_delta.is_some();
 
         // AUDIT v0.9.0: l'autorité par payload (authority.rs, mint, NFT) suit
         // la clé coordinator COURANTE — un `CoordinatorKeyRotate` transfère
@@ -1076,6 +1080,10 @@ where
         // État post-mutation des pools touchés, écrit en absolu dans le
         // `WriteBatch` du bloc par le consommateur (cf. `BlockWrite`).
         let mut sponsor_pool_updates: Vec<pms_types_economics::SponsorPool> = Vec::new();
+        // Mutations des limites de transfert de ce bloc (0.35.0 A6), écrites dans
+        // son `WriteBatch` : instantané d'activation (arms de config), compteurs
+        // et premiers crédits (commit-point), jour du DAG (`ChainDay`).
+        let mut transfer_limit_writes = pms_storage::TransferLimitWrites::default();
         // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
@@ -1407,9 +1415,14 @@ where
             let now = now_ms_for_signers.max(0) as u64;
             let tier = pms_config::min_tier(update);
             let was_closed = std::sync::atomic::AtomicBool::new(false);
+            let cooldown_before = std::sync::atomic::AtomicU32::new(0);
             let tighten_only = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                cooldown_before.store(
+                    current.transfer_limits.cooldown_days(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 pms_config::notice_elapsed(update, current, tier, now, now, now).map_err(|_| {
@@ -1437,6 +1450,13 @@ where
                         &new_config,
                     )
                         .await;
+                    transfer_limit_writes.first_seen.extend(
+                        self.note_transfer_limits_change(
+                            cooldown_before.load(std::sync::atomic::Ordering::Relaxed),
+                            &new_config,
+                        )
+                        .await,
+                    );
                     tracing::info!(
                         "✅ Config update applied: {} - fee_rate={}bps, coordinator={}bps, treasury={}bps",
                         update.description(),
@@ -1588,9 +1608,14 @@ where
             // que la config a bougé doit être re-proposée. Évalué sous le verrou
             // d'écriture, sur la valeur exacte que l'enact modifie.
             let was_closed = std::sync::atomic::AtomicBool::new(false);
+            let cooldown_before = std::sync::atomic::AtomicU32::new(0);
             let notice_ok = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                cooldown_before.store(
+                    current.transfer_limits.cooldown_days(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 pms_config::notice_elapsed(
@@ -1629,6 +1654,13 @@ where
                         &new_config,
                     )
                         .await;
+                    transfer_limit_writes.first_seen.extend(
+                        self.note_transfer_limits_change(
+                            cooldown_before.load(std::sync::atomic::Ordering::Relaxed),
+                            &new_config,
+                        )
+                        .await,
+                    );
                 }
                 Err(pms_storage::ConfigApplyError::Refused(reason)) => {
                     return Ok(PutResult::Rejected(reason));
@@ -2593,6 +2625,30 @@ where
         // (hissées avant les arms mutateurs, audit A1). Reste ici la validation
         // UTXO (double-spend, montants, conservation) pour les payloads à tx.
         // ============================================================
+
+        // ── Jour du DAG (0.35.0 A6) ─────────────────────────────────────
+        // Strictement croissant, jamais en avance de plus de 5 min sur notre
+        // horloge (rejouer l'historique plus tard ne fait que relâcher cette
+        // borne). Le verrou d'écriture du jour est tenu jusqu'à l'application :
+        // aucun transfert n'est compté à cheval sur deux jours.
+        let mut chain_day_guard: Option<(crate::transfer_limits::DayGuard, u64)> = None;
+        if let Some(PayloadEnvelope::Plain(PlainPayload::ChainDay { day })) = &payload {
+            let guard = self.transfer_limits.lock_day().await;
+            let current = self.transfer_limits.chain_day();
+            let latest =
+                pms_config::latest_admissible_chain_day(now_ms_for_signers.max(0) as u64);
+            if *day <= current {
+                return Ok(PutResult::Rejected(format!(
+                    "chain day must advance (current {current}, got {day})"
+                )));
+            }
+            if *day > latest {
+                return Ok(PutResult::Rejected(format!(
+                    "chain day {day} is in the future (latest admissible {latest})"
+                )));
+            }
+            chain_day_guard = Some((guard, *day));
+        }
 
         // 4.new) Validation UTXO Async (Sharding Phase 4)
         //
@@ -3631,6 +3687,32 @@ where
             return Ok(PutResult::AlreadyExists);
         }
 
+        // ── Limites de transfert (0.35.0 A6) — vérification ─────────────
+        // AVANT toute consommation irréversible (anti-rejeu bridge et
+        // custodial, plafond natif du bridge, claims des inputs) : un refus ici
+        // ne laisse rien à défaire. Le plan tient le verrou du jour (lecture) et
+        // ceux des identités imputées ; relâché après `apply_diff`.
+        let mut limit_plan: Option<crate::transfer_limits::LimitPlan> = None;
+        if let Some(d) = &delta {
+            match self
+                .check_transfer_limits(&payload, delta_is_external, d, policy)
+                .await
+            {
+                Ok(plan) => limit_plan = Some(plan),
+                Err(reason) => {
+                    tracing::info!(
+                        target = "pms_limits",
+                        block = %&sb.id[..16.min(sb.id.len())],
+                        "{reason}"
+                    );
+                    if reason.starts_with(crate::transfer_limits::TRANSFER_LIMIT_REJECTION) {
+                        crate::metrics::TRANSFER_LIMIT_REJECTIONS.inc();
+                    }
+                    return Ok(PutResult::Rejected(reason));
+                }
+            }
+        }
+
         // ── Bridge-mint anti-replay CLAIM (atomic, in-process commit point) ──
         // The durable early reject above (validation section) catches replays of
         // already-persisted locks; THIS atomic claim is the authoritative commit
@@ -3706,6 +3788,7 @@ where
                 )));
             }
         }
+
 
         let t0 = std::time::Instant::now();
 
@@ -3958,7 +4041,32 @@ where
                 sponsor_pool_updates.push(pool);
             }
 
+            // ── Limites de transfert (0.35.0 A6) — application ──────────
+            // Après les claims et le débit de réserve (plus aucun refus
+            // possible), AVANT `apply_diff` : un premier crédit se juge sur
+            // l'état d'avant ce bloc.
+            if let Some(plan) = limit_plan.as_mut() {
+                let (counters, credits) = self.transfer_limits.apply(plan);
+                transfer_limit_writes.counters = counters;
+                transfer_limit_writes.first_seen.extend(credits);
+            }
+
             self.utxos.apply_diff(&spends, &creates).await;
+        }
+        // Le verrou du jour tombe APRÈS `apply_diff` : l'instantané d'activation
+        // du délai (verrou en écriture) voit les soldes de ce bloc appliqués.
+        drop(limit_plan);
+
+        // ── Jour du DAG (0.35.0 A6) — application ───────────────────────
+        if let Some((guard, day)) = chain_day_guard.take() {
+            let cooldown = runtime_cfg
+                .as_ref()
+                .map(|c| c.transfer_limits.cooldown_days())
+                .unwrap_or(0);
+            self.transfer_limits.advance_day(day, cooldown);
+            transfer_limit_writes.chain_day = Some(day);
+            tracing::info!(target = "pms_limits", day, "chain day advanced");
+            drop(guard);
         }
 
         // Relâche le lock-cap du mint custodial (protocole 2.8) DÈS que la supply
@@ -4161,6 +4269,8 @@ where
         // covers everything that still needs a stable string reference below.
         let payload_json_for_event = sb.payload_json.clone().unwrap_or_default();
         let job = PersistJob {
+            transfer_limit_writes: (!transfer_limit_writes.is_empty())
+                .then_some(transfer_limit_writes),
             sponsor_pool_updates,
             block: sb,
             delta,

@@ -56,6 +56,9 @@ pub struct PersistJob {
     /// serait faux — le batch ne retient que le dernier `put_cf` d'une clé, donc
     /// deux dépôts du même asset dans un même lot en perdraient un.
     pub sponsor_pool_updates: Vec<pms_types_economics::SponsorPool>,
+    /// Mutations des limites de transfert de ce bloc (0.35.0 A6), même
+    /// discipline (valeurs absolues calculées au commit-point). `None` = rien.
+    pub transfer_limit_writes: Option<pms_storage::TransferLimitWrites>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -203,6 +206,7 @@ where
                     delta: j.delta.as_ref(),
                     parent_counts: j.parent_count_updates.as_slice(),
                     sponsor_pools: j.sponsor_pool_updates.as_slice(),
+                    transfer_limits: j.transfer_limit_writes.as_ref(),
                 })
                 .collect();
 

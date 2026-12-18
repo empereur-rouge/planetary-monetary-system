@@ -263,3 +263,15 @@ pub static SPONSOR_QUOTA_ENTRIES: Lazy<prometheus::IntGauge> = Lazy::new(|| {
     )
     .unwrap()
 });
+
+/// Transferts rejetés au consensus par une limite de transfert gouvernée
+/// (0.35.0 A6 : plafond, nombre du jour, délai d'adresse neuve). Une hausse
+/// soudaine signale soit un abus qui bute sur les limites, soit des limites
+/// trop serrées pour l'usage réel.
+pub static TRANSFER_LIMIT_REJECTIONS: Lazy<prometheus::IntCounter> = Lazy::new(|| {
+    prometheus::register_int_counter!(
+        "pms_transfer_limit_rejections_total",
+        "Transfers rejected at consensus by a governed transfer limit"
+    )
+    .unwrap()
+});

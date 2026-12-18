@@ -868,6 +868,26 @@ impl DagStorage for RocksStore {
                 }
             }
 
+            // Limites de transfert (0.35.0 A6) — compteurs et premiers crédits
+            // en absolu, jour du DAG ; un `ChainDay` purge les jours révolus.
+            // Dans le MÊME batch que le bloc : un crash entre les deux
+            // laisserait un compteur sans le transfert qu'il compte (ou
+            // l'inverse). CF résolu paresseusement.
+            if let Some(tl) = w.transfer_limits.filter(|tl| !tl.is_empty()) {
+                use crate::transfer_limit_store as tls;
+                let cf_tl = self.cf(tls::CF_TRANSFER_LIMITS);
+                if let Some(day) = tl.chain_day {
+                    batch.put_cf(&cf_tl, tls::KEY_CHAIN_DAY, day.to_be_bytes());
+                    batch.delete_range_cf(&cf_tl, tls::counter_day_start(0), tls::counter_day_start(day));
+                }
+                for (identity, day, count) in &tl.counters {
+                    batch.put_cf(&cf_tl, tls::counter_key(*day, identity), count.to_be_bytes());
+                }
+                for (identity, day) in &tl.first_seen {
+                    batch.put_cf(&cf_tl, tls::first_seen_key(identity), day.to_be_bytes());
+                }
+            }
+
             // ── DAG indices (inlined from apply_dag_indices, using
             // the pre-resolved CF handles + producer-supplied counts).
             let time_key = key_time_index(now_ts, &b.id);

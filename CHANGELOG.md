@@ -573,6 +573,153 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pms-server` gardent une dette rustdoc antérieure (≈ 25 liens, hors de ce
   changement).
 
+### Added (phase A6 — limites de transfert gouvernées)
+
+- **feat(consensus)**: trois limites de transfert **par adresse** (identité
+  d'adresse : formes hex et bech32m confondues), chacune facultative, appliquées
+  dans `persist_block` — donc aussi aux blocs bruts de `/submit/block` et aux
+  blocs reçus d'un pair :
+  - plafond par transfert, par actif (`max_native_per_transfer`,
+    `max_asset_per_transfer`) ;
+  - nombre de transferts par **jour du DAG** (`max_transfers_per_day`) ;
+  - délai d'une adresse neuve (`new_address_cooldown_days`) : créditée pour la
+    première fois le jour `D`, elle ne peut rien envoyer avant `D + n`.
+  Sont des transferts : `TxUtxo` clair ou chiffré (le consensus lit
+  l'émetteur dans le delta UTXO fourni par le handler), `MarketSettle`
+  (l'acheteur envoie le prix, le vendeur l'item), `SponsorDeposit`, `BridgeLock`
+  (`transfer_limits::is_transfer`, `match` exhaustif sans joker). Rendu de
+  monnaie, frais brûlés et destinataires exemptés ne comptent pas. Exemptés
+  d'office : clé Coordinator courante, adresses de frais du protocole,
+  accepteurs inscrits ; plus la liste gouvernée `exempt`. Inerte tant
+  qu'aucune limite n'est posée : rien n'est lu ni écrit.
+- **feat(consensus)**: nouveau payload `PlainPayload::ChainDay { day }`
+  (Coordinator seulement) — le **jour du DAG**. Un bloc ne porte pas
+  d'horodatage signé : compter les transferts sur l'horloge du nœud ferait
+  rejeter par un suiveur qui rattrape l'historique des blocs que le Coordinator
+  a acceptés. Le jour est strictement croissant et jamais en avance de plus de
+  5 min sur l'horloge du validateur (personne ne l'avance plus vite que le temps
+  réel). Sans `ChainDay`, les compteurs s'accumulent : plus strict, jamais plus
+  lâche. Tâche `spawn_chain_day_task` (Coordinator, en pause sous read-only,
+  spawnée dans `serve.rs` et les deux sites de la sandbox) : forge le jour UTC,
+  une minute au plus après minuit, sur chaque ledger dont les limites en
+  dépendent.
+- **feat(config,governance)**: `RuntimeConfig.transfer_limits`
+  (`TransferLimits`, défaut « aucune limite ») et
+  `ConfigUpdate::SetTransferLimits`, palier **Policy** : poser ou baisser une
+  limite, allonger le délai, retirer une exemption = instantané ; relever,
+  retirer, raccourcir, ajouter une exemption = 15 jours. Depuis « aucune
+  limite », toute config (exemptions comprises) est un resserrage.
+- **feat(boot)**: `[launch.limits]` (clés inconnues refusées). Premier démarrage
+  sur un DAG sans limite : le Coordinator les écrit (proposition Policy au
+  timelock nul + enact) et ajoute ses propres adresses aux exemptions (nœud,
+  trésorerie, shards, adresses de frais — `coordinator_owned_addresses`). Ensuite
+  le DAG doit les égaler, **dans les deux sens** — plus lâche ou plus strict,
+  le TOML fait refuser le démarrage : un fichier n'annule pas une décision de
+  gouvernance au redémarrage (`limits_adoption`, règle 7 de
+  `check_launch_expectations`). La garde de démarrage adopte désormais profil
+  puis limites, une étape à la fois.
+- **feat(storage)**: CF `transfer_limits` à trois espaces de clés (jour du DAG,
+  compteurs `jour ‖ identité`, premier crédit) — un CF au lieu des deux prévus,
+  pour ne pas payer deux jeux de memtables par ledger. Écrit dans le
+  `WriteBatch` du bloc (`BlockWrite.transfer_limits`, valeurs absolues) ; un
+  `ChainDay` purge d'un `delete_range` les jours révolus. **CURRENT_VER 17 →
+  18** (`mig_17_to_18`, additif).
+- **feat(core)**: autorité RAM (`TransferLimitState` : jour, compteurs du jour,
+  premiers crédits récents ; RocksDB au redémarrage et hors cache). Vérification
+  AVANT toute consommation irréversible (claims des inputs, anti-rejeu bridge
+  et custodial, plafond natif du bridge) : un refus ne laisse rien à défaire.
+  Tout bloc à delta UTXO prend le verrou du jour en lecture, PUIS lit la config,
+  et le tient jusqu'après son `apply_diff` ; un transfert y ajoute les verrous
+  de ses identités imputées (64, pris dans l'ordre). Un `ChainDay` et
+  l'instantané d'activation du délai prennent le verrou en écriture.
+  **Instantané d'activation** : quand une config fait passer le délai de 0 à
+  `n`, chaque identité qui détient un solde est notée ancienne (jour 0), lue
+  dans les caches de solde (`ShardedUtxoSet::holder_addresses`, complets) —
+  sans lui, une poussière envoyée à un ancien porteur lui imposait le délai.
+  `NetDagAdapter::chain_day`. Métrique `pms_transfer_limit_rejections_total`.
+- **feat(api)**: code stable **`5040` `TransferLimitExceeded`** (429, message
+  public vague « Transfer limit reached » : laquelle a joué, et l'âge de
+  l'adresse, restent internes) sur `/submit/block`, `/v1/wallet/tx/send`,
+  `/v1/wallet/send-simple`, `/v1/market/settle`
+  (`ApiError::from_consensus_rejection`, `ApiError::into_json_reply`).
+  `GET /v1/config` expose `transfer_limits` quand elles sont posées.
+- **chore(config)**: `[launch.limits]` prudentes dans `config.mainnet.toml`,
+  `config.prod.template.toml`, `pms-config-user.toml` (10 000 PMS par transfert,
+  100 transferts/jour, 1 jour de délai), à revoir avant le premier démarrage.
+- **fix(tests)**: `multi_ledger_test`, `bridge_test`, `bridge_e2e_test` ne
+  compilaient plus depuis A5b (`P2pConfig` littéral sans `allowed_node_keys`) :
+  `..P2pConfig::default()`.
+- **DAG_VERSION 3.31.0 → 3.32.0** (MINOR, pas de wipe ; upgrade coordonné avant
+  de poser une limite), **CURRENT_VER 17 → 18**, **API_VERSION 61 → 62**.
+- **test**: `pms-config` (sens, adoption, TOML, règle 7, goldens 0 ms / 15 j du
+  palier), `pms-core` unitaires (`outflows` : paiement, `MarketSettle`,
+  co-dépense ; `admit` : plafond, délai, compte, remise à zéro),
+  `pms-core/tests/transfer_limits_test.rs` (vrai `persist_block`, RocksDB :
+  plafond et état inchangé, relèvement brut refusé, compte suivant `ChainDay`
+  et `ChainDay` qui recule / se répète / anticipe refusés, purge persistée,
+  délai d'adresse neuve, exemptions, chemin chiffré, 8 transferts concurrents
+  pour 3 permis ⇒ exactement 3, poussière sur un ancien porteur sans effet —
+  rouge sans l'instantané), `pms-server/tests/transfer_limits_http.rs`
+  (vraie garde de démarrage, vraie `chain_day_tick`, `/admin/config`,
+  `/submit/block` → `429/5040`). Règle neutralisée ⇒ 5 tests de consensus sur 7
+  rouges ; verrous d'identité neutralisés ⇒ 4 à 8 transferts acceptés au lieu
+  de 3.
+- **docs**: nouvelle fiche [[transfer-limits]], MOC, [[launch-profile]],
+  `error-codes.md` (5040), [[block-payloads]] (`ChainDay`), [[storage-rocksdb]]
+  (CF `transfer_limits`).
+
+- **fix (revue de A6)** : l'ancienneté d'une adresse était lue dans
+  `address_index`, qui suit le cache LRU (évictions, reconstruction au
+  démarrage) : verdict différent d'un nœud à l'autre, et un ancien porteur
+  hors cache recevant une poussière se voyait imposer le délai → remplacé par
+  l'instantané d'activation. La vérification était placée après les
+  anti-rejeux bridge/custodial et l'ajustement du plafond natif du bridge, non
+  défaits en cas de refus → déplacée avant. Un TOML plus strict que le DAG
+  défaisait silencieusement un relèvement enacté par la gouvernance → refus de
+  démarrer. Un input disparu entre la validation et la vérification renvoyait
+  `5040` → message sans préfixe de limite. Les transferts de NFT restent hors
+  périmètre (pas de monnaie déplacée ; une vente passe par `MarketSettle`).
+- **perf (mesure)**: bench `bench_transfer_limit_overhead` (release, 20 000
+  transferts parallèles par `persist_block`, jusqu'à la file de persistance) :
+  limites éteintes ≈ 33 900 tx/s en moyenne de 3 runs, les trois limites
+  actives (pire cas : un premier crédit par transfert) ≈ 32 800 tx/s, soit
+  ≈ −3 % dans un bruit de ±8 % entre runs. L'écriture RocksDB de fond n'est pas
+  mesurée ici.
+
+- **refactor (revue `/simplify` de A6)** :
+  - un état des limites illisible (RocksDB, config, montant) refuse toujours le
+    bloc mais sans le préfixe de limite : plus de `429/5040` ni d'incrément de
+    `pms_transfer_limit_rejections_total` sur une panne
+    (`TRANSFER_LIMIT_STATE_UNAVAILABLE`, test `only_transfer_limits_map_to_5040`) ;
+  - le compteur du jour ne lit plus RocksDB pour une adresse absente de la RAM
+    une fois qu'un `ChainDay` a été appliqué par le processus (RAM complète
+    pour ce jour) ; les exemptions par accepteur sont mémoïsées par bloc ;
+  - `ChainDay` forgé par `market::forge_persist_plain` (plus de copie) ;
+    `CHAIN_DAY_CLOCK_TOLERANCE_MS` = `EPOCH_CLOCK_TOLERANCE_MS` ;
+    `demurrage::DAY_MS` = `pms_config::DAY_MS` ; `counter_key` réutilise
+    `counter_day_start` ; doc de `mig_16_to_17` remise en place.
+  - non retenu : un `PutResult` typé pour les limites au lieu du préfixe (touche
+    tous les `match` du moteur — `internal_api`, `consolidation` et le
+    `BridgeEngine` gardent leur mapping générique) ; garder en RAM les
+    identités anciennes (mémoire ∝ porteurs) ; regrouper les atomiques des deux
+    voies d'application de config (motif `was_closed` existant de A3) ;
+    déplacer le harnais `Engine` des tests de consensus dans `pms-testkit`
+    (A8) ; les exemptions automatiques du Coordinator ne sont ajoutées qu'à
+    l'amorçage TOML (une proposition manuelle les liste explicitement).
+- **test(e2e)**: `scripts/e2e-launch-profile.sh` étendu sur le vrai binaire —
+  `[launch.limits]` écrit au DAG avec les adresses du Coordinator exemptées,
+  `ChainDay` du jour écrit au démarrage, redémarrage sans réécriture, TOML plus
+  lâche refusé avant tout réseau : **24/24**.
+
+> **Écarts au plan** : (1) le plan supposait un « horodatage de bloc » qui
+> n'existe pas — d'où `ChainDay` ; (2) un CF au lieu de deux ; (3) le délai
+> d'adresse neuve se compte en jours du DAG (pas en secondes) ; (4) les ledgers
+> custom ne sont pas amorcés par `[launch.limits]` (gouvernance par ledger).
+> **Limite connue** : deux blocs frères persistés par un suiveur dans un autre
+> ordre que le Coordinator, de part et d'autre d'un `ChainDay`, pourraient être
+> comptés sur des jours différents ; un suiveur ne voit pas les payloads
+> chiffrés — même classe que la validation chiffrée elle-même.
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

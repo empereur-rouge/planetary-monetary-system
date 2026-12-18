@@ -25,6 +25,10 @@ pub struct BlockWrite<'a> {
     /// (protocole 2.9). Calculé au commit-point sous le lock par asset, écrit
     /// en absolu — cf. la règle ci-dessus.
     pub sponsor_pools: &'a [pms_types_economics::SponsorPool],
+    /// Mutations des limites de transfert causées par ce bloc (0.35.0 A6) :
+    /// compteurs du jour, premiers crédits, nouveau jour du DAG. Calculées au
+    /// commit-point par le producteur, écrites en absolu (même règle).
+    pub transfer_limits: Option<&'a crate::TransferLimitWrites>,
 }
 
 #[async_trait]

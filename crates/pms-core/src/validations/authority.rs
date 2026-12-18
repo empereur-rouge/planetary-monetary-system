@@ -268,6 +268,10 @@ pub fn validate_payload_authority(
             }
             Ok(())
         }
+        // Le jour du DAG (0.35.0 A6) : l'horloge des limites de transfert,
+        // tenue par celui qui opère le réseau. Monotonie et borne d'horloge
+        // vérifiées dans le hot path (elles dépendent de l'état du ledger).
+        PlainPayload::ChainDay { .. } => require_coordinator(signer_pk, policy, "ChainDay"),
         PlainPayload::CoordinatorKeyRotate { old_pk, new_pk, .. } => {
             // Le hot path applique en plus une règle plus stricte (signé par
             // la clé COURANTE + old_pk == courante) dans son handler dédié.

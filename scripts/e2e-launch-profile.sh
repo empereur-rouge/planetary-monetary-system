@@ -14,8 +14,12 @@
 #   3. TOML `open` contre ce DAG           → REFUSE de démarrer (exit ≠ 0).
 #   4. TOML `closed_loop` + [features]
 #      fiat_onramp = true                  → REFUSE de démarrer, nomme l'interrupteur.
-#   Les refus (3, 4) doivent tomber avant tout réseau : aucune trace de l'API
+#   5. [launch.limits] plus lâche que le DAG → REFUSE de démarrer (A6).
+#   Les refus (3, 4, 5) doivent tomber avant tout réseau : aucune trace de l'API
 #   ni du P2P dans le journal.
+#   En 1 et 2 : les limites de [launch.limits] sont écrites au DAG une fois, avec
+#   les adresses du Coordinator en exemption, et le jour du DAG (ChainDay) est
+#   écrit au démarrage (A6).
 #
 # Usage : bash scripts/e2e-launch-profile.sh [--no-build]
 # Rien n'est touché hors d'un dossier temporaire ; aucun serveur distant.
@@ -57,9 +61,9 @@ fail() { echo "   ❌ $1"; FAIL=$((FAIL + 1)); }
 # et la section [launch] / [features] voulue (arguments : profil, features TOML).
 write_config() {
     python3 -I - "$ROOT/etc/config/config.dev.toml" "$WORK/config.toml" "$WORK/rocks" \
-        "$API_PORT" "$P2P_CLIENT_PORT" "$P2P_PORT" "$1" "${2:-}" "${GENESIS_SUPPLY:-}" <<'PY'
+        "$API_PORT" "$P2P_CLIENT_PORT" "$P2P_PORT" "$1" "${2:-}" "${GENESIS_SUPPLY:-}" "${LIMITS:-}" <<'PY'
 import re, sys
-src, dst, rocks, api, client, p2p, profile, features, genesis = sys.argv[1:10]
+src, dst, rocks, api, client, p2p, profile, features, genesis, limits = sys.argv[1:11]
 text = open(src, encoding="utf-8").read()
 # Retire les tables [tls] (dev l'autorise) et toute [launch]/[features] existante.
 def drop_table(t, name):
@@ -77,6 +81,8 @@ text = re.sub(r'(?m)^bind_addr = "127\.0\.0\.1:7002"', f'bind_addr = "127.0.0.1:
 text += f'\n[launch]\nprofile = "{profile}"\n'
 if genesis:
     text += f'genesis_supply = "{genesis}"\n'
+if limits:
+    text += "\n[launch.limits]\n" + limits.replace(";", "\n") + "\n"
 if features:
     text += "\n[features]\n" + features.replace(";", "\n") + "\n"
 open(dst, "w", encoding="utf-8").write(text)
@@ -143,10 +149,16 @@ count_launch_proposals() {
     python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for p in d["history"] if "SetLaunchProfile" in json.dumps(p.get("update"))))'
 }
 
+# Nombre d'entrées SetTransferLimits dans l'historique de gouvernance.
+count_limit_proposals() {
+    python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for p in d["history"] if "SetTransferLimits" in json.dumps(p.get("update"))))'
+}
+
 json_get() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
 
 echo "── 1. first boot, [launch] profile = closed_loop + genesis_supply, fresh DAG"
 export GENESIS_SUPPLY="2500000"
+export LIMITS='max_native_per_transfer = "10000";max_transfers_per_day = 100;new_address_cooldown_days = 1'
 write_config closed_loop
 start_engine
 if wait_ready_or_exit; then
@@ -162,6 +174,34 @@ if wait_ready_or_exit; then
     n="$(echo "$hist" | count_launch_proposals)"
     echo "   GET /v1/governance/history → SetLaunchProfile proposals: $n"
     [ "$n" = "1" ] && ok "adoption is a public governance record" || fail "governance history"
+    # 0.35.0 A6 — [launch.limits] écrites au DAG, Coordinator exempté, jour du DAG écrit.
+    limits="$(echo "$cfg" | json_get 'd.get("transfer_limits")')"
+    echo "   GET /v1/config → transfer_limits=$limits"
+    echo "$cfg" | python3 -I -c 'import json,sys; t=json.load(sys.stdin)["transfer_limits"]; sys.exit(0 if t["max_transfers_per_day"]==100 and t["max_native_per_transfer"]=="10000" and t["new_address_cooldown_days"]==1 and len(t.get("exempt",[]))>0 else 1)' \
+        && ok "[launch.limits] written to the DAG, coordinator addresses exempted" || fail "transfer limits after first boot"
+    n="$(echo "$hist" | count_limit_proposals)"
+    echo "   SetTransferLimits proposals: $n"
+    [ "$n" = "1" ] && ok "limits adoption is a public governance record" || fail "limits governance history"
+    # /v1/blocks/range ne renvoie que les ids : on lit chaque bloc (opérateur).
+    chain_day=""
+    for _ in $(seq 1 20); do
+        for id in $(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/blocks/range?limit=200" \
+            | python3 -I -c 'import json,sys; print(" ".join(b["id"] for b in json.load(sys.stdin)["blocks"]))'); do
+            day="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/blocks/$id" \
+                | python3 -I -c 'import json,re,sys; m=re.search(r"ChainDay[^0-9]*day[^0-9]*([0-9]+)", json.dumps(json.load(sys.stdin))); print(m.group(1) if m else "")')"
+            [ -n "$day" ] && chain_day="$day" && break
+        done
+        [ -n "$chain_day" ] && break
+        sleep 0.5
+    done
+    today="$(python3 -I -c 'import time; print(int(time.time()*1000)//86400000)')"
+    echo "   ChainDay block in the DAG → day=${chain_day:-<none>} (UTC day $today)"
+    if [ "$chain_day" = "$today" ]; then
+        ok "the coordinator wrote today's chain day at boot"
+    else
+        fail "no ChainDay for today"
+        grep -iE 'chain day|pms_limits' "$WORK/engine.log" | tail -5 || true
+    fi
     resp="$(curl -sS -X POST "$API/admin/config" -H "Authorization: Bearer $ADMIN_TOKEN" \
         -H 'content-type: application/json' \
         -d '{"SetFeature":{"feature":"market_pools","enabled":true}}' -w ' HTTP=%{http_code}')"
@@ -217,6 +257,8 @@ if wait_ready_or_exit; then
     n="$(echo "$hist" | count_launch_proposals)"
     echo "   SetLaunchProfile proposals after restart: $n"
     [ "$n" = "1" ] && ok "restart is conforming, nothing rewritten" || fail "restart rewrote governance"
+    n="$(echo "$hist" | count_limit_proposals)"
+    [ "$n" = "1" ] && ok "restart rewrote no transfer limits" || fail "restart rewrote transfer limits ($n)"
     supply_restart="$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$API/v1/supply" | json_get 'd["circulating_supply"]')"
     echo "   native supply after restart = $supply_restart"
     python3 -I -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) == D(sys.argv[2]) else 1)' "$supply_restart" "$GENESIS_SUPPLY" \
@@ -233,6 +275,11 @@ expect_refusal "toml open vs dag closed_loop" "leaving it requires a Constitutio
 echo "── 4. TOML closed_loop + [features] fiat_onramp = true"
 write_config closed_loop "fiat_onramp = true"
 expect_refusal "feature mismatch" "[features] fiat_onramp = true but the DAG has false"
+
+echo "── 5. [launch.limits] looser than the DAG (200/day vs 100/day)"
+export LIMITS='max_native_per_transfer = "10000";max_transfers_per_day = 200;new_address_cooldown_days = 1'
+write_config closed_loop
+expect_refusal "looser transfer limits" "would loosen the transfer limits recorded in the DAG"
 
 echo ""
 echo "RESULT: $PASS passed, $FAIL failed"

@@ -19,6 +19,7 @@ pub use native_emission::closed_loop_admit;
 mod persist;
 mod query;
 mod supply;
+mod transfer_limits;
 mod utxo;
 
 use crate::CoreAdapter;
@@ -112,6 +113,10 @@ where
 
     fn closed_loop_status(&self) -> Result<bool> {
         Ok(self.store.get_runtime_config()?.is_closed_loop())
+    }
+
+    fn chain_day(&self) -> Option<u64> {
+        Some(self.transfer_limits.chain_day())
     }
 
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {

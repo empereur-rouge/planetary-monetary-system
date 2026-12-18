@@ -17,6 +17,7 @@ updated: 2026-12-16
 | [[gouvernance-timelock]] | Gouvernance timelock : propose→timelock→enact ancré DAG, paliers 7/15/45 j, annonce publique, délai inviolable au protocole |
 | [[restricted-mode]] | Mode restreint « boucle fermée » (2.10) : surface custodiale + bridge fermés, transferts limités aux accepteurs inscrits au CONSENSUS, et politique de transfert **irréversible** par actif |
 | [[launch-profile]] | Profil de lancement `closed_loop` (0.35.0) : interrupteurs gouvernés (on-ramp, marché fongible, pools, récompenses, votes), interdits non rallumables sous le profil, garde de démarrage TOML ↔ DAG |
+| [[transfer-limits]] | Limites de transfert gouvernées (0.35.0 A6) : plafond par transfert, nombre par jour du DAG (`ChainDay`), délai d'adresse neuve — au consensus, par adresse |
 
 ---
 

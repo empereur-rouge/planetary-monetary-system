@@ -142,6 +142,7 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `5020` | 503 | `SubscriptionInactive(ledger_id)` | `Subscription required` | `subscription inactive: <id>` |
 | `5030` | 503 | `EmissionBudgetExhausted{reason}` | `Emission budget exhausted for this period` | `voie=<v> requested=<x> remaining=<y> budget=<z>` (montants jamais publics) |
 | `5031` | 503 | `MintDisabled` | `Native mint is disabled` | `native PMS mint disabled by governance (mint_enabled=false)` — kill-switch d'émission, distinct du 5030 (épuisement, récupère à l'epoch suivant) : halt délibéré jusqu'à réactivation par la gouvernance |
+| `5040` | 429 | `TransferLimitExceeded{reason}` | `Transfer limit reached` | `transfer limit: <plafond / nombre du jour / délai d'adresse neuve>` — refus au consensus d'une limite gouvernée (0.35.0 A6, [[transfer-limits]]) ; lequel, et l'ancienneté de l'adresse, restent internes. Renvoyé par `/submit/block`, `/v1/wallet/tx/send`, `/v1/wallet/send-simple`, `/v1/market/settle` |
 
 ### 9xxx — Internal (jamais explicite)
 

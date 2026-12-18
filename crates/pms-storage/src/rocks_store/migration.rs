@@ -76,6 +76,7 @@ impl RocksStore {
                 14 => self.mig_14_to_15().await?,
                 15 => self.mig_15_to_16().await?,
                 16 => self.mig_16_to_17().await?,
+                17 => self.mig_17_to_18().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -713,6 +714,22 @@ impl RocksStore {
             .delete_cf(&cf, b"__init__")
             .map_err(|e| MigError::Any(anyhow!(e)))?;
         tracing::info!("Migration 15→16: CF sponsor_allowlist prêt (garde-fous 2.9 P4b)");
+        Ok(())
+    }
+
+    /// Migration 17→18 (0.35.0 A6, limites de transfert) : prépare le CF
+    /// `transfer_limits`. Additif : un ledger sans `ChainDay` est au jour 0,
+    /// sans compteur ni premier crédit — exactement l'état d'un réseau qui n'a
+    /// jamais eu de limites. Idempotent.
+    async fn mig_17_to_18(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf(crate::transfer_limit_store::CF_TRANSFER_LIMITS);
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 17→18: CF transfer_limits prêt (limites de transfert, 0.35.0 A6)");
         Ok(())
     }
 

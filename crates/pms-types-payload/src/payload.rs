@@ -690,6 +690,22 @@ pub enum PlainPayload {
         /// Horodatage du calcul (UNIX ms), informatif.
         computed_at_ms: u64,
     },
+    /// **Jour du DAG** (0.35.0 A6) : le Coordinator annonce que le jour UTC
+    /// `day` (jours depuis l'époque Unix) a commencé. Coordinator seulement.
+    ///
+    /// Un bloc ne porte pas d'horodatage signé ; les limites de transfert
+    /// journalières (`pms_config::TransferLimits`) comptent donc les transferts
+    /// sur CE jour-là, lu dans l'état du DAG, et non sur l'horloge du nœud qui
+    /// valide — rejouer l'historique plus tard donne le même verdict.
+    ///
+    /// Règle de consensus : `day` est strictement supérieur au jour courant du
+    /// ledger, et ne dépasse pas le jour de l'horloge du validateur plus 5 min
+    /// (`pms_config::latest_admissible_chain_day`) : personne ne peut avancer
+    /// le jour plus vite que le temps réel. Ne crée ni ne déplace aucune valeur.
+    ChainDay {
+        /// Jour UTC qui commence (`unix_ms / 86_400_000`).
+        day: u64,
+    },
 }
 
 /// Données de transfert d'ownership d'un ledger, sérialisées en JSON
@@ -750,6 +766,7 @@ impl PlainPayload {
             }
             PlainPayload::AcceptorUpdate { .. }
             | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::ChainDay { .. }
             | PlainPayload::ConfigUpdate { .. }
             | PlainPayload::ContractRegister { .. }
             | PlainPayload::ContractUpdate { .. }

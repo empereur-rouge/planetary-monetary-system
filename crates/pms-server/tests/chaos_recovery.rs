@@ -256,6 +256,7 @@ async fn s4_batch_atomicity_across_reopen() {
                 delta: None,
                 parent_counts: &[],
                 sponsor_pools: &[],
+                transfer_limits: None,
             })
             .collect();
 
@@ -414,6 +415,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
         newly_finalized: vec![],
         parent_count_updates: vec![],
         sponsor_pool_updates: vec![],
+        transfer_limit_writes: None,
     })
     .await
     .expect("first send while task is alive");
@@ -435,6 +437,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
             newly_finalized: vec![],
             parent_count_updates: vec![],
             sponsor_pool_updates: vec![],
+            transfer_limit_writes: None,
         })
         .await;
     println!("[S5] post-shutdown send result = {:?}", post_send.is_err());

@@ -123,7 +123,8 @@ pub(crate) async fn forge_persist_plain(
             kind: "block",
             id: wb.id,
         }),
-        Ok(PutResult::Rejected(r)) => Err(ApiError::Conflict(format!("{label} rejected: {r}"))),
+        Ok(PutResult::Rejected(r)) => Err(ApiError::from_consensus_rejection(&r)
+            .unwrap_or_else(|| ApiError::Conflict(format!("{label} rejected: {r}")))),
         Err(e) => Err(ApiError::StorageError {
             reason: format!("{label} persist: {e}"),
         }),

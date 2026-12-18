@@ -402,7 +402,8 @@ pub fn validate_block(
             | PlainPayload::ContractUpdate { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::CoordinatorKeyRotate { .. }
-            | PlainPayload::ReserveSnapshot { .. } => {}
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::ChainDay { .. } => {}
         },
         Some(PayloadEnvelope::Encrypted(_ep)) => {
             // MVP privé : on ne peut pas valider le contenu → on se limite à la structure.

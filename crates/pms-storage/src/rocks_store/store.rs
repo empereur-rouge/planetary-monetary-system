@@ -354,6 +354,9 @@ impl RocksStore {
             // Consulté par la validation quand `restricted_mode` est actif —
             // cf. `AcceptorStorage`.
             "acceptors",
+            // Limites de transfert (0.35.0 A6) : jour du DAG, compteurs
+            // journaliers, premier crédit — cf. `transfer_limit_store`.
+            "transfer_limits",
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",          // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
             // Coordinator key rotation history (audit item 8, v0.7.4):
@@ -526,6 +529,7 @@ impl RocksStore {
         "sponsor_pools",
         "sponsor_allowlist",
         "acceptors",
+        "transfer_limits",
         "ledger_subscriptions",
         "ledger_defs",
         "coordinator_key_history",

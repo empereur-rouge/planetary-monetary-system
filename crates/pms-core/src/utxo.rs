@@ -453,6 +453,21 @@ impl ShardedUtxoSet {
         }
     }
 
+    /// Toutes les adresses qui détiennent un solde (natif ou d'un actif),
+    /// lues dans les caches de solde — complets, contrairement à
+    /// `address_index` qui suit le cache LRU (reconstruits depuis TOUS les
+    /// UTXOs au démarrage, cf. [`Self::rebuild_indexes_from_utxos`]). Sert à
+    /// l'instantané d'activation du délai d'adresse neuve (0.35.0 A6).
+    pub fn holder_addresses(&self) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self
+            .native_balance_cache
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        out.extend(self.token_balance_cache.iter().map(|e| e.key().0.to_string()));
+        out
+    }
+
     /// Taille totale en cache (somme des lens des shards LRU) - lent car lock tout
     pub async fn total_len(&self) -> usize {
         let mut total = 0;

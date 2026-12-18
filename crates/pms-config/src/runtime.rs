@@ -293,6 +293,15 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_supply: Option<String>,
 
+    /// Limites de transfert gouvernées (0.35.0 A6, cf. [`crate::TransferLimits`]).
+    ///
+    /// Défaut : aucune limite (comportement historique, et lecture d'une config
+    /// persistée avant 0.35.0). Changées uniquement par
+    /// `ConfigUpdate::SetTransferLimits` ; appliquées au consensus
+    /// (`persist_block`), donc aussi aux blocs bruts et reçus en P2P.
+    #[serde(default, skip_serializing_if = "crate::TransferLimits::is_unset")]
+    pub transfer_limits: crate::TransferLimits,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -379,6 +388,7 @@ impl Default for RuntimeConfig {
             launch_profile: crate::LaunchProfile::Open,
             features: crate::FeatureSet::default(),
             genesis_supply: None,
+            transfer_limits: crate::TransferLimits::default(),
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -604,6 +614,10 @@ impl RuntimeConfig {
             ConfigUpdate::SetFeature { feature, enabled } => {
                 new_config.features.set(*feature, *enabled);
             }
+            ConfigUpdate::SetTransferLimits { limits } => {
+                limits.validate()?;
+                new_config.transfer_limits = limits.clone();
+            }
             ConfigUpdate::BatchUpdate(updates) => {
                 for u in updates {
                     new_config = new_config.apply_update_inner(u, block_id, timestamp)?;
@@ -774,6 +788,12 @@ pub enum ConfigUpdate {
         enabled: bool,
     },
 
+    /// Remplacer les **limites de transfert** (0.35.0 A6, cf.
+    /// [`crate::TransferLimits`]). Palier `Policy`. Baisser ou poser une
+    /// limite, retirer une exemption = resserrage (instantané) ; relever ou
+    /// retirer une limite, ajouter une exemption = desserrage (15 jours).
+    SetTransferLimits { limits: crate::TransferLimits },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -847,6 +867,9 @@ impl ConfigUpdate {
             },
             Self::SetFeature { feature, enabled } => {
                 format!("SetFeature({}={})", feature.as_str(), enabled)
+            }
+            Self::SetTransferLimits { limits } => {
+                format!("SetTransferLimits({})", limits.summary())
             }
             Self::BatchUpdate(updates) => {
                 format!("BatchUpdate({} items)", updates.len())

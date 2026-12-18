@@ -361,4 +361,11 @@ pub trait NetDagAdapter: Send + Sync {
     fn closed_loop_status(&self) -> Result<bool> {
         Ok(false)
     }
+
+    /// Jour courant du DAG de ce ledger (dernier `ChainDay` appliqué, 0.35.0
+    /// A6), lu dans l'état RAM autoritaire. `None` pour les adapters de test
+    /// sans état de consensus.
+    fn chain_day(&self) -> Option<u64> {
+        None
+    }
 }

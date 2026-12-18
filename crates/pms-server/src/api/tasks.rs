@@ -316,6 +316,86 @@ pub fn spawn_ledger_profile_sync_task(state: AppState) {
     });
 }
 
+/// Période de la tâche du jour du DAG (0.35.0 A6). Un `ChainDay` est forgé au
+/// plus tard une minute après minuit UTC.
+pub const CHAIN_DAY_SECS: u64 = 60;
+
+/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger dont les
+/// limites de transfert dépendent du jour (`TransferLimits::needs_chain_day`),
+/// forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
+/// Coordinator seulement (un suiveur reçoit les blocs par la synchro).
+///
+/// Sans elle, le jour du DAG ne change pas et les compteurs journaliers
+/// s'accumulent : les limites deviennent plus strictes, jamais plus lâches.
+///
+/// CRITICAL: produit des blocs → check `read_only.is_armed()` à chaque passage.
+pub fn spawn_chain_day_task(state: AppState) {
+    if !state.is_coordinator() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(CHAIN_DAY_SECS));
+        loop {
+            // Premier passage immédiat : un démarrage après minuit avance le jour
+            // sans attendre une minute.
+            interval.tick().await;
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "pms_limits",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping chain day: engine is read-only"
+                );
+                continue;
+            }
+            chain_day_tick(&state, pms_utils::ts_ms()).await;
+        }
+    });
+}
+
+/// Un passage de [`spawn_chain_day_task`] à l'instant `now_ms` : forge le
+/// `ChainDay` de chaque ledger en retard. Renvoie `(ledger, jour)` des blocs
+/// acceptés. `pub` pour être testable sans attendre le tick.
+pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)> {
+    use pms_storage::ConfigStorage;
+    let mut targets = vec![state.clone()];
+    if let Some(mgr) = &state.ledger_mgr {
+        for instance in mgr.list_all() {
+            if instance.id != state.ledger_id {
+                targets.push(state.for_ledger(&instance));
+            }
+        }
+    }
+    let today = pms_config::utc_day(now_ms);
+    let mut advanced = Vec::new();
+    for st in targets {
+        match st.store.get_runtime_config() {
+            Ok(cfg) if cfg.transfer_limits.needs_chain_day() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: config unreadable: {e}");
+                continue;
+            }
+        }
+        if st.srv.adapter_arc().chain_day().is_none_or(|current| current >= today) {
+            continue;
+        }
+        let forged = crate::api_fn::market::forge_persist_plain(
+            &st,
+            pms_types::PlainPayload::ChainDay { day: today },
+            "chain day",
+        )
+        .await;
+        match forged {
+            Ok(_) => {
+                tracing::info!(target = "pms_limits", ledger = %st.ledger_id, day = today, "chain day written");
+                advanced.push((st.ledger_id.clone(), today));
+            }
+            Err(e) => tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: {e:?}"),
+        }
+    }
+    advanced
+}
+
 /// Un passage de scan : enacte toute proposition `Pending` dont le timelock est
 /// écoulé. `pub` pour être testable directement (sans attendre le tick).
 pub async fn governance_enact_tick(state: &AppState) {

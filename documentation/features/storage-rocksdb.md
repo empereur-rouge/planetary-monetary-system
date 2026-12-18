@@ -1,7 +1,7 @@
 ---
 tags: [feature, infrastructure]
 created: 2026-03-14
-updated: 2026-03-24
+updated: 2026-12-18
 version: v0.7.1
 ---
 
@@ -128,6 +128,8 @@ Les CFs utilisent le format `{prefix}:{cf_short_name}`. Le mapping short name ->
 | 31 | `gas_pools` | `ledger_id` (bytes) | JSON(`GasPool`) | Gas pools par ledger (anti-spam pour ledgers custom) | `gas_pool_storage.rs` |
 | 32 | `ledger_subscriptions` | `ledger_id` (bytes) | JSON(`LedgerSubscription`) | Abonnements annuels des ledgers custom | `store.rs` (CF declare) |
 | 33 | `ledger_defs` | `ledger_id` (bytes) | JSON(`LedgerDef`) | Definitions des ledgers custom persistes (owner, prefix, config) | `ledger_storage.rs` |
+| … | `sponsor_pools`, `sponsor_allowlist`, `acceptors`, `coordinator_key_history`, … | | | CFs ajoutées après v0.7.1 — voir leurs fiches et `CF_NAMES` (`rocks_store/store.rs`) | |
+| — | `transfer_limits` | `b'd'` / `b'c'‖jour BE‖identité` / `b'f'‖identité` | jour du DAG (u64) / transferts du jour (u32) / jour du premier crédit (u64) | Limites de transfert (0.35.0 A6, CURRENT_VER 18, `mig_17_to_18`) — écrit dans le `WriteBatch` du bloc ; un `ChainDay` purge les jours révolus. Voir [[transfer-limits]] | `transfer_limit_store.rs` |
 
 > **Note** : Le tableau contient 33 CFs definies dans `CF_NAMES` + la CF `default` obligatoire de RocksDB = 34 CFs au total par ledger. Avec N ledgers : `1 (default) + N × 33` CFs. Pour 2 ledgers (main + eden) : 67 CFs. La liste hardcodee dans `new()` et la constante `CF_NAMES` doivent rester synchronisees.
 

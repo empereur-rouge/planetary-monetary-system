@@ -59,6 +59,10 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // Chaque interrupteur porte son palier (Constitution pour tout ce que
         // `closed_loop` interdit, Policy pour les règlements de jeu).
         ConfigUpdate::SetFeature { feature, .. } => feature.governance_tier(),
+        // Les limites de transfert bornent ce qu'une adresse peut faire de ses
+        // avoirs au quotidien : une règle d'usage, pas la nature de la monnaie.
+        // 15 jours pour les relever.
+        ConfigUpdate::SetTransferLimits { .. } => GovernanceTier::Policy,
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -222,6 +226,11 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
             } else {
                 Direction::Loosen
             }
+        }
+        // Limites de transfert : cf. `TransferLimits::direction_to` (baisser,
+        // poser une limite ou retirer une exemption resserre ; le reste desserre).
+        ConfigUpdate::SetTransferLimits { limits } => {
+            current.transfer_limits.direction_to(limits)
         }
         // Un batch est tighten SEULEMENT si TOUS ses composants le sont (sinon un
         // desserrage caché passerait en instantané).
@@ -837,5 +846,36 @@ mod tests {
         println!(
             "batch: all-tighten=Tighten, mixed=Loosen, empty=Loosen (no smuggled/vacuous loosen) ✓"
         );
+    }
+
+    /// Limites de transfert (0.35.0 A6) : palier Policy ; poser ou baisser =
+    /// 0 ms, relever = 15 jours pleins (goldens hardcodés).
+    #[test]
+    fn transfer_limits_are_policy_and_directional() {
+        let set = |per_day: Option<u32>| ConfigUpdate::SetTransferLimits {
+            limits: crate::TransferLimits {
+                max_transfers_per_day: per_day,
+                ..crate::TransferLimits::default()
+            },
+        };
+        assert_eq!(min_tier(&set(Some(10))), GovernanceTier::Policy);
+        let open = cfg();
+        let first = required_timelock_ms(&set(Some(10)), &open, GovernanceTier::Policy);
+        let mut limited = cfg();
+        limited.transfer_limits.max_transfers_per_day = Some(10);
+        let lower = required_timelock_ms(&set(Some(5)), &limited, GovernanceTier::Policy);
+        let raise = required_timelock_ms(&set(Some(11)), &limited, GovernanceTier::Policy);
+        let remove = required_timelock_ms(&set(None), &limited, GovernanceTier::Policy);
+        println!("first limit={first}ms lower={lower}ms raise={raise}ms remove={remove}ms");
+        assert_eq!(first, 0);
+        assert_eq!(lower, 0);
+        assert_eq!(raise, 1_296_000_000, "15 days");
+        assert_eq!(remove, 1_296_000_000, "15 days");
+        // Un batch qui cache un relèvement derrière un resserrage reste un desserrage.
+        let batch = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetMintEnabled { enabled: false },
+            set(Some(11)),
+        ]);
+        assert_eq!(direction(&batch, &limited), Direction::Loosen);
     }
 }

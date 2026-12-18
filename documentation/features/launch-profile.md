@@ -1,7 +1,7 @@
 ---
 tags: [feature, governance, security]
 created: 2026-12-16
-updated: 2026-12-17
+updated: 2026-12-18
 version: v0.35.0
 ---
 
@@ -121,6 +121,14 @@ une **classe**, posée une seule fois dans `build_ledger_scoped_routes` /
 - **Gateway (A5c)** : il ne sert plus aucune donnée lui-même (anciennes routes
   typées via `/internal/*`) et transmet la preuve de propriétaire. Voir
   [[gateway]].
+
+### Limites de transfert (A6)
+
+`[launch.limits]` déclare des limites de transfert par adresse (plafond par
+transfert, nombre par jour du DAG, délai d'adresse neuve). Au premier démarrage,
+le Coordinator les écrit au DAG (proposition `Policy`, timelock nul) avec ses
+propres adresses en exemption ; ensuite le DAG doit les égaler, un TOML plus
+lâche fait refuser le démarrage. Détail : [[transfer-limits]].
 
 ### Ledgers custom
 
@@ -290,3 +298,4 @@ refus de démarrer (exit 1) si le TOML dit `open` contre un DAG fermé ou si
 - [[budget-emission]] — `fiat_onramp` est la voie A ; son refus au consensus arrive en A3.
 - [[marketplace-royalty]] — `fungible_market` restreint `MarketSettle` aux items (A4).
 - [[config-system]] — `RuntimeConfig` / `ConfigUpdate`.
+- [[transfer-limits]] — `[launch.limits]`, règle 7 de la vérification de démarrage (A6).

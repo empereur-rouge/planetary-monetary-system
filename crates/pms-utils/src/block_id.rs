@@ -72,6 +72,7 @@ pub fn compute_block_id(
                 PlainPayload::LedgerOwnershipTransfer { .. } => "LedgerOwnershipTransfer",
                 PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
                 PlainPayload::ReserveSnapshot { .. } => "ReserveSnapshot",
+                PlainPayload::ChainDay { .. } => "ChainDay",
             }
             .to_string();
 

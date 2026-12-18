@@ -272,6 +272,10 @@ async fn ensure_genesis(state: &AppState, settings: &Settings) -> Result<()> {
     }
 }
 
+/// Adopte ce que le TOML attend, une étape à la fois (profil puis limites),
+/// jusqu'à ce que la vérification soit conforme. Chaque adoption est un
+/// resserrage forgé par la voie de gouvernance ; un suiveur n'adopte rien et
+/// attend les blocs du Coordinator.
 async fn adopt_launch_profile(state: &AppState, settings: &Settings) -> Result<()> {
     let read = || {
         state
@@ -279,48 +283,123 @@ async fn adopt_launch_profile(state: &AppState, settings: &Settings) -> Result<(
             .get_runtime_config()
             .context("launch profile check: runtime config unreadable")
     };
-    match pms_config::check_launch_expectations(settings, &read()?) {
-        Ok(LaunchBootAction::Conforming) => return Ok(()),
-        Ok(LaunchBootAction::AdoptClosedLoop) => {}
-        Err(reason) => bail!("refusing to start — launch profile check failed: {reason}"),
+    // Deux adoptions possibles (profil, limites) : une troisième itération
+    // non conforme est une incohérence, pas une raison de boucler.
+    for _ in 0..3 {
+        let action = match pms_config::check_launch_expectations(settings, &read()?) {
+            Ok(LaunchBootAction::Conforming) => return Ok(()),
+            Ok(action) => action,
+            Err(reason) => bail!("refusing to start — launch profile check failed: {reason}"),
+        };
+        if !state.is_coordinator() {
+            tracing::warn!(
+                target = "pms_launch",
+                ?action,
+                "[launch] expects a change this node's DAG does not have yet — \
+                 waiting for the Coordinator's governance block via sync"
+            );
+            return Ok(());
+        }
+        match action {
+            LaunchBootAction::AdoptClosedLoop => {
+                // L'allocation initiale attendue est enregistrée dans le DAG
+                // avec l'entrée : tous les nœuds la liront de là.
+                let genesis_supply = settings
+                    .launch
+                    .genesis_supply()
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .map(|v| v.normalize().to_string());
+                let proposal_id = enter_closed_loop_by_governance(
+                    state,
+                    genesis_supply,
+                    "boot: [launch] profile = closed_loop",
+                )
+                .await
+                .context("adopting closed_loop")?;
+                tracing::info!(
+                    target = "pms_launch",
+                    proposal = %proposal_id,
+                    "launch profile closed_loop adopted and written to the DAG"
+                );
+            }
+            LaunchBootAction::AdoptTransferLimits => {
+                adopt_transfer_limits(state, settings, &read()?)
+                    .await
+                    .context("adopting [launch.limits]")?;
+            }
+            LaunchBootAction::Conforming => unreachable!("handled above"),
+        }
     }
+    bail!("refusing to start — the DAG still differs from [launch] after adoption")
+}
 
-    if !state.is_coordinator() {
-        tracing::warn!(
-            target = "pms_launch",
-            "[launch] expects closed_loop but this node's DAG is still open — \
-             waiting for the Coordinator's governance block via sync"
-        );
-        return Ok(());
-    }
-
-    // L'allocation initiale attendue est enregistrée dans le DAG avec l'entrée :
-    // tous les nœuds la liront de là.
-    let genesis_supply = settings
+/// Écrit au DAG les limites de `[launch.limits]` (0.35.0 A6), qui resserrent
+/// celles du DAG (cf. [`pms_config::limits_adoption`]) : proposition `Policy`
+/// au timelock nul, puis enact.
+///
+/// Premier amorçage (DAG sans aucune limite) : le Coordinator ajoute aux
+/// exemptions ses propres adresses — nœud, trésorerie, shards, adresses de
+/// frais — que le consensus ne peut pas déduire seul (les shards sont dérivés
+/// de la clé privée). C'est le seul moment où ajouter une exemption est
+/// instantané : depuis « aucune limite », toute config resserre.
+async fn adopt_transfer_limits(
+    state: &AppState,
+    settings: &Settings,
+    dag: &pms_config::RuntimeConfig,
+) -> Result<()> {
+    let Some(want) = settings
         .launch
-        .genesis_supply()
+        .transfer_limits()
         .map_err(|e| anyhow::anyhow!(e))?
-        .map(|v| v.normalize().to_string());
-    let proposal_id = enter_closed_loop_by_governance(
+    else {
+        bail!("no [launch.limits] to adopt");
+    };
+    let Some(mut target) =
+        pms_config::limits_adoption(&want, &dag.transfer_limits).map_err(|e| anyhow::anyhow!(e))?
+    else {
+        return Ok(());
+    };
+    if !dag.transfer_limits.is_active() {
+        target.exempt.extend(coordinator_owned_addresses(state));
+    }
+    let summary = target.summary();
+    let reason = "boot: [launch.limits]".to_string();
+    let proposed = crate::api_fn::governance::do_propose(
         state,
-        genesis_supply,
-        "boot: [launch] profile = closed_loop",
+        ConfigUpdate::SetTransferLimits { limits: target },
+        GovernanceTier::Policy,
+        reason.clone(),
     )
     .await
-    .context("adopting closed_loop")?;
-
-    match pms_config::check_launch_expectations(settings, &read()?) {
-        Ok(LaunchBootAction::Conforming) => {
-            tracing::info!(
-                target = "pms_launch",
-                proposal = %proposal_id,
-                "launch profile closed_loop adopted and written to the DAG"
-            );
-            Ok(())
-        }
-        Ok(LaunchBootAction::AdoptClosedLoop) => {
-            bail!("adopting closed_loop: the DAG is still open after the enact")
-        }
-        Err(reason) => bail!("refusing to start — after adopting closed_loop: {reason}"),
+    .map_err(|e| anyhow::anyhow!("propose failed: {e:?}"))?;
+    if !proposed.instant {
+        bail!("the protocol did not classify [launch.limits] as a tightening");
     }
+    crate::api_fn::governance::do_enact(state, &proposed.proposal_id, reason)
+        .await
+        .map_err(|e| anyhow::anyhow!("enact failed: {e:?}"))?;
+    tracing::info!(
+        target = "pms_launch",
+        proposal = %proposed.proposal_id,
+        limits = %summary,
+        "transfer limits from [launch.limits] written to the DAG"
+    );
+    Ok(())
+}
+
+/// Adresses que le Coordinator de ce nœud détient : son adresse de nœud, la
+/// trésorerie, ses shards et les adresses de frais configurées.
+pub fn coordinator_owned_addresses(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = state
+        .fee_recipient_addresses()
+        .into_iter()
+        .chain(state.treasury_wallets.list.iter().cloned())
+        .chain(std::iter::once(state.treasury_address()))
+        .chain(std::iter::once(
+            state.node_wallet.get_address(&state.settings.address.hrp),
+        ))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }

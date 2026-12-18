@@ -135,6 +135,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             max_inflight_requests: 10_000,
             max_parent_deps: 5_000,
             max_peer_retries: 20,
+            ..pms_config::P2pConfig::default()
         },
         ledgers: vec![
             LedgerDef {

@@ -32,7 +32,7 @@
 use rust_decimal::Decimal;
 
 /// Millisecondes par jour (base du demurrage).
-pub const DAY_MS: u64 = 86_400_000;
+pub const DAY_MS: u64 = pms_config::DAY_MS;
 
 /// Nombre de jours PLEINS écoulés entre `created_at_ms` et `now_ms`.
 /// Horloge en arrière (now < created) → 0.

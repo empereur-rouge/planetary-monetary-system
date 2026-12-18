@@ -192,7 +192,13 @@ use crate::api::AppState;
 /// `/v1/balance`, `/wallet/{balance,history}`, `/v1/tx/prepare`) exigent la
 /// preuve du propriétaire `X-PMS-Owner-{Pubkey,Ts,Sig}` (`1060` absente) ou
 /// `ledger_read`. Profil `open` inchangé.
-pub const API_VERSION: u32 = 61;
+///
+/// v62 (0.35.0 phase A6) : limites de transfert gouvernées. Un transfert
+/// refusé par une limite (plafond, nombre du jour, délai d'adresse neuve)
+/// renvoie `429` `{"code": 5040}` sur `/v1/wallet/tx/send`,
+/// `/v1/wallet/send-simple`, `/submit/block` et `/v1/market/settle` ;
+/// `GET /v1/config` expose `transfer_limits`.
+pub const API_VERSION: u32 = 62;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,6 +372,6 @@ mod tests {
         //          ledger renvoie `launch_profile`).
         // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
         //          ledger_read, preuve de propriétaire, code 1060).
-        assert_eq!(parsed.api_version, 61);
+        assert_eq!(parsed.api_version, 62);
     }
 }

@@ -43,5 +43,6 @@ pub(super) fn plain_payload_type_str(p: &PlainPayload) -> &'static str {
         PlainPayload::LedgerOwnershipTransfer { .. } => "LedgerOwnershipTransfer",
         PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
         PlainPayload::ReserveSnapshot { .. } => "ReserveSnapshot",
+        PlainPayload::ChainDay { .. } => "ChainDay",
     }
 }

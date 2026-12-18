@@ -20,6 +20,7 @@ mod sponsor_allowlist_storage;
 pub mod sponsor_pool_storage;
 pub mod store;
 pub mod token_registry;
+mod transfer_limit_storage;
 pub mod utxo;
 
 // Split from store.rs — additional impl blocks on RocksStore

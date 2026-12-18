@@ -237,9 +237,20 @@ pub struct LaunchSettings {
     /// contre la valeur du DAG, pas contre ce fichier. Absente = pas
     /// d'allocation initiale.
     pub genesis_supply: Option<String>,
+    /// Limites de transfert ATTENDUES (`[launch.limits]`, 0.35.0 A6). Au
+    /// premier démarrage d'un DAG sans limite, le Coordinator les écrit au DAG
+    /// (resserrage, instantané) ; ensuite le DAG doit les égaler dans les deux
+    /// sens (cf. [`crate::limits_adoption`]). Absente = rien n'est vérifié.
+    pub limits: Option<crate::LaunchLimits>,
 }
 
 impl LaunchSettings {
+    /// `[launch.limits]` validées ; `Err` si une valeur est illisible (le
+    /// démarrage refuse alors).
+    pub fn transfer_limits(&self) -> Result<Option<crate::TransferLimits>, String> {
+        self.limits.as_ref().map(crate::LaunchLimits::to_limits).transpose()
+    }
+
     /// `genesis_supply` lu en décimal strictement positif ; `Err` si la valeur
     /// déclarée est illisible (le démarrage refuse alors).
     pub fn genesis_supply(&self) -> Result<Option<rust_decimal::Decimal>, String> {
@@ -268,6 +279,10 @@ pub enum LaunchBootAction {
     /// la voie de gouvernance avant de servir. L'appelant relance ensuite la
     /// vérification, qui doit renvoyer [`LaunchBootAction::Conforming`].
     AdoptClosedLoop,
+    /// Le DAG n'a encore aucune limite de transfert et `[launch.limits]` en
+    /// déclare : le Coordinator les écrit par la voie de gouvernance (timelock
+    /// nul, cf. [`crate::limits_adoption`]), puis relance la vérification.
+    AdoptTransferLimits,
 }
 
 /// Compare ce que le TOML attend (`[launch]`, `[features]`) à l'état gouverné
@@ -284,6 +299,10 @@ pub enum LaunchBootAction {
 /// 5. Chaque clé de `[features]` doit égaler l'état du DAG.
 /// 6. Sous `closed_loop`, `[launch] genesis_supply` doit égaler l'allocation
 ///    enregistrée dans le DAG à l'entrée.
+/// 7. `[launch.limits]`, si présente : sur un DAG sans aucune limite ni
+///    exemption ⇒ [`LaunchBootAction::AdoptTransferLimits`] (amorçage) ;
+///    sinon elle doit égaler les limites du DAG (qui peut avoir des exemptions
+///    en plus), dans les deux sens — le TOML ne défait pas la gouvernance.
 pub fn check_launch_expectations(
     settings: &crate::Settings,
     dag: &crate::RuntimeConfig,
@@ -303,6 +322,7 @@ fn check_parts(
     dag: &crate::RuntimeConfig,
 ) -> Result<LaunchBootAction, String> {
     expected.genesis_supply()?;
+    let expected_limits = expected.transfer_limits()?;
     let deployed = !matches!(mode, crate::NetworkMode::Dev);
     match (expected.profile, dag.launch_profile) {
         (None, _) if deployed => {
@@ -348,6 +368,12 @@ fn check_parts(
                 feature.as_str()
             ));
         }
+    }
+    // 7. Limites de transfert.
+    if let Some(want) = &expected_limits
+        && crate::limits_adoption(want, &dag.transfer_limits)?.is_some()
+    {
+        return Ok(LaunchBootAction::AdoptTransferLimits);
     }
     Ok(LaunchBootAction::Conforming)
 }
@@ -436,7 +462,7 @@ mod tests {
         let none = ExpectedFeatures::new();
         let expect = |p| LaunchSettings {
             profile: Some(p),
-            genesis_supply: None,
+            ..LaunchSettings::default()
         };
         let open_dag = RuntimeConfig::default();
         let closed_dag = RuntimeConfig {
@@ -481,6 +507,48 @@ mod tests {
         assert_eq!(r.unwrap_err(), "[features] game_settlement = true but the DAG has false");
         assert_eq!(
             check_parts(&NetworkMode::Mainnet, &expect(LaunchProfile::ClosedLoop), &none, &closed_dag),
+            Ok(LaunchBootAction::Conforming)
+        );
+    }
+
+    #[test]
+    fn boot_check_rule_7_transfer_limits() {
+        use crate::{NetworkMode, RuntimeConfig, TransferLimits};
+        let none = ExpectedFeatures::new();
+        let expect = |per_day: u32| LaunchSettings {
+            profile: Some(LaunchProfile::Open),
+            limits: Some(crate::LaunchLimits {
+                max_transfers_per_day: Some(per_day),
+                ..crate::LaunchLimits::default()
+            }),
+            ..LaunchSettings::default()
+        };
+        let mut dag = RuntimeConfig::default();
+        // DAG sans limite : adoption.
+        let r = check_parts(&NetworkMode::Testnet, &expect(10), &none, &dag);
+        println!("no limits in DAG, TOML 10/day → {r:?}");
+        assert_eq!(r, Ok(LaunchBootAction::AdoptTransferLimits));
+        dag.transfer_limits = TransferLimits {
+            max_transfers_per_day: Some(10),
+            ..TransferLimits::default()
+        };
+        assert_eq!(
+            check_parts(&NetworkMode::Testnet, &expect(10), &none, &dag),
+            Ok(LaunchBootAction::Conforming)
+        );
+        let r = check_parts(&NetworkMode::Testnet, &expect(5), &none, &dag);
+        println!("DAG 10/day, TOML 5/day → {r:?}");
+        assert!(r.unwrap_err().contains("is stricter than"), "the TOML does not govern");
+        let r = check_parts(&NetworkMode::Testnet, &expect(20), &none, &dag);
+        println!("DAG 10/day, TOML 20/day → {r:?}");
+        assert!(r.unwrap_err().contains("would loosen"));
+        // Pas de [launch.limits] : rien n'est vérifié.
+        let no_limits = LaunchSettings {
+            profile: Some(LaunchProfile::Open),
+            ..LaunchSettings::default()
+        };
+        assert_eq!(
+            check_parts(&NetworkMode::Testnet, &no_limits, &none, &dag),
             Ok(LaunchBootAction::Conforming)
         );
     }

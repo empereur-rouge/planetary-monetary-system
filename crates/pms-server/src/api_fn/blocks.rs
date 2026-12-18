@@ -107,7 +107,12 @@ pub async fn submit_block(
         Ok(PutResult::Rejected(reason)) => {
             tracing::warn!("❌ Block Rejected: {}", reason);
             st.stats.persisted_err.fetch_add(1, Ordering::Relaxed);
-            (StatusCode::BAD_REQUEST, reason).into_response()
+            // Une limite de transfert a un code stable (5040) ; les autres
+            // rejets gardent leur réponse texte historique.
+            match crate::api_error::ApiError::from_consensus_rejection(&reason) {
+                Some(e) => e.into_response(),
+                None => (StatusCode::BAD_REQUEST, reason).into_response(),
+            }
         }
         Err(e) => {
             tracing::error!("❌ Internal Persist Error: {:#}", e);

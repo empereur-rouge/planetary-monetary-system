@@ -26,6 +26,7 @@ pub mod metrics;
 pub mod net_adapter;
 pub mod sponsor_quota;
 pub mod tips;
+pub mod transfer_limits;
 pub mod utxo;
 pub mod validations;
 mod weights;

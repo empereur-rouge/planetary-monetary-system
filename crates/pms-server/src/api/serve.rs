@@ -6,7 +6,7 @@ use super::tasks::{
     spawn_activity_backfill_task, spawn_activity_retention_task, spawn_consolidation_task,
     spawn_fee_distributor_task, spawn_governance_enact_task, spawn_inflation_mint_task,
     spawn_metrics_sampler_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,
-    spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
+    spawn_chain_day_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use crate::Server;
 use crate::api_keys;
@@ -383,6 +383,8 @@ pub async fn serve_api(
     spawn_governance_enact_task(state.clone());
     // Alignement des ledgers custom sur le profil `closed_loop` du main (0.35.0).
     spawn_ledger_profile_sync_task(state.clone());
+    // Jour du DAG des limites de transfert (0.35.0 A6) — produit des blocs.
+    spawn_chain_day_task(state.clone());
 
     // ═══════════════════════════════════════════════════════════════════════
     // ACTIVITY ITEMS BACKFILL (one-time, 30s delayed)

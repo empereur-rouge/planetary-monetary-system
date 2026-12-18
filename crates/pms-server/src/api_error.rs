@@ -208,6 +208,11 @@ pub enum ApiError {
     /// until governance re-enables minting. Operational state, not a secret —
     /// the public message says so plainly.
     MintDisabled,
+    /// 5040 — A governed transfer limit refused the transfer at consensus
+    /// (0.35.0 A6: per-transfer cap, daily transfer count, new-address
+    /// cooldown). Public message stays vague — which limit tripped would
+    /// reveal an address's activity or age; `reason` carries it for logs.
+    TransferLimitExceeded { reason: String },
 
     // ── 9xxx internal (vague public always) ───────────────────────
     /// 9001 — RocksDB / persist pipeline error.
@@ -261,6 +266,7 @@ impl ApiError {
             ApiError::SubscriptionInactive(_) => 5020,
             ApiError::EmissionBudgetExhausted { .. } => 5030,
             ApiError::MintDisabled => 5031,
+            ApiError::TransferLimitExceeded { .. } => 5040,
             ApiError::StorageError { .. } => 9001,
             ApiError::ConsensusError { .. } => 9002,
             ApiError::Internal { .. } => 9999,
@@ -311,7 +317,9 @@ impl ApiError {
             ApiError::SignatureMismatch { .. }
             | ApiError::ReplayDetected { .. }
             | ApiError::AuthorizationSignatureInvalid { .. } => StatusCode::UNAUTHORIZED,
-            ApiError::RateLimited | ApiError::SponsorQuotaExceeded { .. } => {
+            ApiError::RateLimited
+            | ApiError::SponsorQuotaExceeded { .. }
+            | ApiError::TransferLimitExceeded { .. } => {
                 StatusCode::TOO_MANY_REQUESTS
             }
             ApiError::StorageError { .. }
@@ -415,6 +423,7 @@ impl ApiError {
                 "Emission budget exhausted for this period".into()
             }
             ApiError::MintDisabled => "Native mint is disabled".into(),
+            ApiError::TransferLimitExceeded { .. } => "Transfer limit reached".into(),
 
             // Internal — never expose stack traces, RocksDB errors,
             // panics, etc. Operators see these in logs.
@@ -497,6 +506,7 @@ impl ApiError {
             ApiError::MintDisabled => {
                 "native PMS mint disabled by governance (mint_enabled=false)".into()
             }
+            ApiError::TransferLimitExceeded { reason } => reason.clone(),
             ApiError::StorageError { reason } => reason.clone(),
             ApiError::ConsensusError { reason } => reason.clone(),
             ApiError::Internal { reason } => reason.clone(),
@@ -535,8 +545,28 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl ApiError {
+    /// Maps a consensus rejection (`PutResult::Rejected(reason)`) to its
+    /// stable code when the reason belongs to a known class — today the
+    /// transfer limits (`5040`). `None` = keep the handler's generic mapping.
+    pub fn from_consensus_rejection(reason: &str) -> Option<ApiError> {
+        reason
+            .starts_with(pms_core::transfer_limits::TRANSFER_LIMIT_REJECTION)
+            .then(|| ApiError::TransferLimitExceeded {
+                reason: reason.to_string(),
+            })
+    }
+
+    /// Status + JSON body, with the same metric and log as
+    /// [`IntoResponse::into_response`] — for handlers whose arms all return a
+    /// `(StatusCode, Json<Value>)` pair. Loses only the `Retry-After` header
+    /// of `ReadOnly`, so do not use it for that variant.
+    pub fn into_json_reply(self) -> (StatusCode, Json<Value>) {
+        let (status, body) = self.reply_parts();
+        (status, Json(body))
+    }
+
+    fn reply_parts(&self) -> (StatusCode, Value) {
         let code = self.code();
         let status = self.http_status();
         let public_message = self.public_message();
@@ -580,6 +610,13 @@ impl IntoResponse for ApiError {
             }
         }
 
+        (status, body)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = self.reply_parts();
         let mut response = (status, Json(body)).into_response();
 
         // ReadOnly attaches a Retry-After header so well-behaved HTTP
@@ -693,6 +730,7 @@ mod tests {
             ApiError::SubscriptionInactive("x".into()).code(),
             ApiError::EmissionBudgetExhausted { reason: "x".into() }.code(),
             ApiError::MintDisabled.code(),
+            ApiError::TransferLimitExceeded { reason: "x".into() }.code(),
             ApiError::StorageError { reason: "x".into() }.code(),
             ApiError::ConsensusError { reason: "x".into() }.code(),
             ApiError::Internal { reason: "x".into() }.code(),
@@ -701,6 +739,23 @@ mod tests {
         for c in all {
             assert!(seen.insert(c), "duplicate code: {}", c);
         }
+    }
+
+    /// Seule une LIMITE atteinte devient `5040` ; un état des limites illisible
+    /// (panne) ou tout autre rejet garde le mapping générique du handler.
+    #[test]
+    fn only_transfer_limits_map_to_5040() {
+        let limit = ApiError::from_consensus_rejection(
+            "transfer limit: daily transfer count reached (3/3)",
+        );
+        let fault = ApiError::from_consensus_rejection(
+            "transfer-limit state unavailable: counter: io error",
+        );
+        let other = ApiError::from_consensus_rejection("double-spend: outpoint x:0 already spent");
+        println!("limit → {:?}\nfault → {fault:?}\nother → {other:?}", limit.as_ref().map(ApiError::code));
+        assert_eq!(limit.map(|e| e.code()), Some(5040));
+        assert!(fault.is_none(), "a storage fault is not a limit");
+        assert!(other.is_none());
     }
 
     #[test]
@@ -726,6 +781,12 @@ mod tests {
             // stay internal — they'd reveal the engine's emission state.
             ApiError::EmissionBudgetExhausted {
                 reason: "voie=onramp requested=0.99887766 remaining=0.05479452 budget=0.05479452"
+                    .into(),
+            },
+            // Transfer limit: which limit tripped and the address's day of
+            // first credit stay internal (activity / age of an address).
+            ApiError::TransferLimitExceeded {
+                reason: "transfer limit: new address cooldown (credited on day 20440, may send from day 20441)"
                     .into(),
             },
             // Forbidden: the internal reason may name the current royalty

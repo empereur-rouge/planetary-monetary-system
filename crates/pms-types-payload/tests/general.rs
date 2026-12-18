@@ -65,6 +65,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::LedgerOwnershipTransfer { .. } => println!("Type = LedgerOwnershipTransfer"),
         PlainPayload::CoordinatorKeyRotate { .. } => println!("Type = CoordinatorKeyRotate"),
         PlainPayload::ReserveSnapshot { .. } => println!("Type = ReserveSnapshot"),
+        PlainPayload::ChainDay { .. } => println!("Type = ChainDay"),
     }
 
     // Vérif : bien du bon type
@@ -138,4 +139,15 @@ fn serde_roundtrip_reverse() {
     let json = serde_json::to_string(&envelope).unwrap();
     let back: PayloadEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(back, envelope);
+}
+
+/// `ChainDay` (0.35.0 A6) : forme JSON stable (c'est ce que le block id hache).
+#[test]
+fn serde_roundtrip_chain_day() {
+    let payload = PlainPayload::ChainDay { day: 20_440 };
+    let json = serde_json::to_string(&payload).unwrap();
+    println!("ChainDay json = {json}");
+    assert_eq!(json, r#"{"ChainDay":{"day":20440}}"#);
+    let back: PlainPayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, payload);
 }

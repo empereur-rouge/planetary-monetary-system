@@ -91,3 +91,17 @@ profile = "closed_loop"
 # d'émission est un pourcentage de la supply). Tous les nœuds doivent déclarer la
 # même valeur ; la clé Coordinator doit figurer dans [admin] signer_pubkeys.
 # genesis_supply = "1000000"
+
+# Limites de transfert (0.35.0 A6), PAR ADRESSE (pas par personne). Au premier
+# démarrage, le Coordinator les écrit au DAG (resserrage, instantané) et ajoute
+# ses propres adresses (trésorerie, shards, frais) aux exemptions. Ensuite le DAG
+# doit égaler ces valeurs : les baisser ici est adopté au démarrage ; les relever
+# exige une proposition Policy (15 jours de préavis) — sinon refus de démarrer.
+# Le jour compté est celui du DAG (blocs ChainDay écrits par le Coordinator).
+[launch.limits]
+max_native_per_transfer = "10000"
+max_transfers_per_day = 100
+new_address_cooldown_days = 1
+# exempt = []                     # adresses de jeu, partenaires (hors Coordinator)
+# [launch.limits.max_asset_per_transfer]
+# edenite = "1000"
