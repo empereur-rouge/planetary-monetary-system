@@ -793,7 +793,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contre de l'argent réel ; quantité bornée par le budget d'émission » ; la
   Phase 1 (§3.2 et roadmap) devient genèse + émission de base budgétée, la voie A
   étant interdite tant que le profil est `closed_loop` (45 j de préavis pour en
-  sortir).
+  sortir). Suite : le titre de section « Crypto Banking Engine » et la phrase
+  « Ce projet gère de l'argent réel » de `CLAUDE.md` sont réécrits ; dans
+  `plan.md`, le schéma §5 remplace l'acheteur fiat par la genèse et l'émission
+  de base, et la question ouverte n°3 ne cite plus l'on-ramp.
 
 ---
 

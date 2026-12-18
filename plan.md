@@ -222,7 +222,7 @@ Tout changement : **annoncé à l'avance**, **timelocké** (délai avant effet),
 ```
 Farmeur ──effort/VR──> Scrip ──[burn, taux R]──> PMS (sous budget d'émission)
                                                    │
-                                  Acheteur ──fiat──┘ (voie A, amorçage & valeur)
+                       Genèse + émission de base ──┘ (closed_loop : pas de voie A fiat)
                                                    │
                           dépense en PMS ──> Vidéos / NFT / tokens / accès
                                                    │
@@ -304,4 +304,4 @@ Dès qu'il y a **conversion PMS ↔ argent réel**, et *a fortiori* avec des **v
 
 1. **Qu'est-ce qui rend le contenu assez désirable** pour soutenir toute l'économie ? (tout repose là-dessus)
 2. **Le plancher d'émission** et la **forme de la courbe FX** — à calibrer.
-3. **L'amorçage de liquidité** au lancement (genesis + on-ramp).
+3. **L'amorçage** au lancement : montant de la genèse et part de l'émission de base (pas d'on-ramp sous `closed_loop`).

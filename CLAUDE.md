@@ -1,6 +1,6 @@
 # Project Rules
 
-## Nature du Projet — Crypto Banking Engine
+## Nature du Projet — Ledger custodial (profil `closed_loop`)
 
 **CRITICAL: Ce projet est un moteur de ledger custodial à opérateur unique. Au lancement il tourne en profil `closed_loop` : la monnaie se détient et circule entre wallets, sans entrée ni sortie d'argent réel (voir `docs/CLOSED_LOOP.md`). Toute contribution DOIT respecter les exigences suivantes :**
 
@@ -26,7 +26,7 @@
 - Pattern de référence : `LedgerOwnershipTransfer` (ownership chiffré), `Freeze/Seize` (compliance en clair).
 
 ### Rigueur et Exhaustivité
-- **Ne JAMAIS chercher à économiser des tokens ou prendre des raccourcis.** Ce projet gère de l'argent réel — la rigueur prime sur la rapidité.
+- **Ne JAMAIS chercher à économiser des tokens ou prendre des raccourcis.** Ce projet tient les soldes de vrais utilisateurs — la rigueur prime sur la rapidité.
 - Jamais de placeholder code, TODO stubs, ou implémentations incomplètes. Toujours écrire le code complet et fonctionnel immédiatement.
 - En cas de doute sur la sécurité, la performance, ou la correction d'une implémentation : **utiliser des sub-agents spécialisés** (Task tool) pour vérifier, auditer, ou valider. Ne pas hésiter à lancer une équipe d'agents en parallèle si la tâche le justifie.
 - Exemples de cas où les agents doivent être mobilisés :
