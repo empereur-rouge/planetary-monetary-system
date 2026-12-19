@@ -57,7 +57,6 @@ pub struct ActivityResp {
     pub has_more: bool,
 }
 
-
 // ═══════════════════════════════════════════════════════════════════
 // GET /v1/wallet/{address}/activity
 // ═══════════════════════════════════════════════════════════════════
@@ -223,9 +222,7 @@ pub async fn get_wallet_activity(
                         Some(sk) => match enc.decrypt_as_payload(sk) {
                             Ok(decrypted) => decrypted,
                             _ => {
-                                if type_filters.is_empty()
-                                    || type_filters.contains(&"encrypted")
-                                {
+                                if type_filters.is_empty() || type_filters.contains(&"encrypted") {
                                     items.push(ActivityItem {
                                         block_id: b.id.clone(),
                                         ts_ms: ts,
@@ -242,9 +239,7 @@ pub async fn get_wallet_activity(
                             }
                         },
                         None => {
-                            if type_filters.is_empty()
-                                || type_filters.contains(&"encrypted")
-                            {
+                            if type_filters.is_empty() || type_filters.contains(&"encrypted") {
                                 items.push(ActivityItem {
                                     block_id: b.id.clone(),
                                     ts_ms: ts,

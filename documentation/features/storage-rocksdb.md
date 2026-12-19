@@ -1,7 +1,7 @@
 ---
 tags: [feature, infrastructure]
 created: 2026-03-14
-updated: 2026-03-24
+updated: 2026-12-18
 version: v0.7.1
 ---
 
@@ -128,6 +128,8 @@ Les CFs utilisent le format `{prefix}:{cf_short_name}`. Le mapping short name ->
 | 31 | `gas_pools` | `ledger_id` (bytes) | JSON(`GasPool`) | Gas pools par ledger (anti-spam pour ledgers custom) | `gas_pool_storage.rs` |
 | 32 | `ledger_subscriptions` | `ledger_id` (bytes) | JSON(`LedgerSubscription`) | Abonnements annuels des ledgers custom | `store.rs` (CF declare) |
 | 33 | `ledger_defs` | `ledger_id` (bytes) | JSON(`LedgerDef`) | Definitions des ledgers custom persistes (owner, prefix, config) | `ledger_storage.rs` |
+| … | `sponsor_pools`, `sponsor_allowlist`, `acceptors`, `coordinator_key_history`, … | | | CFs ajoutées après v0.7.1 — voir leurs fiches et `CF_NAMES` (`rocks_store/store.rs`) | |
+| — | `transfer_limits` | `b'd'` / `b'c'‖jour BE‖identité` / `b'f'‖identité` | jour du DAG (u64) / transferts du jour (u32) / jour du premier crédit (u64) | Limites de transfert (0.35.0 A6, CURRENT_VER 18, `mig_17_to_18`) — écrit dans le `WriteBatch` du bloc ; un `ChainDay` purge les jours révolus. Voir [[transfer-limits]] | `transfer_limit_store.rs` |
 
 > **Note** : Le tableau contient 33 CFs definies dans `CF_NAMES` + la CF `default` obligatoire de RocksDB = 34 CFs au total par ledger. Avec N ledgers : `1 (default) + N × 33` CFs. Pour 2 ledgers (main + eden) : 67 CFs. La liste hardcodee dans `new()` et la constante `CF_NAMES` doivent rester synchronisees.
 
@@ -151,7 +153,7 @@ Un CF present dans l'une mais absent de l'autre provoque un crash RocksDB au dem
 | `max_dag_blocks` | `usize` | `50_000` | Blocs max en RAM (ConcurrentDag). 0 = illimite |
 | `max_spent_outpoints` | `usize` | `500_000` | Outpoints depenses max en RAM (double-spend detection) |
 | `max_utxos` | `usize` | `2_000_000` | UTXOs max dans le cache LRU RAM. Cache miss -> RocksDB |
-| `checkpoint_interval_secs` | `Option<u64>` | `21600` (6h) | Intervalle entre les checkpoints de backup |
+| `checkpoint_interval_secs` | `Option<u64>` | `86400` (24 h) si absent ; `3600` dans `config.{mainnet,testnet}.toml` | Intervalle entre les checkpoints de backup. Seuls les **3 derniers** sont gardés (`CHECKPOINTS_KEPT`), dans `<parent de db_path>/backups/pms` ou `PMS_BACKUP_ROOT`. Transmis à chaque store par `LedgerManager` → `LedgerInstance::bootstrap` depuis 0.35.0 (avant : clé ignorée, toujours 24 h) |
 | `write_buffer_size_mb` | `usize` | `16` | Taille du memtable par CF, en MB. **CRITIQUE multi-ledger** : `N_CFs × max_write_buffer × write_buffer = memtable RAM` (v0.7.1: 128→16) |
 | `max_write_buffer_number` | `i32` | `3` | Nombre max de memtables par CF avant flush |
 | `block_cache_size_mb` | `usize` | `512` | Cache LRU partage entre toutes les CFs, en MB. **Seul cache de lecture avec Direct I/O (v0.5.21)** |
@@ -242,8 +244,9 @@ Appliques a **toutes** les 33 CFs (pas seulement aux CFs d'index) :
 | `pms-storage` | `src/rocks_store/config_storage.rs` | `ConfigStorage` : runtime config (cached 500ms), config history |
 | `pms-storage` | `src/rocks_store/token_registry.rs` | Token registry : register, get, list tokens custom (multi-asset) |
 | `pms-storage` | `src/rocks_store/contract_storage.rs` | `ContractStorage` : CRUD contrats, recherche par trigger (scan complet, nombre faible) |
-| `pms-storage` | `src/rocks_store/gas_pool_storage.rs` | `GasPoolStorage` : deposit, withdraw, consume gas (read-modify-write atomique) |
-| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER` (8), `DAG_VERSION` ("1.2.0"), type `MigError` |
+| `pms-storage` | `src/migrations.rs` | Constantes `CURRENT_VER`, `DAG_VERSION`, type `MigError` — valeurs dans le tableau de versions du [[../MOC\|MOC]] (vérifié par un test) |
+| `pms-storage` | `src/sponsor_pool_store.rs` | `SponsorPoolStorage` : comptabilité des réserves de sponsorisation, CF `sponsor_pools` (v0.33.0) |
+| `pms-storage` | `src/sponsor_allowlist_store.rs` | `SponsorAllowlistStorage` : allowlist par asset, CF `sponsor_allowlist` (v0.33.0) |
 | `pms-storage` | `src/lib.rs` | `DagSemVer`, `VersionCheck`, `check_dag_compatibility()` |
 | `pms-storage` | `src/traits.rs` | Trait `DagStorage` : interface abstraite pour le stockage DAG |
 | `pms-storage` | `src/store.rs` | Enum `PutResult` : `Inserted`, `AlreadyExists`, `Rejected` |

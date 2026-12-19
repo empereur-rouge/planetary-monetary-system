@@ -77,11 +77,7 @@ pub async fn create_reward_block(
     let node_wallet = &state.node_wallet;
 
     // Check if we're the coordinator
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true
-    };
+    let is_coordinator = state.is_coordinator();
 
     if !is_coordinator || fee_dec <= Decimal::ZERO {
         return None;

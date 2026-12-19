@@ -102,6 +102,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             burn_percent: 0,
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             daily_inflation_enabled: false,
             daily_inflation_interval_sec: 86400,
             annual_ceiling_percent: 10.0,
@@ -109,8 +110,6 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -121,9 +120,10 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
         },
         // Tous les champs de HealthSettings ont un default serde — un objet
         // vide produit la config permissive par défaut.
-        health: serde_json::from_value(serde_json::json!({}))
-            .expect("default HealthSettings"),
+        health: serde_json::from_value(serde_json::json!({})).expect("default HealthSettings"),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
         p2p: pms_config::P2pConfig {
             known_peers: String::new(),
             bind_addr: None,
@@ -135,6 +135,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             max_inflight_requests: 10_000,
             max_parent_deps: 5_000,
             max_peer_retries: 20,
+            ..pms_config::P2pConfig::default()
         },
         ledgers: vec![
             LedgerDef {
@@ -316,5 +317,54 @@ async fn list_operations() -> Result<()> {
 
     assert!(!mgr.is_empty());
 
+    Ok(())
+}
+
+/// `[rocks] checkpoint_interval_secs` atteint le store de chaque ledger —
+/// au démarrage ET pour un ledger ajouté ensuite (0.35.0 A7). Avant, la clé
+/// n'était lue nulle part : `LedgerInstance::bootstrap` passait `None`, et
+/// l'engine faisait un checkpoint toutes les 24 h quel que soit le TOML
+/// (`config.{mainnet,testnet}.toml` déclarent 3600).
+#[tokio::test]
+async fn checkpoint_interval_from_settings_reaches_every_store() -> Result<()> {
+    use std::time::Duration;
+
+    // Valeur déclarée : 1 h.
+    let dir = tempdir()?;
+    let db_path = dir.path().join("checkpoint-interval-set");
+    std::fs::create_dir_all(&db_path)?;
+    let mut settings = test_settings(db_path.to_str().unwrap());
+    settings.rocks.checkpoint_interval_secs = Some(3600);
+    let mgr = LedgerManager::bootstrap(&settings).await?;
+    let added = mgr
+        .add_ledger(LedgerDef {
+            id: "later".into(),
+            network_id: "pms-later".into(),
+            prefix: "later".into(),
+            protocol_version: 1,
+            tip_limit: None,
+            fees: None,
+            validation: None,
+            owner_pubkey: None,
+            owner_x25519_pubkey: None,
+            symbol: None,
+        })
+        .await?;
+    for id in ["main", "nft"] {
+        let got = mgr.get(id).expect(id).store.checkpoint_interval;
+        println!("[checkpoint] declared 3600 s -> ledger {id}: {got:?}");
+        assert_eq!(got, Duration::from_secs(3600), "ledger {id}");
+    }
+    println!("[checkpoint] declared 3600 s -> ledger later (added): {:?}", added.store.checkpoint_interval);
+    assert_eq!(added.store.checkpoint_interval, Duration::from_secs(3600));
+
+    // Clé absente : 24 h (valeur golden, indépendante de la constante).
+    let dir2 = tempdir()?;
+    let db_path2 = dir2.path().join("checkpoint-interval-unset");
+    std::fs::create_dir_all(&db_path2)?;
+    let mgr2 = LedgerManager::bootstrap(&test_settings(db_path2.to_str().unwrap())).await?;
+    let got = mgr2.get("main").expect("main").store.checkpoint_interval;
+    println!("[checkpoint] key absent -> ledger main: {got:?}");
+    assert_eq!(got, Duration::from_secs(86_400));
     Ok(())
 }

@@ -123,6 +123,20 @@ pub enum PmsEvent {
         /// Payload JSON sérialisé pour classification sans re-fetch DB
         payload_json: String,
     },
+
+    // ═══════════════════════════════════════════════════════════════════
+    // PROFIL DE LANCEMENT (0.35.0)
+    // ═══════════════════════════════════════════════════════════════════
+    /// Le profil de lancement de CE ledger vient de changer (entrée ou sortie
+    /// de `closed_loop`), quel que soit le chemin : `ConfigUpdate` brut, enact,
+    /// bloc reçu par la synchro. Le Coordinator l'écoute sur le bus du main pour
+    /// faire suivre les ledgers custom.
+    LaunchProfileChanged {
+        /// Bloc qui a appliqué le changement.
+        block_id: String,
+        /// Nouveau profil (`"open"` | `"closed_loop"`).
+        profile: String,
+    },
 }
 
 impl PmsEvent {
@@ -144,6 +158,7 @@ impl PmsEvent {
             PmsEvent::BlockAdded { .. } => "block_added",
             PmsEvent::NodeRewardDistributed { .. } => "node_reward_distributed",
             PmsEvent::BlockPersisted { .. } => "block_persisted",
+            PmsEvent::LaunchProfileChanged { .. } => "launch_profile_changed",
         }
     }
 
@@ -159,6 +174,7 @@ impl PmsEvent {
             PmsEvent::BlockAdded { block_id } => block_id,
             PmsEvent::NodeRewardDistributed { milestone_id, .. } => milestone_id,
             PmsEvent::BlockPersisted { block_id, .. } => block_id,
+            PmsEvent::LaunchProfileChanged { block_id, .. } => block_id,
         }
     }
 

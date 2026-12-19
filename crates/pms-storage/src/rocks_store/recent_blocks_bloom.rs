@@ -166,10 +166,7 @@ impl RecentBlocksBloom {
     /// Insert and rotate if the front segment is full.
     pub fn insert(&mut self, id: &[u8]) {
         if self.front.inserted >= self.capacity {
-            self.back = std::mem::replace(
-                &mut self.front,
-                BloomSegment::new(self.capacity),
-            );
+            self.back = std::mem::replace(&mut self.front, BloomSegment::new(self.capacity));
         }
         self.front.insert(id);
     }

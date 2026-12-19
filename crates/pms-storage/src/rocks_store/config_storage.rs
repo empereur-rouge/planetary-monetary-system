@@ -4,12 +4,36 @@
 //! Uses a 500ms TTL cache for `get_runtime_config()` to avoid
 //! hitting RocksDB on every `persist_block()` call.
 
-use crate::config_store::ConfigStorage;
+use crate::config_store::{ConfigApplyError, ConfigStorage};
 use crate::rocks_store::store::RocksStore;
 use anyhow::{Context, Result};
-use pms_config::{ConfigHistoryEntry, RuntimeConfig};
+use pms_config::{ConfigHistoryEntry, ConfigUpdate, RuntimeConfig};
 
 impl ConfigStorage for RocksStore {
+    /// Lecture → contrôle → écriture → historique sous `config_write_lock`.
+    fn apply_config_update_checked(
+        &self,
+        update: &ConfigUpdate,
+        block_id: &str,
+        timestamp: i64,
+        check: &dyn Fn(&RuntimeConfig) -> std::result::Result<(), String>,
+    ) -> std::result::Result<RuntimeConfig, ConfigApplyError> {
+        let _guard = self.config_write_lock.lock();
+        let current = self.get_runtime_config()?;
+        check(&current).map_err(ConfigApplyError::Refused)?;
+        let new_config = current
+            .apply_update(update, block_id, timestamp)
+            .map_err(|e| anyhow::anyhow!("config validation failed: {e}"))?;
+        self.set_runtime_config(&new_config)?;
+        self.append_config_history(&ConfigHistoryEntry {
+            block_id: block_id.to_string(),
+            timestamp,
+            update: update.clone(),
+            resulting_config: new_config.clone(),
+        })?;
+        Ok(new_config)
+    }
+
     /// Récupère la configuration runtime courante (cached, 500ms TTL).
     fn get_runtime_config(&self) -> Result<RuntimeConfig> {
         // Fast path: check cache (500ms TTL)
@@ -22,8 +46,9 @@ impl ConfigStorage for RocksStore {
         // Cache miss: read from RocksDB
         let cf = self.cf("runtime_config");
         let config = match self.db.get_cf(&cf, b"current")? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .context("Failed to deserialize RuntimeConfig")?,
+            Some(bytes) => {
+                serde_json::from_slice(&bytes).context("Failed to deserialize RuntimeConfig")?
+            }
             None => RuntimeConfig::default(),
         };
 

@@ -278,15 +278,10 @@ pub async fn admin_create_ledger(
 
     match mgr.add_ledger(def.clone()).await {
         Ok(instance) => {
-            // Auto-create gas pool (balance=0) for the new ledger
-            {
-                use pms_storage::GasPoolStorage;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let pool = pms_types_economics::GasPool::new(req.id.clone(), now_ms);
-                if let Err(e) = state.store.put_gas_pool(&pool) {
-                    tracing::warn!("Failed to create gas pool for ledger '{}': {e}", req.id);
-                }
-            }
+            // Plus de gas pool per-ledger (protocole 2.9) : il était keyé par
+            // ledger, admin-only, et surtout adossé à AUCUN PMS réel. Le gaz se
+            // facture désormais PAR ASSET, sur une réserve à contrepartie UTXO
+            // vérifiable — cf. `SponsorPool` et `sponsor_pool_address`.
 
             // Persist ledger definition to RocksDB (survives restart)
             {
@@ -295,6 +290,28 @@ pub async fn admin_create_ledger(
                     tracing::warn!("Failed to persist ledger def for '{}': {e}", req.id);
                 }
             }
+
+            // Profil de lancement (0.35.0) : si le main est en `closed_loop`, le
+            // nouveau ledger y entre tout de suite, par un bloc de gouvernance
+            // dans son propre DAG. Échec ⇒ le ledger existe mais reste ouvert :
+            // on le dit (500) ; la tâche d'alignement retentera.
+            let launch_profile = match crate::api::launch_guard::align_ledger_profile(
+                &state, &instance,
+            )
+            .await
+            {
+                Ok(alignment) => alignment.resulting_profile().as_str(),
+                Err(e) => {
+                    tracing::error!(target = "pms_launch", ledger = %req.id, "{e:#}");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": "ledger created, but it could not enter the network's closed_loop launch profile yet",
+                        })),
+                    )
+                        .into_response();
+                }
+            };
 
             (
                 StatusCode::CREATED,
@@ -307,6 +324,7 @@ pub async fn admin_create_ledger(
                         "protocol_version": instance.def.protocol_version,
                         "block_count": instance.dag.len(),
                         "owner_pubkey": instance.def.owner_pubkey,
+                        "launch_profile": launch_profile,
                     },
                     "message": "Ledger created. API routes available at /l/{id}/..., P2P routing active immediately."
                 })),

@@ -301,11 +301,6 @@ pub async fn mint_nft(
     headers: HeaderMap,
     Json(req): Json<MintNftRequest>,
 ) -> impl IntoResponse {
-    // 0. Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
-
     // 1. Vérif basique
     if req.token_id.len() != 64 {
         return (
@@ -375,8 +370,12 @@ pub async fn mint_nft(
             &req.owner_address,
             &req.metadata,
         );
-        if pms_core::validations::signature::verify_detached_signature(msg.as_bytes(), creator_pk, sig)
-            .is_err()
+        if pms_core::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            creator_pk,
+            sig,
+        )
+        .is_err()
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -644,11 +643,6 @@ pub async fn burn_nft(
     State(state): State<AppState>,
     Json(wb): Json<WireBlock>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
-
     use pms_storage::NftStorage;
 
     let payload_json = match &wb.payload_json {
@@ -852,10 +846,42 @@ pub struct PrepareTransferResponse {
 /// 1. Déchiffre les métadonnées actuelles (car il est destinataire)
 /// 2. Re-chiffre pour le nouveau propriétaire + coordinateur
 /// 3. Retourne l'action Transfer complète pour signature par le client
+///
+/// `from_address` doit être le **propriétaire actuel** du token (même identité
+/// hash20, cf. `address_identity`) : sinon `403/1050`. Avant 0.35.0 A5, toute
+/// clé API faisait déchiffrer les métadonnées de n'importe quel NFT vers une
+/// clé X25519 de son choix. Sous `closed_loop`, la garde exige en plus la
+/// preuve que l'appelant contrôle `from_address`.
 pub async fn prepare_nft_transfer(
     State(state): State<AppState>,
     Json(req): Json<PrepareTransferRequest>,
 ) -> impl IntoResponse {
+    use pms_core::validations::ownership::address_identity;
+    use pms_storage::NftStorage;
+    let owner = match state.store.get_owner(&req.token_id) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            return crate::api_error::ApiError::NotFound {
+                kind: "nft",
+                id: req.token_id.clone(),
+            }
+            .into_response();
+        }
+        Err(e) => {
+            return crate::api_error::ApiError::StorageError { reason: format!("nft owner lookup: {e}") }
+                .into_response();
+        }
+    };
+    if address_identity(&owner) != address_identity(&req.from_address) {
+        return crate::api_error::ApiError::Forbidden {
+            reason: format!(
+                "nft transfer prepare: from_address is not the owner of {}",
+                req.token_id
+            ),
+        }
+        .into_response();
+    }
+
     // 1. Déchiffrer les métadonnées
     let metadata = match decrypt_nft_metadata_from_dag(&state, &req.token_id).await {
         Some(m) => m,
@@ -952,11 +978,6 @@ pub async fn burn_nft_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftSimpleRequest>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
-
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;
     use pms_types_nft::NftAction;
@@ -1125,11 +1146,6 @@ pub async fn burn_nft_batch_simple(
     State(state): State<AppState>,
     Json(req): Json<BurnNftBatchSimpleRequest>,
 ) -> impl IntoResponse {
-    // Gas pool check (custom ledgers only)
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, e).into_response();
-    }
-
     use crate::api_fn::tx_helpers;
     use crate::api_fn::wallet_factory::wallet_from_b64;
     use pms_types_nft::NftAction;

@@ -176,7 +176,9 @@ pub async fn send_tx_http_to(
             println!("ℹ️  Tx déjà présente: 409 Conflict");
         }
         StatusCode::UNAUTHORIZED => {
-            println!("⛔ Autorisation de transaction invalide (401) — signature/ownership des inputs");
+            println!(
+                "⛔ Autorisation de transaction invalide (401) — signature/ownership des inputs"
+            );
         }
         StatusCode::PAYMENT_REQUIRED => {
             println!("❌ Gas pool insuffisant (402)");

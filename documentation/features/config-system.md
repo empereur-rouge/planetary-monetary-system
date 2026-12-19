@@ -1,8 +1,8 @@
 ---
 tags: [feature, config, governance]
 created: 2026-01-08
-updated: 2026-03-15
-version: v0.4.3
+updated: 2026-12-16
+version: v0.35.0
 ---
 
 # Config System
@@ -159,6 +159,14 @@ L'enum `ConfigUpdate` definit toutes les modifications possibles :
 | `BatchUpdate` | `Vec<ConfigUpdate>` | Modifications atomiques multiples |
 
 ### Mecanisme d'Application
+
+> **v0.35.0 (phase A1)** : un `ConfigUpdate` brut n'est appliqué que s'il
+> **resserre** (`pms_config::notice_elapsed` avec une annonce à l'instant). Toute
+> écriture de config d'un bloc passe par `ConfigStorage::apply_config_update_checked`
+> (lecture → contrôle → écriture sous verrou ; `ConfigApplyError::Refused` si refus). Tout desserrage passe
+> par la gouvernance timelock (`GovernanceProposal` → `GovernanceEnact`, cf.
+> [[gouvernance-timelock]]) ; le persist rejette le bloc brut sinon. Le schéma
+> ci-dessous décrit l'application, une fois ce filtre passé.
 
 ```
 Coordinator signe un bloc avec PlainPayload::ConfigUpdate(update)

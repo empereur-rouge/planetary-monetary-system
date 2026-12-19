@@ -13,10 +13,7 @@ where
     S: pms_storage::EngineStorage,
 {
     /// All unspent outputs belonging to the given address.
-    pub(super) async fn do_utxos_by_address(
-        &self,
-        address: &str,
-    ) -> Vec<(OutputId, TxOutput)> {
+    pub(super) async fn do_utxos_by_address(&self, address: &str) -> Vec<(OutputId, TxOutput)> {
         self.utxos.utxos_by_address(address).await
     }
 

@@ -69,9 +69,49 @@ pub async fn spawn_node_generic_rocks_with_seed(
     Arc<Server>,
     JoinHandle<Result<()>>,
 )> {
+    spawn_node_rocks_with_p2p(
+        db_path,
+        prefix,
+        bind_addr,
+        api_addr,
+        tip_limit,
+        forced_genesis,
+        node_seed,
+        coordinator_pk_hex,
+        enforce_parents,
+        None,
+    )
+    .await
+}
+
+/// Comme [`spawn_node_generic_rocks_with_seed`], avec une config `[p2p]`
+/// imposée (`None` = celle de la config chargée) — ex. `allowed_node_keys`
+/// pour les tests d'authentification P2P sous `closed_loop` (0.35.0 A5b).
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_node_rocks_with_p2p(
+    db_path: &str,
+    prefix: &str,
+    bind_addr: &str,
+    api_addr: &str,
+    tip_limit: usize,
+    forced_genesis: Option<&Block>,
+    node_seed: Option<[u8; 32]>,
+    coordinator_pk_hex: Option<String>,
+    enforce_parents: bool,
+    p2p: Option<pms_config::P2pConfig>,
+) -> Result<(
+    Arc<RocksStore>,
+    Arc<ConcurrentDag>,
+    Arc<dyn NetDagAdapter>,
+    Arc<Server>,
+    JoinHandle<Result<()>>,
+)> {
     // 0) Config (TLS off pour tests)
     let mut settings = load_config()?;
     settings.tls = None;
+    if let Some(p2p) = p2p {
+        settings.p2p = p2p;
+    }
 
     if let Some(pk) = coordinator_pk_hex {
         settings.validation.coordinator_public_key = Some(pk);
@@ -92,7 +132,16 @@ pub async fn spawn_node_generic_rocks_with_seed(
     }
 
     // 1) Store Rocks
-    let store = Arc::new(RocksStore::new(db_path, tip_limit, prefix, None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            db_path,
+            tip_limit,
+            prefix,
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
 
     // 1.bis) Schéma + GENESIS si DB vide (pipeline prod-like)
     store.ensure_schema().await?;
@@ -116,14 +165,16 @@ pub async fn spawn_node_generic_rocks_with_seed(
     let dag = Arc::new(ConcurrentDag::bootstrap_from_store::<RocksStore>(&*store).await?);
 
     // 3) Adapter + serveur
-    let mut policy = ValidatePolicy::from_settings(&settings.validation, &settings.network.network_id);
+    let mut policy =
+        ValidatePolicy::from_settings(&settings.validation, &settings.network.network_id);
     policy.enforce_parent_existence = enforce_parents;
     eprintln!(
         "[TEST] spawn_rocks: enforce_parents={} policy.enforce={}",
         enforce_parents, policy.enforce_parent_existence
     );
 
-    let adapter_concrete = CoreAdapter::new_with_policy(dag.clone(), store.clone(), policy, 0, None);
+    let adapter_concrete =
+        CoreAdapter::new_with_policy(dag.clone(), store.clone(), policy, 0, None);
     let adapter: Arc<dyn NetDagAdapter> = adapter_concrete.clone();
 
     let server = Server::new(

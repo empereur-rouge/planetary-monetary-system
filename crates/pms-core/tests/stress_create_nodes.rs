@@ -13,6 +13,7 @@ fn stress_create_1000_blocks_and_check_parents() {
 
     for _i in 0..1000 {
         let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![TxOutput::new("8xtest", "10.00000000", None)],
         }));
         let _b = dag
@@ -97,7 +98,12 @@ fn stress_create_100_encrypted_blocks_and_check_parents() {
     for i in 0..100 {
         // a) payload clair (objet applicatif)
         let mint_block = PlainPayload::Mint {
-            outputs: vec![TxOutput::new("8xtestaddr".to_string(), "10.00000000".to_string(), None)],
+            claim: None,
+            outputs: vec![TxOutput::new(
+                "8xtestaddr".to_string(),
+                "10.00000000".to_string(),
+                None,
+            )],
         };
         let pt = serde_json::to_vec(&mint_block).expect("serde mint_block");
 

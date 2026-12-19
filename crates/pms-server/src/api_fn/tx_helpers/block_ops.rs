@@ -151,11 +151,12 @@ pub async fn persist_and_broadcast_with_delta(
     wb: &WireBlock,
     inputs: &[TxInput],
     outputs: &[TxOutput],
+    sponsor_charge: Option<pms_types_economics::SponsorCharge>,
 ) -> Result<PutResult, String> {
     let adapter = state.srv.adapter_arc();
     let delta = adapter.build_encrypted_utxo_delta(&wb.id, inputs, outputs);
     let res = adapter
-        .persist_block_with_delta(wb, delta)
+        .persist_block_with_delta(wb, delta, sponsor_charge)
         .await
         .map_err(|e| format!("persist error: {e:#}"))?;
 

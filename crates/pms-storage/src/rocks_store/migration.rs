@@ -72,6 +72,11 @@ impl RocksStore {
                 10 => self.mig_10_to_11().await?,
                 11 => self.mig_11_to_12().await?,
                 12 => self.mig_12_to_13().await?,
+                13 => self.mig_13_to_14().await?,
+                14 => self.mig_14_to_15().await?,
+                15 => self.mig_15_to_16().await?,
+                16 => self.mig_16_to_17().await?,
+                17 => self.mig_17_to_18().await?,
                 _ => return Err(MigError::Unexpected(v)),
             }
             v += 1;
@@ -461,10 +466,7 @@ impl RocksStore {
             let pms_types_payload::PlainPayload::TxUtxo(tx) = plain else {
                 continue;
             };
-            let fee = tx
-                .fee
-                .parse::<rust_decimal::Decimal>()
-                .unwrap_or_default();
+            let fee = tx.fee.parse::<rust_decimal::Decimal>().unwrap_or_default();
             if fee <= rust_decimal::Decimal::ZERO {
                 continue;
             }
@@ -587,7 +589,9 @@ impl RocksStore {
             .delete_cf(&cf_subs, b"__init__")
             .map_err(|e| MigError::Any(anyhow!(e)))?;
 
-        tracing::info!("Migration 7→8: gas_pools + ledger_subscriptions CFs verified — economics system ready");
+        tracing::info!(
+            "Migration 7→8: gas_pools + ledger_subscriptions CFs verified — economics system ready"
+        );
         Ok(())
     }
 
@@ -677,6 +681,134 @@ impl RocksStore {
         );
         Ok(())
     }
+
+    /// Migration 14→15 (protocole 2.9 phase 4, plafond journalier) : additive.
+    ///
+    /// `SponsorPool` gagne `window_start_ms` et `window_spent`, tous deux
+    /// `#[serde(default)]` — un pool sérialisé avant 2.9-P4 se relit donc à
+    /// l'identique avec une fenêtre à zéro, ce qui ouvre simplement une nouvelle
+    /// période de plafond au premier débit. Rien à transformer ; la migration
+    /// n'existe que pour matérialiser le changement de schéma dans l'historique.
+    async fn mig_14_to_15(&self) -> std::result::Result<(), MigError> {
+        tracing::info!(
+            "Migration 14→15: SponsorPool porte désormais la fenêtre du plafond \
+             journalier (champs additifs, relecture transparente)"
+        );
+        Ok(())
+    }
+
+    /// Migration 15→16 (protocole 2.9 P4b) : ouvre le CF `sponsor_allowlist`.
+    ///
+    /// Purement additive — aucune donnée existante n'est touchée. Le vrai travail
+    /// de la 15→16 est la **déclaration** du CF dans les deux listes de
+    /// `store.rs` ; sans elle, RocksDB refuse d'ouvrir une base qui contient un
+    /// CF non déclaré (et symétriquement, `self.cf(...)` panique sur un CF
+    /// déclaré nulle part). Le touch ci-dessous ne sert qu'à prouver que le
+    /// handle est utilisable dès la migration, pas seulement au premier write.
+    async fn mig_15_to_16(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf("sponsor_allowlist");
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 15→16: CF sponsor_allowlist prêt (garde-fous 2.9 P4b)");
+        Ok(())
+    }
+
+    /// Migration 17→18 (0.35.0 A6, limites de transfert) : prépare le CF
+    /// `transfer_limits`. Additif : un ledger sans `ChainDay` est au jour 0,
+    /// sans compteur ni premier crédit — exactement l'état d'un réseau qui n'a
+    /// jamais eu de limites. Idempotent.
+    async fn mig_17_to_18(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf(crate::transfer_limit_store::CF_TRANSFER_LIMITS);
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 17→18: CF transfer_limits prêt (limites de transfert, 0.35.0 A6)");
+        Ok(())
+    }
+
+    /// Migration 16→17 (protocole 2.10 P3) : ouvre le CF `acceptors`.
+    ///
+    /// Purement additive — aucune donnée existante n'est touchée, et le registre
+    /// démarre **vide**. C'est voulu : `restricted_mode` est `false` par défaut,
+    /// donc un registre vide n'a aucun effet. Le jour où l'opérateur ferme la
+    /// boucle sans avoir inscrit d'accepteur, TOUS les transferts vers un tiers
+    /// sont refusés — un réseau fermé sans accepteur est un réseau où l'on ne
+    /// peut payer personne, ce qui est la lecture correcte et non un bug.
+    ///
+    /// Comme pour la 15→16, le vrai travail est la **déclaration** du CF dans les
+    /// deux listes de `store.rs` : sans elle RocksDB refuse d'ouvrir une base qui
+    /// contient un CF non déclaré, et `self.cf(...)` panique sur un CF déclaré
+    /// nulle part. Le touch ci-dessous prouve que le handle est utilisable dès la
+    /// migration, pas seulement au premier write.
+    async fn mig_16_to_17(&self) -> std::result::Result<(), MigError> {
+        let cf = self.cf("acceptors");
+        self.db
+            .put_cf(&cf, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        tracing::info!("Migration 16→17: CF acceptors prêt (mode restreint 2.10 P3)");
+        Ok(())
+    }
+
+    /// Migration 13→14 (protocole 2.9, sponsorisation du gaz) : prépare le CF
+    /// `sponsor_pools` et **PURGE `gas_pools`**.
+    ///
+    /// # Pourquoi une purge et pas une migration des soldes
+    ///
+    /// Les soldes `gas_pools` ne sont adossés à RIEN : `POST /admin/gas-pool/deposit`
+    /// écrivait le crédit directement en base, sans qu'un seul PMS soit débité de
+    /// qui que ce soit et sans bloc DAG. Les migrer vers un pool à réserve réelle
+    /// transformerait du crédit fictif en créance réelle sur le réseau.
+    ///
+    /// Techniquement la migration serait de toute façon indécidable : `GasPool`
+    /// est keyé par `ledger_id` et n'a pas de champ `asset_id` ; il n'existe
+    /// aucune table de correspondance ledger→token. Une heuristique qui se
+    /// tromperait sur un pool approvisionné serait une perte de fonds.
+    ///
+    /// Les pools repartent donc de zéro et doivent être approvisionnés en vrai
+    /// PMS via `SponsorDeposit`. Migration **transformante** (pas le touch
+    /// additif de 12→13) et **idempotente** : `ensure_schema` peut la rejouer.
+    async fn mig_13_to_14(&self) -> std::result::Result<(), MigError> {
+        // Purge de `gas_pools` par lot — le CF reste déclaré le temps que le code
+        // du gas pool per-ledger soit retiré, mais il ne doit plus porter de solde.
+        let cf_gas = self.cf("gas_pools");
+        let mut batch = rocksdb::WriteBatch::default();
+        let mut purged = 0usize;
+        for item in self.db.iterator_cf(&cf_gas, rocksdb::IteratorMode::Start) {
+            let (k, _v) = item.map_err(|e| MigError::Any(anyhow!(e)))?;
+            batch.delete_cf(&cf_gas, &k);
+            purged += 1;
+        }
+        if purged > 0 {
+            self.db
+                .write(batch)
+                .map_err(|e| MigError::Any(anyhow!(e)))?;
+        }
+
+        // Touch du nouveau CF : un problème de création se manifeste ici plutôt
+        // qu'à la première écriture réelle.
+        let cf_new = self.cf("sponsor_pools");
+        self.db
+            .put_cf(&cf_new, b"__init__", b"")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+        self.db
+            .delete_cf(&cf_new, b"__init__")
+            .map_err(|e| MigError::Any(anyhow!(e)))?;
+
+        tracing::info!(
+            "Migration 13→14: sponsor_pools CF ready; {purged} unbacked gas_pools entrie(s) purged (gas sponsorship 2.9)"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -726,14 +858,13 @@ mod data_preservation_tests {
 
     async fn write_mint(store: &RocksStore, id: &str, parent: &str, addr: &str, amount: &str) {
         let payload = PlainPayload::Mint {
+            claim: None,
             outputs: vec![TxOutput::new(addr.to_string(), amount.to_string(), None)],
         };
         let sb = StoredBlock {
             id: id.to_string(),
             parents: vec![parent.to_string()],
-            payload_json: Some(
-                serde_json::to_string(&PayloadEnvelope::Plain(payload)).unwrap(),
-            ),
+            payload_json: Some(serde_json::to_string(&PayloadEnvelope::Plain(payload)).unwrap()),
             nonce: 0,
             network_id: "pms:test".to_string(),
             protocol_version: 1,
@@ -742,6 +873,120 @@ mod data_preservation_tests {
             metadata: None,
         };
         store.append_block_atomic(&sb).await.unwrap();
+    }
+
+    /// Migration 13→14 (protocole 2.9) : les soldes `gas_pools` — du crédit
+    /// écrit en base sans qu'aucun PMS n'ait été débité — sont PURGÉS, et le CF
+    /// `sponsor_pools` devient utilisable. Une migration qui les aurait
+    /// convertis aurait transformé du crédit fictif en créance réelle sur le
+    /// réseau ; ce test verrouille la décision.
+    #[tokio::test]
+    async fn mig_13_to_14_purges_unbacked_gas_pools_and_opens_sponsor_pools() {
+        use crate::SponsorPoolStorage;
+        use rust_decimal::Decimal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksStore::new(
+            tmp.path().to_str().unwrap(),
+            256,
+            "pms:test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .unwrap();
+        store.ensure_schema().await.unwrap();
+
+        // Une DB « pré-2.9 » : deux gas pools per-ledger approvisionnés. Écrits
+        // en JSON BRUT dans le CF — l'API `deposit_gas` n'existe plus, et c'est
+        // de toute façon plus fidèle : on simule une base héritée, pas un appel.
+        let cf_gas = store.cf("gas_pools");
+        for (ledger, balance) in [("eden", "500"), ("farm", "42")] {
+            let legacy = format!(
+                r#"{{"ledger_id":"{ledger}","balance":"{balance}","total_consumed":"0","total_deposited":"{balance}","created_at":1700000000000}}"#
+            );
+            store
+                .db
+                .put_cf(&cf_gas, ledger.as_bytes(), legacy.as_bytes())
+                .unwrap();
+        }
+        let before = cf_entry_count(&store, "gas_pools");
+        println!("gas_pools avant migration : {before} entrée(s)");
+        assert_eq!(before, 2, "le fixture doit bien écrire 2 pools");
+
+        // Rembobine à 13 et rejoue la migration.
+        store.set_version(13).await.unwrap();
+        store.ensure_schema().await.unwrap();
+        assert_eq!(store.get_version().await.unwrap(), CURRENT_VER);
+
+        let after = cf_entry_count(&store, "gas_pools");
+        println!("gas_pools après migration : {after} entrée(s)");
+        assert_eq!(after, 0, "les soldes non adossés DOIVENT être purgés");
+        assert!(
+            store
+                .db
+                .get_cf(&store.cf("gas_pools"), b"eden")
+                .unwrap()
+                .is_none(),
+            "aucun solde fictif ne survit à la migration"
+        );
+
+        // Le nouveau CF est opérationnel et repart de zéro.
+        assert!(
+            store.get_sponsor_pool("eden").unwrap().is_none(),
+            "aucun pool hérité"
+        );
+        let created = store
+            .ensure_sponsor_pool("edenite", Decimal::from(3), 1_700_000_000_000)
+            .unwrap();
+        let pool = store
+            .get_sponsor_pool("edenite")
+            .unwrap()
+            .expect("pool créé");
+        println!(
+            "sponsor_pool créé={created} franchise={} déposé={} disponible={} retirable={}",
+            pool.franchise,
+            pool.deposited,
+            pool.available(),
+            pool.withdrawable()
+        );
+        assert!(created);
+        assert_eq!(pool.franchise, Decimal::from(3));
+        assert_eq!(
+            pool.deposited,
+            Decimal::ZERO,
+            "un pool neuf n'est adossé à rien tant qu'on n'a pas déposé"
+        );
+        assert_eq!(
+            pool.withdrawable(),
+            Decimal::ZERO,
+            "la franchise n'est pas retirable"
+        );
+
+        // Idempotence : la franchise n'est offerte qu'une fois.
+        let again = store
+            .ensure_sponsor_pool("edenite", Decimal::from(3), 1_700_000_001_000)
+            .unwrap();
+        let pool2 = store.get_sponsor_pool("edenite").unwrap().unwrap();
+        println!("2e ensure → created={again} franchise={}", pool2.franchise);
+        assert!(!again, "ensure_sponsor_pool est idempotent");
+        assert_eq!(
+            pool2.franchise,
+            Decimal::from(3),
+            "la franchise n'est PAS re-créditée"
+        );
+
+        // Rejouer la migration entière ne doit rien casser (ensure_schema replay).
+        store.set_version(13).await.unwrap();
+        store.ensure_schema().await.unwrap();
+        assert_eq!(
+            store
+                .get_sponsor_pool("edenite")
+                .unwrap()
+                .map(|p| p.franchise),
+            Some(Decimal::from(3)),
+            "la migration est idempotente : elle ne touche pas les pools 2.9"
+        );
     }
 
     #[tokio::test]
@@ -794,7 +1039,11 @@ mod data_preservation_tests {
             wipe_cf(&store, cf);
         }
         assert_eq!(cf_entry_count(&store, "by_time"), 0, "by_time wiped");
-        assert_eq!(cf_entry_count(&store, "addr_activity"), 0, "addr_activity wiped");
+        assert_eq!(
+            cf_entry_count(&store, "addr_activity"),
+            0,
+            "addr_activity wiped"
+        );
 
         // Redescend la version → ensure_schema rejoue 1→CURRENT_VER.
         store.set_version(1).await.unwrap();
@@ -817,7 +1066,10 @@ mod data_preservation_tests {
             // payload intact (toujours un Mint plain déserialisable)
             let env: PayloadEnvelope =
                 serde_json::from_str(b.unwrap().payload_json.as_deref().unwrap()).unwrap();
-            assert!(matches!(env, PayloadEnvelope::Plain(PlainPayload::Mint { .. })));
+            assert!(matches!(
+                env,
+                PayloadEnvelope::Plain(PlainPayload::Mint { .. })
+            ));
         }
 
         // 2) Version remontée à CURRENT_VER.

@@ -13,10 +13,14 @@
 //! This file contains only the thin `impl NetDagAdapter for CoreAdapter<S>`
 //! that delegates each method to the corresponding `do_*` helper.
 
+mod compliance_moves;
 mod helpers;
+mod native_emission;
+pub use native_emission::closed_loop_admit;
 mod persist;
 mod query;
 mod supply;
+mod transfer_limits;
 mod utxo;
 
 use crate::CoreAdapter;
@@ -41,12 +45,18 @@ where
         self.do_persist_block_internal(wb, None).await
     }
 
+    fn sponsor_quota_used(&self, asset_id: &str, identity: &str, now_ms: u64) -> u32 {
+        self.sponsor_quota.used(asset_id, identity, now_ms)
+    }
+
     async fn persist_block_with_delta(
         &self,
         wb: &WireBlock,
         delta: pms_storage::UtxoDelta,
+        sponsor_charge: Option<pms_types_economics::SponsorCharge>,
     ) -> Result<PutResult> {
-        self.do_persist_block_internal(wb, Some(delta)).await
+        self.do_persist_block_internal_with(wb, Some(delta), sponsor_charge)
+            .await
     }
 
     /// Override (vs le défaut fail-closed du trait) : valide le plaintext d'un
@@ -98,6 +108,18 @@ where
         *self.bridge_resolver.write() = Some((resolver, ledger_id));
     }
 
+    fn set_ledger_id(&self, ledger_id: String) {
+        let _ = self.ledger_id.set(ledger_id);
+    }
+
+    fn closed_loop_status(&self) -> Result<bool> {
+        Ok(self.store.get_runtime_config()?.is_closed_loop())
+    }
+
+    fn chain_day(&self) -> Option<u64> {
+        Some(self.transfer_limits.chain_day())
+    }
+
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {
         self.do_top_tips(limit).await
     }
@@ -134,6 +156,10 @@ where
         self.policy.min_pow_leading_zero_bits
     }
 
+    fn wire_meta(&self) -> Option<pms_wire::WireMeta> {
+        Some(self.wire_meta.clone())
+    }
+
     async fn circulating_supply(&self) -> (rust_decimal::Decimal, u64) {
         self.do_circulating_supply().await
     }
@@ -154,7 +180,8 @@ where
         address: &str,
         asset_id: Option<&str>,
     ) -> rust_decimal::Decimal {
-        self.do_balance_by_address_and_asset(address, asset_id).await
+        self.do_balance_by_address_and_asset(address, asset_id)
+            .await
     }
 
     async fn utxos_by_address(
@@ -171,7 +198,11 @@ where
         target: rust_decimal::Decimal,
         limit: usize,
     ) -> (
-        Vec<(pms_types::OutputId, pms_types::TxOutput, rust_decimal::Decimal)>,
+        Vec<(
+            pms_types::OutputId,
+            pms_types::TxOutput,
+            rust_decimal::Decimal,
+        )>,
         rust_decimal::Decimal,
     ) {
         self.do_utxos_for_selection(address, asset_id, target, limit)

@@ -32,8 +32,9 @@ type DagRef = Arc<ConcurrentDag>;
 
 const HRP: &str = "8e";
 
-async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)>
-{
+async fn setup(
+    tag: &str,
+) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc<RocksStore>, WireMeta)> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join(format!("rocks-cmint-{tag}"));
     let store = Arc::new(
@@ -49,7 +50,9 @@ async fn setup(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Arc
     std::mem::forget(dir);
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
-    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
+    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
     let adapter: Arc<dyn NetDagAdapter> = CoreAdapter::new(dag.clone(), store.clone(), 0, None);
     Ok((dag, adapter, store, meta))
 }
@@ -69,6 +72,7 @@ fn register_sft_class(
     authority_addr: &str,
 ) {
     let class = SftClass {
+        transfer_policy: Default::default(),
         asset_id: asset_id.into(),
         collection_id: collection.into(),
         class_id: class_id.into(),
@@ -83,6 +87,10 @@ fn register_sft_class(
         royalty_bps: Some(500),
         royalty_beneficiary: Some(authority_addr.into()),
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
     store.put_sft_class(&class).expect("register sft class");
 }
@@ -100,7 +108,8 @@ fn custodial_mint_wb(
     authority: &Wallet,
     mint_nonce: &str,
 ) -> pms_wire::WireBlock {
-    let msg = pms_types::custodial_mint_signing_message(&meta.network_id, asset_id, &outputs, mint_nonce);
+    let msg =
+        pms_types::custodial_mint_signing_message(&meta.network_id, asset_id, &outputs, mint_nonce);
     let sig = authority.sign(&msg).expect("authority sign");
     let payload = PlainPayload::CustodialMint {
         asset_id: asset_id.into(),
@@ -160,21 +169,54 @@ async fn custodial_mint_sft_valid_bech32_authority() -> anyhow::Result<()> {
     let minter = wallet(2);
     let minter_addr = minter.get_address(HRP); // bech32m — le VRAI format custodial
     println!("mint_authority (bech32) = {minter_addr}");
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter_addr);
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter_addr,
+    );
 
-    let outputs = vec![TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs, &minter, "nonce-1");
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "100",
+        Some("studio:ticket".into()),
+    )];
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "nonce-1",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("valid SFT custodial mint → {r:?}");
-    assert!(matches!(r, PutResult::Inserted), "valid mint must be Inserted, got {r:?}");
+    assert!(
+        matches!(r, PutResult::Inserted),
+        "valid mint must be Inserted, got {r:?}"
+    );
 
     let bal = adapter
         .balance_by_address_and_asset("8e1recipient", Some("studio:ticket"))
         .await;
-    let (supply, count) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, count) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     println!("recipient balance = {bal}, supply = {supply} ({count} utxo)");
-    assert_eq!(bal, Decimal::from_str("100").unwrap(), "recipient must hold 100");
-    assert_eq!(supply, Decimal::from_str("100").unwrap(), "supply must be 100");
+    assert_eq!(
+        bal,
+        Decimal::from_str("100").unwrap(),
+        "recipient must hold 100"
+    );
+    assert_eq!(
+        supply,
+        Decimal::from_str("100").unwrap(),
+        "supply must be 100"
+    );
     Ok(())
 }
 
@@ -187,6 +229,7 @@ async fn custodial_mint_token_valid() -> anyhow::Result<()> {
     let minter_addr = minter.get_address(HRP);
     // Token fongible (asset_id SANS ':') enregistré avec mint_authority = minter.
     let tk = TokenMetadata {
+        transfer_policy: Default::default(),
         asset_id: "gold".into(),
         symbol: "GLD".into(),
         name: "Gold".into(),
@@ -201,16 +244,31 @@ async fn custodial_mint_token_valid() -> anyhow::Result<()> {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
     store.register_token(&tk).expect("register token");
 
     let outputs = vec![TxOutput::new("8e1holder", "12.50", Some("gold".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "gold", outputs, &minter, "n-gold");
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "gold",
+        outputs,
+        &minter,
+        "n-gold",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("valid token custodial mint → {r:?}");
     assert!(matches!(r, PutResult::Inserted), "got {r:?}");
 
-    let bal = adapter.balance_by_address_and_asset("8e1holder", Some("gold")).await;
+    let bal = adapter
+        .balance_by_address_and_asset("8e1holder", Some("gold"))
+        .await;
     println!("holder gold balance = {bal}");
     assert_eq!(bal, Decimal::from_str("12.50").unwrap());
     Ok(())
@@ -223,12 +281,32 @@ async fn custodial_mint_wrong_authority_rejected() -> anyhow::Result<()> {
     let coord = wallet(5);
     let minter = wallet(6);
     let attacker = wallet(7); // détient une clé, mais n'est PAS le mint_authority
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
     // L'attaquant signe correctement le message avec SA clé → signature
     // cryptographiquement valide, mais l'adresse dérivée ≠ mint_authority.
-    let outputs = vec![TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs, &attacker, "nonce-x");
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "100",
+        Some("studio:ticket".into()),
+    )];
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &attacker,
+        "nonce-x",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("wrong-authority mint → {r:?}");
     match r {
@@ -238,7 +316,9 @@ async fn custodial_mint_wrong_authority_rejected() -> anyhow::Result<()> {
         ),
         other => panic!("expected Rejected, got {other:?}"),
     }
-    let (supply, _) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, _) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     assert_eq!(supply, Decimal::ZERO, "nothing minted");
     Ok(())
 }
@@ -249,12 +329,28 @@ async fn custodial_mint_forged_signature_rejected() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("forged-sig").await?;
     let coord = wallet(8);
     let minter = wallet(9);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
     // auth_pubkey_hex = minter (le bon), mais signature bidon → verify échoue.
-    let outputs = vec![TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()))];
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "100",
+        Some("studio:ticket".into()),
+    )];
     let wb = custodial_mint_wb_presigned(
-        &meta, &coord, 1, genesis(), "studio:ticket", outputs,
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
         minter.public_key_hex.clone(),
         "AAAA".into(), // signature invalide
         "nonce-y",
@@ -277,19 +373,51 @@ async fn custodial_mint_replay_rejected() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("replay").await?;
     let coord = wallet(10);
     let minter = wallet(11);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
-    let outputs = vec![TxOutput::new("8e1recipient", "50", Some("studio:ticket".into()))];
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "50",
+        Some("studio:ticket".into()),
+    )];
     // 1er mint (nonce "dup") → Inserted.
-    let wb1 = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs.clone(), &minter, "dup");
+    let wb1 = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs.clone(),
+        &minter,
+        "dup",
+    );
     let r1 = adapter.persist_block(&wb1).await?;
     println!("first mint (nonce=dup) → {r1:?}");
     assert!(matches!(r1, PutResult::Inserted));
 
     // 2e mint : MÊME nonce, bloc DIFFÉRENT (wire nonce distinct → block_id distinct
     // → pas rattrapé par l'idempotence). Doit être rejeté par l'anti-replay.
-    let wb2 = custodial_mint_wb(&meta, &coord, 2, genesis(), "studio:ticket", outputs, &minter, "dup");
-    assert_ne!(wb1.id, wb2.id, "les deux blocs doivent avoir des ids distincts");
+    let wb2 = custodial_mint_wb(
+        &meta,
+        &coord,
+        2,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "dup",
+    );
+    assert_ne!(
+        wb1.id, wb2.id,
+        "les deux blocs doivent avoir des ids distincts"
+    );
     let r2 = adapter.persist_block(&wb2).await?;
     println!("replay mint (same nonce, new block) → {r2:?}");
     match r2 {
@@ -300,9 +428,15 @@ async fn custodial_mint_replay_rejected() -> anyhow::Result<()> {
         other => panic!("expected Rejected for replay, got {other:?}"),
     }
 
-    let (supply, _) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, _) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     println!("supply after replay attempt = {supply}");
-    assert_eq!(supply, Decimal::from_str("50").unwrap(), "replay must NOT double the supply");
+    assert_eq!(
+        supply,
+        Decimal::from_str("50").unwrap(),
+        "replay must NOT double the supply"
+    );
     Ok(())
 }
 
@@ -314,23 +448,64 @@ async fn custodial_mint_concurrent_same_nonce_one_winner() -> anyhow::Result<()>
     let (_dag, adapter, store, meta) = setup("concurrent-dup").await?;
     let coord = wallet(12);
     let minter = wallet(13);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
-    let outputs = vec![TxOutput::new("8e1recipient", "70", Some("studio:ticket".into()))];
-    let wb1 = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs.clone(), &minter, "race");
-    let wb2 = custodial_mint_wb(&meta, &coord, 2, genesis(), "studio:ticket", outputs, &minter, "race");
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "70",
+        Some("studio:ticket".into()),
+    )];
+    let wb1 = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs.clone(),
+        &minter,
+        "race",
+    );
+    let wb2 = custodial_mint_wb(
+        &meta,
+        &coord,
+        2,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "race",
+    );
     assert_ne!(wb1.id, wb2.id);
 
     let (r1, r2) = tokio::join!(adapter.persist_block(&wb1), adapter.persist_block(&wb2));
     let r1 = r1?;
     let r2 = r2?;
     println!("concurrent same-nonce → r1={r1:?} r2={r2:?}");
-    let inserted = [&r1, &r2].iter().filter(|r| matches!(r, PutResult::Inserted)).count();
-    assert_eq!(inserted, 1, "exactly one of the two duplicate mints must win");
+    let inserted = [&r1, &r2]
+        .iter()
+        .filter(|r| matches!(r, PutResult::Inserted))
+        .count();
+    assert_eq!(
+        inserted, 1,
+        "exactly one of the two duplicate mints must win"
+    );
 
-    let (supply, _) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, _) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     println!("supply after concurrent dup = {supply}");
-    assert_eq!(supply, Decimal::from_str("70").unwrap(), "only one 70 minted");
+    assert_eq!(
+        supply,
+        Decimal::from_str("70").unwrap(),
+        "only one 70 minted"
+    );
     Ok(())
 }
 
@@ -340,10 +515,30 @@ async fn custodial_mint_over_cap_rejected() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("over-cap").await?;
     let coord = wallet(14);
     let minter = wallet(15);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("100"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("100"),
+        &minter.get_address(HRP),
+    );
 
-    let outputs = vec![TxOutput::new("8e1recipient", "150", Some("studio:ticket".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs, &minter, "big");
+    let outputs = vec![TxOutput::new(
+        "8e1recipient",
+        "150",
+        Some("studio:ticket".into()),
+    )];
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "big",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("over-cap mint (150 > max 100) → {r:?}");
     match r {
@@ -365,23 +560,57 @@ async fn custodial_mint_concurrent_joint_over_cap() -> anyhow::Result<()> {
     // max 100 ; deux mints de 60 (nonces DISTINCTS) : individuellement OK, mais
     // jointement 120 > 100. Le lock per-asset DOIT sérialiser lecture-cap→apply
     // pour qu'exactement un passe.
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("100"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("100"),
+        &minter.get_address(HRP),
+    );
 
     let out_a = vec![TxOutput::new("8e1a", "60", Some("studio:ticket".into()))];
     let out_b = vec![TxOutput::new("8e1b", "60", Some("studio:ticket".into()))];
-    let wb_a = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", out_a, &minter, "a");
-    let wb_b = custodial_mint_wb(&meta, &coord, 2, genesis(), "studio:ticket", out_b, &minter, "b");
+    let wb_a = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        out_a,
+        &minter,
+        "a",
+    );
+    let wb_b = custodial_mint_wb(
+        &meta,
+        &coord,
+        2,
+        genesis(),
+        "studio:ticket",
+        out_b,
+        &minter,
+        "b",
+    );
 
     let (ra, rb) = tokio::join!(adapter.persist_block(&wb_a), adapter.persist_block(&wb_b));
     let ra = ra?;
     let rb = rb?;
     println!("joint-cap concurrent → ra={ra:?} rb={rb:?}");
-    let inserted = [&ra, &rb].iter().filter(|r| matches!(r, PutResult::Inserted)).count();
+    let inserted = [&ra, &rb]
+        .iter()
+        .filter(|r| matches!(r, PutResult::Inserted))
+        .count();
     assert_eq!(inserted, 1, "exactly one 60-mint fits under the 100 cap");
 
-    let (supply, _) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, _) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     println!("final supply = {supply} (must be ≤ 100)");
-    assert_eq!(supply, Decimal::from_str("60").unwrap(), "cap must hold: only 60 minted");
+    assert_eq!(
+        supply,
+        Decimal::from_str("60").unwrap(),
+        "cap must hold: only 60 minted"
+    );
     assert!(supply <= Decimal::from_str("100").unwrap());
     Ok(())
 }
@@ -392,11 +621,27 @@ async fn custodial_mint_native_output_rejected() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("native").await?;
     let coord = wallet(18);
     let minter = wallet(19);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
     // asset_id déclaré = classe enregistrée, mais l'output est du PMS natif (None).
     let outputs = vec![TxOutput::new("8e1recipient", "100", None)];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs, &minter, "nat");
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "nat",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("native-output mint → {r:?}");
     match r {
@@ -417,7 +662,16 @@ async fn custodial_mint_unregistered_asset_rejected() -> anyhow::Result<()> {
     let minter = wallet(21);
     // Rien enregistré pour "ghost:x".
     let outputs = vec![TxOutput::new("8e1recipient", "100", Some("ghost:x".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "ghost:x", outputs, &minter, "g");
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "ghost:x",
+        outputs,
+        &minter,
+        "g",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("unregistered-asset mint → {r:?}");
     match r {
@@ -436,12 +690,34 @@ async fn custodial_mint_frozen_recipient_rejected() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("frozen").await?;
     let coord = wallet(22);
     let minter = wallet(23);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
     // Gèle le destinataire.
-    store.freeze_address("8e1frozen", "test-block", "test-freeze").expect("freeze");
+    store
+        .freeze_address("8e1frozen", "test-block", "test-freeze")
+        .expect("freeze");
 
-    let outputs = vec![TxOutput::new("8e1frozen", "100", Some("studio:ticket".into()))];
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", outputs, &minter, "fz");
+    let outputs = vec![TxOutput::new(
+        "8e1frozen",
+        "100",
+        Some("studio:ticket".into()),
+    )];
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        outputs,
+        &minter,
+        "fz",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("frozen-recipient mint → {r:?}");
     match r {
@@ -464,18 +740,45 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
     let (_dag, adapter, store, meta) = setup("tamper").await?;
     let coord = wallet(24);
     let minter = wallet(25);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
     // Le créateur signe un mint de 100 vers "8e1legit".
-    let signed_outputs = vec![TxOutput::new("8e1legit", "100", Some("studio:ticket".into()))];
-    let msg = pms_types::custodial_mint_signing_message(&meta.network_id, "studio:ticket", &signed_outputs, "t1");
+    let signed_outputs = vec![TxOutput::new(
+        "8e1legit",
+        "100",
+        Some("studio:ticket".into()),
+    )];
+    let msg = pms_types::custodial_mint_signing_message(
+        &meta.network_id,
+        "studio:ticket",
+        &signed_outputs,
+        "t1",
+    );
     let sig = minter.sign(&msg).unwrap();
 
     // (a) MONTANT gonflé (100 → 999) après signature.
-    let tampered_amount = vec![TxOutput::new("8e1legit", "999", Some("studio:ticket".into()))];
+    let tampered_amount = vec![TxOutput::new(
+        "8e1legit",
+        "999",
+        Some("studio:ticket".into()),
+    )];
     let wb_amt = custodial_mint_wb_presigned(
-        &meta, &coord, 1, genesis(), "studio:ticket", tampered_amount,
-        minter.public_key_hex.clone(), sig.clone(), "t1",
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        tampered_amount,
+        minter.public_key_hex.clone(),
+        sig.clone(),
+        "t1",
     );
     let r_amt = adapter.persist_block(&wb_amt).await?;
     println!("tampered amount (100→999) → {r_amt:?}");
@@ -485,10 +788,21 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
     );
 
     // (b) DESTINATAIRE détourné vers l'adresse du coordinateur.
-    let tampered_to = vec![TxOutput::new("8e1coordinator", "100", Some("studio:ticket".into()))];
+    let tampered_to = vec![TxOutput::new(
+        "8e1coordinator",
+        "100",
+        Some("studio:ticket".into()),
+    )];
     let wb_to = custodial_mint_wb_presigned(
-        &meta, &coord, 2, genesis(), "studio:ticket", tampered_to,
-        minter.public_key_hex.clone(), sig.clone(), "t1",
+        &meta,
+        &coord,
+        2,
+        genesis(),
+        "studio:ticket",
+        tampered_to,
+        minter.public_key_hex.clone(),
+        sig.clone(),
+        "t1",
     );
     let r_to = adapter.persist_block(&wb_to).await?;
     println!("tampered recipient → {r_to:?}");
@@ -501,8 +815,15 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
     let mut locked = TxOutput::new("8e1legit", "100", Some("studio:ticket".into()));
     locked.locked_until = Some(1893456000000);
     let wb_lock = custodial_mint_wb_presigned(
-        &meta, &coord, 3, genesis(), "studio:ticket", vec![locked],
-        minter.public_key_hex.clone(), sig.clone(), "t1",
+        &meta,
+        &coord,
+        3,
+        genesis(),
+        "studio:ticket",
+        vec![locked],
+        minter.public_key_hex.clone(),
+        sig.clone(),
+        "t1",
     );
     let r_lock = adapter.persist_block(&wb_lock).await?;
     println!("injected time-lock → {r_lock:?}");
@@ -512,20 +833,34 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
     );
 
     // Rien n'a été minté par aucune tentative de tamper.
-    let (supply, _) = adapter.circulating_supply_by_asset(Some("studio:ticket")).await;
+    let (supply, _) = adapter
+        .circulating_supply_by_asset(Some("studio:ticket"))
+        .await;
     println!("supply after all tamper attempts = {supply}");
     assert_eq!(supply, Decimal::ZERO, "no tampered mint may succeed");
 
     // Contrôle positif : le bloc HONNÊTE (outputs == signés) passe, prouvant que
     // c'est bien le tamper — et non un rejet parasite — qui bloquait.
     let wb_ok = custodial_mint_wb_presigned(
-        &meta, &coord, 4, genesis(), "studio:ticket", signed_outputs,
-        minter.public_key_hex.clone(), sig, "t1",
+        &meta,
+        &coord,
+        4,
+        genesis(),
+        "studio:ticket",
+        signed_outputs,
+        minter.public_key_hex.clone(),
+        sig,
+        "t1",
     );
     let r_ok = adapter.persist_block(&wb_ok).await?;
     println!("honest block (untampered) → {r_ok:?}");
-    assert!(matches!(r_ok, PutResult::Inserted), "honest signed mint must succeed, got {r_ok:?}");
-    let bal = adapter.balance_by_address_and_asset("8e1legit", Some("studio:ticket")).await;
+    assert!(
+        matches!(r_ok, PutResult::Inserted),
+        "honest signed mint must succeed, got {r_ok:?}"
+    );
+    let bal = adapter
+        .balance_by_address_and_asset("8e1legit", Some("studio:ticket"))
+        .await;
     assert_eq!(bal, Decimal::from_str("100").unwrap());
     Ok(())
 }
@@ -542,19 +877,47 @@ async fn custodial_mint_near_decimal_max_no_panic() -> anyhow::Result<()> {
     let minter_addr = minter.get_address(HRP);
     // max_supply = Decimal::MAX. decimals=0.
     let dmax = "79228162514264337593543950335";
-    register_sft_class(&store, "studio:huge", "studio", "huge", Some(dmax), &minter_addr);
+    register_sft_class(
+        &store,
+        "studio:huge",
+        "studio",
+        "huge",
+        Some(dmax),
+        &minter_addr,
+    );
 
     // 1er mint = Decimal::MAX → accepté (0 + MAX == MAX, pas > MAX).
     let out1 = vec![TxOutput::new("8e1r", dmax, Some("studio:huge".into()))];
-    let wb1 = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:huge", out1, &minter, "m1");
+    let wb1 = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:huge",
+        out1,
+        &minter,
+        "m1",
+    );
     let r1 = adapter.persist_block(&wb1).await?;
     println!("mint MAX → {r1:?}");
-    assert!(matches!(r1, PutResult::Inserted), "minting exactly MAX must succeed, got {r1:?}");
+    assert!(
+        matches!(r1, PutResult::Inserted),
+        "minting exactly MAX must succeed, got {r1:?}"
+    );
 
     // 2e mint = 1 → circulating (MAX) + 1 overflow : DOIT être un rejet propre,
     // PAS un panic. (Avant le fix : panic `attempt to add with overflow`.)
     let out2 = vec![TxOutput::new("8e1r", "1", Some("studio:huge".into()))];
-    let wb2 = custodial_mint_wb(&meta, &coord, 2, genesis(), "studio:huge", out2, &minter, "m2");
+    let wb2 = custodial_mint_wb(
+        &meta,
+        &coord,
+        2,
+        genesis(),
+        "studio:huge",
+        out2,
+        &minter,
+        "m2",
+    );
     let r2 = adapter.persist_block(&wb2).await?;
     println!("mint +1 past MAX → {r2:?}");
     assert!(
@@ -573,23 +936,48 @@ async fn custodial_mint_created_at_overwritten_by_system() -> anyhow::Result<()>
     let (_dag, adapter, store, meta) = setup("created-at").await?;
     let coord = wallet(28);
     let minter = wallet(29);
-    register_sft_class(&store, "studio:ticket", "studio", "ticket", Some("500"), &minter.get_address(HRP));
+    register_sft_class(
+        &store,
+        "studio:ticket",
+        "studio",
+        "ticket",
+        Some("500"),
+        &minter.get_address(HRP),
+    );
 
     // Output avec un created_at ABSURDE (année ~2035). Il ne doit PAS entrer dans
     // le message signé (normalisé à None) ni dans l'UTXO persisté.
     let mut out = TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()));
     out.created_at = Some(2_100_000_000_000);
-    let wb = custodial_mint_wb(&meta, &coord, 1, genesis(), "studio:ticket", vec![out], &minter, "ca");
+    let wb = custodial_mint_wb(
+        &meta,
+        &coord,
+        1,
+        genesis(),
+        "studio:ticket",
+        vec![out],
+        &minter,
+        "ca",
+    );
     let r = adapter.persist_block(&wb).await?;
     println!("mint with client created_at → {r:?}");
     assert!(matches!(r, PutResult::Inserted), "got {r:?}");
 
     // L'UTXO persisté : created_at ≠ la valeur cliente absurde (écrasé système).
     let utxos = adapter.utxos_by_address("8e1recipient").await;
-    let (_id, minted) = utxos.into_iter().find(|(_, o)| o.asset_id.as_deref() == Some("studio:ticket"))
+    let (_id, minted) = utxos
+        .into_iter()
+        .find(|(_, o)| o.asset_id.as_deref() == Some("studio:ticket"))
         .expect("minted utxo present");
-    println!("persisted created_at = {:?} (client posait 2_100_000_000_000)", minted.created_at);
-    assert_ne!(minted.created_at, Some(2_100_000_000_000), "client created_at must be overwritten");
+    println!(
+        "persisted created_at = {:?} (client posait 2_100_000_000_000)",
+        minted.created_at
+    );
+    assert_ne!(
+        minted.created_at,
+        Some(2_100_000_000_000),
+        "client created_at must be overwritten"
+    );
     assert!(minted.created_at.is_some(), "system must stamp created_at");
     Ok(())
 }

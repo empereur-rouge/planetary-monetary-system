@@ -65,13 +65,14 @@ pub async fn estimate_fee(
         ));
     }
 
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
-    let fee = fee_policy.compute_fee(&req.amount).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "code": 2020, "message": format!("fee computation failed: {e:?}") })),
-        )
-    })?;
+    // MÊME fonction que `prepare_tx` / `send-simple` : la cotation ne peut pas
+    // diverger de ce que le moteur facture réellement.
+    let fee_dec = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.asset_id.as_deref(),
+        amount_dec,
+    );
 
     let transfer_results = evaluate_transfer(
         state.contract_store.as_ref(),
@@ -81,7 +82,6 @@ pub async fn estimate_fee(
     );
 
     let transfer_fee_total: Decimal = transfer_results.iter().map(|r| r.fee_amount).sum();
-    let fee_dec = fee.inner();
     let total = amount_dec + fee_dec + transfer_fee_total;
 
     let fee_breakdown = transfer_results

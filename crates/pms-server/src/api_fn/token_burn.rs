@@ -152,6 +152,7 @@ pub async fn wallet_burn_token(
     // réservation et la publication des jauges après mint.
     let runtime_cfg = state.store.get_runtime_config().unwrap_or_default();
     let mut reserved = Decimal::ZERO;
+    let mut reserved_epoch = 0u64;
     if pms_to_mint > Decimal::ZERO {
         let params = crate::emission_mint::params_from_runtime(&state.settings, &runtime_cfg);
         let (supply, _) = adapter.circulating_supply().await;
@@ -167,7 +168,10 @@ pub async fn wallet_burn_token(
             )
             .await
         {
-            Ok(r) => reserved = r.amount,
+            Ok(r) => {
+                reserved = r.amount;
+                reserved_epoch = r.epoch_id;
+            }
             Err(EmissionError::BudgetExhausted {
                 remaining, budget, ..
             }) => {
@@ -189,6 +193,28 @@ pub async fn wallet_burn_token(
             Err(EmissionError::MintDisabled) => {
                 return Err(ApiError::MintDisabled);
             }
+        }
+    }
+
+    // Sous `closed_loop`, le consensus juge aussi le mint de conversion (budget
+    // de la période, plafond de supply). On le VÉRIFIE ici, AVANT de brûler :
+    // sinon un refus au consensus laisserait le token brûlé sans PMS en retour.
+    // (Pré-contrôle : le consensus reste la règle ; un mint natif concurrent
+    // entre ce contrôle et le persist peut encore le refuser — fenêtre étroite.)
+    if reserved > Decimal::ZERO {
+        if let Err(reason) = state
+            .closed_loop_admits(
+                pms_types::MintClaim::TokenConversion {
+                    epoch: reserved_epoch,
+                },
+                reserved,
+            )
+            .await
+        {
+            state.emission_gate.release(&state.store, reserved).await;
+            return Err(ApiError::EmissionBudgetExhausted {
+                reason: format!("voie=token_conversion consensus pre-check: {reason}"),
+            });
         }
     }
 
@@ -265,6 +291,9 @@ pub async fn wallet_burn_token(
         // emit_native_gated qui re-réserverait). Les MintNativeResult ciblent le
         // burner.
         let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: Some(pms_types::MintClaim::TokenConversion {
+                epoch: reserved_epoch,
+            }),
             outputs: vec![TxOutput::new(
                 owner.clone(),
                 reserved.normalize().to_string(),

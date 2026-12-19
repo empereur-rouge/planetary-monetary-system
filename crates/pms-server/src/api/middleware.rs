@@ -1,12 +1,13 @@
 // pms-server/src/api/middleware — Authentication, authorization, and observability middleware.
 
+use super::read_gate::ReadPrincipal;
 use super::state::AppState;
 use crate::api_error::ApiError;
 use crate::api_keys;
 use axum::extract::{ConnectInfo, MatchedPath, State};
 use axum::http::HeaderMap;
-use axum::response::IntoResponse;
 use axum::middleware::Next;
+use axum::response::IntoResponse;
 use std::net::SocketAddr;
 
 /// Middleware to check if request is allowed for admin routes.
@@ -102,15 +103,6 @@ pub(super) async fn require_admin_token(
     err.into_response()
 }
 
-/// Middleware pour vérifier la clé API (header `X-API-Key`) sur les routes publiques.
-///
-/// Comportement :
-/// - Si Bearer admin token valide → passe (admin bypass)
-/// - Si le store est vide → passe tout (mode dev, backward-compatible)
-/// - Si X-API-Key absent → 401 "Missing API Key"
-/// - Si clé invalide → 403 "Invalid API Key"
-/// - Si clé révoquée → 403 "API Key revoked"
-/// - Si scope insuffisant → 403 "Insufficient permissions"
 /// Decide whether an EMPTY API-key store should fail OPEN (local dev only) or
 /// CLOSED (testnet + mainnet).
 ///
@@ -129,15 +121,26 @@ pub(super) fn empty_key_store_allows(mode: &pms_config::NetworkMode) -> bool {
     matches!(mode, pms_config::NetworkMode::Dev)
 }
 
-pub(super) async fn require_api_key(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
-    next: Next,
-) -> impl IntoResponse {
+/// Authentifie l'appelant d'une route API-key-gated et dit QUI il est.
+///
+/// Source unique pour `require_api_key` et pour la garde des lectures
+/// `closed_loop` (`read_gate`), qui l'appelle sur les routes publiques en
+/// profil `open`. `path` est le chemin vu par le routeur (préfixe `/l/{id}`
+/// retiré), celui dont dépend le scope.
+///
+/// - token admin valide → [`ReadPrincipal::Admin`] ;
+/// - store vide → [`ReadPrincipal::Anonymous`] en mode Dev, `1001` sinon ;
+/// - `X-API-Key` absent → `1001` ; non-ASCII → `2030` ; inconnue/révoquée →
+///   `1002` ; scope insuffisant → `1040` ;
+/// - sinon [`ReadPrincipal::Key`] (avec `ledger_read` si la clé porte ce scope).
+pub(super) async fn authenticate_api_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<ReadPrincipal, ApiError> {
     // Admin bypass : un admin token valide donne accès à toutes les routes
-    if crate::helper::is_admin_authorized(&state, &headers) {
-        return next.run(request).await;
+    if crate::helper::is_admin_authorized(state, headers) {
+        return Ok(ReadPrincipal::Admin);
     }
 
     // Lire le store (read lock — non-bloquant pour les autres lecteurs)
@@ -149,51 +152,55 @@ pub(super) async fn require_api_key(
     // (send-simple, nft/mint, submit/block, market/settle) grandes ouvertes —
     // un fail-open silencieux. Cf. revue sécurité v0.30.1 + DoS v0.30.2.
     if store.is_empty() {
-        drop(store); // Libérer le lock avant de continuer
-        if empty_key_store_allows(&state.settings.network.mode) {
-            return next.run(request).await;
-        }
-        return ApiError::MissingAuth.into_response();
+        return if empty_key_store_allows(&state.settings.network.mode) {
+            Ok(ReadPrincipal::Anonymous)
+        } else {
+            Err(ApiError::MissingAuth)
+        };
     }
 
-    // Extraire le header X-API-Key
     let api_key = match headers.get("X-API-Key") {
-        Some(value) => match value.to_str() {
-            Ok(s) => s,
-            Err(_) => {
-                return ApiError::InvalidField {
-                    field: "X-API-Key",
-                    reason: "header contains non-ASCII bytes".into(),
-                }
-                .into_response();
-            }
-        },
-        None => {
-            return ApiError::MissingAuth.into_response();
-        }
+        Some(value) => value.to_str().map_err(|_| ApiError::InvalidField {
+            field: "X-API-Key",
+            reason: "header contains non-ASCII bytes".into(),
+        })?,
+        None => return Err(ApiError::MissingAuth),
     };
 
     // Vérifier la clé (constant-time comparison du hash)
-    let entry = match store.verify_key(api_key) {
-        Some(entry) => entry.clone(),
-        None => {
-            return ApiError::InvalidAuth.into_response();
-        }
-    };
+    let entry = store.verify_key(api_key).ok_or(ApiError::InvalidAuth)?;
 
     // Vérifier les permissions (scope vs path)
-    let path = request.uri().path().to_string();
-    if !api_keys::has_permission(&entry, &path) {
-        return ApiError::InsufficientScope {
-            required: api_keys::resolve_scope(&path).to_string(),
-            granted: entry.scopes.iter().map(|s| s.to_string()).collect(),
-        }
-        .into_response();
+    if !api_keys::has_permission(entry, path) {
+        return Err(ApiError::InsufficientScope {
+            required: api_keys::resolve_scope(path).to_string(),
+            granted: entry.scopes.clone(),
+        });
     }
+    Ok(ReadPrincipal::Key {
+        key_id: entry.id.clone(),
+        ledger_read: api_keys::has_ledger_read(entry),
+        scopes: entry.scopes.clone(),
+    })
+}
 
-    // Libérer le lock avant de continuer
-    drop(store);
-    next.run(request).await
+/// Middleware de clé API (header `X-API-Key`) : [`authenticate_api_key`], puis
+/// pose le [`ReadPrincipal`] en extension pour les couches internes (la garde
+/// des lectures `closed_loop` le relit au lieu de ré-authentifier).
+pub(super) async fn require_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> impl IntoResponse {
+    let path = request.uri().path().to_string();
+    match authenticate_api_key(&state, &headers, &path).await {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
+            next.run(request).await
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 /// Middleware that rejects write requests with `503 Service Unavailable`
@@ -236,6 +243,37 @@ pub(super) async fn require_writable(
             .inc();
         return ApiError::ReadOnly {
             reason: reason.as_str(),
+        }
+        .into_response();
+    }
+    next.run(request).await
+}
+
+/// Refuse la **surface custodiale** quand le mode restreint est actif
+/// (protocole 2.10, [`pms_config::RuntimeConfig::restricted_mode`]).
+///
+/// Posé en `layer` sur le groupe de routes custodial, jamais endpoint par
+/// endpoint : une route ajoutée au groupe hérite du refus, alors qu'un test
+/// recopié dans chaque handler s'oublie à la première route suivante. C'est le
+/// même raisonnement que `require_writable` pour le read-only mode.
+///
+/// **Ce middleware ne protège que le HTTP.** Le mode restreint interdit aussi
+/// les transferts vers un non-accepteur ; cette règle-là vit au chokepoint de
+/// validation (phase 3), parce que `/submit/block` et l'ingestion P2P ne
+/// traversent aucun middleware Axum.
+///
+/// La lecture passe par [`AppState::is_restricted`] — source unique, y compris
+/// pour son coût (cache TTL 500 ms) et sa politique de repli sur config
+/// illisible. La recopier ici rouvrirait l'écart que ce helper existe pour
+/// fermer.
+pub(super) async fn reject_when_restricted(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> impl IntoResponse {
+    if state.is_restricted() {
+        return ApiError::RestrictedMode {
+            surface: "custodial",
         }
         .into_response();
     }

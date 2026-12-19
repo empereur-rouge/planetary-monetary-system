@@ -3,8 +3,6 @@
 use super::state::AppState;
 use crate::read_only::ReadOnlyReason;
 use pms_storage::{DagStorage, GovernanceStorage};
-use pms_wallet::SignerBackend;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Intervalle de scan de la tâche d'auto-enact de gouvernance (spec §6). Les
@@ -56,7 +54,7 @@ pub fn spawn_fee_distributor_task(state: AppState) {
                 // 2. Distribute each custom ledger from the registry
                 if let Some(ref mgr) = state_distrib.ledger_mgr {
                     for lid in mgr.list_ids() {
-                        if lid == "main" {
+                        if lid == pms_config::MAIN_LEDGER_ID {
                             continue;
                         }
 
@@ -66,27 +64,9 @@ pub fn spawn_fee_distributor_task(state: AppState) {
                             continue;
                         }
 
-                        // Build per-ledger AppState with correct adapter/store/pool
+                        // Per-ledger AppState with correct adapter/store/pool
                         if let Some(instance) = mgr.get(&lid) {
-                            let mut ledger_state = state_distrib.clone();
-                            ledger_state.srv = crate::Server::api_only(
-                                instance.adapter.clone(),
-                                &instance.def.network_id,
-                                instance.def.protocol_version,
-                                state_distrib.node_wallet.clone(),
-                                Some(state_distrib.srv.broadcast_sender()),
-                            );
-                            ledger_state.store = instance.store.clone();
-                            ledger_state.ledger_id = lid.clone();
-                            ledger_state.fee_pool = pool;
-                            ledger_state.effective_fees = Arc::new(
-                                crate::api_fn::tx_helpers::resolve_effective_fees(
-                                    &state_distrib.settings.fees,
-                                    instance.def.fees.as_ref(),
-                                ),
-                            );
-
-                            distribute_for_ledger(&ledger_state).await;
+                            distribute_for_ledger(&state_distrib.for_ledger(&instance)).await;
                         }
                     }
                 }
@@ -268,6 +248,153 @@ pub fn spawn_governance_enact_task(state: AppState) {
     });
 }
 
+/// Période de la tâche d'alignement des profils de lancement des ledgers custom.
+pub const LEDGER_PROFILE_SYNC_SECS: u64 = 30;
+
+/// Spawns la tâche d'alignement des ledgers custom sur le profil `closed_loop`
+/// du main (0.35.0).
+///
+/// Réveillée par [`pms_event::PmsEvent::LaunchProfileChanged`] sur le bus du
+/// main — émis par le consensus quel que soit le chemin du changement
+/// (`ConfigUpdate` brut, enact, synchro) —, donc sans délai ; et toutes les 30 s
+/// (`LEDGER_PROFILE_SYNC_SECS`) pour reprendre un alignement qui a échoué ou un
+/// événement perdu (bus saturé). Le démarrage et la création d'un ledger
+/// alignent aussi, directement. Coordinator seulement (un suiveur reçoit les
+/// blocs par la synchro).
+///
+/// CRITICAL: produit des blocs → check `read_only.is_armed()` à chaque passage.
+pub fn spawn_ledger_profile_sync_task(state: AppState) {
+    if !state.is_coordinator() {
+        return;
+    }
+    // Abonnement AVANT le spawn : un changement de profil juste après ne peut
+    // pas être manqué.
+    let mut events = state.srv.adapter_arc().event_bus().map(|bus| bus.subscribe());
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(LEDGER_PROFILE_SYNC_SECS));
+        interval.tick().await; // consume immediate first tick
+        loop {
+            match events.as_mut() {
+                Some(rx) => tokio::select! {
+                    _ = interval.tick() => {}
+                    ev = rx.recv() => match ev {
+                        Ok(pms_event::PmsEvent::LaunchProfileChanged { .. }) => {}
+                        Ok(_) => continue,
+                        // Retard : des événements ont été perdus, on aligne.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            events = None;
+                            continue;
+                        }
+                    },
+                },
+                None => {
+                    interval.tick().await;
+                }
+            }
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "pms_launch",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping ledger profile sync: engine is read-only"
+                );
+                continue;
+            }
+            match crate::api::launch_guard::sync_ledger_profiles(&state).await {
+                Ok(sync) if !sync.adopted.is_empty() => {
+                    tracing::info!(
+                        target = "pms_launch",
+                        ledgers = ?sync.adopted,
+                        "custom ledgers aligned on the main ledger's closed_loop"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::error!(target = "pms_launch", "{e:#}"),
+            }
+        }
+    });
+}
+
+/// Période de la tâche du jour du DAG (0.35.0 A6). Un `ChainDay` est forgé au
+/// plus tard une minute après minuit UTC.
+pub const CHAIN_DAY_SECS: u64 = 60;
+
+/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger dont les
+/// limites de transfert dépendent du jour (`TransferLimits::needs_chain_day`),
+/// forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
+/// Coordinator seulement (un suiveur reçoit les blocs par la synchro).
+///
+/// Sans elle, le jour du DAG ne change pas et les compteurs journaliers
+/// s'accumulent : les limites deviennent plus strictes, jamais plus lâches.
+///
+/// CRITICAL: produit des blocs → check `read_only.is_armed()` à chaque passage.
+pub fn spawn_chain_day_task(state: AppState) {
+    if !state.is_coordinator() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(CHAIN_DAY_SECS));
+        loop {
+            // Premier passage immédiat : un démarrage après minuit avance le jour
+            // sans attendre une minute.
+            interval.tick().await;
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "pms_limits",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping chain day: engine is read-only"
+                );
+                continue;
+            }
+            chain_day_tick(&state, pms_utils::ts_ms()).await;
+        }
+    });
+}
+
+/// Un passage de [`spawn_chain_day_task`] à l'instant `now_ms` : forge le
+/// `ChainDay` de chaque ledger en retard. Renvoie `(ledger, jour)` des blocs
+/// acceptés. `pub` pour être testable sans attendre le tick.
+pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)> {
+    use pms_storage::ConfigStorage;
+    let mut targets = vec![state.clone()];
+    if let Some(mgr) = &state.ledger_mgr {
+        for instance in mgr.list_all() {
+            if instance.id != state.ledger_id {
+                targets.push(state.for_ledger(&instance));
+            }
+        }
+    }
+    let today = pms_config::utc_day(now_ms);
+    let mut advanced = Vec::new();
+    for st in targets {
+        match st.store.get_runtime_config() {
+            Ok(cfg) if cfg.transfer_limits.needs_chain_day() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: config unreadable: {e}");
+                continue;
+            }
+        }
+        if st.srv.adapter_arc().chain_day().is_none_or(|current| current >= today) {
+            continue;
+        }
+        let forged = crate::api_fn::market::forge_persist_plain(
+            &st,
+            pms_types::PlainPayload::ChainDay { day: today },
+            "chain day",
+        )
+        .await;
+        match forged {
+            Ok(_) => {
+                tracing::info!(target = "pms_limits", ledger = %st.ledger_id, day = today, "chain day written");
+                advanced.push((st.ledger_id.clone(), today));
+            }
+            Err(e) => tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: {e:?}"),
+        }
+    }
+    advanced
+}
+
 /// Un passage de scan : enacte toute proposition `Pending` dont le timelock est
 /// écoulé. `pub` pour être testable directement (sans attendre le tick).
 pub async fn governance_enact_tick(state: &AppState) {
@@ -276,10 +403,7 @@ pub async fn governance_enact_tick(state: &AppState) {
     // un `GovernanceEnact` à chaque tick, rejeté par le single-writer (persist) →
     // warn-spam + dépendance à un backstop d'une autre couche. On co-localise le
     // gate avec le producteur. En dev (pas de clé coordinateur) tout le monde forge.
-    let is_coordinator = match &state.settings.validation.coordinator_public_key {
-        Some(coord_pk) => state.node_wallet.encoded_public_key() == *coord_pk,
-        None => true, // dev mode
-    };
+    let is_coordinator = state.is_coordinator();
     if !is_coordinator {
         return;
     }
@@ -292,9 +416,10 @@ pub async fn governance_enact_tick(state: &AppState) {
             return;
         }
     };
-    for rec in proposals.iter().filter(|r| {
-        r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now
-    }) {
+    for rec in proposals
+        .iter()
+        .filter(|r| r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now)
+    {
         match crate::api_fn::governance::do_enact(
             state,
             &rec.proposal_id,
@@ -368,16 +493,13 @@ pub fn spawn_activity_retention_task(state: AppState) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let cutoff_ms = now_ms.saturating_sub(
-                (retention_days.saturating_mul(86_400_000)) as i64,
-            );
+            let cutoff_ms =
+                now_ms.saturating_sub((retention_days.saturating_mul(86_400_000)) as i64);
 
             let store = state.store.clone();
             let cutoff = cutoff_ms;
-            let result = tokio::task::spawn_blocking(move || {
-                store.purge_activity_before(cutoff)
-            })
-            .await;
+            let result =
+                tokio::task::spawn_blocking(move || store.purge_activity_before(cutoff)).await;
 
             match result {
                 Ok(Ok(stats)) => {
@@ -470,7 +592,7 @@ pub fn spawn_metrics_sampler_task(state: AppState) {
             // ---- custom ledgers from the registry ------------------
             if let Some(ref mgr) = state.ledger_mgr {
                 for lid in mgr.list_ids() {
-                    if lid == "main" {
+                    if lid == pms_config::MAIN_LEDGER_ID {
                         continue;
                     }
                     let Some(instance) = mgr.get(&lid) else {
@@ -562,8 +684,8 @@ async fn sample_ledger(
     prev_bloom: &mut std::collections::HashMap<String, (u64, u64)>,
 ) {
     use crate::metrics::{
-        FEE_POOL_TOTAL, PERSIST_QUEUE_CAPACITY, PERSIST_QUEUE_DEPTH,
-        ROCKSDB_WRITE_STALLED_SECONDS, UTXO_SET_SIZE,
+        FEE_POOL_TOTAL, PERSIST_QUEUE_CAPACITY, PERSIST_QUEUE_DEPTH, ROCKSDB_WRITE_STALLED_SECONDS,
+        UTXO_SET_SIZE,
     };
     use std::sync::atomic::Ordering;
 
@@ -604,10 +726,7 @@ async fn sample_ledger(
     // the global Prometheus IntCounter (which is also monotonic).
     let cur_skips = store.bloom_skips.load(Ordering::Relaxed);
     let cur_hits = store.bloom_hits.load(Ordering::Relaxed);
-    let (prev_s, prev_h) = prev_bloom
-        .get(ledger_id)
-        .copied()
-        .unwrap_or((0, 0));
+    let (prev_s, prev_h) = prev_bloom.get(ledger_id).copied().unwrap_or((0, 0));
     if cur_skips > prev_s {
         pms_core::metrics::PERSIST_BLOOM_SKIPS.inc_by(cur_skips - prev_s);
     }
@@ -761,16 +880,19 @@ pub fn spawn_resource_guard_task(state: AppState) {
         .health
         .persist_queue_critical_pct
         .clamp(0.0, 1.0);
-    let min_arm_duration = Duration::from_secs(state.settings.health.read_only_min_arm_duration_secs);
+    let min_arm_duration =
+        Duration::from_secs(state.settings.health.read_only_min_arm_duration_secs);
     let rocks_path = std::path::PathBuf::from(&state.settings.rocks.path);
 
     if low_pct >= high_pct {
         tracing::error!(
             target = "read_only_guard",
-            high_pct, low_pct,
+            high_pct,
+            low_pct,
             "memory_low_watermark_pct ({:.1}) >= memory_high_watermark_pct ({:.1}); \
              disabling resource guard to prevent flapping. Fix the config and restart.",
-            low_pct, high_pct
+            low_pct,
+            high_pct
         );
         return;
     }
@@ -929,8 +1051,7 @@ pub fn spawn_resource_guard_task(state: AppState) {
             let persist_pressure = depth_pressure || producer_signal_pressure;
 
             // ─── 5. Decide ──────────────────────────────────────────
-            let any_pressure =
-                mem_pressure || disk_pressure || rocks_pressure || persist_pressure;
+            let any_pressure = mem_pressure || disk_pressure || rocks_pressure || persist_pressure;
             let new_reason = if mem_pressure {
                 ReadOnlyReason::Memory
             } else if disk_pressure {
@@ -1011,9 +1132,8 @@ pub fn spawn_resource_guard_task(state: AppState) {
                             let prev = state.read_only.disarm();
                             crate::metrics::ENGINE_READ_ONLY.set(0);
                             under_count = 0;
-                            let armed_for_secs = armed_at
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
+                            let armed_for_secs =
+                                armed_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             armed_at = None;
                             tracing::info!(
                                 target = "read_only_guard",
@@ -1027,9 +1147,8 @@ pub fn spawn_resource_guard_task(state: AppState) {
                             // floor hasn't elapsed yet — log at debug
                             // so an operator can see the floor at
                             // work without spamming warn.
-                            let armed_for_secs = armed_at
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
+                            let armed_for_secs =
+                                armed_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                             tracing::debug!(
                                 target = "read_only_guard",
                                 armed_for_secs,
@@ -1217,10 +1336,8 @@ pub fn spawn_activity_backfill_task(state: AppState) {
         // Run the reindex in a blocking task to avoid stalling the async runtime
         let store_bg = store.clone();
         let lid = ledger_id.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            store_bg.reindex_all_activity_items()
-        })
-        .await;
+        let result =
+            tokio::task::spawn_blocking(move || store_bg.reindex_all_activity_items()).await;
 
         match result {
             Ok(Ok(stats)) => {
@@ -1255,4 +1372,124 @@ pub fn spawn_activity_backfill_task(state: AppState) {
             }
         }
     });
+}
+
+/// Tâche de **règlement des réserves de sponsorisation** (protocole 2.9 §5.4).
+///
+/// La consommation du gaz sponsorisé n'est qu'un compteur — la brûler par
+/// transaction ferait de l'adresse de réserve un point chaud UTXO où deux
+/// transactions concurrentes du même token se disputeraient le même output.
+/// Cette tâche solde périodiquement la dette accumulée en UN bloc par asset,
+/// exactement comme `spawn_fee_distributor_task` règle le `FeePool`.
+///
+/// Sans elle, `déposé − réglé` s'éloignerait du solde on-chain de la réserve :
+/// l'invariant I1 de la spec ne tiendrait plus.
+pub fn spawn_sponsor_settlement_task(state: AppState) {
+    let interval_sec = state.settings.fees.sponsor_settle_interval_sec;
+    if interval_sec == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        tracing::info!("⛽ Sponsor settlement service started (interval: {interval_sec}s)");
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_sec));
+        interval.tick().await; // consomme le tick immédiat
+
+        loop {
+            interval.tick().await;
+
+            // OBLIGATOIRE : cette tâche PRODUIT des blocs. Le middleware HTTP ne
+            // protège que les routes ; une boucle de fond le contournerait et
+            // continuerait à écrire pendant que le moteur est sous pression.
+            // La dette n'est pas perdue — elle sera soldée au prochain tick clair.
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target = "sponsor_settlement",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping sponsor settlement: engine is read-only"
+                );
+                continue;
+            }
+
+            if let Err(e) = settle_sponsor_pools(&state).await {
+                tracing::warn!(
+                    target = "sponsor_settlement",
+                    "settlement round failed: {e}"
+                );
+            }
+        }
+    });
+}
+
+/// Un tour de règlement : un bloc `SponsorSettle` par asset ayant une dette.
+async fn settle_sponsor_pools(state: &AppState) -> anyhow::Result<()> {
+    use pms_storage::SponsorPoolStorage;
+    use pms_types::{PlainPayload, TxInput, TxOutput};
+    use rust_decimal::Decimal;
+
+    let pools = state.store.list_sponsor_pools()?;
+    let adapter = state.srv.adapter_arc();
+
+    for pool in pools {
+        let debt = pool.settleable();
+        if debt <= Decimal::ZERO {
+            continue;
+        }
+        let reserve = pms_types::sponsor_pool_address(&pool.asset_id);
+        let utxos = adapter.utxos_by_address(&reserve).await;
+
+        // Sélection largest-first jusqu'à couvrir la dette.
+        let mut sorted: Vec<_> = utxos
+            .into_iter()
+            .filter(|(_, o)| o.asset_id.is_none())
+            .filter_map(|(id, o)| Decimal::from_str_exact(&o.amount).ok().map(|v| (id, v)))
+            .collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut inputs = Vec::new();
+        let mut selected = Decimal::ZERO;
+        for (id, amount) in sorted {
+            inputs.push(TxInput { out: id });
+            selected += amount;
+            if selected >= debt {
+                break;
+            }
+        }
+        if selected < debt {
+            // La réserve on-chain ne couvre pas la dette comptable. C'est une
+            // VIOLATION de l'invariant I1, pas un cas nominal : on alerte fort
+            // et on passe, plutôt que de forger un bloc qui serait rejeté.
+            tracing::error!(
+                target = "sponsor_settlement",
+                asset_id = %pool.asset_id,
+                "INVARIANT I1 VIOLÉ : réserve on-chain {selected} < dette {debt}"
+            );
+            continue;
+        }
+
+        let change = selected - debt;
+        let mut outputs = Vec::new();
+        if change > Decimal::ZERO {
+            outputs.push(TxOutput::new(reserve.clone(), change.to_string(), None));
+        }
+
+        let payload = PlainPayload::SponsorSettle {
+            asset_id: pool.asset_id.clone(),
+            inputs,
+            outputs,
+        };
+        match crate::api_fn::market::forge_persist_plain(state, payload, "SponsorSettle").await {
+            Ok(block_id) => tracing::info!(
+                target = "sponsor_settlement",
+                "⛽ {} : {debt} PMS brûlés depuis la réserve (block {block_id})",
+                pool.asset_id
+            ),
+            Err(e) => tracing::warn!(
+                target = "sponsor_settlement",
+                "{} : règlement rejeté — {}",
+                pool.asset_id,
+                e.internal_detail()
+            ),
+        }
+    }
+    Ok(())
 }

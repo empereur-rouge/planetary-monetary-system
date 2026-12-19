@@ -51,6 +51,10 @@ fn default_max_open_files() -> i32 {
     512
 }
 
+/// Intervalle entre deux checkpoints RocksDB quand
+/// `[rocks] checkpoint_interval_secs` est absent : 24 heures.
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 24 * 3600;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Rocks {
     pub path: String,
@@ -72,8 +76,10 @@ pub struct Rocks {
     /// Default: 2 000 000 (~64 MB RAM with CompactOutput ~32 bytes).
     #[serde(default = "default_max_utxos")]
     pub max_utxos: usize,
-    /// Intervalle entre chaque backup (checkpoint) en secondes.
-    /// Défaut: 21600 (6 heures).
+    /// Intervalle entre chaque backup (checkpoint) en secondes, pour la base
+    /// partagée de tous les ledgers. Absent : [`DEFAULT_CHECKPOINT_INTERVAL_SECS`].
+    /// Les checkpoints vont sur le même volume que la base ; la rétention est
+    /// fixée par le moteur de stockage (3 derniers).
     #[serde(default)]
     pub checkpoint_interval_secs: Option<u64>,
 
@@ -85,7 +91,6 @@ pub struct Rocks {
     pub auto_reindex_activity_items: bool,
 
     // ── RocksDB memory tuning ──────────────────────────────────────────
-
     /// Write buffer (memtable) size per column family, in MB.
     /// Each CF can hold up to `max_write_buffer_number` memtables of this size.
     /// CRITICAL: Total memtable RAM = num_CFs × max_write_buffer_number × this value.
@@ -249,9 +254,16 @@ pub struct P2pConfig {
     pub allowed_peer_ips: Vec<String>,
     #[serde(default)]
     pub strict_whitelist: bool,
+    /// Clés publiques de nœud (secp256k1 SEC1 hex, celles que chaque nœud
+    /// annonce comme `node_id`) autorisées à se connecter en P2P **sous le
+    /// profil `closed_loop`** (0.35.0 A5b). Le pair doit PROUVER qu'il détient
+    /// la clé (`NetMsg::HelloAuth`, défi signé). Sous `closed_loop`, une liste
+    /// vide refuse tout pair (fail-closed) : un nœud isolé ne sert aucun bloc.
+    /// Sans effet en profil `open`.
+    #[serde(default)]
+    pub allowed_node_keys: Vec<String>,
 
     // ── Scaling limits (configurable since v0.5.9) ─────────────────────
-
     /// Maximum concurrent inbound P2P peer connections.
     /// Each connection uses ~2 tokio tasks + a per-peer queue.
     /// Increase for horizontal scaling (more peers). Default: 256.
@@ -304,6 +316,7 @@ impl Default for P2pConfig {
             bind_addr: None,
             allowed_peer_ips: Vec::new(),
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: default_max_connections(),
             per_peer_queue_cap: default_per_peer_queue_cap(),
             max_orphans: default_max_orphans(),
@@ -810,12 +823,6 @@ pub struct FeesSettings {
     /// Percentage of tx fees permanently burned (basis points). 3000 = 30%. Default: 0 (disabled).
     #[serde(default)]
     pub burn_rate_bps: u32,
-    /// Gas cost per transaction on custom ledgers (deducted from ledger's gas pool). Default: None (disabled).
-    #[serde(default)]
-    pub gas_per_tx: Option<String>,
-    /// Minimum gas pool balance before ledger goes read-only. Default: None.
-    #[serde(default)]
-    pub gas_pool_min_balance: Option<String>,
     /// Fee for deploying/registering a smart contract. Default: None.
     #[serde(default)]
     pub contract_deployment_fee: Option<String>,
@@ -844,6 +851,12 @@ pub struct FeesSettings {
     /// Interval in seconds for automated fee distribution. Default: 600 (10 minutes).
     #[serde(default = "default_distribution_interval_sec")]
     pub distribution_interval_sec: u64,
+    /// Intervalle (s) du règlement des réserves de sponsorisation (protocole
+    /// 2.9). `0` = désactivé. Chaque tour brûle, en un bloc par asset, la dette
+    /// de gaz accumulée par ses utilisateurs — sans quoi la comptabilité du pool
+    /// s'éloignerait du solde on-chain de sa réserve (invariant I1).
+    #[serde(default = "default_sponsor_settle_interval_sec")]
+    pub sponsor_settle_interval_sec: u64,
 
     // ═══════════════════════════════════════════════════════════════════════
     // Scheduled Inflation Mint
@@ -909,6 +922,13 @@ fn default_base_fee() -> String {
 fn default_platform_fee_ratio() -> String {
     "0.45".to_string()
 }
+fn default_sponsor_settle_interval_sec() -> u64 {
+    // Même ordre de grandeur que la distribution des frais : assez fréquent pour
+    // que la dette ne s'accumule pas, assez espacé pour amortir le coût d'un
+    // bloc par asset actif.
+    600
+}
+
 fn default_distribution_interval_sec() -> u64 {
     600
 }
@@ -1042,10 +1062,6 @@ pub struct LedgerFeesOverride {
     // Economics overrides
     #[serde(default)]
     pub burn_rate_bps: Option<u32>,
-    #[serde(default)]
-    pub gas_per_tx: Option<String>,
-    #[serde(default)]
-    pub gas_pool_min_balance: Option<String>,
     #[serde(default)]
     pub contract_deployment_fee: Option<String>,
     #[serde(default)]

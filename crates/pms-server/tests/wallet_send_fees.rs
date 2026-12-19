@@ -32,7 +32,9 @@ async fn ctx_with_minter() -> (pms_testkit::TestCtx, String, String) {
     unsafe {
         std::env::set_var("PMS_TEST_ADMIN_PUBKEY", &node_pk);
     }
-    let ctx = make_test_ctx_with_admin(vec![], vec![node_pk]).await.unwrap();
+    let ctx = make_test_ctx_with_admin(vec![], vec![node_pk])
+        .await
+        .unwrap();
     let hrp = ctx.settings.address.hrp.clone();
     let nid = ctx.settings.network.network_id.clone();
     (ctx, hrp, nid)
@@ -80,9 +82,7 @@ async fn gas_fee_is_burned_reduces_total_supply() -> anyhow::Result<()> {
     let tx = sign(
         &alice,
         Transaction {
-            inputs: vec![TxInput {
-                out: in_id.clone(),
-            }],
+            inputs: vec![TxInput { out: in_id.clone() }],
             outputs: vec![
                 TxOutput::new(bob_addr.clone(), taxable.to_string(), None),
                 TxOutput::new(alice_addr.clone(), change.to_string(), None),
@@ -130,9 +130,7 @@ async fn underpaying_implicit_fee_is_rejected() -> anyhow::Result<()> {
     let tx = sign(
         &alice,
         Transaction {
-            inputs: vec![TxInput {
-                out: in_id.clone(),
-            }],
+            inputs: vec![TxInput { out: in_id.clone() }],
             outputs: vec![
                 TxOutput::new(bob_addr.clone(), "40".to_string(), None),
                 TxOutput::new(alice_addr.clone(), "60".to_string(), None),
@@ -210,11 +208,16 @@ async fn pool_is_credited_actual_burn_not_overdeclared_fee() -> anyhow::Result<(
     });
     let (status, json) = post_json(&ctx.app, "/wallet/tx/send", body).await;
     println!("[FEE-BURN] over-declared send → {status} body={json}");
-    assert!(status.is_success(), "tx must be accepted (real burn covers the minimum): {json}");
+    assert!(
+        status.is_success(),
+        "tx must be accepted (real burn covers the minimum): {json}"
+    );
 
     // Supply dropped by the REAL burn (in − out), independent of declared tx.fee.
     let (supply_after, _) = ctx.srv.adapter_arc().circulating_supply().await;
-    println!("[FEE-BURN] supply: before={supply_before} after={supply_after} (real burn={real_burn})");
+    println!(
+        "[FEE-BURN] supply: before={supply_before} after={supply_after} (real burn={real_burn})"
+    );
     assert_eq!(
         supply_after,
         supply_before - real_burn,

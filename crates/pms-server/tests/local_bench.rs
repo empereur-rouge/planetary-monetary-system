@@ -48,8 +48,8 @@ use pms_wire::WireBlock;
 use reqwest::Client;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
@@ -93,8 +93,7 @@ struct OutputRef {
 
 /// Find workspace root via CARGO_MANIFEST_DIR (two levels up from crate dir).
 fn get_workspace_root() -> PathBuf {
-    let manifest_dir =
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let crate_dir = std::path::Path::new(&manifest_dir);
     // crates/pms-server → workspace root is ../../
     crate_dir
@@ -164,8 +163,7 @@ async fn local_bench() -> Result<()> {
         config_bench
     };
     let bench_config_path = root.join("etc/config/config.bench.toml");
-    std::fs::write(&bench_config_path, &config_bench)
-        .expect("Failed to write bench config");
+    std::fs::write(&bench_config_path, &config_bench).expect("Failed to write bench config");
 
     unsafe {
         std::env::set_var("PMS_CONFIG", bench_config_path.to_string_lossy().as_ref());
@@ -185,9 +183,8 @@ async fn local_bench() -> Result<()> {
         "Admin wallet not found: {:?}",
         admin_wallet_path
     );
-    let admin_wallet =
-        Wallet::load_from_file(admin_wallet_path.to_string_lossy().as_ref())
-            .expect("Failed to load admin wallet");
+    let admin_wallet = Wallet::load_from_file(admin_wallet_path.to_string_lossy().as_ref())
+        .expect("Failed to load admin wallet");
     let admin_addr = admin_wallet.get_address("8e");
     let admin_pk = admin_wallet.encoded_public_key();
 
@@ -224,9 +221,8 @@ async fn local_bench() -> Result<()> {
         pms_core::CoreAdapter::new(dag.clone(), store.clone(), 0, None);
 
     // ── 6. Node wallet (used by /wallet/tx/send for block signing) ───────
-    let node_wallet = Arc::new(
-        Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail"),
-    );
+    let node_wallet =
+        Arc::new(Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail"));
 
     // ── 7. Server + AppState ─────────────────────────────────────────────
     let srv = Server::new(
@@ -703,6 +699,7 @@ async fn mine_mint(
 ) -> Result<String> {
     let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
     let mut block = Block::new(parents, payload, 0, None, compute_block_id).unwrap();
@@ -759,10 +756,18 @@ async fn send_tx(
     network_id: &str,
     protocol_version: u16,
 ) -> Result<String> {
-    let mut outputs = vec![TxOutput::new(recipient_addr.to_string(), amount.to_string(), None)];
+    let mut outputs = vec![TxOutput::new(
+        recipient_addr.to_string(),
+        amount.to_string(),
+        None,
+    )];
 
     if change_amount != "0.0" && change_amount != "0" {
-        outputs.push(TxOutput::new(change_addr.to_string(), change_amount.to_string(), None));
+        outputs.push(TxOutput::new(
+            change_addr.to_string(),
+            change_amount.to_string(),
+            None,
+        ));
     }
 
     let mut tx = Transaction {
@@ -839,14 +844,26 @@ async fn send_tx_fast(
     change_amount: &str,
     network_id: &str,
 ) -> Result<(String, u32)> {
-    let mut outputs = vec![TxOutput::new(recipient_addr.to_string(), amount.to_string(), None)];
+    let mut outputs = vec![TxOutput::new(
+        recipient_addr.to_string(),
+        amount.to_string(),
+        None,
+    )];
 
     if fee_amount != "0.0" {
-        outputs.push(TxOutput::new(fee_addr.to_string(), fee_amount.to_string(), None));
+        outputs.push(TxOutput::new(
+            fee_addr.to_string(),
+            fee_amount.to_string(),
+            None,
+        ));
     }
 
     if change_amount != "0.0" && change_amount != "0" {
-        outputs.push(TxOutput::new(change_addr.to_string(), change_amount.to_string(), None));
+        outputs.push(TxOutput::new(
+            change_addr.to_string(),
+            change_amount.to_string(),
+            None,
+        ));
     }
 
     let mut tx = Transaction {

@@ -1,8 +1,8 @@
 # Project Rules
 
-## Nature du Projet — Crypto Banking Engine
+## Nature du Projet — Ledger custodial (profil `closed_loop`)
 
-**CRITICAL: Ce projet est un moteur bancaire crypto dont l'objectif est l'indépendance vis-à-vis des banques traditionnelles. Toute contribution DOIT respecter les exigences suivantes :**
+**CRITICAL: Ce projet est un moteur de ledger custodial à opérateur unique. Au lancement il tourne en profil `closed_loop` : la monnaie se détient et circule entre wallets, sans entrée ni sortie d'argent réel (voir `docs/CLOSED_LOOP.md`). Toute contribution DOIT respecter les exigences suivantes :**
 
 ### Performance
 - Le code doit être optimisé pour la production à grande échelle. Pas de compromis sur la performance.
@@ -26,7 +26,7 @@
 - Pattern de référence : `LedgerOwnershipTransfer` (ownership chiffré), `Freeze/Seize` (compliance en clair).
 
 ### Rigueur et Exhaustivité
-- **Ne JAMAIS chercher à économiser des tokens ou prendre des raccourcis.** Ce projet gère de l'argent réel — la rigueur prime sur la rapidité.
+- **Ne JAMAIS chercher à économiser des tokens ou prendre des raccourcis.** Ce projet tient les soldes de vrais utilisateurs — la rigueur prime sur la rapidité.
 - Jamais de placeholder code, TODO stubs, ou implémentations incomplètes. Toujours écrire le code complet et fonctionnel immédiatement.
 - En cas de doute sur la sécurité, la performance, ou la correction d'une implémentation : **utiliser des sub-agents spécialisés** (Task tool) pour vérifier, auditer, ou valider. Ne pas hésiter à lancer une équipe d'agents en parallèle si la tâche le justifie.
 - Exemples de cas où les agents doivent être mobilisés :
@@ -41,11 +41,10 @@
 
 ### Serveur
 - **Hébergeur** : IONOS VPS
-- **IP** : `87.106.50.82`
-- **User SSH** : `pms` (clé SSH : `~/.ssh/pms_vps`)
+- **IP, user SSH, clé SSH** : dans la note privée de l'opérateur, **hors git**. Les scripts les lisent dans `~/.config/pms/deploy.env` (cf. `scripts/lib/operator-env.sh`). Le repo est **public** : ne jamais y remettre l'IP, le user SSH, le nom de la clé ni le chemin des backups de clés.
 - **OS** : Debian 12 (kernel 6.1)
 - **Specs** : 8 vCores, 16 Go RAM, 480 Go NVMe SSD
-- **Pas d'accès sudo** — swap et opérations root impossibles depuis le user `pms`.
+- **Pas d'accès sudo** — swap et opérations root impossibles depuis le user SSH.
 
 ### Stack Docker (docker-compose.testnet.yml)
 | Service | Container | Image | Ports | Mem Limit |
@@ -59,10 +58,10 @@
 ### URLs
 - **API Testnet** : `https://testnet.pms-network.com`
 - **Dashboard** : `https://testnet.pms-network.com/dashboard/`
-- **Simulator** : `http://87.106.50.82:9090`
+- **Simulator** : `http://<VPS_IP>:9090`
 
 ### Accès & Secrets
-- **Backup local** : `/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key/pms-testnet-*.json` — contient admin token, coordinator keys, SDK API key, treasury keys.
+- **Backup local** : `$PMS_KEY_BACKUP_DIR/pms-testnet-*.json` (dossier privé hors git, déclaré dans `~/.config/pms/deploy.env`) — contient admin token, coordinator keys, SDK API key, treasury keys.
 - **NEVER hardcode secrets in code or config files committed to git.** Toujours utiliser `env:VAR` ou les fichiers secrets du VPS (`/opt/pms/etc/pms/`).
 
 ### Dimensionnement mémoire RocksDB (config.testnet.toml)
@@ -102,7 +101,7 @@ Deux procédures correctes :
 
 **(A) Wipe manuel + deploy non-interactif** (recommandé pour automation/CI) :
 ```bash
-ssh -i ~/.ssh/pms_vps pms@<IP> \
+ssh -i <SSH_KEY> <USER>@<IP> \
   'cd /opt/pms && PMS_ADMIN_TOKEN=$(cat etc/pms/admin_token) \
    docker compose -f docker-compose.testnet.yml down -v --remove-orphans'
 IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh --yes <IP>
@@ -113,7 +112,7 @@ IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh --yes <IP>
 IMAGE_VERSION=v0.8.0 scripts/deploy-testnet.sh <IP>   # sans --yes
 ```
 
-⚠️ Le wipe est **destructif et irréversible** : RocksDB data + Caddy certs (re-générés au boot, ~30s) + Prometheus history (~30j de métriques perdues). Backup les coordinator/treasury keys avant si besoin (`/Volumes/Crutial X9 .../pms-key/pms-testnet-*.json` est censé déjà l'avoir).
+⚠️ Le wipe est **destructif et irréversible** : RocksDB data + Caddy certs (re-générés au boot, ~30s) + Prometheus history (~30j de métriques perdues). Backup les coordinator/treasury keys avant si besoin (`$PMS_KEY_BACKUP_DIR/pms-testnet-*.json` est censé déjà l'avoir).
 
 ### Opérations courantes (sur le VPS)
 ```bash
@@ -162,6 +161,8 @@ docker inspect pms-engine-testnet --format='RestartCount: {{.RestartCount}} | OO
 **CRITICAL: Toute nouvelle background task qui produit des blocs DOIT vérifier `state.read_only.is_armed()` au début de chaque itération et `continue;` sinon.** Le middleware HTTP ne protège QUE les routes — les boucles de fond bypassent. Sans le check, le `fee_distributor` continuerait à produire des Reward blocks pendant que le moteur est en pression mémoire, exactement le scénario qu'on veut prévenir.
 
 - Pattern de référence : `spawn_fee_distributor_task` et `spawn_inflation_mint_task` dans `crates/pms-server/src/api/tasks.rs`.
+
+**CRITICAL: toute nouvelle background task doit AUSSI être spawnée dans la sandbox de test (`crates/pms-server/tests/sandbox/mod.rs`, et le mode cluster de `dag_sandbox.rs`).** La sandbox ne passe pas par `serve_api()` : elle construit son `AppState` et spawne son jeu de tâches **à la main**. Une tâche ajoutée dans `serve.rs` mais pas dans la sandbox compile, se déploie… et n'est **jamais testée** — aucune erreur, aucun test rouge, juste un comportement absent. Même classe de piège que les sites de field-init d'`AppState`. Cas réel (v0.33.0, protocole 2.9) : `spawn_sponsor_settlement_task` absente de la sandbox → le test de règlement échouait sur un timeout, sans que rien n'indique que la tâche n'avait simplement pas démarré. Les deux sites à patcher : `boot_sandbox_with` (`tests/sandbox/mod.rs`) et `boot_one_engine` / `boot_sandbox_cluster` (`tests/dag_sandbox.rs`).
 - Tasks qui ne produisent PAS de blocs (metrics sampler, activity retention, consolidation diagnostic) n'ont pas besoin du check.
 
 ### Bug historique : Prometheus tué par `upgrade-testnet.sh` (v0.7.6→v0.7.10, 2026-04-27)
@@ -235,11 +236,11 @@ Identique au testnet **sauf** :
 - [ ] DNS `pms-network.com` → IP du VPS (TTL 300)
 - [ ] Channel Telegram "PMS Mainnet Alerts" créé + bot ajouté admin + chat_id récupéré
 - [ ] `chat_id` collé dans `etc/alertmanager/alertmanager.mainnet.yml` (deux fois : pager + notify)
-- [ ] Première exécution `IMAGE_VERSION=v0.7.21 scripts/deploy-mainnet.sh --yes <IP> pms ~/.ssh/pms_vps`
+- [ ] Première exécution `IMAGE_VERSION=v0.7.21 scripts/deploy-mainnet.sh --yes <IP> <USER> <SSH_KEY>`
 - [ ] Backup `pms-mainnet-*.json` sauvegardé sur le drive externe (jamais committé)
 - [ ] Test de paging via `amtool alert add` → confirmation Telegram reçue dans le bon channel
 - [ ] 24h stability run sans incidents avant ouverture aux vrais utilisateurs
-- [ ] Stripe / fiat on-ramp activé (étape suivante, hors scope deploy)
+- [ ] Profil `closed_loop` vérifié au premier démarrage (`GET /v1/config` → `launch_profile`, genèse, `[launch.limits]`, `allowed_node_keys`). L'on-ramp fiat est interdit sous ce profil.
 
 ### Boot-resiliency mainnet
 Mêmes invariants que testnet (compose.yaml symlink, no stale containers, --remove-orphans avoided), juste avec `-mainnet` au lieu de `-testnet`. `scripts/{deploy,upgrade}-mainnet.sh` les portent automatiquement.
@@ -325,13 +326,23 @@ Le mega-commit final est acceptable seulement pour les changements vraiment indi
 
 ### DAG Sandbox — Tests d'intégration production-like
 
-Le fichier `crates/pms-server/tests/dag_sandbox.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, ContractListener, fee distribution) pour les tests d'intégration. C'est le lab de référence pour valider les fonctionnalités end-to-end.
+Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, ContractListener, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
 
 **Commande d'exécution :**
 ```bash
 # Tous les tests sandbox (release, ignored, avec output)
-cargo test --release -p pms-server --test dag_sandbox -- --ignored --nocapture
+cargo test --release -p pms-server --test dag_sandbox -- --ignored --test-threads=4 --nocapture
+```
 
+⚠️ **`--test-threads=4` est OBLIGATOIRE sur le FS externe (`/Volumes/Crutial X9 …`).**
+Sans lui, la suite sandbox échoue en masse sur `Error: missing field \`rocks\`` —
+c'est le flake I/O déjà documenté pour `cargo test --workspace` (lecture de config
+transitoirement droppée sous parallélisme maximal), **PAS une régression du code**.
+Observé le 2026-07-20 : 11 échecs à parallélisme par défaut, 50/50 verts à
+`--test-threads=4`, sur le même commit. Toujours re-tester à parallélisme réduit
+avant de conclure à une régression.
+
+```bash
 # Un test spécifique
 cargo test --release -p pms-server --test dag_sandbox test_edn_transfer_fee_flow -- --ignored --nocapture
 ```
@@ -502,7 +513,7 @@ Sites attendus aujourd'hui :
 - `crates/pms-server/src/api/serve.rs` (production)
 - `bin/src/main.rs` (internal API path)
 - `crates/pms-testkit/src/app.rs` (3 helpers de test)
-- `crates/pms-server/tests/dag_sandbox.rs` (2 sites — single + cluster)
+- `crates/pms-server/tests/sandbox/mod.rs` (`boot_sandbox_with`) et `crates/pms-server/tests/dag_sandbox.rs` (`boot_one_engine`, mode cluster)
 - `crates/pms-server/tests/{automated_distribution_test,local_bench,history_separation_test}.rs`
 
 Le compilateur attrape via `cargo check --workspace --tests`, mais **`bin/main.rs` ne tombe que via `cargo build --bin bin`** (cf. règle pre-deploy dans `## VPS Testnet`). Inclure le patch des N sites dans le **même commit** que l'ajout du champ — laisser un seul site cassé bloquera le commit suivant.

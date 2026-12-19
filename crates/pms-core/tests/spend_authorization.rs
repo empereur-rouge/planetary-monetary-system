@@ -80,7 +80,14 @@ async fn attacker_cannot_spend_victim_utxo_with_own_key() {
     };
     let theft_signed = sign_tx(&attacker, &theft, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &theft_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &theft_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("THEFT ATTEMPT result: {result:?}");
     let err = format!("{:?}", result.expect_err("theft MUST be rejected"));
     assert!(
@@ -115,7 +122,14 @@ async fn legit_owner_spend_is_accepted_bech32m() {
     };
     let tx_signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("LEGIT SPEND (bech32m) result: {result:?}");
     let fetched = result.expect("legit owner spend must be accepted");
     println!(
@@ -146,7 +160,14 @@ async fn legit_owner_spend_is_accepted_raw_pubkey_address() {
     };
     let tx_signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("LEGIT SPEND (raw pubkey addr) result: {result:?}");
     result.expect("raw-pubkey-address owner spend must be accepted");
 }
@@ -184,7 +205,14 @@ async fn mixed_inputs_one_foreign_utxo_rejected() {
     };
     let tx_signed = sign_tx(&attacker, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MIXED-INPUT THEFT result: {result:?}");
     let err = format!("{:?}", result.expect_err("foreign input must be rejected"));
     assert!(
@@ -217,9 +245,19 @@ async fn missing_unlocks_rejected() {
         unlocks: vec![],
     };
 
-    let result = validate_transaction_full(&utxos, &tx, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("NO-UNLOCK TX result: {result:?}");
-    let err = format!("{:?}", result.expect_err("tx without unlocks must be rejected"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("tx without unlocks must be rejected")
+    );
     assert!(
         err.contains("InvalidSignature"),
         "expected InvalidSignature (pairing), got: {err}"
@@ -247,9 +285,19 @@ async fn wrong_network_signature_rejected() {
     // Signée pour mainnet, validée sur testnet → replay cross-chain rejeté.
     let tx_signed = sign_tx(&owner, &tx, "pms-mainnet-v1");
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("CROSS-NETWORK REPLAY result: {result:?}");
-    let err = format!("{:?}", result.expect_err("cross-network replay must be rejected"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("cross-network replay must be rejected")
+    );
     assert!(
         err.contains("InvalidSignature"),
         "expected InvalidSignature, got: {err}"
@@ -282,10 +330,20 @@ async fn ghost_fee_above_max_rejected() {
     };
     let tx_signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("GHOST FEE result: {result:?}");
     let err = format!("{:?}", result.expect_err("ghost fee must be rejected"));
-    assert!(err.contains("FeeTooHigh"), "expected FeeTooHigh, got: {err}");
+    assert!(
+        err.contains("FeeTooHigh"),
+        "expected FeeTooHigh, got: {err}"
+    );
 }
 
 #[tokio::test]
@@ -308,7 +366,14 @@ async fn malformed_fee_rejected() {
     };
     let tx_signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MALFORMED FEE result: {result:?}");
     assert!(result.is_err(), "malformed fee must be rejected");
 }
@@ -335,9 +400,19 @@ async fn cross_asset_conversion_rejected() {
     };
     let tx_signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &tx_signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx_signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("CROSS-ASSET CONVERSION result: {result:?}");
-    let err = format!("{:?}", result.expect_err("cross-asset conversion must be rejected"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("cross-asset conversion must be rejected")
+    );
     assert!(
         err.contains("AssetBalanceMismatch"),
         "expected AssetBalanceMismatch, got: {err}"
@@ -359,13 +434,21 @@ async fn unlock_count_mismatch_rejected_no_panic() {
     let owner_addr = owner.get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m20", 0), output(&owner_addr, "10.0", None)).await;
-    utxos.add(out_id("m20", 1), output(&owner_addr, "10.0", None)).await;
+    utxos
+        .add(out_id("m20", 0), output(&owner_addr, "10.0", None))
+        .await;
+    utxos
+        .add(out_id("m20", 1), output(&owner_addr, "10.0", None))
+        .await;
 
     let tx = Transaction {
         inputs: vec![
-            TxInput { out: out_id("m20", 0) },
-            TxInput { out: out_id("m20", 1) },
+            TxInput {
+                out: out_id("m20", 0),
+            },
+            TxInput {
+                out: out_id("m20", 1),
+            },
         ],
         outputs: vec![output(&owner_addr, "20.0", None)],
         fee: "0".into(),
@@ -374,9 +457,19 @@ async fn unlock_count_mismatch_rejected_no_panic() {
     let mut signed = sign_tx(&owner, &tx, NETWORK_ID); // 2 unlocks
     signed.unlocks.truncate(1); // ← 2 inputs, 1 unlock
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("COUNT MISMATCH result: {result:?}");
-    assert!(result.is_err(), "unlocks/inputs count mismatch must be rejected");
+    assert!(
+        result.is_err(),
+        "unlocks/inputs count mismatch must be rejected"
+    );
 }
 
 /// S1.7 — payload modifié APRÈS signature : changer le montant d'un output
@@ -385,13 +478,19 @@ async fn unlock_count_mismatch_rejected_no_panic() {
 async fn tampered_output_amount_after_signing_rejected() {
     let owner = Wallet::from_seed(&[21u8; 32], None).expect("wallet");
     let owner_addr = owner.get_address("8e");
-    let dest = Wallet::from_seed(&[22u8; 32], None).unwrap().get_address("8e");
+    let dest = Wallet::from_seed(&[22u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m21", 0), output(&owner_addr, "100.0", None)).await;
+    utxos
+        .add(out_id("m21", 0), output(&owner_addr, "100.0", None))
+        .await;
 
     let tx = Transaction {
-        inputs: vec![TxInput { out: out_id("m21", 0) }],
+        inputs: vec![TxInput {
+            out: out_id("m21", 0),
+        }],
         outputs: vec![output(&dest, "100.0", None)],
         fee: "0".into(),
         unlocks: vec![],
@@ -400,9 +499,19 @@ async fn tampered_output_amount_after_signing_rejected() {
     // Attaque MITM : après signature, l'attaquant gonfle le montant.
     signed.outputs[0].amount = "999.0".into();
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("TAMPERED OUTPUT result: {result:?}");
-    assert!(result.is_err(), "post-signature output tampering must be rejected");
+    assert!(
+        result.is_err(),
+        "post-signature output tampering must be rejected"
+    );
 }
 
 /// S1.8 — signature vide dans l'unlock : rejet propre (pas de panic au décodage).
@@ -412,16 +521,27 @@ async fn empty_signature_unlock_rejected_no_panic() {
     let owner_addr = owner.get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m23", 0), output(&owner_addr, "10.0", None)).await;
+    utxos
+        .add(out_id("m23", 0), output(&owner_addr, "10.0", None))
+        .await;
 
     let tx = Transaction {
-        inputs: vec![TxInput { out: out_id("m23", 0) }],
+        inputs: vec![TxInput {
+            out: out_id("m23", 0),
+        }],
         outputs: vec![output(&owner_addr, "10.0", None)],
         fee: "0".into(),
         unlocks: vec![Unlock::new(owner.public_key_hex.clone(), String::new())],
     };
 
-    let result = validate_transaction_full(&utxos, &tx, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("EMPTY SIGNATURE result: {result:?}");
     assert!(result.is_err(), "empty signature must be rejected");
 }
@@ -433,16 +553,30 @@ async fn malformed_pubkey_unlock_rejected_no_panic() {
     let owner_addr = owner.get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m24", 0), output(&owner_addr, "10.0", None)).await;
+    utxos
+        .add(out_id("m24", 0), output(&owner_addr, "10.0", None))
+        .await;
 
     let tx = Transaction {
-        inputs: vec![TxInput { out: out_id("m24", 0) }],
+        inputs: vec![TxInput {
+            out: out_id("m24", 0),
+        }],
         outputs: vec![output(&owner_addr, "10.0", None)],
         fee: "0".into(),
-        unlocks: vec![Unlock::new("not-hex-pubkey-zzz".to_string(), "AAAA".to_string())],
+        unlocks: vec![Unlock::new(
+            "not-hex-pubkey-zzz".to_string(),
+            "AAAA".to_string(),
+        )],
     };
 
-    let result = validate_transaction_full(&utxos, &tx, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &tx,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("MALFORMED PUBKEY result: {result:?}");
     assert!(result.is_err(), "malformed pubkey must be rejected");
 }
@@ -452,14 +586,20 @@ async fn malformed_pubkey_unlock_rejected_no_panic() {
 async fn negative_output_amount_rejected() {
     let owner = Wallet::from_seed(&[25u8; 32], None).expect("wallet");
     let owner_addr = owner.get_address("8e");
-    let dest = Wallet::from_seed(&[26u8; 32], None).unwrap().get_address("8e");
+    let dest = Wallet::from_seed(&[26u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m25", 0), output(&owner_addr, "10.0", None)).await;
+    utxos
+        .add(out_id("m25", 0), output(&owner_addr, "10.0", None))
+        .await;
 
     // input 10 = output 15 + output -5 (somme = 10, mais un output NÉGATIF).
     let tx = Transaction {
-        inputs: vec![TxInput { out: out_id("m25", 0) }],
+        inputs: vec![TxInput {
+            out: out_id("m25", 0),
+        }],
         outputs: vec![
             output(&dest, "15.0", None),
             output(&owner_addr, "-5.0", None),
@@ -469,7 +609,14 @@ async fn negative_output_amount_rejected() {
     };
     let signed = sign_tx(&owner, &tx, NETWORK_ID);
 
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("NEGATIVE OUTPUT result: {result:?}");
     assert!(result.is_err(), "negative output amount must be rejected");
 }
@@ -482,12 +629,16 @@ async fn output_sum_overflow_rejected_no_panic() {
     let owner_addr = owner.get_address("8e");
 
     let utxos = ShardedUtxoSet::new(0, None);
-    utxos.add(out_id("m27", 0), output(&owner_addr, "1.0", None)).await;
+    utxos
+        .add(out_id("m27", 0), output(&owner_addr, "1.0", None))
+        .await;
 
     // 2 × ~7.9e28 ≈ 1.58e29 > Decimal::MAX (≈7.92e28) → la somme déborde.
     let huge = "79000000000000000000000000000";
     let tx = Transaction {
-        inputs: vec![TxInput { out: out_id("m27", 0) }],
+        inputs: vec![TxInput {
+            out: out_id("m27", 0),
+        }],
         outputs: vec![
             output(&owner_addr, huge, None),
             output(&owner_addr, huge, None),
@@ -498,7 +649,17 @@ async fn output_sum_overflow_rejected_no_panic() {
     let signed = sign_tx(&owner, &tx, NETWORK_ID);
 
     // Doit retourner Err (déséquilibré/overflow), JAMAIS paniquer.
-    let result = validate_transaction_full(&utxos, &signed, &test_policy(), pms_core::utxo::current_time_ms(), &Default::default()).await;
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        pms_core::utxo::current_time_ms(),
+        &Default::default(),
+    )
+    .await;
     println!("OUTPUT OVERFLOW result: {result:?}");
-    assert!(result.is_err(), "overflowing output sum must be rejected cleanly (no panic)");
+    assert!(
+        result.is_err(),
+        "overflowing output sum must be rejected cleanly (no panic)"
+    );
 }

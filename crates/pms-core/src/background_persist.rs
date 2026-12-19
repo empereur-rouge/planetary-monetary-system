@@ -18,7 +18,7 @@
 //! ```
 
 use crate::background_activity::ActivityJob;
-use pms_storage::{DagStorage, StoredBlock, UtxoDelta};
+use pms_storage::{BlockWrite, DagStorage, StoredBlock, UtxoDelta};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -47,6 +47,18 @@ pub struct PersistJob {
     /// for any given parent reflects the highest count, so RocksDB
     /// converges to the in-memory truth.
     pub parent_count_updates: Vec<(String, u64)>,
+    /// État post-mutation des pools de sponsorisation touchés par ce bloc
+    /// (protocole 2.9), calculé au commit-point sous le lock par asset.
+    ///
+    /// Même discipline que `parent_count_updates` : le producteur, seul à
+    /// détenir l'autorité RAM, calcule la valeur ABSOLUE ; le consommateur
+    /// l'écrit telle quelle dans le `WriteBatch` du bloc. Écrire un delta
+    /// serait faux — le batch ne retient que le dernier `put_cf` d'une clé, donc
+    /// deux dépôts du même asset dans un même lot en perdraient un.
+    pub sponsor_pool_updates: Vec<pms_types_economics::SponsorPool>,
+    /// Mutations des limites de transfert de ce bloc (0.35.0 A6), même
+    /// discipline (valeurs absolues calculées au commit-point). `None` = rien.
+    pub transfer_limit_writes: Option<pms_storage::TransferLimitWrites>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -187,18 +199,14 @@ where
             // The third tuple field is the producer-supplied
             // `parent_count_updates`; the consumer uses it to write the
             // children_count CF without any LSM reads.
-            let block_refs: Vec<(
-                &StoredBlock,
-                Option<&UtxoDelta>,
-                &[(String, u64)],
-            )> = batch
+            let block_refs: Vec<BlockWrite<'_>> = batch
                 .iter()
-                .map(|j| {
-                    (
-                        &j.block,
-                        j.delta.as_ref(),
-                        j.parent_count_updates.as_slice(),
-                    )
+                .map(|j| BlockWrite {
+                    block: &j.block,
+                    delta: j.delta.as_ref(),
+                    parent_counts: j.parent_count_updates.as_slice(),
+                    sponsor_pools: j.sponsor_pool_updates.as_slice(),
+                    transfer_limits: j.transfer_limit_writes.as_ref(),
                 })
                 .collect();
 
@@ -229,15 +237,13 @@ where
                         let batch_us = batch_elapsed.as_micros() as u64;
                         crate::metrics::PERSIST_CONSUMER_US.inc_by(batch_us);
                         crate::metrics::PERSIST_CONSUMER_BATCHES.inc();
-                        crate::metrics::PERSIST_CONSUMER_BLOCKS
-                            .inc_by(batch_size as u64);
+                        crate::metrics::PERSIST_CONSUMER_BLOCKS.inc_by(batch_size as u64);
                         // Histograms (v0.7.30) — let operators see the
                         // distribution of batch sizes + durations, not
                         // just the cumulative average. Critical for
                         // diagnosing whether the consumer is fsync-bound,
                         // compaction-bound, or genuinely idle.
-                        crate::metrics::PERSIST_CONSUMER_BATCH_SIZE
-                            .observe(batch_size as f64);
+                        crate::metrics::PERSIST_CONSUMER_BATCH_SIZE.observe(batch_size as f64);
                         crate::metrics::PERSIST_CONSUMER_BATCH_DURATION_MS
                             .observe(batch_elapsed.as_secs_f64() * 1000.0);
                         persisted_count += new_count as u64;

@@ -305,9 +305,7 @@ pub async fn subscribe_webhook(
         .into_response()
 }
 
-pub async fn list_webhooks(
-    State(state): State<AppState>,
-) -> Json<Vec<Subscription>> {
+pub async fn list_webhooks(State(state): State<AppState>) -> Json<Vec<Subscription>> {
     Json(state.webhook_store.list())
 }
 
@@ -353,10 +351,14 @@ pub(crate) const SIGNATURE_ALGO_PREFIX: &str = "sha256=";
 /// Compute `sha256=<hex(HMAC-SHA256(secret, body))>` matching what the SaaS
 /// will recompute on its side to authenticate the request.
 pub(crate) fn hmac_signature(secret: &str, body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(body);
-    format!("{}{}", SIGNATURE_ALGO_PREFIX, hex::encode(mac.finalize().into_bytes()))
+    format!(
+        "{}{}",
+        SIGNATURE_ALGO_PREFIX,
+        hex::encode(mac.finalize().into_bytes())
+    )
 }
 
 /// Normalize an address for case-insensitive matching: trim whitespace +
@@ -559,7 +561,10 @@ mod tests {
         let sig_again = hmac_signature(secret, body);
         assert_eq!(sig, sig_again, "HMAC must be deterministic");
         // Format: "sha256=" prefix + 64 hex chars = 71 chars total.
-        assert!(sig.starts_with(SIGNATURE_ALGO_PREFIX), "missing algo prefix: {sig}");
+        assert!(
+            sig.starts_with(SIGNATURE_ALGO_PREFIX),
+            "missing algo prefix: {sig}"
+        );
         assert_eq!(sig.len(), SIGNATURE_ALGO_PREFIX.len() + 64);
 
         // Different secret → different signature.

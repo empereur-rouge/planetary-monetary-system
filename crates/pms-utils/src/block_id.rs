@@ -53,6 +53,13 @@ pub fn compute_block_id(
                 PlainPayload::TokenCreate(_) => "TokenCreate",
                 PlainPayload::SftClassCreate(_) => "SftClassCreate",
                 PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
+                PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
+                PlainPayload::SponsorAllowlistUpdate { .. } => "SponsorAllowlistUpdate",
+                PlainPayload::AcceptorUpdate { .. } => "AcceptorUpdate",
+                PlainPayload::AssetTransferPolicySet { .. } => "AssetTransferPolicySet",
+                PlainPayload::SponsorDeposit { .. } => "SponsorDeposit",
+                PlainPayload::SponsorSettle { .. } => "SponsorSettle",
+                PlainPayload::SponsorWithdraw { .. } => "SponsorWithdraw",
                 PlainPayload::CustodialMint { .. } => "CustodialMint",
                 PlainPayload::BridgeLock { .. } => "BridgeLock",
                 PlainPayload::BridgeMint { .. } => "BridgeMint",
@@ -65,6 +72,7 @@ pub fn compute_block_id(
                 PlainPayload::LedgerOwnershipTransfer { .. } => "LedgerOwnershipTransfer",
                 PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
                 PlainPayload::ReserveSnapshot { .. } => "ReserveSnapshot",
+                PlainPayload::ChainDay { .. } => "ChainDay",
             }
             .to_string();
 

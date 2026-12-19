@@ -7,6 +7,1948 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`
+
+> Mergé dans `main` le 2026-12-19 avec 0.33.0 et 0.34.0 (branches empilées). Objectif : un profil de lancement
+> **`closed_loop`** qui rend vérifiable, et refuse de démarrer sinon, l'absence de
+> tout ce qui ferait sortir la monnaie de la boucle (fiat, chaîne externe, prix,
+> intérêt, vote contraignant, lecture publique, mint hors budget). Distinct du mode
+> restreint 2.10 (qui reste disponible, éteint au lancement). Plan en phases A0→A8.
+
+### Infrastructure (phase A0 — hygiène du repo public)
+
+- **chore(scripts)**: les scripts `deploy*`, `upgrade*`, `check_caddy_logs`,
+  `debug_*` ne contiennent plus ni IP du VPS, ni user SSH par défaut, ni nom de
+  clé SSH, ni chemin du dossier de backup des clés. Ils chargent
+  `scripts/lib/operator-env.sh`, qui lit un fichier **hors git**
+  (`~/.config/pms/deploy.env`, ou `PMS_DEPLOY_ENV`) : `PMS_VPS_USER`,
+  `PMS_SSH_KEY`, `PMS_KEY_BACKUP_DIR`. Sans user SSH (ni argument, ni variable),
+  le script s'arrête avec un message clair au lieu de supposer un compte. Sans
+  `PMS_KEY_BACKUP_DIR`, les backups `--yes` retombent sur `backups/` (git-ignoré),
+  comme avant quand le disque externe était absent.
+- **chore(docs)**: IP, user SSH, nom de clé et chemin de backup retirés de
+  `CLAUDE.md`, `documentation/trust-model.md`,
+  `documentation/runbooks/alerting.md`,
+  `documentation/features/deployment-operations.md` et d'une entrée historique de
+  ce CHANGELOG ; remplacés par `<VPS_IP>`, `<USER>`, `<SSH_KEY>`,
+  `$PMS_KEY_BACKUP_DIR`. Les valeurs vivent dans la note privée de l'opérateur.
+- **chore(git)**: `.gitignore` couvre désormais tout `etc/pms/` sauf les
+  `*.template`, `logs/`, `*.p12`, `id_rsa*`, `id_ed25519*`,
+  `pms-{testnet,mainnet}-*.json`, `admin_token`, `test_output*.txt`, `deploy.env`.
+- **security(report)**: scan complet de l'historique git (404 commits, toutes
+  branches). Des clés privées, mnémoniques et un token admin hexadécimal
+  apparaissent dans des commits **anciens déjà poussés** (aucun dans HEAD sauf des
+  fixtures de dev). L'historique n'a **pas** été réécrit : décision laissée au
+  propriétaire (réécriture + force-push + purge du cache GitHub). Détail dans la
+  note privée de l'opérateur, pas ici.
+
+### Fixed (phase A1 — le timelock n'était pas protocolaire)
+
+- **fix(consensus,governance)**: un bloc `PlainPayload::ConfigUpdate` **brut**
+  signé par le Coordinator était appliqué par `persist_block` sans aucun délai,
+  quel que soit son sens. Soumis via `/submit/block` ou le P2P, il contournait
+  tout le cycle `GovernanceProposal` → timelock → `GovernanceEnact` : la clé
+  Coordinator pouvait **lever le mode restreint** (45 j de préavis promis) ou
+  **changer les frais** (7 j) instantanément. Reproduit avant le correctif :
+  `202 Accepted` puis `restricted_mode = false` ; frais 300 → 1 bps.
+  Désormais l'arm 1.z de `persist_block` n'admet un `ConfigUpdate` brut que si
+  `governance_policy::direction(update, current) == Tighten` (couper le mint,
+  fermer la boucle, baisser un plafond) ; tout autre changement est rejeté
+  (`raw ConfigUpdate must tighten…`). Un `BatchUpdate` mixte est rejeté en bloc ;
+  une config illisible vaut refus. L'historique de config est horodaté avec la
+  même horloge que le reste de la validation du bloc (`now_ms_for_signers`).
+- **fix(storage)**: `apply_config_update` faisait lecture → modification →
+  écriture **sans verrou** : deux mises à jour concurrentes partaient de la même
+  config et la plus lente écrasait l'autre. Nouveau
+  `ConfigStorage::apply_config_update_checked(update, …, check)` : la
+  vérification et l'écriture se font sous le verrou d'écriture de `RocksStore`,
+  sur la valeur exacte que la mise à jour modifie ; un refus renvoie
+  `ConfigApplyError::Refused` et n'écrit rien. Le `ConfigUpdate` brut et le
+  `GovernanceEnact` l'utilisent tous les deux, avec **une seule règle** :
+  `pms_config::notice_elapsed` (`now ≥ max(enact_after, annonce + préavis requis
+  par la config courante)` ; un bloc brut = annonce à l'instant). Prouvé par contention réelle
+  (8 threads, 320 tentatives) : sans le verrou, 313 mises à jour acceptées mais
+  seulement 67 valeurs de départ distinctes (≈ 246 validées contre une valeur
+  périmée) ; avec, 281 acceptées et 281 distinctes.
+- **fix(governance)**: une proposition « resserrante » (timelock 0) laissée en
+  attente pouvait être enactée **après** que la config avait bougé au point d'en
+  faire un desserrage (plafond d'accepteurs proposé à 50, abaissé à 5, puis
+  enact du 50 → 5 → 50 sans les 45 jours). L'enact exige désormais aussi que le
+  préavis requis **par la config courante** soit écoulé depuis l'annonce
+  (`required_timelock_ms` re-dérivé sous le verrou) ; sinon rejet
+  (`the config changed since the proposal … re-propose it`). Bug antérieur à
+  0.35.0, révélé par la revue de A1.
+- **fix(governance)**: `direction(SetEmissionCorridor)` ne comparait que
+  `ceiling_bps` et `target_bps`. Hausser le **plancher** (qui clampe le taux
+  effectif vers le haut) ou changer la **durée d'epoch** (qui déplace l'index
+  d'epoch, donc peut ouvrir un budget neuf) passait pour un resserrage —
+  instantané en proposition comme, depuis A1, en bloc brut. Les quatre champs
+  sont maintenant comparés ; un couloir partiellement posé vaut desserrage.
+- **test(api)**: `test_version_response_serialization` et
+  `get_v1_version_returns_full_version_payload` attendaient encore
+  `API_VERSION = 52` alors que 0.34.0 l'a porté à 56 — rouges sur la branche
+  parente, réalignés.
+- **DAG_VERSION 3.26.0 → 3.27.0** (nouvelles règles de consensus, MINOR, pas de
+  wipe, upgrade coordonné des nœuds). CURRENT_VER inchangé (17), API inchangée.
+- **test**: `raw_config_update_{tighten_still_applies_instantly,
+  cannot_lift_restricted_mode, fee_change_is_rejected, mixed_batch_is_rejected_whole}`
+  (`crates/pms-core/tests/governance_timelock_test.rs`, chemin `persist_block`
+  réel), `stale_instant_proposal_cannot_loosen_at_enact` (même fichier),
+  `concurrent_tighten_only_updates_are_serialized`
+  (`crates/pms-storage/tests/config_write_lock_test.rs`), les cas plancher /
+  epoch de `emission_corridor_is_constitution_and_directional`, et
+  `test_raw_config_update_cannot_bypass_timelock` (sandbox, HTTP
+  `/submit/block`). Chaque test de garde a été vu ROUGE avec son correctif
+  neutralisé, puis vert.
+- **docs**: `trust-model`, `gouvernance-timelock`, `config-system` ne décrivent
+  plus le `ConfigUpdate` brut comme un hot-swap instantané.
+
+### Added (phase A2 — profil de lancement et interrupteurs gouvernés)
+
+- **feat(config,governance)**: `RuntimeConfig.launch_profile` (`open` |
+  `closed_loop`, défaut `open`) et `RuntimeConfig.features` (interrupteurs
+  `fiat_onramp`, `fungible_market`, `market_pools`, `holder_rewards`,
+  `binding_votes`, `weighted_votes`, `game_settlement`), changés uniquement par
+  deux nouvelles variantes gouvernées : `ConfigUpdate::SetLaunchProfile` (palier
+  Constitution : entrer instantané, quitter 45 j) et `ConfigUpdate::SetFeature`
+  (éteindre instantané ; allumer = palier de l'interrupteur, 45 j pour tout ce
+  que `closed_loop` interdit, 15 j pour `game_settlement`). Défauts en profil
+  `open` : `fiat_onramp` et `fungible_market` allumés (ils existent), le reste
+  éteint.
+- **feat(consensus)**: invariant du profil dans `RuntimeConfig::apply_update` —
+  sous `closed_loop`, aucune config résultante ne peut avoir un interrupteur
+  interdit allumé, quel que soit le chemin (bloc brut, enact, batch caché).
+  Entrer en `closed_loop` éteint d'office ces interrupteurs. La liste interdite
+  est une constante du code (`Feature::forbidden_by_closed_loop`), non
+  gouvernable. Une proposition qui violerait le profil est refusée dès
+  l'annonce, au consensus (`persist_block`) comme dans le handler.
+- **feat(boot)**: `[launch] profile` (obligatoire en testnet/mainnet ; une clé
+  inconnue dans `[launch]` fait échouer le chargement) et `[features]`
+  (facultatif) dans le TOML déclarent l'attendu. Deux points de contrôle :
+  `bin/main.rs` (étape 4b) vérifie juste après l'ouverture de RocksDB, **avant
+  tout réseau** (P2P, sync, API interne, API HTTP), et arrête le processus en
+  nommant la cause si le DAG diverge ; puis `enforce_launch_profile`, dans
+  `serve_api` avant de servir HTTP, revérifie et adopte `closed_loop` par la voie
+  de gouvernance (proposition + enact, timelock nul) quand le TOML le demande sur
+  un DAG encore ouvert. Le TOML ne peut jamais faire QUITTER la boucle. Un
+  suiveur ne forge rien et attend la synchronisation.
+- **chore(deploy)**: `deploy-mainnet.sh` affiche le profil déclaré dans la
+  config déployée et rappelle qu'au premier démarrage `closed_loop` est écrit au
+  DAG (45 j pour en sortir) — l'engagement est visible avant de continuer.
+- **refactor(server)**: `AppState::is_coordinator()` remplace six copies du même
+  test (`tasks.rs`, `distribute.rs`, `inflation.rs`, `coordinator.rs`,
+  `milestone.rs`, `fee_accumulation.rs`).
+- **feat(api)**: code stable **`3073` `FeatureForbidden`** (403, message public
+  explicite : le profil est une propriété publique du réseau). Renvoyé par
+  `POST /admin/governance/propose` et `POST /admin/config` pour une mise à jour
+  interdite par le profil. `GET /v1/config` expose `launch_profile` et `features`.
+- **chore(config)**: `[launch] profile = "closed_loop"` dans
+  `config.mainnet.toml`, `config.prod.template.toml`, `pms-config-user.toml` ;
+  `profile = "open"` dans les configs testnet (le passage du testnet en boucle
+  fermée reste une décision de l'opérateur).
+- **DAG_VERSION 3.27.0 → 3.28.0** (MINOR, pas de wipe, upgrade coordonné),
+  **API_VERSION 56 → 57**. CURRENT_VER inchangé (17) : les champs sont
+  `#[serde(default)]`, une config antérieure se relit en `open`.
+- **test**: `launch.rs` (5 tests dont les 5 règles de démarrage),
+  `runtime.rs` (3), `governance_policy.rs` (goldens 0 / 45 j / 15 j),
+  `pms-core/tests/governance_timelock_test.rs` (2, consensus sans handler),
+  `pms-server/tests/launch_profile_guard.rs` (5, vrai `enforce_launch_profile`
+  et vrai routeur). Les trois gardes (invariant, refus à l'annonce au consensus,
+  refus `3073` du handler) ont chacune été neutralisées pour voir leurs tests
+  rouges.
+- **test(e2e)**: `scripts/e2e-launch-profile.sh` — harnais réutilisable sur le
+  **vrai binaire** (base jetable, ports dédiés) : adoption au premier démarrage,
+  `403/3073` sur `POST /admin/config`, redémarrage conforme, refus de démarrer
+  (exit 1) si le TOML dit `open` contre un DAG fermé ou si `[features]` diverge,
+  et ce refus tombe avant tout API / P2P. Résultat : 8/8 ; avec la vérification
+  de `main.rs` neutralisée, les deux derniers contrôles tombent (6/8).
+- **chore(bin)**: `PMS_NO_BROWSER=1` saute l'ouverture automatique du dashboard
+  dans un navigateur (exécutions headless, CI, harnais).
+- **docs**: nouvelle fiche [[launch-profile]], MOC, renvoi depuis
+  [[restricted-mode]], grille `error-codes.md`.
+
+> **Écart au plan** : le faucet n'est pas un interrupteur (un interrupteur
+> gouverné imposerait un timelock avant chaque chaîne de dev neuve) ; il sera lié
+> au mode réseau et au profil en A3.
+
+### Fixed (phase A3 — l'émission de PMS natif est bornée au consensus)
+
+- **fix(consensus,emission)**: le budget d'émission ne tenait qu'au moment de
+  forger (gate du serveur). Un `Mint` signé par le Coordinator et soumis par
+  `/submit/block` ou le P2P créait du PMS natif sans budget, plafonné seulement
+  par une constante de 1 000 000 par bloc. Désormais `persist_block` applique la
+  règle (`pms-core/src/net_adapter/native_emission.rs`) :
+  - **tous profils** : une voie budgétée est refusée si `mint_enabled = false`
+    (le kill-switch tient au consensus, plus seulement dans le gate) ;
+  - **sous `closed_loop`** : tout mint natif déclare sa voie
+    (`PlainPayload::Mint.claim`, nouveau `MintClaim`). `Baseline` et
+    `TokenConversion` consomment le budget de la période ; `FeeRecycle` ne
+    consomme rien mais ne peut rendre que ce que les frais ont détruit ;
+    `Faucet` et `OnRamp` (interrupteur `fiat_onramp`, interdit) sont refusés ;
+    un mint sans voie est refusé. Invariant tenu : `supply native ≤ supply à
+    l'entrée en boucle + Σ émissions budgétées` (`ClosedLoopSupply`, figé au bloc
+    qui fait entrer en `closed_loop`).
+  - **sous `closed_loop`** : `Reward`, `EncryptedReward` et le `Milestone` qui
+    distribue le pool de frais du store aux nœuds sont refusés.
+- **fix(consensus,emission)**: un verrou dédié des mints natifs (clé réservée de
+  `custodial_mint_locks`) est tenu de la règle jusqu'à l'application du delta
+  UTXO. Reproduit sans lui : huit recyclages parallèles portaient la supply à
+  111–125 pour un plafond de 100 (5 essais sur 5) ; avec, 97 à chaque fois.
+- **fix(contracts)**: un contrat `AccumulateRefund` en PMS natif est refusé au
+  consensus (`ContractRegister`), comme il l'était déjà côté HTTP, et n'est plus
+  honoré à l'évaluation (contrats enregistrés avant le correctif B2).
+- **fix(token)**: sous `closed_loop`, `admin_mint_token` n'ajoute plus la sortie
+  de frais de mint en PMS natif — elle était créée de rien (aucun input ne la
+  payait). Hors `closed_loop`, comportement inchangé (à corriger à part).
+- **refactor(emission)**: la formule du budget et la règle de rollover vivent
+  dans `pms_config::emission_budget` (pur), partagées par le gate et le
+  consensus. Le budget du consensus se calcule sur le plafond (≥ supply en
+  circulation) : un mint honnête passé par le gate n'est jamais refusé.
+- **changed(mint)**: le plafond par bloc de `validate_mint_policy` est
+  `RuntimeConfig::max_mint_per_block` (gouverné, même défaut 1 000 000) au lieu
+  d'une constante `TODO`.
+- **feat(api)**: `POST /admin/onramp` exige `fiat_onramp` (`3073` sous
+  `closed_loop`, nouveau **`3074` `FeatureDisabled`** en `open` éteint).
+  `POST /admin/faucet` est refusé en mode `mainnet` et sous `closed_loop`
+  (nouveau **`3075` `FaucetUnavailable`**). Les
+  blocs du serveur portent leur voie : inflation `Baseline`, voie B
+  `TokenConversion`, distribution des frais `FeeRecycle`, faucet `Faucet`.
+- **fix(simulator)**: le funder tente le faucet ; sur `3075` il finance les
+  agents sur le solde existant du coordinateur au lieu d'échouer.
+- **feat(launch)**: allocation initiale d'un réseau `closed_loop` —
+  `[launch] genesis_supply = "N"`. Sans elle, un réseau neuf restait à 0 PMS
+  pour toujours (budget = % de la supply). Le montant est ENREGISTRÉ DANS LE DAG
+  par l'entrée en boucle (`ConfigUpdate::SetLaunchProfile.genesis_supply` →
+  `RuntimeConfig.genesis_supply`) : tous les nœuds le lisent de là, pas de leur
+  TOML (qui n'est plus qu'une attente vérifiée au démarrage, règle 6). Le
+  Coordinator minte ensuite EXACTEMENT ce montant vers la trésorerie, voie
+  `MintClaim::Genesis` ; le consensus refuse tout autre montant, toute seconde
+  genèse (même après sortie et ré-entrée) et toute genèse après une émission
+  budgétée. Exempte du plafond par bloc SEULEMENT sous `closed_loop` avec des
+  sorties toutes natives. Prouvé en process (2 500 000 en trésorerie, rien au
+  redémarrage, TOML divergent ⇒ refus) et sur le vrai binaire.
+- **fix (revue de A3)** :
+  - les voies budgétées portent leur période (`MintClaim::Baseline { epoch }`,
+    etc., celle réservée par le gate) : le consensus ne dépend plus de
+    l'horloge du nœud pour choisir la période — rejouer l'historique plus tard
+    donne le même résultat. Une période close ou en avance de plus de 5 min
+    (`EPOCH_CLOCK_TOLERANCE_MS`) est refusée ;
+  - le kill-switch exempte SEULEMENT `FeeRecycle` : un mint sans voie n'y
+    échappe plus ;
+  - le verrou des mints natifs est tenu jusqu'à l'insertion dans le DAG et la
+    règle re-vérifie la présence du bloc : une seconde livraison simultanée ne
+    consomme pas le budget deux fois (scénario non reproduit en test, fenêtre
+    fermée par construction) ;
+  - le plafond figé à l'entrée attend un mint natif en cours (même verrou) ;
+  - le bridge déplace le plafond : `BridgeLock` natif le baisse, `BridgeMint`
+    natif le relève — APRÈS la claim anti-replay du bridge (un `BridgeMint`
+    rejoué en parallèle ne relève pas le plafond deux fois) ;
+  - verrou dédié `CoreAdapter::native_mint_lock` (au lieu d'une clé réservée
+    dans `custodial_mint_locks`) ; une seule fonction de règle,
+    `pms_core::net_adapter::closed_loop_admit`, partagée par le consensus et par
+    le pré-contrôle du serveur ; `MintClaim::Faucet` sans période (jamais
+    budgété) ; `AppState::treasury_address()` remplace deux copies ;
+  - la conversion voie B pré-vérifie la règle du consensus
+    (`AppState::closed_loop_admits`, même `admit` sur une copie) AVANT de
+    brûler les tokens ;
+  - le distributeur de frais ne recycle que ce qui tient sous le plafond
+    (`cap_native_outputs`) : des frais en attente au moment d'entrer en boucle
+    restent brûlés au lieu de bloquer la distribution à chaque cycle (sandbox :
+    0.90000029 recyclés pour 0.9000003 de place, supply sous le niveau
+    d'entrée) ;
+  - le faucet redevient disponible en testnet tant que le profil est `open`
+    (refusé en mainnet et sous `closed_loop`, code `3075`).
+- **DAG_VERSION 3.28.0 → 3.29.0** (MINOR, pas de wipe, upgrade coordonné),
+  **API_VERSION 57 → 58**. CURRENT_VER inchangé (17) : nouvel état sous une clé
+  du CF existant `node_fee_pool`, champ `claim` en `serde(default)`.
+- **test**: `pms-config` (`emission_budget` : golden 82.19178082, invariant,
+  budget consensus ≥ gate, round-trip) ;
+  `pms-core/tests/closed_loop_emission_test.rs` (6 tests au `persist_block`
+  réel : voies refusées, budget, recyclage borné, parallélisme, kill-switch,
+  plafond figé + payloads refusés) ; `contract_validation` (refund natif refusé) ;
+  `pms-contracts` (`legacy_native_refund_contract_is_not_honored`) ;
+  `pms-server/tests/closed_loop_emission_http.rs` (vraie inflation comptée par le
+  consensus, codes 3073/3074/3075) ; sandbox
+  `test_closed_loop_emission_end_to_end` (transferts + distribution : supply
+  revenue au niveau d'entrée, jamais au-dessus ; voie B +15 ; mints bruts refusés) ;
+  harnais réel `scripts/e2e-launch-profile.sh` étendu (13/13, genèse
+  comprise). Chaque garde
+  (règle, verrou, refus Reward/Milestone, plafond figé à l'entrée) a été
+  neutralisée pour voir ses tests rouges.
+- **docs**: [[budget-emission]] (règle au consensus), amendement §3.2 de
+  `pms-spec-emission-budget.md`, [[trust-model]] (pouvoir de mint du
+  Coordinator borné sous `closed_loop`), [[launch-profile]], [[simulator]],
+  `error-codes.md` (3074, 3075).
+
+### Added (phase A4 — garde-fous : pas de rachat, pas de chaîne externe, pas de prix)
+
+- **feat(consensus)**: tant que l'interrupteur `fungible_market` est éteint — ce
+  qu'impose `closed_loop` —, un `MarketSettle` ne vend qu'un **item** : un
+  `asset_sold` qui n'est pas une classe SFT enregistrée est rejeté au
+  `persist_block` (`MarketSettle may only sell items …`), y compris en bloc brut
+  ou P2P. Même règle que le handler, dans les deux profils. Fail-closed si la
+  config ou le registre est illisible. Les items se vendent comme avant, royalty
+  comprise. Profil `open` par défaut (interrupteur allumé) inchangé. La config
+  est lue une seule fois par bloc `MarketSettle` (réutilisée pour le frais
+  sponsorisé).
+- **feat(api)**: `POST /v1/market/settle` d'un actif fongible passe par
+  `require_feature(FungibleMarket)` : `403` `3073` sous `closed_loop`, `3074` en
+  `open` si l'interrupteur est éteint.
+- **feat(consensus)**: la destination d'un `BridgeLock` doit être un **autre
+  ledger interne enregistré**, quel que soit le profil
+  (`BridgeLockResolver::is_internal_bridge_destination`, méthode requise,
+  implémentée par `LedgerStoreResolver` sur le registre de ledgers du nœud).
+  Sans registre câblé : rejet. Contrôle fait avant la lecture des inputs ; les
+  trois contrôles du `BridgeLock` sont regroupés en un seul bras. Avant, seul le handler (`BridgeEngine`) vérifiait
+  la destination ; un `BridgeLock` brut signé Coordinator vers un identifiant
+  inconnu passait le consensus, sans contrepartie possible pour les fonds.
+- **feat(types)**: `PlainPayload::value_reach()` → `ValueReach::{WithinLedger,
+  OtherInternalLedger}`, match exhaustif sans joker sur les 35 variantes : seuls
+  `BridgeLock` / `BridgeMint` atteignent un autre ledger (interne) ; une future
+  variante de paiement sortant ne compile pas sans être classée. La doc de
+  `PlainPayload` énonce que les soldes ne sont pas rachetables.
+- **docs**: les interrupteurs `binding_votes` / `weighted_votes` sont déclarés
+  sans code de vote existant (tout futur vote passera par eux) ;
+  [[launch-profile]] (section « Ce que la monnaie ne fait pas », ligne faucet
+  corrigée : disponible en testnet tant que le profil est `open`), [[bridge]],
+  [[marketplace-royalty]].
+- **DAG_VERSION 3.29.0 → 3.30.0** (MINOR, deux règles de consensus nouvelles,
+  upgrade coordonné), **API_VERSION 58 → 59** (`/v1/market/settle` peut renvoyer
+  `3073`/`3074`). CURRENT_VER inchangé (17).
+- **test**: `pms-types-payload/tests/closed_loop_guards.rs` (classification,
+  démurrage `None` par défaut pour tokens et classes SFT) ; sandbox
+  `test_closed_loop_market_items_only_and_internal_bridge` (vrai moteur : item
+  vendu sous `closed_loop`, token fongible refusé en `3073` sans mouvement de
+  solde, même vente en bloc brut rejetée avec sa raison, `BridgeLock` vers un
+  ledger inconnu rejeté).
+- **docs(rustdoc)**: deux liens de doc cassés corrigés (`pms-types-payload` :
+  `NftMetadata` ; `pms-interface` : `[DEPRECATED]` échappé) —
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` passe sur les crates touchées.
+- **test**: `activity_bridge_lock_in_appears` câble désormais un registre de
+  ledgers (le `BridgeLock` vers `side-ledger` est refusé sans). Chaque garde
+  (marché, destination du bridge) a été neutralisée pour voir le test sandbox
+  rouge : sans la garde du bridge, un `BridgeLock` vers `some-outside-chain` est
+  **accepté** (`202`).
+
+### Added (phase A5a — qui lit quoi sous `closed_loop`)
+
+- **feat(api,security)**: sous `closed_loop`, la lecture n'est plus publique.
+  Chaque route de lecture a une classe (`api::read_gate::ReadClass`), posée une
+  seule fois dans `build_ledger_scoped_routes` / `build_api_router` par
+  `closed_loop_read_gate` — donc identique sur `/l/{id}/*`. Profil lu sur le
+  main, **fail-closed** (illisible ⇒ `closed_loop`). En profil `open`, rien ne
+  change.
+  - **publiques** : `/livez`, `/live`, `/healthz`, `/ready`,
+    `/v1/governance/{pending,history}`, `/v1/acceptors` ;
+  - **clé API** (`1001` sans, `1002` inconnue) : tout le reste — supply,
+    config, version, tokens, SFT, sponsor, dag status/tips, estimate-fee,
+    nodes, peers, ledgers, bridge, coordinator info, NFT par id, `…/prepare` ;
+  - **registre brut** — `/v1/blocks/{id}`, `/v1/blocks/range`,
+    `/v1/transaction/{id}`, `/blocks/stream`, `/v1/history/{plain,encrypted}` :
+    nouveau scope d'opérateur **`ledger_read`** (`403/1040` sinon). Il s'ajoute
+    au scope de la route ; le joker `"*"` (scope par défaut d'une clé neuve) ne
+    le contient pas (`api_keys::has_ledger_read`). C'est ce qui garde un
+    `MarketSettle` hors de vue des tiers ;
+  - **données d'une adresse** — `/v1/wallet/{a}/{utxos,nfts,activity,
+    activity/stream}`, `/v1/activity/stream?addresses=`, `/v1/balance`,
+    `/wallet/{balance,history}`, `/v1/tx/prepare` (le brouillon renvoie les
+    UTXOs de l'expéditeur) : `ledger_read`, ou une clé API **plus la preuve du
+    propriétaire** — en-têtes `X-PMS-Owner-{Pubkey,Ts,Sig}` sur
+    `owner_read_signing_message` (réseau, méthode, chemin + query **tels
+    qu'envoyés**, SHA-256 du corps, pubkey, ts). Fenêtre ±5 min ; une preuve ne
+    sert qu'une fois (cache indexé par le message signé, pas par la signature
+    ECDSA malléable) ; la clé doit contrôler CHAQUE adresse désignée (chemin,
+    `addresses=` — toutes ses occurrences —, `address`, `public_key_hex`,
+    `bech32_addr`, `from`). Nouveau code **`1060` `OwnerProofRequired`** (401) ;
+    `4001` signature, `4002` périmée ou rejouée, `1050` clé étrangère.
+- **feat(api)**: le store de clés vide du mode Dev (qui laisse tout passer en
+  `open`) n'ouvre aucune lecture gardée sous `closed_loop` : seul le token admin
+  ou une vraie clé passe.
+- **refactor(api)**: `middleware::authenticate_api_key` est la source unique de
+  l'authentification par clé ; `require_api_key` pose son `ReadPrincipal` en
+  extension, que la garde relit sans ré-authentifier.
+- **fix(api)**: `/l/{id}/*` transmet l'URI envoyée (`OriginalUri`) au routeur
+  interne — la preuve signe le chemin que le client a réellement envoyé.
+- **fix (revue de A5a)** :
+  - `/v1/nft/transfer/prepare` re-chiffrait les métadonnées de N'IMPORTE QUEL
+    NFT vers une clé X25519 choisie par l'appelant, pour toute clé API. Le
+    handler exige désormais que `from_address` soit le propriétaire actuel
+    (`403/1050`, dans les deux profils) ; sous `closed_loop`, la preuve doit en
+    plus couvrir `from_address`. `/v1/nft/{id}` (propriétaire d'un token, la
+    recherche inverse d'une route d'adresse) passe en classe registre brut ;
+  - le flux `/v1/wallet/{a}/activity/stream?x25519_sk_hex=…` émettait chaque
+    enveloppe chiffrée indéchiffrable du ledger, soit le fil global des blocs
+    chiffrés : il n'émet plus que celles qui concernent l'adresse ;
+  - le cache anti-rejeu est partitionné par clé API (20 000 preuves par clé) :
+    une clé ne peut plus le saturer pour toutes les autres. Avance maximale
+    d'une preuve : 1 min (5 min dans le passé) ;
+  - un TOML `[launch] profile = "closed_loop"` garde les lectures avant que le
+    DAG l'ait adopté (suiveur pas encore synchronisé, config absente = `open`) ;
+  - `/debug/slow` exige une clé sous `closed_loop` ; le CORS de l'engine
+    autorise les en-têtes de preuve.
+- **API_VERSION 60 → 61**. DAG_VERSION et CURRENT_VER inchangés (aucune règle
+  de consensus, aucun schéma).
+- **test**: `pms-server/tests/closed_loop_reads.rs` (4 tests, vrai routeur et
+  vraies clés : codes exacts, rejeu, preuve d'un autre chemin, clé étrangère,
+  sujet caché dans le corps ou dans une query multi-adresses, profil `open`
+  inchangé, store Dev vide). Garde neutralisée ⇒ 3 tests sur 4 rouges. Sandbox
+  `test_closed_loop_reads_over_http` (vrai serveur TCP, clé créée par
+  `/admin/api-keys`, `/l/eden/…` : preuve signée sur le chemin interne
+  refusée `4001`, bonne preuve → 7 EDN sur eden, 10 PMS sur main). Les helpers
+  de solde de la sandbox (`get_balance`, `get_supply`, `get_utxos`,
+  `get_utxo_refs`) lisent au token opérateur. Harnais réel
+  `scripts/e2e-launch-profile.sh` étendu (lectures A5 sur le vrai binaire).
+- **docs**: [[launch-profile]] (section « Qui lit quoi »),
+  [[api-key-authentication]] (scope `ledger_read`), `error-codes.md` (`1050`,
+  `1060`), [[trust-model]] (vérifiable publiquement en `open` seulement),
+  [[payment-rail-integration]].
+
+### Added (phase A5b — le P2P n'est plus une seconde voie de lecture)
+
+- **fix(p2p,security)**: le `Hello` n'était pas signé (`node_id` simplement
+  déclaré), un `HelloAck{ok:true}` envoyé sans `Hello` suffisait à passer la
+  poignée de main, et toute socket entrante recevait les blocs diffusés, même
+  avant la poignée de main, jusqu'au timeout d'inactivité (60 s). Le serveur
+  TLS P2P n'exige pas de certificat client (pas de mTLS, contrairement à ce
+  que disait [[p2p-network]]).
+- **feat(p2p)**: preuve de possession de la clé de nœud.
+  `Hello.wants_auth` (`serde(default)`) demande au pair un
+  `NetMsg::HelloAuth { sig }` : sa signature sur
+  `server::p2p_auth_message(network_id, nonce de NOTRE Hello, son node_id,
+  NOTRE node_id)` — défi frais par connexion, vérifieur désigné, preuve
+  mutuelle. **Le dialer prouve le premier** ; le côté entrant ne signe
+  qu'après avoir vérifié la preuve du dialer. Revue de A5b : sans cet ordre ni
+  le vérifieur dans le message, un nœud autorisé signait le défi de n'importe
+  quel pair entrant et servait d'oracle — un attaquant relayait le défi d'une
+  victime et s'y faisait passer pour lui (test `a_relayed_proof_is_useless`,
+  rouge avec l'ancien ordre). Au plus 2 vérifications de preuve par
+  connexion (anti-DoS ECDSA) ; le statut `closed_loop` est relu au plus une
+  fois par seconde côté P2P (un passage en boucle fermée s'applique aux pairs
+  ≤ 1 s plus tard ; au démarrage, le TOML le couvre). Sous `closed_loop` (DAG du main,
+  ou TOML qui l'attend — `Server::expect_closed_loop`, posé par `bin/main.rs` ;
+  illisible ⇒ oui) : la clé doit figurer dans le nouveau
+  **`[p2p] allowed_node_keys`** (`HelloAck{ok:false, "node key not allowed"}`
+  sinon), la poignée de main ne s'achève que sur une preuve valide, une liste
+  vide refuse tout pair (fail-closed), et un pair non prouvé qui envoie autre
+  chose que `Ping`/`Pong` est déconnecté — y compris si le profil change
+  après sa connexion.
+- **fix(p2p)** (tous profils): aucune diffusion à un pair avant sa poignée de
+  main (`PeerState::{handshaked, authenticated}`,
+  `receives_broadcasts`) ; avant la poignée de main, le délai de lecture est
+  le délai de handshake (1,5 s).
+- **feat(interface)**: `NetDagAdapter::closed_loop_status` (défaut
+  `Ok(false)`, implémenté par `CoreAdapter` sur la config de son store).
+- **compat**: en profil `open`, la poignée de main historique (sans
+  `wants_auth`, ni preuve) est inchangée ; un nœud ancien qui reçoit
+  `HelloAuth` n'y voit qu'une ligne non parsée (tolérée). `Hello.proto` reste
+  `1` et `Network.protocol_version` n'est **pas** bumpé : il est aussi porté
+  par chaque bloc (`WireMeta`) et le changer invaliderait l'historique ; le
+  changement de message est additif.
+- **chore(config)**: `allowed_node_keys = []` documenté dans
+  `config.mainnet.toml` et `config.prod.template.toml` (Coordinator seul :
+  aucun pair, c'est voulu).
+- **résidus connus (hors A5b)** : le listener TLS ne consulte pas
+  `strict_whitelist` (IP) ; `max_connections` n'est pas réellement appliqué
+  (permis relâché dès les tâches lancées) ; l'état des pairs est indexé par
+  `SocketAddr` (deux connexions vers la même adresse partagent une entrée) ;
+  `GetBlocks` ne plafonne pas le nombre d'ids servis — tous antérieurs, à
+  traiter avec B7.
+- **test**: `pms-server/tests/p2p_closed_loop.rs` (8 tests, vrai `Server::run`
+  sur TCP et RocksDB, entrée en `closed_loop` par un `ConfigUpdate` brut signé
+  Coordinator, clients bruts message par message). `p2p_auth_required`
+  neutralisé ⇒ 4 tests sur 6 rouges (les deux autres prouvent ce qui vaut dans
+  tous les profils). Nouveau helper testkit `spawn_node_rocks_with_p2p`
+  (config `[p2p]` imposée).
+- **docs**: [[p2p-network]] (authentification, correctif mTLS, `HelloAuth`),
+  [[launch-profile]].
+
+### Fixed (phase A5c — le gateway ne sert plus de données lui-même)
+
+- **fix(gateway,security)**: `/v1/tips`, `/v1/utxos/{a}`, `/v1/blocks/{id}`,
+  `/submit/block` et `/v1/config` étaient servies par le gateway via
+  `/internal/*`, **sans transmettre aucun en-tête** : pointé sur le port
+  interne (sans auth), il donnait à n'importe qui les UTXOs d'une adresse et
+  les blocs bruts, hors de toute garde ; pointé sur le port public (compose
+  actuels), ces routes répondaient 502. Retirées : elles passent par le
+  fallback vers les routes publiques de l'engine, derrière ses gardes
+  (`/v1/blocks/{id}`, `/submit/block`, `/v1/config` à l'identique ; UTXOs :
+  `/v1/wallet/{a}/utxos` ; tips : `POST /v1/dag/tips`).
+- **fix(gateway)**: le fallback refuse (`404`, sans appel amont) `/internal/*`
+  et tout chemin à segment `.`/`..` ou encodé (`%2e`, `%2f`) — revue de A5c :
+  le fallback proxifiait aussi `/internal/*`, ouvert à tous avec
+  `docker-compose.vps.yml` (`ENGINE_URL` = port interne). Test
+  `internal_api_is_never_proxied` (l'engine compte ses requêtes : une seule,
+  `/v1/supply`, l'atteint).
+- **fix(gateway)**: `FORWARDED_HEADERS` transmet `X-Admin-Token` et la preuve
+  `X-PMS-Owner-{Pubkey,Ts,Sig}` ; le CORS restreint autorise `X-API-Key` et ces
+  en-têtes. Sans eux, aucune lecture d'adresse ne passait le gateway sous
+  `closed_loop`.
+- **chore(scripts)**: `verify_vps.sh`, `docker_test.sh` sondent
+  `/v1/governance/pending` (public dans tous les profils) au lieu de
+  `/v1/tips`.
+- **test**: `gateway_keeps_closed_loop_reads_gated` — le VRAI `build_app`
+  devant le VRAI routeur engine en `closed_loop` servi sur TCP : `1001`,
+  `1040`, `1060` transmis, alias UTXO retiré (`404`), preuve de propriétaire
+  traversant le proxy (`200`).
+- **docs**: [[gateway]].
+
+### Changed (revue `/simplify` de A5)
+
+- **refactor(api)**: cache anti-rejeu à plat (unicité en O(1) toutes clés
+  confondues, compteur par clé, purge des expirées toutes les 30 s au lieu d'un
+  balayage par requête) ; la garde reprend le `ReadPrincipal` posé par
+  `require_api_key` sans le cloner et n'authentifie plus en copiant les
+  en-têtes ; `LEDGER_READ_SCOPE` vit dans `api_keys` (une seule constante) ;
+  les lectures globales (nœuds, pairs, ledgers, bridge, debug) sont sous UNE
+  garde — une route ajoutée au groupe en hérite.
+- **refactor(p2p)**: une seule prise en charge de `HelloAuth` (avant comme
+  après la poignée de main).
+- **refactor(gateway)**: noms des en-têtes de preuve partagés entre le forward
+  et le CORS ; `EngineClient::post` et la dépendance `pms-wire`, devenus
+  morts, retirés. `nft/transfer/prepare` d'un token inconnu rend `404/3040`.
+- **docs(rustdoc)**: `api_keys::resolve_scope` (bloc `text`), lien privé de
+  `read_gate`. `pms-server` garde 10 liens cassés antérieurs, hors A5.
+- **non retenu** : passer l'attente `closed_loop` du TOML à `Server::new`
+  (≈ 15 sites d'appel), un amont distinct pour la santé du gateway, des
+  helpers testkit communs aux tests A5, un helper de hachage partagé avec
+  `/v1/register` et le bridge — à reprendre hors de cette phase.
+
+### Fixed (les ledgers custom suivent `closed_loop` — trou commun à A3 et A4)
+
+- **fix(launch)**: les règles `closed_loop` du consensus lisent le profil dans la
+  config de CHAQUE ledger, et un ledger custom restait en `open` quand le main
+  entrait en boucle fermée. Un bloc brut signé Coordinator sur `/l/{id}/…`
+  échappait donc au budget d'émission (A3) — puis le bridge portait ce PMS vers le
+  main en relevant son plafond — et à la règle « items seulement » du marché (A4).
+  Reproduit en sandbox : sur eden encore ouvert, un mint natif brut sans voie est
+  accepté (`202`).
+- **fix(launch)**: chaque ledger porte désormais son profil dans **son propre
+  DAG** (pas de lecture du main au consensus, qui rendrait le rejeu d'un suiveur
+  dépendant de l'état courant d'un autre ledger). Le Coordinator fait entrer
+  chaque ledger custom en `closed_loop` par proposition `Constitution` + enact sur
+  ce ledger (`launch_guard::sync_ledger_profiles` / `align_ledger_profile`, même
+  helper `enter_closed_loop_by_governance` que l'adoption du main) : au
+  démarrage (refus de démarrer si un ledger ne peut pas suivre), dès que le profil
+  du main change — nouvel événement `PmsEvent::LaunchProfileChanged`, émis par
+  `CoreAdapter::note_launch_profile_change`, le point unique de TOUS les chemins
+  (`ConfigUpdate` brut, enact, synchro), donc sans fenêtre —, à la création d'un
+  ledger (`POST /admin/ledgers/create` renvoie `ledger.launch_profile`, `500` si
+  l'alignement échoue), et en reprise toutes les 30 s (événement perdu, échec à
+  retenter). Une seule tâche, `spawn_ledger_profile_sync_task` (Coordinator
+  seulement, en pause sous read-only, spawnée dans `serve.rs` et les deux sites de
+  la sandbox), écoute l'événement et le minuteur. Un suiveur ne forge rien et
+  attend la synchro.
+- **fix(consensus)**: sous `closed_loop`, un mint `Genesis` n'est admis que sur le
+  ledger main (`CoreAdapter::is_main_ledger`) : un `SetLaunchProfile` brut avec
+  `genesis_supply` sur un ledger custom n'ouvre plus de mint hors budget.
+  L'identité du ledger est donnée à l'adapter à sa construction
+  (`NetDagAdapter::set_ledger_id`, appelé par `LedgerInstance::bootstrap` avant
+  tout bloc), indépendamment du câblage du bridge.
+- **refactor(api)**: `AppState::for_ledger` construit l'état ciblant un ledger
+  custom ; le routage `/l/{id}/*`, le distributeur de frais et l'alignement
+  l'utilisent (le distributeur en avait une copie manuscrite).
+  `pms_config::MAIN_LEDGER_ID` remplace le littéral `"main"` sur ces chemins
+  (`tasks.rs`, `state.rs`, `LedgerManager::default_ledger`).
+- **docs**: [[launch-profile]] (section « Ledgers custom »), [[budget-emission]]
+  (plafond et budget par ledger, genèse sur le main ; la description du verrou
+  natif, périmée depuis A3, est corrigée), [[multi-ledger]].
+- **DAG_VERSION 3.30.0 → 3.31.0** (MINOR, règle de genèse), **API_VERSION 59 →
+  60**. CURRENT_VER inchangé (17).
+- **test**: `genesis_is_refused_outside_the_main_ledger` (pms-core : même bloc
+  refusé sur eden, accepté sur main) ; sandbox
+  `test_custom_ledgers_follow_closed_loop` (eden ouvert accepte le mint brut ;
+  après l'entrée du main PAR UN BLOC BRUT, eden est `closed_loop` dans son propre
+  historique de gouvernance, son mint brut sans voie et sa vente fongible brute
+  sont refusés ; un ledger créé ensuite naît `closed_loop`) et
+  `test_boot_guard_aligns_a_ledger_left_open` (ledger ajouté sans alignement sous
+  un main fermé : le vrai `enforce_launch_profile` l'aligne, un second passage ne
+  forge rien). L'émission de l'événement a été neutralisée pour voir le premier
+  test rouge (eden reste `open`). La sandbox garde son `AppState`
+  (`Sandbox::state`) ; ses helpers `tips_on` / `submit_wire_block(ledger, …)` /
+  `submit_raw_plain_on` visent un ledger custom.
+- **docs(rustdoc)**: liens de doc cassés corrigés dans `pms-event` (URLs nues),
+  `pms-config` (`[rocks]`/`[network]`, lien vers un module privé) — ces crates
+  passent `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`. `pms-core` et
+  `pms-server` gardent une dette rustdoc antérieure (≈ 25 liens, hors de ce
+  changement).
+
+### Added (phase A6 — limites de transfert gouvernées)
+
+- **feat(consensus)**: trois limites de transfert **par adresse** (identité
+  d'adresse : formes hex et bech32m confondues), chacune facultative, appliquées
+  dans `persist_block` — donc aussi aux blocs bruts de `/submit/block` et aux
+  blocs reçus d'un pair :
+  - plafond par transfert, par actif (`max_native_per_transfer`,
+    `max_asset_per_transfer`) ;
+  - nombre de transferts par **jour du DAG** (`max_transfers_per_day`) ;
+  - délai d'une adresse neuve (`new_address_cooldown_days`) : créditée pour la
+    première fois le jour `D`, elle ne peut rien envoyer avant `D + n`.
+  Sont des transferts : `TxUtxo` clair ou chiffré (le consensus lit
+  l'émetteur dans le delta UTXO fourni par le handler), `MarketSettle`
+  (l'acheteur envoie le prix, le vendeur l'item), `SponsorDeposit`, `BridgeLock`
+  (`transfer_limits::is_transfer`, `match` exhaustif sans joker). Rendu de
+  monnaie, frais brûlés et destinataires exemptés ne comptent pas. Exemptés
+  d'office : clé Coordinator courante, adresses de frais du protocole,
+  accepteurs inscrits ; plus la liste gouvernée `exempt`. Inerte tant
+  qu'aucune limite n'est posée : rien n'est lu ni écrit.
+- **feat(consensus)**: nouveau payload `PlainPayload::ChainDay { day }`
+  (Coordinator seulement) — le **jour du DAG**. Un bloc ne porte pas
+  d'horodatage signé : compter les transferts sur l'horloge du nœud ferait
+  rejeter par un suiveur qui rattrape l'historique des blocs que le Coordinator
+  a acceptés. Le jour est strictement croissant et jamais en avance de plus de
+  5 min sur l'horloge du validateur (personne ne l'avance plus vite que le temps
+  réel). Sans `ChainDay`, les compteurs s'accumulent : plus strict, jamais plus
+  lâche. Tâche `spawn_chain_day_task` (Coordinator, en pause sous read-only,
+  spawnée dans `serve.rs` et les deux sites de la sandbox) : forge le jour UTC,
+  une minute au plus après minuit, sur chaque ledger dont les limites en
+  dépendent.
+- **feat(config,governance)**: `RuntimeConfig.transfer_limits`
+  (`TransferLimits`, défaut « aucune limite ») et
+  `ConfigUpdate::SetTransferLimits`, palier **Policy** : poser ou baisser une
+  limite, allonger le délai, retirer une exemption = instantané ; relever,
+  retirer, raccourcir, ajouter une exemption = 15 jours. Depuis « aucune
+  limite », toute config (exemptions comprises) est un resserrage.
+- **feat(boot)**: `[launch.limits]` (clés inconnues refusées). Premier démarrage
+  sur un DAG sans limite : le Coordinator les écrit (proposition Policy au
+  timelock nul + enact) et ajoute ses propres adresses aux exemptions (nœud,
+  trésorerie, shards, adresses de frais — `coordinator_owned_addresses`). Ensuite
+  le DAG doit les égaler, **dans les deux sens** — plus lâche ou plus strict,
+  le TOML fait refuser le démarrage : un fichier n'annule pas une décision de
+  gouvernance au redémarrage (`limits_adoption`, règle 7 de
+  `check_launch_expectations`). La garde de démarrage adopte désormais profil
+  puis limites, une étape à la fois.
+- **feat(storage)**: CF `transfer_limits` à trois espaces de clés (jour du DAG,
+  compteurs `jour ‖ identité`, premier crédit) — un CF au lieu des deux prévus,
+  pour ne pas payer deux jeux de memtables par ledger. Écrit dans le
+  `WriteBatch` du bloc (`BlockWrite.transfer_limits`, valeurs absolues) ; un
+  `ChainDay` purge d'un `delete_range` les jours révolus. **CURRENT_VER 17 →
+  18** (`mig_17_to_18`, additif).
+- **feat(core)**: autorité RAM (`TransferLimitState` : jour, compteurs du jour,
+  premiers crédits récents ; RocksDB au redémarrage et hors cache). Vérification
+  AVANT toute consommation irréversible (claims des inputs, anti-rejeu bridge
+  et custodial, plafond natif du bridge) : un refus ne laisse rien à défaire.
+  Tout bloc à delta UTXO prend le verrou du jour en lecture, PUIS lit la config,
+  et le tient jusqu'après son `apply_diff` ; un transfert y ajoute les verrous
+  de ses identités imputées (64, pris dans l'ordre). Un `ChainDay` et
+  l'instantané d'activation du délai prennent le verrou en écriture.
+  **Instantané d'activation** : quand une config fait passer le délai de 0 à
+  `n`, chaque identité qui détient un solde est notée ancienne (jour 0), lue
+  dans les caches de solde (`ShardedUtxoSet::holder_addresses`, complets) —
+  sans lui, une poussière envoyée à un ancien porteur lui imposait le délai.
+  `NetDagAdapter::chain_day`. Métrique `pms_transfer_limit_rejections_total`.
+- **feat(api)**: code stable **`5040` `TransferLimitExceeded`** (429, message
+  public vague « Transfer limit reached » : laquelle a joué, et l'âge de
+  l'adresse, restent internes) sur `/submit/block`, `/v1/wallet/tx/send`,
+  `/v1/wallet/send-simple`, `/v1/market/settle`
+  (`ApiError::from_consensus_rejection`, `ApiError::into_json_reply`).
+  `GET /v1/config` expose `transfer_limits` quand elles sont posées.
+- **chore(config)**: `[launch.limits]` prudentes dans `config.mainnet.toml`,
+  `config.prod.template.toml`, `pms-config-user.toml` (10 000 PMS par transfert,
+  100 transferts/jour, 1 jour de délai), à revoir avant le premier démarrage.
+- **fix(tests)**: `multi_ledger_test`, `bridge_test`, `bridge_e2e_test` ne
+  compilaient plus depuis A5b (`P2pConfig` littéral sans `allowed_node_keys`) :
+  `..P2pConfig::default()`.
+- **DAG_VERSION 3.31.0 → 3.32.0** (MINOR, pas de wipe ; upgrade coordonné avant
+  de poser une limite), **CURRENT_VER 17 → 18**, **API_VERSION 61 → 62**.
+- **test**: `pms-config` (sens, adoption, TOML, règle 7, goldens 0 ms / 15 j du
+  palier), `pms-core` unitaires (`outflows` : paiement, `MarketSettle`,
+  co-dépense ; `admit` : plafond, délai, compte, remise à zéro),
+  `pms-core/tests/transfer_limits_test.rs` (vrai `persist_block`, RocksDB :
+  plafond et état inchangé, relèvement brut refusé, compte suivant `ChainDay`
+  et `ChainDay` qui recule / se répète / anticipe refusés, purge persistée,
+  délai d'adresse neuve, exemptions, chemin chiffré, 8 transferts concurrents
+  pour 3 permis ⇒ exactement 3, poussière sur un ancien porteur sans effet —
+  rouge sans l'instantané), `pms-server/tests/transfer_limits_http.rs`
+  (vraie garde de démarrage, vraie `chain_day_tick`, `/admin/config`,
+  `/submit/block` → `429/5040`). Règle neutralisée ⇒ 5 tests de consensus sur 7
+  rouges ; verrous d'identité neutralisés ⇒ 4 à 8 transferts acceptés au lieu
+  de 3.
+- **docs**: nouvelle fiche [[transfer-limits]], MOC, [[launch-profile]],
+  `error-codes.md` (5040), [[block-payloads]] (`ChainDay`), [[storage-rocksdb]]
+  (CF `transfer_limits`).
+
+- **fix (revue de A6)** : l'ancienneté d'une adresse était lue dans
+  `address_index`, qui suit le cache LRU (évictions, reconstruction au
+  démarrage) : verdict différent d'un nœud à l'autre, et un ancien porteur
+  hors cache recevant une poussière se voyait imposer le délai → remplacé par
+  l'instantané d'activation. La vérification était placée après les
+  anti-rejeux bridge/custodial et l'ajustement du plafond natif du bridge, non
+  défaits en cas de refus → déplacée avant. Un TOML plus strict que le DAG
+  défaisait silencieusement un relèvement enacté par la gouvernance → refus de
+  démarrer. Un input disparu entre la validation et la vérification renvoyait
+  `5040` → message sans préfixe de limite. Les transferts de NFT restent hors
+  périmètre (pas de monnaie déplacée ; une vente passe par `MarketSettle`).
+- **perf (mesure)**: bench `bench_transfer_limit_overhead` (release, 20 000
+  transferts parallèles par `persist_block`, jusqu'à la file de persistance) :
+  limites éteintes ≈ 33 900 tx/s en moyenne de 3 runs, les trois limites
+  actives (pire cas : un premier crédit par transfert) ≈ 32 800 tx/s, soit
+  ≈ −3 % dans un bruit de ±8 % entre runs. L'écriture RocksDB de fond n'est pas
+  mesurée ici.
+
+- **refactor (revue `/simplify` de A6)** :
+  - un état des limites illisible (RocksDB, config, montant) refuse toujours le
+    bloc mais sans le préfixe de limite : plus de `429/5040` ni d'incrément de
+    `pms_transfer_limit_rejections_total` sur une panne
+    (`TRANSFER_LIMIT_STATE_UNAVAILABLE`, test `only_transfer_limits_map_to_5040`) ;
+  - le compteur du jour ne lit plus RocksDB pour une adresse absente de la RAM
+    une fois qu'un `ChainDay` a été appliqué par le processus (RAM complète
+    pour ce jour) ; les exemptions par accepteur sont mémoïsées par bloc ;
+  - `ChainDay` forgé par `market::forge_persist_plain` (plus de copie) ;
+    `CHAIN_DAY_CLOCK_TOLERANCE_MS` = `EPOCH_CLOCK_TOLERANCE_MS` ;
+    `demurrage::DAY_MS` = `pms_config::DAY_MS` ; `counter_key` réutilise
+    `counter_day_start` ; doc de `mig_16_to_17` remise en place.
+  - non retenu : un `PutResult` typé pour les limites au lieu du préfixe (touche
+    tous les `match` du moteur — `internal_api`, `consolidation` et le
+    `BridgeEngine` gardent leur mapping générique) ; garder en RAM les
+    identités anciennes (mémoire ∝ porteurs) ; regrouper les atomiques des deux
+    voies d'application de config (motif `was_closed` existant de A3) ;
+    déplacer le harnais `Engine` des tests de consensus dans `pms-testkit`
+    (A8) ; les exemptions automatiques du Coordinator ne sont ajoutées qu'à
+    l'amorçage TOML (une proposition manuelle les liste explicitement).
+- **test(e2e)**: `scripts/e2e-launch-profile.sh` étendu sur le vrai binaire —
+  `[launch.limits]` écrit au DAG avec les adresses du Coordinator exemptées,
+  `ChainDay` du jour écrit au démarrage, redémarrage sans réécriture, TOML plus
+  lâche refusé avant tout réseau : **24/24**.
+
+> **Écarts au plan** : (1) le plan supposait un « horodatage de bloc » qui
+> n'existe pas — d'où `ChainDay` ; (2) un CF au lieu de deux ; (3) le délai
+> d'adresse neuve se compte en jours du DAG (pas en secondes) ; (4) les ledgers
+> custom ne sont pas amorcés par `[launch.limits]` (gouvernance par ledger).
+> **Limite connue** : deux blocs frères persistés par un suiveur dans un autre
+> ordre que le Coordinator, de part et d'autre d'un `ChainDay`, pourraient être
+> comptés sur des jours différents ; un suiveur ne voit pas les payloads
+> chiffrés — même classe que la validation chiffrée elle-même.
+
+### Added (phase A7 — la page publique et les docs disent ce que fait le code)
+
+- **docs**: nouvelle page publique **`docs/CLOSED_LOOP.md`** (anglais simple,
+  sans affirmation juridique) : ce qu'on peut faire sous `closed_loop`, ce que
+  le moteur refuse et avec quel code, les 7 interrupteurs, comment le profil
+  tient (DAG, 45 j de préavis pour sortir, refus de démarrer, `ConfigUpdate`
+  brut resserrant seulement, ledgers custom), la borne de l'émission, qui lit
+  quoi, les limites de transfert, ce que le profil ne change PAS (un seul
+  opérateur, gel / saisie / inversion, surface custodiale, règles appliquées
+  par le logiciel que l'opérateur exécute, vérification réservée aux détenteurs
+  d'une clé `ledger_read`) et comment vérifier. Lien depuis `README.md`.
+- **test(docs)**: `crates/pms-config/tests/closed_loop_doc.rs` (3 tests) —
+  échoue si la page emploie un vocabulaire de placement ou juridique (listes
+  `BANNED_WORD_STARTS` / `BANNED_PHRASES` ; le détecteur est sondé sur 10
+  formes, dont une expression coupée par un retour à la ligne), si un interrupteur de `Feature::ALL` manque au tableau ou y porte
+  un autre statut que `Feature::forbidden_by_closed_loop`, ou si un fichier cité
+  n'existe plus. Chacune des trois gardes a été vue rouge (mot interdit
+  ajouté, `game_settlement` marqué interdit, chemin renommé), puis verte.
+- **fix(storage,ledger)**: `[rocks] checkpoint_interval_secs` n'était lu
+  nulle part : `LedgerInstance::bootstrap` passait `None` à
+  `RocksStore::from_shared_db`, donc l'engine faisait un checkpoint toutes les
+  24 h quel que soit le TOML (`config.{mainnet,testnet}.toml` déclarent 3600).
+  La valeur est maintenant transmise par `LedgerManager` (démarrage et
+  `add_ledger`). Le défaut a une seule source,
+  `pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS` (24 h, utilisé par les deux
+  constructeurs de `RocksStore`) ; la rétention est nommée (`CHECKPOINTS_KEPT`
+  = 3). **Effet au déploiement** : un engine testnet/mainnet passe de 1 à 24
+  checkpoints par jour (liens physiques RocksDB, 3 gardés). Test
+  `checkpoint_interval_from_settings_reaches_every_store` (pms-ledger), vu rouge
+  avec le `None` remis (86400 s au lieu de 3600 s).
+- **test(docs)**: `crates/pms-server/tests/doc_versions.rs` compare le tableau
+  « Versions » du MOC à `CARGO_PKG_VERSION`, `CURRENT_VER`, `DAG_VERSION` et
+  `API_VERSION` (vu rouge sur une valeur périmée). La copie des numéros dans
+  `storage-rocksdb` est remplacée par un renvoi au MOC.
+- **docs(trust-model)**: la section « Backups » annonçait un cron quotidien à
+  03:00 UTC, un volume séparé et 30 jours de rétention. Le code fait un
+  checkpoint toutes les `checkpoint_interval_secs` (1 h en testnet/mainnet
+  depuis le correctif ci-dessus, 24 h si absent ; toujours 24 h avant 0.35.0),
+  garde les **3 derniers**, sur le **même volume** que la base, et aucun script
+  ne copie hors du VPS — corrigé, ainsi que le RPO du tableau SPOF. La comparaison Bitcoin/Ethereum (« mint arbitraire », « tout le DAG
+  est public ») et le paragraphe CGV distinguent désormais `open` et
+  `closed_loop` (le paragraphe CGV reste à faire relire par un conseil). La
+  preuve de passif est dite prévue (B5), pas publiée.
+- **docs**: `storage-rocksdb` (défaut réel du checkpoint et rétention), rustdoc de
+  `Rocks::checkpoint_interval_secs` (« défaut 21600 » était faux : 86400),
+  MOC (tableau des versions réaligné :
+  il annonçait 0.33.0 / 16 / 3.21.0 / 52), `WHITEPAPER.md` §4.3 (la config
+  n'est plus « hot-swappable » depuis A1 : resserrage instantané, le reste par
+  proposition + préavis), [[launch-profile]] (page publique, test, taux de
+  conversion voie B).
+- **docs(journey-map)**: nouveau `journey-map.html` à la racine (skill
+  `journey-mapper`) — 5 acteurs, 11 parcours, 35 moments : wallet et premiers
+  fonds, envoi, lecture signée par une app, jeu des cubes et conversion EDN,
+  vente d'item, lancement `closed_loop`, gouvernance, gel/saisie/inversion,
+  audit `ledger_read`, sortie du read-only, nœud suiveur. Les colonnes
+  « thinking / pain / opportunity » sont des hypothèses (`[Assumption]`),
+  « evidence » est vide. Vérifié dans un navigateur (rendu, aucune erreur
+  console).
+
+> **Écart constaté (non corrigé en A7)** : la décision 4 du plan voulait un taux
+> de conversion EDN → PMS « fixé par la gouvernance ». Le taux R vit dans un
+> contrat `OnTokenBurn` → `MintNative` que l'opérateur enregistre ; le changer
+> ne passe par aucun préavis. La page publique le dit tel quel.
+
+- **docs(CLAUDE.md, plan.md)**: wording aligné sur `closed_loop`, après accord
+  de l'utilisateur. `CLAUDE.md` décrit un moteur de ledger custodial à opérateur
+  unique sans entrée ni sortie d'argent réel (au lieu de « moteur bancaire
+  crypto ») ; la checklist mainnet vérifie le profil au premier démarrage au
+  lieu de « Stripe / fiat on-ramp activé ». `plan.md` : « monnaie de réserve »
+  → « monnaie du réseau », valeur « adossée à la demande » → « ne s'échange pas
+  contre de l'argent réel ; quantité bornée par le budget d'émission » ; la
+  Phase 1 (§3.2 et roadmap) devient genèse + émission de base budgétée, la voie A
+  étant interdite tant que le profil est `closed_loop` (45 j de préavis pour en
+  sortir). Suite : le titre de section « Crypto Banking Engine » et la phrase
+  « Ce projet gère de l'argent réel » de `CLAUDE.md` sont réécrits ; dans
+  `plan.md`, le schéma §5 remplace l'acheteur fiat par la genèse et l'émission
+  de base, et la question ouverte n°3 ne cite plus l'on-ramp.
+
+
+### Added (phase A8 — matrice de bout en bout `closed_loop`)
+
+- **test(e2e)**: `crates/pms-server/tests/closed_loop_profile.rs` (7 tests
+  sandbox, `#[ignore]`) — un réseau qui NAÎT fermé : TOML `[launch] profile =
+  "closed_loop"`, `genesis_supply = "1000000"`, `[launch.limits]`, écrits au DAG
+  par la vraie garde de démarrage ; jamais de faucet ni de profil `open`. Une
+  ligne par promesse de `docs/CLOSED_LOOP.md` :
+  - démarrage : historique public (entrée `constitution` avec genèse, limites),
+    genèse unique à la trésorerie, plafond 1 000 000 ; TOML `open`, `[features]
+    fiat_onramp = true`, autre genèse, limites plus lâches ⇒ refus de démarrer ;
+    garde rejouée sans effet ;
+  - items 1–8 avec le code exact ET l'état inchangé : on-ramp `3073` (+ voie
+    brute), faucet `3075` (+ voie brute), mint sans voie, 2e genèse, budget
+    dépassé (`remaining=82.19178082`), `Reward`, `Milestone` distribuant,
+    contrat de remboursement natif, les 6 interrupteurs interdits par 5 chemins,
+    sortie du profil (45 j, enact `3071`, bloc brut refusé), marché fongible,
+    bridge vers une autre chaîne ;
+  - item 9 : publics / `1001` / `1002` / `1040` / `1060` / `4002` / `1050`, et
+    le P2P sur le listener de la sandbox (clé hors liste refusée, clé listée
+    prouvée servie) ;
+  - item 10 : `429/5040` (message vague), compte du jour, délai d'adresse neuve,
+    relèvement temporisé 15 j ;
+  - ce qui reste allumé : émission de base (golden 82.19178082, une fois par
+    période), transferts custodial et signé, frais, tokens, SFT et royalty
+    (20 %), NFT, gel / dégel / saisie, inversion, ledger custom né fermé,
+    cession d'un ledger, gouvernance ; rotation de la clé Coordinator (l'autorité
+    passe, le profil reste).
+- **test(harness)**: la sandbox sort de `dag_sandbox.rs` vers le module partagé
+  `crates/pms-server/tests/sandbox/mod.rs` (`mod sandbox;`), avec
+  `boot_sandbox_with(SandboxOptions)` : section `[launch]` remplacée, fichier de
+  config par binaire, listener P2P avec `allowed_node_keys`, trésorerie = wallet
+  de l'opérateur ; `Sandbox::use_api_key`. Chaque démarrage de sandbox exécute
+  désormais la vraie garde `enforce_launch_profile` (comme `serve_api`) et
+  `expect_closed_loop` (comme `bin/main.rs`). Les 65 tests de `dag_sandbox`
+  passent inchangés.
+- **test(harness)**: `pms_testkit::ConsensusEngine` — le moteur de consensus de
+  test (RocksDB temporaire + vrai `CoreAdapter` + Coordinator de test), dupliqué
+  dans `closed_loop_emission_test` et `transfer_limits_test`, vit dans
+  `pms-testkit` (`mint_outputs`, `mint_claimed`, `govern` avec le bon
+  `enact_after`, `send`, `chain_day`, …). Les deux fichiers l'utilisent (11 + 8
+  tests verts).
+
+### Fixed (phase A8 — trouvé par la matrice)
+
+- **fix(consensus,compliance)**: sous `closed_loop`, un `Seize` ou un `Reverse`
+  signé Coordinator ne créait aucune garantie de conservation : seuls la
+  signature et des inputs/outputs non vides étaient vérifiés. Reproduit : un
+  `Seize` brut de 1 000 PMS versant 2 000 était **accepté** (`202`), soit
+  1 000 PMS mintés hors budget. Nouvelle règle (`net_adapter/compliance_moves.rs`,
+  après le gate structurel, avant toute écriture) : inputs non dépensés, chacun
+  une fois, hors réserves de sponsorisation ; `Seize` ⇒ inputs de
+  `from_address` ; `Reverse` ⇒ inputs = outputs de `original_block_id` ;
+  `Σ outputs = Σ inputs` par actif (valeur effective, `≤`, pour un actif à
+  démurrage ; sommes contrôlées) ; outputs passés à `validate_output_conditions`.
+  **Inerte en profil `open`** : avant A8, `/admin/compliance/reverse` rendait
+  les frais brûlés, et un suiveur qui rejoue un historique testnet divergerait.
+  Un refus ne laisse plus d'entrée « seize » / « reverse » au journal de
+  conformité (revue A8).
+- **fix(api,compliance)**: `/admin/compliance/reverse` rend les inputs
+  d'origine MOINS ce que la transaction a brûlé (`refunds_net_of_burn`, retranché
+  au plus gros remboursement de l'actif, déterministe) ; un input crédité par un
+  bloc chiffré renvoie `422` au lieu de `500`.
+- **version 0.34.0 → 0.35.0** (`Cargo.toml` du workspace, MOC) : A8 est le
+  dernier commit de la branche `feature/closed-loop-profile`.
+- **DAG_VERSION 3.32.0 → 3.33.0** (MINOR, pas de wipe ; upgrade coordonné des
+  nœuds avant d'utiliser le bridge — un nœud 3.32 recalcule l'id d'un
+  `BridgeLock` sans son `change`, refuse le bloc et cale),
+  **API_VERSION 62 → 63** (inversion, bridge : `fee`, `3076`, `/admin/bridge/retry`).
+  CURRENT_VER inchangé (18).
+- **test**: `pms-core/tests/compliance_conservation_test.rs` (5 tests, vrai
+  `persist_block`) — 3/3 des premiers vus ROUGES avec la règle neutralisée ;
+  matrice sandbox (probes `Seize`/`Reverse` qui créent de la valeur) vue rouge
+  avant le correctif ; `reverse_refund_tests` (3, goldens). Couverts aussi :
+  réserve de sponsorisation, débordement, output indépensable, journal de
+  conformité inchangé après un refus, règle inerte en `open`. Non couvert par
+  un test : la branche démurrage (exige de vieillir un UTXO, pas d'horloge
+  injectable).
+- **chore**: imports inutilisés retirés (`persist.rs`, `tasks.rs`).
+- **docs**: [[launch-profile]] (matrice), [[compliance]] (règle, limite de
+  l'inversion), `CLAUDE.md` (chemins de la sandbox).
+
+### Changed (revue `/simplify` de A8)
+
+- **refactor(consensus)**: la règle `Seize`/`Reverse` réutilise la validation
+  canonique des transactions au lieu d'en recopier une : `fetch_spent_outputs`
+  (existence, unicité) et `check_conservation` (sommes contrôlées, démurrage),
+  extraits de `fetch_input_outputs` / `check_asset_conservation_with_demurrage`
+  sur des listes nues, avec `native_may_burn` (`true` pour une transaction,
+  `false` pour un mouvement de conformité). Un seul résolveur de taux de
+  démurrage (`CoreAdapter::demurrage_rates`) pour les deux chemins ; le profil
+  est lu par `closed_loop_status()`. Les raisons de rejet reprennent les
+  libellés canoniques (`double dépense`, `input missing in block`, `asset
+  balance mismatch …`).
+- **refactor(api)**: `refunds_net_of_burn` groupe les émetteurs par actif une
+  seule fois (plus de filtre par actif ni de `retain`) ; le handler bâtit ses
+  remboursements dans une `BTreeMap` et ses outputs d'un `collect`.
+- **refactor(test)**: client P2P brut partagé `pms_testkit::RawPeer` (+
+  `peer_hello`, `RawPeer::proof`), repris par `p2p_closed_loop.rs` (8 tests
+  verts) ; `pms_testkit::{signed_transfer, rejected_for}` ; sandbox :
+  `submit_plain_signed_by`, `OwnerProof::{sign, apply}` (toute méthode, tout
+  corps), `sandbox_client` (un seul réglage du client HTTP),
+  `upsert_fees_key` pour la trésorerie ; matrice : `native_utxo`, `notice_ms`
+  (soustraction contrôlée), `pms_config::DAY_MS`, assertion exacte sur la
+  saisie d'un UTXO inexistant, `#![allow(dead_code)]` retiré.
+- **non retenu** : remplacer les attentes fixes de la matrice par un
+  sondage (~9 s par passage, tests `#[ignore]`) ; dériver les remboursements
+  d'une inversion des clés des `unlocks` (lèverait la limite des crédits
+  chiffrés — phase dédiée) ; valoriser au démurrage côté handlers
+  (`admin_seize`/`admin_reverse` somment le nominal : sous `closed_loop`, la
+  saisie d'un actif à démurrage déjà décoté est REFUSÉE au consensus — rien
+  n'est créé —, comme un transfert du même actif ; le serveur n'a pas de
+  résolveur de taux public).
+
+### Fixed (phase A8 — le bridge interne détruisait des fonds)
+
+- **fix(bridge)**: `BridgeEngine` signait ses blocs avec le `network_id`
+  déclaré du ledger (`eden-net` pour un ledger créé par `/admin/ledgers/create`),
+  alors que l'adapter de chaque ledger valide contre le `network_id` du nœud : le
+  `BridgeMint` vers un tel ledger était refusé. Il signe désormais avec la meta
+  de l'adapter visé (`NetDagAdapter::wire_meta`, nouvelle méthode, `None` par
+  défaut pour les adapters de test — fail-closed).
+- **fix(consensus,bridge)**: le `BridgeLock` dépensait les UTXOs sélectionnés en
+  entier et ne créait rien : l'excédent sur `amount` était détruit. Nouveau
+  champ `PlainPayload::BridgeLock.change` (omis s'il est vide : les blocs
+  antérieurs gardent leur id), créé par le delta UTXO (et par la reconstruction
+  `bootstrap_utxos`). `validate_bridge_lock` (sur les inputs résolus) : actif du
+  transfert ; rendu destiné au propriétaire des inputs (identité unique), sans
+  verrou ni condition de dépense ; et, sous `closed_loop` ou dès qu'il y a un
+  rendu, inputs déverrouillés (`check_input_time_locks`) et simples (ni MultiSig
+  ni HashLock), puis la conservation canonique `check_conservation` entre les
+  inputs et `change + amount` — valeur EFFECTIVE d'un actif à démurrage (le rendu
+  n'est pas une décote remise à neuf), égalité stricte pour un token, frais
+  natif brûlé autorisé. Un bloc antérieur hors `closed_loop` garde l'ancienne
+  règle (`Σ inputs ≥ amount`) pour se rejouer à l'identique. Le traqueur d'UTXOs
+  du wallet (`pms-wallet`) crédite le rendu.
+- **fix(bridge)**: la sélection de coins ne prend que des UTXOs LIBRES (ni
+  time-lock en cours, ni condition autre que la clé) : un UTXO en vesting n'est
+  plus « libéré » par un bridge.
+- **fix(bridge)**: un `BridgeMint` refusé après le lock laissait les fonds sans
+  recours. `execute_transfer` renvoie un résultat typé
+  (`TransferOutcome::{Minted, MintPending}`) ; le handler répond **`503` `3076
+  BridgeMintPending`** avec le `lock_block_id`, et la nouvelle route **`POST
+  /admin/bridge/retry`** (`{"from_ledger", "lock_block_id"}`, admin, gardée par
+  le read-only, le mode restreint et — pour du PMS natif — le kill-switch
+  d'émission) livre le mint relu dans le bloc du lock, une fois au plus :
+  `409/3050` si déjà livré (CF `bridge_consumed` de la destination OU index de
+  statut), `404/3040` si ce n'est pas un lock, `503/3076` si le mint est encore
+  refusé (`RetryOutcome`). Un échec d'écriture de l'index de statut APRÈS le
+  mint n'est plus présenté comme un mint en attente.
+- **fix(consensus)**: un `BridgeMint` refusé par la comptabilité native du
+  bridge sous `closed_loop` APRÈS avoir pris la claim anti-rejeu de son lock la
+  rend (`unconsume_bridge_lock`) : sinon toute relance de ce lock était refusée
+  comme rejeu jusqu'au redémarrage.
+- **fix(api,fees)**: le frais cross-ledger était crédité au pool de frais sans
+  que personne ne le paie (puis re-minté par la distribution). Il est coté avant
+  le transfert, BRÛLÉ dans le `BridgeLock` (sélection de coins de `amount +
+  fee`), puis crédité au pool du ledger SOURCE ; un bridge de token n'en paie
+  pas (un lock ne dépense qu'un actif). La réponse porte `fee`. Le kill-switch
+  d'émission illisible vaut désormais « coupé » (fail-closed).
+- **test**: `the_internal_bridge_moves_value_without_loss` (matrice, vert) —
+  main → eden 50 : 500 → 446.9999998 (50 + frais golden 3.0000002), eden reçoit
+  50 et le dépense ; rendu à un tiers, verrouillé, dans un autre actif ou
+  au-delà des inputs refusé ; un UTXO bloqué un jour n'est ni sélectionné (« have
+  415.9999998 ») ni accepté en input d'un lock brut (vu rouge avec le contrôle
+  neutralisé : accepté) ; lock brut sans mint livré par `/admin/bridge/retry`,
+  seconde relance `409/3050`. Vu rouge avant le correctif (mint refusé, solde 500
+  → 0). `bridge_full_lifecycle` attendait l'ancienne destruction (0 UTXO après un
+  bridge de 100 sur 500) : il vérifie le rendu (400, 300) et un frais de 1 au
+  niveau de l'engine (249 rendus, 200 intacts).
+  `bridge_mint_pending_names_the_lock_not_the_reason` (`3076` : id du lock
+  public, raison interne).
+- **docs**: [[bridge]] (mécanisme, rendu au consensus, retry), `api/bridge.md`,
+  `error-codes.md` (3076).
+- **non retenu** (revue `/simplify` du bridge) : porter la meta de fil sur
+  `LedgerInstance` plutôt que sur l'adapter (d'autres chemins lisent encore
+  `def.network_id` : genèse d'un ledger, `AppState::for_ledger`, routage P2P par
+  `network_id` — à aligner dans une phase dédiée) ; factoriser les dix boucles
+  « outputs gagnés » de `pms-wallet/utxo_store.rs` ; réutiliser
+  `select_utxos_dec` (il ne filtre pas les UTXOs verrouillés) ; afficher le rendu
+  et la sortie de l'émetteur dans son flux d'activité.
+
+> **Limite restante** : l'inversion ne s'applique qu'aux transactions claires
+> dont les inputs viennent de blocs clairs — sous `closed_loop`, presque jamais
+> pour un utilisateur. Le flux d'activité de l'émetteur d'un `BridgeLock`
+> n'affiche pas le rendu (le solde, lui, est juste).
+
+---
+
+## [0.34.0] - 2026-12-19 — Mode restreint « boucle fermée » (protocole 2.10)
+
+> `Cargo.toml` workspace `0.33.0 → 0.34.0` (feature MINOR).
+> `DAG_VERSION 3.21.0 → 3.26.0`, `API_VERSION 52 → 56`, `CURRENT_VER 16 → 17`
+> (un seul CF ajouté en phase 3 ; les champs de config et de métadonnées sont
+> `#[serde(default)]`, donc relus sans migration).
+> Feature livrée en 5 phases. Objectif : permettre au réseau de se comporter comme
+> une **boucle fermée** (pas de custody, pas de pair-à-pair, pas de bridge), et
+> rendre cet engagement **coûteux à révoquer** plutôt que révocable à volonté.
+
+### Added (phase 1 — le paramètre gouverné)
+
+- **`RuntimeConfig::restricted_mode: bool`** (défaut `false`) et
+  **`ConfigUpdate::SetRestrictedMode { enabled }`**. Le drapeau ne décrit pas un
+  réglage d'exploitation mais **ce que les porteurs ont le droit de faire de leurs
+  avoirs** — d'où son traitement en gouvernance.
+- **Palier `Constitution`** dans `governance_policy::min_tier` — la classe
+  inviolable, au même rang que le couloir d'émission. `validate_tier` refuse toute
+  proposition déclarée en `Operator` ou `Policy`.
+- **Asymétrie tighten-now / loosen-later** câblée dans `governance_policy::direction` :
+  - **fermer** la boucle (`enabled: true`) = resserrage ⇒ **timelock 0**, effet
+    immédiat. On n'attend pas 45 jours pour tenir un engagement de restriction.
+  - **l'ouvrir** (`enabled: false`) = desserrage ⇒ **3 888 000 000 ms = 45 jours**
+    de préavis public, ancré dans le DAG, que `persist_block` refuse d'abréger.
+    C'est le desserrage le plus lourd du moteur : il rend négociables des avoirs
+    qui ne l'étaient pas, pour tous les porteurs, sans leur accord — le préavis
+    leur ouvre un droit de sortie.
+- **Défaut ouvert, délibérément** : un défaut à `true` basculerait en boucle fermée
+  tout déploiement existant au premier redémarrage. Le mode restreint est un
+  engagement que l'opérateur **prend**, jamais un état qu'il subit.
+
+### Tests (phase 1)
+
+- `restricted_mode_is_constitution_and_asymmetric` — palier, direction, et
+  **valeurs golden hardcodées** du timelock (`0` / `3_888_000_000`), plus le refus
+  nommé (`requires at least tier constitution`) sur les deux paliers courts.
+- `lifting_the_restriction_cannot_hide_in_a_batch` — scénario d'attaque : un
+  `BatchUpdate([couper le mint (tighten), lever le mode (loosen)])` ne doit pas
+  hériter du passe-droit instantané. Le batch reste `Loosen`, palier `Constitution`,
+  45 j. Le batch tout-resserrage reste bien instantané (pas de faux positif).
+- `restricted_mode_defaults_open_and_round_trips` — défaut ouvert, aller-retour
+  `true`/`false`, et non-régression du reste de la config.
+- `legacy_config_without_the_field_deserializes_open` — une config JSON écrite
+  avant 2.10 se relit en mode ouvert. C'est ce test qui **justifie de ne pas
+  bumper `CURRENT_VER`**.
+- `restricted_mode_description_is_explicit` — la description alimente l'historique
+  de config et les blocs de gouvernance publics ; elle doit nommer le paramètre et
+  son sens.
+
+### Added (phase 2 — la surface custodiale se ferme)
+
+- **Code d'erreur stable `3072` `RestrictedMode { surface }`** (HTTP **403**).
+  Explicite et non-vague, contrairement aux autres `3xxx` : le mode restreint est
+  une propriété **publique** du réseau (lisible dans `GET /v1/config` et
+  `/v1/governance/history`), donc vaguer ne protégerait rien et rendrait le refus
+  indébuggable. **403 et non 404** : l'endpoint existe, il est refusé par une
+  politique. Documenté dans [`api/error-codes.md`](documentation/api/error-codes.md)
+  avec l'action attendue côté client.
+- **Groupes `custodial_read` / `custodial_write`** dans `build_ledger_scoped_routes`,
+  portant le layer `reject_when_restricted`. **10 routes** fermées en mode
+  restreint : `/v1/wallet/{create,canonical-address,send-simple,token/burn}`,
+  `/v1/market/settle`, `/v1/sponsor/deposit`, `/v1/sft/classes`,
+  `/v1/tokens/create`, `/v1/nft/burn-{simple,batch-simple}`. Ce sont exactement
+  celles dont le champ clé privée est un `String` requis — les fermer ne retire
+  aucune capacité qui ne soit atteignable autrement.
+- **Le layer est posé à UN seul endroit** (d'où le nouveau paramètre `state` de
+  `build_ledger_scoped_routes`), pas dans chacun des deux appelants : deux
+  applications manuscrites finiraient par diverger, exactement la classe de bug
+  dont le durcissement v0.30.1 a tiré les leçons.
+- **Surfaces duales préservées** : `/v1/royalty/update`,
+  `/v1/sponsor/{policy,allowlist,withdraw}`, `/v1/{sft,tokens}/mint` restent
+  OUVERTES. Les fermer casserait leur voie non-custodiale, qui est justement celle
+  qu'on veut. C'est `resolve_authorization` — chokepoint unique des six — qui y
+  refuse la branche « clé privée » via un nouveau paramètre `restricted` ; le
+  compilateur force chaque appelant à se prononcer, donc un futur appelant ne peut
+  pas l'oublier. `custodial_mint` porte le même garde-fou en propre (il n'utilise
+  pas `resolve_authorization`, à cause de son `mint_nonce`).
+- **Bridge fermé, y compris à l'opérateur** (`surface = "bridge"`). Un transfert
+  cross-ledger fait sortir l'actif de la boucle ; l'autoriser « parce que c'est
+  l'admin » viderait l'engagement de son sens — c'est justement l'opérateur qu'il
+  contraint. Le message de `3072` n'indique alors **aucune** voie de remplacement :
+  il n'y en a pas, et en suggérer une serait faux.
+- **`AppState::is_restricted()`** — source unique de lecture du drapeau, pour que
+  la lecture ne soit pas recopiée dans chaque handler. Config illisible ⇒ mode
+  **ouvert** : on ferme la boucle sur une décision de gouvernance, jamais sur une
+  erreur de lecture transitoire.
+- **`pms_testkit::make_test_app_with_store(admin_token)`** — routeur + store, pour
+  les tests qui doivent muter la config runtime et observer l'effet **sur le même
+  routeur** (`set_runtime_config` est write-through, donc pas de TTL à attendre).
+
+### Tests (phase 2)
+
+- `restricted_mode_closes_the_custodial_surface_and_keeps_the_rest` — exerce le
+  MÊME routeur avant/après bascule, ce qui prouve que c'est la config qui décide
+  et non deux constructions différentes. Vérifie les trois propriétés : en mode
+  ouvert aucune route ne renvoie 3072 (la bascule ne « marche » pas parce que tout
+  serait cassé) ; en mode restreint les 10 routes renvoient 403 + 3072 + un message
+  qui nomme la voie de remplacement ; `/v1/tx/prepare` et `/wallet/tx/send` ne sont
+  **jamais** refusés — sans quoi on n'aurait pas restreint le réseau, on l'aurait
+  éteint. Puis retour en arrière sur le même routeur.
+- `restricted_mode_closes_the_bridge_even_for_authorized_callers` — avec un token
+  opérateur **valide** et un corps bien formé (un `{}` partirait en 422 sur
+  l'extracteur `Json` sans jamais atteindre le contrôle : le test vérifierait la
+  désérialisation, pas la restriction).
+- Testé par le **routeur** et non par les handlers : le refus vient d'un
+  `route_layer`, donc un test de handler passerait au vert avec le layer retiré.
+
+### Added (phase 3 — le registre d'accepteurs, règle de consensus)
+
+- **`PlainPayload::AcceptorUpdate { add, remove }`** — coordinator-only, comme
+  `Freeze`/`Seize`. C'est l'opérateur qui contracte avec ses accepteurs : aucun
+  tiers n'a de signature qui aurait un sens ici. Contrairement à
+  `SponsorAllowlistUpdate` (qui appartient au `creator` d'un asset), ce registre
+  décrit **le réseau** — il relève donc de qui l'opère. `remove` est appliqué
+  après `add` (fail-closed sur demande contradictoire).
+- **Pas de timelock sur la composition de la liste** : inscrire un accepteur sous
+  contrat est un acte d'exploitation courant, 45 jours le rendraient inutilisable.
+  Ce qui est gouverné, c'est **l'existence de la règle** (`restricted_mode`), pas
+  la liste. L'auditabilité vient d'ailleurs : chaque mouvement est un bloc DAG
+  signé et horodaté, donc la composition du réseau à toute date passée est
+  reconstructible et une expansion massive est visible.
+- **CF `acceptors`** + trait `AcceptorStorage` (`is_acceptor` / `set_acceptor` /
+  `list_acceptors`), ajouté au supertrait `EngineStorage`. Clés = **identités**
+  (`ownership::address_identity`), pas des adresses brutes : sans ça, un accepteur
+  inscrit en bech32m ne serait pas reconnu quand une sortie vise sa forme
+  pubkey-hex, et un paiement légitime serait rejeté.
+- **`CURRENT_VER 16 → 17`** (`mig_16_to_17`, purement additive). Le registre
+  démarre **vide** — c'est voulu : `restricted_mode` étant `false` par défaut, un
+  registre vide n'a aucun effet. Fermer la boucle sans avoir inscrit d'accepteur
+  refuse tous les transferts vers un tiers, ce qui est la lecture correcte.
+- **`DAG_VERSION 3.22.0 → 3.23.0`**, `API_VERSION 53 → 54`.
+- **La règle vit dans `validate_plain_txutxo`**, pas dans un handler. C'est la
+  source unique de validation TxUtxo, partagée par le hot path de persistance
+  (donc `/submit/block` **et** l'ingestion P2P) et par les payloads chiffrés via
+  `validate_txutxo_full`. Un contrôle posé dans un handler HTTP serait contourné
+  par un bloc soumis directement ou reçu d'un pair.
+- **Trois sorties restent légitimes** (`enforce_acceptor_only`) : l'accepteur
+  inscrit ; toute identité qui possède déjà un input de la transaction (**rendu de
+  monnaie** — l'interdire rendrait indépensable tout UTXO supérieur au prix) ; et
+  les adresses de `policy.allowed_fee_addresses` (**frais réseau** — les refuser
+  bloquerait toute transaction dès `fee_rate_bps > 0`). Cette dernière liste est
+  celle que le moteur utilise déjà pour valider le destinataire des frais :
+  la réutiliser évite une seconde définition de « qui est le réseau ».
+- **Fail-closed** : une erreur de lecture du registre vaut « non inscrit ».
+- **`POST /admin/acceptors`** (admin, forge un bloc) et **`GET /v1/acceptors`**
+  (**public**) — la composition du réseau est précisément ce qu'un partenaire ou un
+  régulateur doit pouvoir vérifier sans permission : c'est elle qui rend
+  l'engagement « réseau limité » opposable. La réponse porte aussi
+  `restricted_mode`, sans quoi un client ne saurait pas si la liste contraint quoi
+  que ce soit.
+
+### Tests (phase 3)
+
+- **`test_restricted_mode_enforces_acceptor_only`** (sandbox, `--ignored`) —
+  tout passe par **`/submit/block`** avec des blocs forgés à la main : c'est le
+  chemin qui n'emprunte aucun handler métier, donc le seul qui prouve que la règle
+  vit bien au consensus. Si elle avait été posée dans un handler HTTP, ce test
+  échouerait. Il exerce le même chokepoint que l'ingestion P2P.
+  1. **Mode ouvert** : le pair-à-pair passe (bob reçoit 10). Sans cette étape, un
+     rejet ultérieur ne prouverait rien — il pourrait venir du harnais.
+  2. **Fermeture par la vraie voie de gouvernance** (`propose` + `enact`), avec
+     assertion que `enact_after == announced_at` — le test protège donc aussi
+     l'asymétrie de la phase 1 : si fermer la boucle était un jour reclassé
+     `Loosen`, l'enact immédiat échouerait.
+  3. **Pair-à-pair rejeté** avec la raison exacte (`not a registered acceptor`) —
+     pas un rejet fortuit — et **balance inchangée**.
+  4. Inscription d'un accepteur → bloc `AcceptorUpdate` forgé, listé par le
+     `GET /v1/acceptors` public.
+  5. **Paiement vers l'accepteur accepté** ; la transaction porte un **rendu de
+     monnaie** vers l'émetteur, donc son succès prouve la 2ᵉ exception (alice
+     9989 → 9963 = −25 de paiement −1 de frais).
+  6. Inscrire `shop` **n'ouvre pas** `bob` : l'allowlist est par adresse, pas un
+     interrupteur global.
+- Frais **brûlés** (`in > out`) dans le harnais : le test ne dépend donc pas de la
+  configuration de `allowed_fee_addresses`.
+
+### Added (phase 4 — la politique de transfert par actif, irréversible)
+
+- **`TransferPolicy { Open, AcceptorsOnly }`** sur `TokenMetadata` **et**
+  `SftClass` (`#[serde(default)] = Open`, reprise par `to_token_metadata` — le
+  moteur applique donc la même règle aux tokens et aux classes SFT). Un actif
+  existant se relit `Open` : **`CURRENT_VER` reste 17**, pas de migration RocksDB.
+- **La différence avec `restricted_mode`, et c'est tout l'objet de la phase** :
+  le mode réseau est gouverné, donc il se lève en 45 jours — un régulateur qui
+  demande « pouvez-vous rouvrir ? » obtient « oui, en 45 jours ». La politique
+  d'actif, une fois gravée, **contraint quel que soit l'état du mode global** et
+  aucun chemin du protocole ne la retire : la réponse devient « non ».
+- **L'irréversibilité est structurelle, pas vérifiée.** Il n'existe aucune
+  opération qui écrit `Open` : `AssetTransferPolicySet` ne sait que graver
+  `AcceptorsOnly`. Il n'y a donc pas de contrôle « interdit de desserrer » qu'un
+  refactor pourrait perdre — **le desserrage n'est pas représentable**. Le payload
+  ne porte même pas de champ « politique cible », pour la même raison.
+- **`PlainPayload::AssetTransferPolicySet { asset_id, auth_pubkey_hex,
+  auth_signature_b64 }`** — signé par le `creator`, même modèle que
+  `RoyaltyUpdate`. Pas de compteur anti-replay : l'opération est
+  idempotente-par-refus, un rejeu tombe sur « déjà gravé ». Domaine de signature
+  distinct (`pms-asset-transfer-policy-v1`) : une signature de royalty ou de
+  politique de sponsorisation ne peut pas être détournée pour graver un actif.
+- **Tout actif naît `Open`**, y compris les nouveaux : graver est un acte
+  explicite et séparé. Un actif ne devient jamais restreint par un défaut de
+  configuration, et un actif déjà en circulation ne change pas de nature dans le
+  dos de ses porteurs (choix « migration explicite »).
+- **`POST /v1/asset/transfer-policy/prepare`** (message canonique) et
+  **`POST /v1/asset/transfer-policy`** (gravure). **Voie non-custodiale
+  exclusive** : graver la nature d'un actif de façon irréversible ne doit pas
+  pouvoir se faire en confiant une clé au serveur.
+- **`enforce_acceptor_only` devient `enforce_transfer_policy`**, appelé
+  systématiquement et décidant **par sortie** : contrainte si le mode global est
+  actif OU si l'actif de cette sortie est gravé. Court-circuit du chemin chaud —
+  hors mode global, une transaction qui ne porte que du PMS natif sort
+  immédiatement (le natif n'a pas de `TokenMetadata`, donc aucune politique). Le
+  message de rejet distingue les deux origines, pour qu'un intégrateur sache s'il
+  attend 45 jours ou si c'est définitif.
+- **`DAG_VERSION 3.23.0 → 3.24.0`**, `API_VERSION 54 → 55`.
+
+### Tests (phase 4)
+
+- **`test_asset_transfer_policy_is_irreversible`** (sandbox, `--ignored`) — tourne
+  **mode global ÉTEINT de bout en bout**, avec assertion explicite que
+  `restricted_mode == false` : si la restriction n'était qu'un effet du drapeau
+  réseau, le test échouerait.
+  - avant gravure, l'actif circule librement ;
+  - un **tiers** ne peut pas graver l'actif d'autrui ; le `creator` le peut ;
+  - après gravure, mode global toujours éteint : `alice → bob` **rejeté**, avec
+    une raison qui nomme *la politique d'actif* et non le mode réseau ;
+  - le **PMS natif circule toujours** — la politique est bien **par actif** ;
+  - `alice → shop` (accepteur inscrit) passe, shop reçoit 20 LOY ;
+  - **irréversibilité** : le `prepare` refuse de re-préparer, et le **consensus**
+    refuse une seconde gravure même en rejouant la signature valide du créateur —
+    c'est ce qui rend la gravure définitive et non « défendue par le handler ».
+- Le rejet est lu via **`/submit/block`** : `send_asset` enveloppe la raison du
+  consensus dans un `400 "transaction validation failed"` générique, si bien qu'un
+  test bâti dessus passerait au vert sur n'importe quel rejet.
+- **Suite sandbox complète : 60/60 verte.**
+
+### Fixed — revue /simplify du 2.10
+
+- **fix(docs) — deux variants de `PlainPayload` avaient perdu leur doc-comment.**
+  Les blocs de doc de `AcceptorUpdate` et `AssetTransferPolicySet` avaient été
+  insérés ENTRE la doc de `SponsorAllowlistUpdate` et son item : trois docs se
+  concaténaient sur un seul variant, et deux variants se retrouvaient nus — dont
+  `SponsorAllowlistUpdate`, qui en avait une avant 2.10. **Régression introduite
+  par cette feature.** Réflexe à garder : après insertion d'un variant, vérifier
+  que le `///` précédent n'a pas été capturé.
+- **fix(restricted) — `/admin/wallet/restore/{mnemonic,private-key}` restaient
+  ouvertes en mode restreint.** Ce sont pourtant les deux endpoints qui font
+  circuler un secret long terme d'utilisateur (mnémonique BIP39) **dans les deux
+  sens** — l'argument qui ferme le bridge « même à l'opérateur » s'y applique mot
+  pour mot. La liste des routes custodiales passe de 10 à **12**, et le test avec.
+  L'oubli s'est matérialisé avant la première release, pas dans un futur
+  hypothétique : c'est la faiblesse d'une liste curée à la main.
+- **test(payload) — vecteurs golden pour `asset_transfer_policy_signing_message`.**
+  C'était la seule des six fonctions de message canonique sans couverture. Ses
+  deux appelants (le handler `prepare` et le consensus) appellent la MÊME
+  fonction : un réordonnancement des champs restait vert au consensus tout en
+  invalidant d'un coup toutes les signatures produites par un SDK. Tautologie
+  `f(x) == f(x)` interdite par le `CLAUDE.md`. Hashes calculés indépendamment.
+- **refactor — `reject_when_restricted` recopiait `AppState::is_restricted()`**,
+  dont le doc-comment dit littéralement qu'il « existe pour que la lecture ne
+  soit pas recopiée ». Le middleware ÉTAIT cette copie.
+- **refactor(test) — `submit_asset_transfer_via_raw_block` réimplémentait
+  `pms_testkit::sign_tx_inputs`** ; `post_admin` recopiait `post_json` à un header
+  près (un corps unique, deux façades nommées).
+
+### Added (phase 5 — les deux écarts refermés)
+
+La revue `/simplify` avait mis au jour deux trous **dans la promesse**, pas dans
+le confort. Ils sont refermés, et le protocole passe `DAG_VERSION 3.24.0 → 3.25.0`,
+`API_VERSION 55 → 56` (`CURRENT_VER` reste 17).
+
+- **`ConfigUpdate::SetMaxAcceptors { max: Option<u32> }`** — plafond **gouverné**
+  du registre d'accepteurs, palier `Constitution`. `None` = illimité (défaut,
+  rétrocompatible).
+  `AcceptorUpdate` reste hors gouvernance — inscrire un commerçant sous contrat
+  est un acte d'exploitation, 45 jours le rendraient inutilisable. Mais **sans
+  borne, l'opérateur annulait l'effet de la boucle fermée instantanément** en
+  inscrivant tous les porteurs comme accepteurs, pendant que `restricted_mode`
+  affichait toujours `true` : l'engagement se serait affiché comme tenu, sa
+  substance disparue. C'était le seul point où l'écart affiché/garanti était
+  structurel.
+  Le plafond ne *prouve* pas qu'un réseau est limité (200 accepteurs peuvent être
+  200 porteurs déguisés) — il **borne** l'abus, et le relever exige 45 jours de
+  préavis public. La nullification silencieuse devient impossible. Même palier que
+  la levée du mode, sinon le plafond serait lui-même la sortie à bas coût.
+  Asymétrie : **poser ou baisser** = instantané ; **hausser ou retirer** = 45 j
+  (retirer est le desserrage maximal, il rouvre l'illimité).
+  Vérifié **avant toute écriture**, sur l'ensemble résultant : un bloc refusé ne
+  laisse pas le registre partiellement muté — contrairement aux autres arms de
+  `persist.rs` qui écrivent puis rejettent. Fail-closed : registre illisible ⇒
+  refus d'élargir.
+- **Règle des accepteurs appliquée aux transferts NFT.** Les NFT ont un registre
+  d'ownership **distinct** du moteur UTXO : leur cession ne traverse pas
+  `validate_plain_txutxo`, donc le pair-à-pair NFT — précisément ce que le mode
+  ferme — restait ouvert. Second point d'application dans la branche
+  `NftAction::Transfer`.
+  **Invariant à tenir** : la règle vit désormais à **deux endroits, un par
+  registre d'ownership**. Ce n'est pas une source unique et il ne faut pas le
+  croire — un troisième registre exigerait un troisième point. Seul le mode
+  **global** s'y applique (un NFT n'a pas de `TokenMetadata`, même situation que
+  le PMS natif), et pas d'exception « rendu de monnaie » : un NFT est indivisible.
+
+### Tests (phase 5)
+
+- `acceptor_cap_closes_the_cheap_exit` — palier `Constitution` ; poser la première
+  borne est un **resserrage** (le défaut `None` vaut « aucune limite ») ; baisser
+  et « égal » resserrent ; hausser et **retirer** desserrent ; goldens `0` /
+  `3_888_000_000`.
+- `test_restricted_mode_closes_nft_and_caps_acceptors` (sandbox, `--ignored`) —
+  cession NFT via bloc brut **signé par le propriétaire** : passe en mode ouvert,
+  rejetée en mode restreint avec sa raison exacte, repasse une fois le
+  destinataire inscrit. Côté plafond : `+2` accepteurs (= max) accepté, `+1`
+  refusé, et `GET /v1/acceptors` reste à **2** — preuve qu'aucune écriture
+  partielle n'a eu lieu.
+- **Suite sandbox : 61/61 verte.**
+
+### Fixed — « fonds piégés » NFT (hors 2.10, `DAG_VERSION 3.25.0 → 3.26.0`)
+
+- **`validate_nft_action` attribuait la propriété par chaîne brute.** Une même clé
+  a trois formes dans le protocole (bech32m canonique, pubkey hex compressée, non
+  compressée). Comparer les chaînes rendait un NFT **définitivement immobile** dès
+  que le mint et la cession n'employaient pas la même forme : minté en bech32m, il
+  ne pouvait plus bouger si le propriétaire signait en pubkey-hex — ce que fait le
+  SDK. C'est la classe « fonds piégés » corrigée pour le market settle et le token
+  burn en **v3.16.0** ; ce fichier avait été oublié. Trouvé en écrivant les tests
+  du mode restreint, pas par une revue.
+- **8 comparaisons** corrigées (Mint, Transfer, Use, Burn, BatchBurn) : identité
+  d'adresse via `ownership::{address_identity, unlock_matches_address}`. Les 5
+  comparaisons restantes sont pubkey↔pubkey (coordinateur) et sont légitimes.
+- **Desserrage pur** : `eq_ignore_ascii_case(a,b)` vrai implique
+  `address_identity(a) == address_identity(b)` — pour les pubkeys, les bech32m et
+  les formes inconnues (keyées `nonkey:…`). Aucun bloc existant ne devient
+  invalide, `CURRENT_VER` reste 17.
+- **`test_nft_transfer_accepts_equivalent_address_forms`** (sandbox, `--ignored`) —
+  les deux sens (bech32m→pubkey-hex et l'inverse) ET, surtout, qu'**un tiers reste
+  refusé**. Sans cette troisième assertion, « accepter plus de formes » aurait pu
+  vouloir dire « accepter n'importe qui ».
+- ⚠️ **Mixed-version P2P** : un nœud 3.25.x REJETTE une cession que 3.26.x accepte
+  → divergence de consensus. Upgrade coordonné requis avant d'émettre de tels blocs.
+
+### Infrastructure
+
+- **`scripts/deploy-{testnet,mainnet}.sh` demandent le mode restreint.** Question
+  ajoutée au bloc « Select Actions », **défaut `N` y compris sous `--yes`** :
+  fermer la boucle est un engagement que l'opérateur prend, un déploiement
+  non-interactif ne doit pas le prendre à sa place — et le lever coûte 45 jours.
+- L'activation passe par **`propose` + `enact`** après le check de connectivité,
+  pas par une écriture de config : `restricted_mode` est un paramètre gouverné,
+  l'écrire dans le TOML n'aurait aucun effet. L'enact est immédiat parce que
+  fermer est un resserrage (timelock nul).
+- Le script **ne fait pas confiance au code retour** de l'enact : il relit
+  `GET /v1/acceptors` et n'annonce le succès que si `restricted_mode == true`.
+- En cas de succès il rappelle les deux pièges d'ordonnancement : le registre
+  d'accepteurs est **vide**, donc aucun paiement à un tiers n'est possible avant
+  d'en inscrire ; et la levée coûtera 45 jours de préavis public.
+
+### Note d'exploitation (phase 3)
+
+- **Upgrade coordonné OBLIGATOIRE avant d'activer le mode restreint** : un nœud
+  3.22.x n'applique pas la règle et accepterait des blocs qu'un 3.23.x rejette —
+  divergence de consensus.
+
+### Limites connues (phase 1)
+
+- Le drapeau est **posé mais pas encore appliqué** : les phases 2 à 4 lui donnent
+  ses effets (fermeture de la surface custodiale et du bridge ; allowlist des
+  accepteurs au chokepoint de validation ; `TransferPolicy` immuable par actif).
+- 45 jours d'engagement public **ne valent pas de l'immuabilité**. Pour qu'un actif
+  soit définitivement en boucle fermée, la restriction doit être portée par l'actif
+  et gravée à son enregistrement — c'est la phase 4, sur le modèle de `royalty_bps`.
+
+---
+
+## [0.33.0] - 2026-12-19 — Sponsorisation du gaz par l'émetteur de token (protocole 2.9)
+
+> `Cargo.toml` workspace `0.32.0 → 0.33.0` (feature MINOR). Feature livrée en
+> 6 phases — voir [`pms-spec-gas-sponsorship.md`](pms-spec-gas-sponsorship.md).
+> Objectif : l'utilisateur d'un token custom ne détient jamais de PMS ; c'est
+> l'émetteur qui provisionne une réserve, et quand elle est vide les
+> transactions de ce token sont refusées.
+
+### Fixed — le trust model affirmait le contraire du code (audit custody 2026-07-25)
+
+- **fix(docs/trust-model) — l'affirmation la plus dangereuse du vault était fausse** :
+  `documentation/trust-model.md` déclarait, dans « Ce que le Coordinator **ne peut
+  pas** faire », que « le Coordinator ne peut pas signer à sa place ». Le code dit
+  l'inverse sur la majeure partie de sa surface : **73 champs `private_key_b64` /
+  `private_key_hex` répartis sur 6 fichiers de handlers de production**, et un SDK
+  qui exporte délibérément la clé du wallet pour la placer dans le corps HTTP
+  (`toBase64(fromHex(wallet.exportPrivateKey()))`). Le document se présente lui-même
+  comme destiné « aux utilisateurs finaux et aux régulateurs » et sert de source au
+  « résumé pour CGV » — le publier en l'état exposait à une qualification de pratique
+  commerciale trompeuse (art. L.121-2 C. conso.), en plus de ruiner la crédibilité
+  du dossier en cas de dialogue avec un régulateur.
+- **docs(trust-model) — nouvelle section « Custody »** en tête de document, qui
+  classe la surface API en **trois familles** vérifiables à la ligne près :
+  **(1) custodiale obligatoire** — le champ clé privée est un `String` requis, aucune
+  voie alternative : `/v1/wallet/send-simple`, `/v1/wallet/token/burn`,
+  `/v1/nft/burn-simple`, `/v1/nft/burn-batch-simple`, `/v1/market/settle` (les **deux**
+  parties), `/v1/sft/classes`, `/v1/tokens/create`, `/v1/sponsor/deposit`,
+  `/v1/wallet/canonical-address` ; plus `/v1/wallet/create` (le serveur **génère** la
+  clé et la renvoie) et `/admin/wallet/restore/mnemonic` (le secret circule dans les
+  deux sens) ; **(2) duale** — `Option<String>` : clé custodiée **ou** signature
+  détachée pré-calculée, via `resolve_authorization` (`market.rs:147`) ;
+  **(3) non-custodiale** — les `*/prepare` renvoient un `message_hex` signé côté client.
+- **docs(trust-model) — portée de la garantie « pas de forge de signature » corrigée** :
+  elle est vraie *sans détention de la clé*, donc sur la famille 3 et sur la famille 2
+  en mode pré-signé — jamais sur la famille 1. Même correction sur « surfaces vérifiées
+  saines : custody », qui parlait du **consensus** (chaque dépense est signature-bound
+  à l'owner) et se lisait comme une réponse à *qui détient la clé* : les deux énoncés
+  sont compatibles, la note interdit désormais de citer l'un pour l'autre.
+- **docs(trust-model) — résumé CGV** : ajout d'un paragraphe « Détention de vos clés »
+  qui énonce que l'application transmet la clé privée aux serveurs, que l'opérateur
+  dispose alors du moyen d'accès à l'intégralité des fonds de l'adresse *sans limite de
+  montant ni de durée*, et que les avoirs ne sont donc pas sous contrôle exclusif de
+  l'utilisateur. Avertissement de relecture juridique ajouté en tête du bloc.
+- **docs(trust-model)** : ligne « Clés utilisateur » ajoutée au tableau comparatif
+  Bitcoin/Ethereum ; item de roadmap « Sortie de la custody sur la famille 1 » (le seul
+  qui change la **nature** du service et non son degré de fiabilité) ; règle d'entretien
+  en tête du document — toute affirmation doit être vérifiable dans le code à la ligne
+  près. `MOC` mis à jour.
+
+### Documentation & Removed (phase 5 — le manuel rattrape le code)
+
+- **docs(vault) — nouvelle fiche [[gas-sponsorship]]** : modèle, formule,
+  franchise d'amorçage, réserve et invariant I1, garde-fous anti-vidange, les
+  trois signing messages, tables crates/fonctions/endpoints, les 9 séquences
+  prouvées par les tests e2e, et une section **Limites connues** explicite.
+- **docs(MOC) — le tableau de versions avait dérivé de très loin** : il annonçait
+  `Software 0.8.0`, `CURRENT_VER 10`, `DAG_VERSION 2.0.0`, `API_VERSION 12`, soit
+  respectivement 25, 6, 21 et 40 incréments de retard. Corrigé, avec une note
+  rappelant que le vérifier fait partie de la checklist de fin de conversation.
+- **docs(economics) — la fiche décrivait tout un sous-système SUPPRIMÉ** : le gas
+  pool per-ledger, ses quatre fichiers source (tous inexistants depuis P2e), ses
+  trois endpoints (tous retirés), sa CF et son `try_consume_gas`. C'est la forme
+  de doc périmée la plus dangereuse : elle décrit un système que le lecteur
+  essaierait d'utiliser. Sections marquées SUPPRIMÉ avec le pourquoi du
+  remplacement, lignes de tables pointant vers des fichiers absents retirées.
+- **docs** : `token-system` documente les quatre champs de sponsorisation ;
+  `activity-system` documente la catégorie `Sponsor`, les nouveaux types
+  d'activité et le correctif du cache ; `storage-rocksdb` cite les deux nouveaux
+  traits de stockage. Les deux fiches qui recopiaient une valeur de `CURRENT_VER`
+  renvoient désormais au MOC — c'est ce recopiage qui les avait figées.
+- **docs(api/error-codes)** : voir la section P4b — `5010` marqué retiré,
+  `5011`/`5012`/`5013` documentés avec l'action attendue côté client.
+
+### Removed
+
+- **`gas_per_tx` et `gas_pool_min_balance` retirés de la configuration**
+  (`FeesSettings`, `LedgerFeesOverride`, `EffectiveFees`). Plus aucun code de
+  production ne les lisait depuis P2e — seules des fixtures de test les
+  initialisaient à `None`. Les laisser lisibles dans un TOML laissait croire à un
+  opérateur qu'ils avaient encore un effet sur la facturation, alors qu'ils n'en
+  avaient plus aucun. Aucune config livrée ne les portait, donc pas de breaking
+  change opérationnel.
+
+### Fixed (P2f — le dernier waiver du moteur est mort)
+
+- **fix(market) — `market_settle` n'offre plus de ventes gratuites** : quand
+  l'acheteur n'avait pas de PMS, le frais était purement et simplement annulé —
+  vider son solde suffisait donc à acheter sans rien payer. C'était le DERNIER
+  waiver du moteur ; il avait survécu à toutes les phases de 2.9 parce qu'un
+  règlement touche **deux** actifs custom (l'objet et le paiement) alors que le
+  résolveur du chemin ordinaire abandonne dès qu'il en voit deux. Remplacé par
+  un arbitrage explicite (`arbitrate_market_sponsor`, source UNIQUE partagée par
+  le serveur et le consensus) : la réserve de l'actif de **paiement** paie en
+  priorité — c'est son `gas_rate` qui a converti le prix en PMS — sinon celle de
+  l'actif **vendu**, sinon l'acheteur paie, sinon la vente est **refusée**
+  (`5011`). L'arbitrage décide QUI paie, jamais COMBIEN : si le montant dépendait
+  du payeur, un vendeur choisirait le sponsor le moins cher et ferait baisser la
+  recette du réseau à transaction identique. Le consensus ne fait AUCUNE
+  confiance au serveur — il re-dérive le verdict avec la même fonction depuis le
+  registre.
+- **sec(market) — l'allowlist de l'émetteur vaut aussi sur le chemin marché** :
+  la première version de l'arbitrage ne la consultait pas (trouvée par
+  `/simplify`), si bien qu'un émetteur en `allowlist_only` voyait sa réserve
+  vidée par n'importe quel acheteur passant par `/v1/market/settle`, alors que
+  le chemin de transfert ordinaire l'a toujours vérifiée. Le contrôle porte sur
+  l'**acheteur** — c'est lui qui consomme le service — des deux côtés, avec un
+  test de non-régression e2e.
+- **fix(consensus) — résolution de politique fail-CLOSED sur le chemin marché** :
+  `resolve_asset_policy(...).ok().flatten()` transformait une erreur transitoire
+  de store en « pas de politique », donc en frais ramené au simple plancher, et
+  laissait passer un règlement sous-facturé. Aligné sur la royalty du même arm
+  (audit F5) et sur `resolve_sponsored_charge`.
+
+### Fixed (deux bugs signalés au tour précédent)
+
+- **fix(api) — `GET /v1/sponsor/allowlist/{asset_id}` répond 404 sur un asset
+  inconnu** au lieu d'un `200 {"count": 0}` : un client ne pouvait pas
+  distinguer « personne n'est inscrit » de « cet asset n'existe pas », donc une
+  faute de frappe dans l'`asset_id` se lisait comme une allowlist vide et
+  l'émetteur en concluait que ses inscriptions n'avaient pas pris. Aligné sur
+  `GET /v1/sponsor/policy/{asset_id}`.
+- **fix(activity) — `SponsorPolicyUpdate` et `SponsorAllowlistUpdate` sont
+  visibles** dans l'activité, indexés sur l'adresse de RÉSERVE
+  (`direction: "info"`, aucun montant — ce sont des entrées d'audit, pas des
+  mouvements). Pas sur l'adresse du créateur : le payload ne porte que sa pubkey
+  secp, dont son adresse bech32m ne peut pas être reconstruite (elle embarque
+  aussi sa clé x25519), et la couche de classification n'a aucun accès au
+  registre. Ces mutations apparaissent donc dans le flux du pool — celui que
+  l'émetteur surveille.
+
+### Changed
+
+- `API_VERSION` 51 → 52.
+
+### Added (P4b — garde-fous anti-vidange : quota par adresse et allowlist)
+
+- **feat(sponsor) — quota de transactions sponsorisées par adresse** : le
+  plafond journalier (P4a) borne la perte TOTALE d'un émetteur, il ne dit rien
+  de sa RÉPARTITION — un attaquant seul peut absorber le budget du jour et
+  priver tous les vrais utilisateurs, transformant le vol en déni de service.
+  `sponsor_limits.per_address_daily_tx` borne désormais ce qu'UNE adresse peut
+  extraire. Compteurs en RAM (`pms-core/src/sponsor_quota.rs`, `DashMap`,
+  fenêtre fixe de 24 h, purge opportuniste au-delà de 10 000 entrées) : une
+  écriture RocksDB par transaction et par adresse serait une amplification
+  d'écriture inacceptable dans le chemin chaud, et l'exposition résiduelle au
+  redémarrage reste bornée par le `daily_cap_pms`, lui durable. Correct
+  uniquement parce que PMS est single-writer — documenté comme tel.
+  Le quota est **vérifié** avant le débit de la réserve mais **consommé** après
+  que celui-ci a réussi : consommer d'abord ferait qu'une réserve vide
+  grignoterait le quota d'utilisateurs honnêtes sur un bloc finalement rejeté.
+- **feat(sponsor) — allowlist par asset** (`PlainPayload::SponsorAllowlistUpdate`,
+  CF `sponsor_allowlist`, `POST /v1/sponsor/allowlist{,/prepare}`,
+  `GET /v1/sponsor/allowlist/{asset_id}`). Un **bloc DAG signé par le `creator`**,
+  pas un write CF direct : l'allowlist décide qui dépense la réserve, donc c'est
+  une mutation d'état engageant des fonds et elle doit être auditable. Les clés
+  stockées sont des **identités** (`address_identity`) — une même clé apparaît
+  sous trois formes dans le protocole, et inscrire l'une pour voir arriver
+  l'autre refuserait silencieusement de sponsoriser un inscrit. La normalisation
+  a lieu APRÈS vérification de signature : l'inverse ferait vérifier autre chose
+  que ce qui a été signé. `remove` est appliqué après `add`, donc une adresse
+  présente dans les deux listes finit retirée (repli sûr). Un update vide est
+  rejeté : il consommerait une `sponsor_version` et invaliderait les
+  autorisations en vol pour zéro effet — déni de service gratuit.
+- **feat(metrics)** : `pms_sponsor_charges_total{asset_id}`,
+  `pms_sponsor_refusals_total{asset_id,reason}` (`pool_exhausted`, `daily_cap`,
+  `per_address_quota`, `not_allowlisted` — les quatre causes appellent des
+  réactions opposées, les confondre mène à la mauvaise) et
+  `pms_sponsor_quota_entries`.
+- **feat(api)** : les pré-contrôles serveur rendent des codes STABLES (`5012`
+  quota, `5013` non éligible) au lieu d'un rejet consensus remonté en `400`
+  générique. Ils ne décident pas — le consensus refait tout et reste l'autorité.
+
+### Changed
+
+- `CURRENT_VER` 15 → 16 (`mig_15_to_16`, additive : ouvre `sponsor_allowlist`).
+- `DAG_VERSION` 3.20.0 → 3.21.0 (nouveau payload = additif ⇒ MINOR).
+- `API_VERSION` 50 → 51.
+
+### Documentation
+
+- **docs(api/error-codes)** : la grille était en retard de plusieurs phases —
+  `5010 GasPoolEmpty` y figurait encore alors qu'il a été retiré en P2e avec le
+  gas pool per-ledger, et `5011`/`5012`/`5013` n'y avaient jamais été inscrits.
+  Corrigé, avec pour chacun l'action attendue côté client (ce qui distingue
+  « réessaie demain » de « rien à réessayer »).
+
+### Fixed (classification — les mouvements de réserve sortent de l'ombre)
+
+- **fix(activity/wallet) — les payloads de sponsorisation étaient invisibles** :
+  `SponsorDeposit`, `SponsorSettle` et `SponsorWithdraw` tombaient dans le
+  `_ => false` / `_ => None` de **cinq** gardes indépendants de la chaîne de
+  classification, si bien qu'un dépôt de 30 PMS dans une réserve n'apparaissait
+  ni dans `GET /v1/wallet/{addr}/activity`, ni dans l'historique wallet — le
+  créateur n'avait aucune trace de son propre approvisionnement. Les cinq sites
+  patchés : `extract_involved_addresses` et `classify_for_storage`
+  (`pms-storage/helpers/classify.rs`), `involves_address` et
+  `involves_any_address` (`pms-wallet/history.rs`), `classify_activity`
+  (`pms-server/api_fn/activity/classify.rs`). Nouvelle
+  `ActivityCategory::Sponsor = 11` et types d'activité `sponsor_deposit`,
+  `sponsor_settle`, `sponsor_withdraw`, `sponsor_withdraw_received`, avec le
+  montant et l'`asset_id` rendus. Couvert par
+  `test_sponsor_movements_appear_in_activity` (sandbox).
+- **fix(activity) — le cache d'activité n'était JAMAIS invalidé** : la clé de
+  cache (`api_fn/activity/cache.rs`, TTL 30 s) est
+  `(adresse, filtres, pagination)` et ne porte aucune information de contenu, et
+  `ActivityCache::invalidate_address` n'avait **zéro appelant** dans tout le
+  workspace. La première réponse calculée pour une adresse gelait donc son
+  activité pendant 30 s : **tout** bloc ultérieur la touchant restait invisible,
+  bien que correctement persisté et correctement indexé. Ce n'est pas un bug de
+  sponsorisation — il frappait le second appel sur n'importe quelle adresse,
+  pour n'importe quel payload ; il a simplement été découvert via un
+  `SponsorWithdraw`. Prouvé en rejouant la même requête avec un `limit`
+  différent (donc une clé de cache différente), qui renvoyait immédiatement le
+  bloc « manquant ». Corrigé par `run_cache_invalidation_loop`, branchée sur
+  `BlockPersisted` (qui porte déjà `involved_addresses`), avec flush complet sur
+  `RecvError::Lagged` — un cache froid coûte des lectures, un cache périmé ment.
+- **fix(activity) — un retrait qui VIDE la réserve était invisible pour elle** :
+  `extract_involved_addresses` et ses trois miroirs de `pms-wallet` dérivaient
+  l'adresse de réserve des `outputs` du payload. Or `sponsor_withdraw` n'émet le
+  change vers la réserve que si `change > 0` — un retrait total n'en produit
+  aucun, donc l'opération qui compte le plus pour un émetteur n'aurait pas été
+  indexée pour son propre pool. La réserve est désormais dérivée de
+  l'`asset_id`. Couvert par un test de bord dédié.
+- **fix(activity) — `addrs.dedup()` sans tri préalable** : `Vec::dedup` ne
+  retire que les doublons **consécutifs**, alors que les arms de sponsorisation
+  en produisent de non consécutifs (`[réserve, to, to, réserve]`) — chacun
+  donnait une écriture d'index redondante.
+- **fix(test) — `spawn_sponsor_settlement_task` était spawnée DEUX FOIS** dans
+  `boot_sandbox_cluster` (résidu d'une édition automatisée) : deux tâches de
+  règlement concurrentes sur les mêmes réserves.
+
+### Fixed (P0 — assiette du frais de protocole)
+
+- **fix(fees) — le frais d'un transfert de token custom n'est plus calculé sur
+  des unités de token** : `wallet_send_tx`, `prepare_tx`, `send-simple`,
+  `market_settle` et `estimate-fee` sommaient l'assiette taxable **sans filtrer
+  l'`asset_id`**, puis exigeaient le résultat en PMS brûlé. Avec les valeurs par
+  défaut (`fee_rate_bps = 300`, `base_fee = "0.0000001"`), un transfert de
+  1 000 000 EDN exigeait un burn de **30 000,0000001 PMS**. Personne ne détenant
+  cette somme, le chemin custodial retombait sur le waiver (`fee = 0`) et le
+  chemin non-custodial échouait en `422` — donc en pratique **aucun transfert de
+  token custom n'était facturé correctement**. L'assiette est désormais
+  restreinte aux outputs natifs (`asset_id == None`) hors change, via les
+  helpers partagés `native_taxable_for_transfer` (chemins de construction) et
+  `native_taxable_amount` (chemin de validation), qui sont testés comme devant
+  rester d'accord. Un transfert purement custom ne paie plus que la `base_fee`,
+  qui joue le rôle de plancher anti-spam jusqu'à la livraison de la
+  sponsorisation (P1-P2).
+- **fix(fees) — `dynamic_fee_multiplier` était du code mort** : calculé depuis
+  v0.3.0 mais appliqué dans **aucun** chemin de transfert (zéro call site). Il
+  est désormais appliqué sur les chemins de **cotation et de construction**
+  (`prepare_tx`, `estimate-fee`, `send-simple`, `market_settle`) via
+  `apply_fee_multiplier`, avec ré-arrondi à 8 décimales. Délibérément **non**
+  appliqué sur le chemin de validation (`wallet_send_tx`), qui est un plancher :
+  l'y appliquer rejetterait une transaction honnêtement cotée quelques secondes
+  plus tôt si le TPS grimpe entre le `prepare` et le `send`. Limite assumée et
+  documentée (`pms-spec-gas-sponsorship.md` §13).
+
+- **fix(fees/token) — le fee de mint d'un token custom était calculé sur le
+  montant minté** : `admin_mint_token` faisait `mint_fee_policy.compute_fee(amount_dec)`
+  où `amount_dec` est en unités de `req.asset_id`, puis poussait l'output de fee
+  en PMS natif. Minter 1 000 000 EDN coûtait `mint_fee_ratio × 1 000 000` PMS.
+  Même correction : assiette native, donc seul le `mint_fee_base` s'applique.
+- **fix(fees/bridge) — même bug sur le transfert cross-ledger** :
+  `admin_bridge_transfer` taxait `req.amount` sans regarder `req.asset_id`, puis
+  multipliait par `cross_ledger_fee_multiplier`. Le socle passe par la même
+  cotation que les transferts ; le multiplicateur cross-ledger s'empile ensuite.
+- **fix(fees) — le change n'était pas reconnu entre formes d'adresse** :
+  l'assiette excluait le change par `eq_ignore_ascii_case` sur la string brute.
+  Or `sender_address` est dérivé du premier input (possiblement détenu en
+  pubkey-hex, forme SDK) alors que les chemins de construction émettent le
+  change en bech32m canonique — le change n'était donc pas exclu et le sender
+  payait un frais sur de l'argent qui lui revenait. La comparaison passe
+  désormais par `ownership::address_identity`, comme `validate_settlement` et
+  `validate_token_burn_async` depuis v0.32.0.
+
+### Added (P3b — retrait : le créateur récupère ses dépôts)
+
+- **feat(consensus)** : `PlainPayload::SponsorWithdraw`. Rien dans le protocole
+  ne permettait à la signature d'un tiers d'autoriser une **dépense** d'UTXOs —
+  `RoyaltyUpdate` et `SponsorPolicyUpdate` mutent le registre, `CustodialMint`
+  crée des outputs, aucun ne dépense. Ce payload compose deux mécanismes
+  existants : la dépense **sans `unlocks`** de `BridgeLock` (obligée, puisque nul
+  ne détient la clé d'une adresse `spool1…`) et la **signature détachée à
+  compteur monotone** de `RoyaltyUpdate` (qui porte l'autorité — le Coordinator
+  ne peut pas retirer l'argent d'un émetteur sans elle).
+- **L'invariant anti-vol (I3)** : le montant est borné par
+  `SponsorPool::withdrawable()`, qui se calcule sur `consumed` et **jamais** sur
+  `settled`. Sinon le créateur reprendrait, dans la fenêtre entre deux
+  règlements, du PMS que ses utilisateurs ont déjà dépensé — le réseau aurait
+  rendu le service sans être payé. La franchise n'y entre jamais non plus.
+- Le message signé commit au **destinataire ET au montant** : sans le
+  destinataire, un intermédiaire rejouerait l'autorisation vers sa propre
+  adresse ; sans le montant, il la rejouerait pour vider la réserve. Le compteur
+  `version` avance à chaque retrait appliqué.
+- Conservation stricte : un retrait ne brûle rien, tout ce qui sort de la réserve
+  va au destinataire déclaré ou y revient en change. `validate_output_conditions`
+  appelé explicitement.
+- **feat(api)** : `POST /v1/sponsor/withdraw` et `/withdraw/prepare` (API-key,
+  jamais admin). `DAG_VERSION` `3.19.0 → 3.20.0`, `API_VERSION` `47 → 48`.
+
+### Added (P4a — plafond journalier : la perte est bornée)
+
+- **feat(economics)** : `SponsorPool::try_charge` applique le `daily_cap_pms` de
+  l'émetteur sur une **fenêtre glissante de 24 h**. C'est **le** garde qui rend
+  la sponsorisation déployable sur un réseau ouvert : sans lui, un attaquant
+  détenant une seule unité d'un token sponsorisé enchaîne les transferts jusqu'à
+  vider la réserve — le problème classique des paymasters ERC-4337. Le plafond ne
+  l'empêche pas de nuire, il **borne la perte à une journée de budget**.
+- Fenêtre **durable** (`window_start_ms`, `window_spent` sur `SponsorPool`),
+  contrairement au futur quota par adresse qui vivra en RAM : le plafond borne
+  une somme d'ARGENT et ne doit pas se réinitialiser à chaque redémarrage, sinon
+  un attaquant relance le budget en provoquant un restart. Une horloge qui recule
+  repart proprement plutôt que de geler le pool 24 h. **Un refus ne mute rien.**
+- **feat(consensus)** : le plafond est vérifié au commit-point ET pré-contrôlé
+  côté serveur. Le pré-contrôle n'est pas de la défense en double pour rien : il
+  évite de forger un bloc voué au rejet et rend un **code stable** au client, là
+  où un rejet consensus remonterait en `400` générique.
+- **feat(api)** : `5012` `SponsorQuotaExceeded` (429) distingue « réessaie
+  demain » de « réserve vide » (`5011`, 503). `GET /v1/sponsor/pool/{asset_id}`
+  expose `window_spent` et `window_start_ms`.
+- **changed(storage)** : `CURRENT_VER` `14 → 15` (champs additifs, relecture
+  transparente). `API_VERSION` `46 → 47`.
+
+### Added (P3a — règlement des réserves : l'invariant I1 se referme)
+
+- **feat(consensus)** : `PlainPayload::SponsorSettle` — brûle depuis la réserve
+  d'un asset la dette de gaz que ses utilisateurs ont consommée. Coordinator-only
+  et **sans `unlocks`** : personne ne détient la clé d'une adresse `spool1…`,
+  donc aucune signature ne pourrait exister — même modèle que `BridgeLock`. Le
+  montant brûlé est **re-dérivé** de `SponsorPool::settleable()`, jamais lu d'un
+  champ déclaré, et le consensus exige `Σ inputs − Σ outputs == dette` exactement :
+  ni plus (on détruirait des dépôts non consommés), ni moins (la dette ne se
+  refermerait jamais). Gardes : tous les inputs viennent de la réserve de CET
+  asset, tout le change y retourne, et `validate_output_conditions` est appelé
+  **explicitement** — les payloads coordinator-only ne passent pas par ce contrôle
+  dans le pipeline, et un `MultiSig` malformé rendrait le change indépensable.
+- **feat(tasks)** : `spawn_sponsor_settlement_task` — un bloc par asset endetté,
+  à intervalle `[fees].sponsor_settle_interval_sec` (défaut 600 s, `0` = désactivé).
+  Porte le garde `read_only.is_armed()` obligatoire. Si la réserve on-chain ne
+  couvre pas la dette comptable, la tâche **alerte en `error!` et passe** : c'est
+  une violation de l'invariant I1, pas un cas nominal.
+- **changed(protocol)** : `DAG_VERSION` `3.18.0 → 3.19.0`. `API_VERSION` `45 → 46`.
+
+### Removed (P2e — le gas pool per-ledger disparaît)
+
+- **BREAKING(api)** : `POST /admin/gas-pool/deposit`, `POST /admin/gas-pool/withdraw`
+  et `GET /v1/gas-pool/{ledger_id}` sont **supprimés** (404). Code d'erreur
+  `5010` `GasPoolEmpty` retiré de la grille.
+- **removed** : `try_consume_gas` et ses 8 gardes de handler, le trait
+  `GasPoolStorage` et son implémentation RocksDB, le type `GasPool`, le module
+  `pms-economics::gas_pool`, et l'auto-création d'un pool à la création d'un
+  ledger.
+- **Pourquoi** : ce pool était keyé par *ledger*, admin-only, et surtout **adossé
+  à aucun PMS réel** — son endpoint de dépôt écrivait le crédit directement en
+  base, sans qu'un seul PMS soit débité ni qu'un bloc DAG soit forgé. Il
+  consommait « à la tentative et pas au succès » (aucun refund sur échec
+  ultérieur) et son read-modify-write n'était protégé par aucun lock. Le laisser
+  vivre à côté de la réserve 2.9 aurait fait deux pots à remplir pour un seul
+  service, dont un fictif.
+- La CF `gas_pools` reste **déclarée** (vide) : une base existante la contient et
+  RocksDB refuse d'ouvrir une DB dont un column family n'est pas listé.
+- **changed(api)** : `API_VERSION` `44 → 45`.
+
+### Added (P2d — franchise d'amorçage)
+
+- **feat(governance)** : `RuntimeConfig.gas_franchise_pms` +
+  `ConfigUpdate::SetGasFranchise` (palier **Policy** — la franchise engage la
+  trésorerie commune, ce n'est pas un simple calibrage de frais). Créditée à la
+  réserve d'un asset à sa création, elle résout l'œuf et la poule : sans elle,
+  un token sponsorisé neuf est bloqué en écriture dès la première seconde.
+- **feat(sponsor)** : `effective_franchise` — l'invariant anti-farming.
+  `franchise < token_creation_fee`, **strictement** : à égalité, créer un token
+  coûte N et rapporte N en capacité DAG, le farming est déjà rentable. Vérifié
+  sur les frais RÉSOLUS (`RuntimeConfig` > `EffectiveFees`), pas sur la config
+  globale — les deux valeurs sont surchargeables par ledger, et un opérateur
+  pourrait autrement ouvrir la faille sur un seul ledger. **Fail-safe** : en cas
+  de violation on n'octroie rien et on logge une erreur, plutôt que de bloquer
+  la création du token.
+- La franchise n'entre jamais dans `withdrawable` et sa consommation n'entre
+  jamais dans `settleable` : c'est du crédit offert, sans contrepartie UTXO —
+  il n'y a rien à brûler pour elle, et la retirer serait un faucet.
+
+> ⚠️ **Activer la franchise passe par la gouvernance.** `POST /admin/config`
+> forge une `GovernanceProposal` depuis v0.16.0, et poser une franchise est un
+> *desserrage* → timelock plein du palier Policy. Ce n'est pas un réglage
+> qu'on pousse à chaud.
+
+### Changed (P2c-2 — LE WAIVER DISPARAÎT : la réserve paie, ou la tx est refusée)
+
+- **BREAKING(fees) — le waiver silencieux est supprimé.** Jusqu'ici, un
+  expéditeur sans PMS voyait son frais de protocole annulé sans un mot : vider
+  son solde PMS suffisait à transiger gratuitement à l'infini. Désormais, sur un
+  transfert d'actif custom, soit l'utilisateur paie, soit la **réserve de
+  l'émetteur** paie si sa politique le prévoit et qu'elle a de quoi — sinon la
+  transaction est **refusée** (`5011`). ⚠️ Tout transfert d'actif custom **non
+  sponsorisé** exige désormais que l'expéditeur détienne du PMS.
+- **feat(consensus)** : `resolve_sponsored_charge` — le consensus re-dérive
+  l'asset, l'assiette et le frais attendu depuis le registre, vérifie que la
+  réserve couvre, et la débite au commit-point (après la boucle de claim des
+  inputs, sous le lock par asset). Deux règles volontairement simples : **un seul
+  actif custom** par transaction sponsorisée (arbitrer entre plusieurs pools
+  serait inauditable), et **ou l'utilisateur paie tout, ou la réserve paie tout**
+  (un frais partagé rendrait la comptabilité du pool irréconciliable avec les
+  burns on-chain).
+- **feat(fees)** : `quote_transfer_gas` — la cotation serveur devient
+  sponsor-aware. **Indispensable à la cohérence** : si le serveur facturait le
+  simple plancher pendant que le consensus attend le tarif `gas_rate`,
+  l'utilisateur brûlerait moins qu'attendu et le consensus conclurait que la
+  réserve doit couvrir la différence — l'émetteur paierait pour un utilisateur
+  solvable.
+- **feat(persist)** : `persist_block_with_delta` porte une charge sponsorisée
+  fournie par le handler. Nécessaire aux payloads **chiffrés** (`send-simple`),
+  dont le hot-path ne voit que le ciphertext et ne peut donc pas re-dériver la
+  charge. Le handler y est déjà l'autorité de validation (audit « cause A ») ;
+  il l'est donc aussi pour la facturation. Le débit reste appliqué au
+  commit-point et écrit dans le `WriteBatch` du bloc.
+- **feat(api)** : codes `5011` `SponsorPoolEmpty` (503), `5012`
+  `SponsorQuotaExceeded` (429), `5013` `SponsorNotEligible` (422). Messages
+  publics volontairement vagues : révéler « le pool de tel token est vide »
+  permettrait de sonder la trésorerie d'un émetteur sans jamais transiger.
+
+### Added (P2c-1 — facturation sponsorisée : résolution et calcul)
+
+- **feat(types)** : `ResolvedAssetPolicy` + `TokenMetadata::resolve_sponsor_policy()`
+  — vue **pré-parsée** de la politique. Le registre stocke les montants en
+  `String` (bon choix pour la persistance) mais le chemin de facturation les lit
+  à chaque transaction sponsorisée : les re-parser à chaque fois, c'est un
+  `from_slice` du `TokenMetadata` entier plus quatre `from_str_exact`, sur un
+  moteur à 10k TPS. Un montant corrompu est traité comme **absent**, jamais comme
+  zéro — le repli sûr est « pas de limite connue », pas « limite à zéro ».
+- **feat(storage)** : cache `asset_policy_cache` sur `RocksStore`, **sans TTL** —
+  invalidé explicitement par les trois écrivains du registre (`register_token`,
+  `put_token`, `put_sft_class`), donc l'invalidation est close par construction.
+  Un asset inconnu n'est pas mis en cache négativement : créé après coup, il
+  devient visible immédiatement.
+- **feat(economics)** : `quote_sponsored_gas` —
+  `fee = clamp(plancher, montant × gas_rate × ratio × congestion, max_fee_émetteur)`
+  et le verdict de payeur (`User` / `Pool`). Le `gas_rate` déclaré par l'émetteur
+  est le seul pont entre un montant en unités de token et un frais libellé en
+  PMS. **Le plancher gagne toujours** : une borne `max_fee_per_tx_pms` inférieure
+  ne fait pas descendre le frais en dessous — un émetteur ne peut pas sous-coter
+  le coût anti-spam du réseau, seulement refuser de couvrir au-delà de sa borne
+  (et alors la transaction n'est pas sponsorisée). Le mode `Preferred` dépense le
+  PMS de l'utilisateur avant celui de l'émetteur.
+
+### Added (P2b-2 — dépôt : la réserve devient réellement adossée)
+
+- **feat(consensus)** : `PlainPayload::SponsorDeposit { asset_id, tx }` —
+  verrouille du PMS sur `sponsor_pool_address(asset_id)`. **Owner-signé, pas
+  coordinator-only** : les inputs de `tx` sont déverrouillés par le déposant via
+  la même validation que `TxUtxo`, donc personne ne dépose l'argent d'un tiers,
+  et l'admin n'est plus nécessaire pour approvisionner un pool — le défaut exact
+  de l'ancien gas pool per-ledger. Le montant crédité est **re-dérivé des
+  outputs** au consensus, jamais lu d'un champ déclaré.
+- **feat(consensus)** : garde anti-dissimulation — hors réserve, un output natif
+  ne peut revenir qu'au déposant (son change, reconnu par identité d'adresse).
+  Sans lui, un `SponsorDeposit` pourrait emballer un transfert ordinaire et lui
+  faire éviter la facturation du gaz : le payload serait un tunnel.
+- **feat(api)** : `POST /v1/sponsor/deposit` (API-key) et
+  `GET /v1/sponsor/pool/{asset_id}` (public — l'invariant « Σ UTXOs(réserve) ==
+  déposé − réglé » doit être vérifiable par n'importe qui). Le dépôt paie son
+  propre frais natif, coté par la même fonction que les transferts.
+- **feat(core)** : `sponsor_pool_locks` — lock async par asset sérialisant la
+  fenêtre lecture-du-solde → apply. Sans lui, deux dépôts concurrents du même
+  asset liraient le même `deposited` et un crédit serait perdu.
+
+### Changed (P2b-2)
+
+- **changed(protocol)** : `DAG_VERSION` `3.17.0 → 3.18.0` (payload additif).
+  ⚠️ Mixed-version P2P : un nœud 3.17.x ne sait pas désérialiser un
+  `SponsorDeposit` — upgrade coordonné requis AVANT tout dépôt.
+- **changed(api)** : `API_VERSION` `43 → 44`.
+
+### Changed (P2b-1 — plomberie d'écriture atomique du pool)
+
+- **changed(storage)** : `DagStorage::append_blocks_batch` prend désormais un
+  `&[BlockWrite]` au lieu d'un `&[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])]`.
+  Struct nommée plutôt qu'un uplet qui allait passer à quatre éléments, et
+  surtout : elle porte la règle explicitement — tout état dérivé écrit dans le
+  `WriteBatch` d'un bloc est **calculé par le producteur sous l'autorité RAM et
+  écrit en valeur ABSOLUE**. Un `WriteBatch` ne retient que le dernier `put_cf`
+  d'une clé, donc deux blocs du même lot qui muteraient la même clé par delta en
+  perdraient un silencieusement.
+- **changed(core)** : `PersistJob.sponsor_pool_updates` — l'état post-mutation
+  des pools touchés, sur le modèle exact de `parent_count_updates`. Le pool est
+  ainsi écrit dans le MÊME `WriteBatch` que le bloc qui le mute : un crash entre
+  les deux laisserait la réserve UTXO et sa comptabilité désaccordées
+  (invariant I1 de la spec). Lock par asset (`sponsor_pool_guard`) déclaré au
+  commit-point sur le modèle de `custodial_mint_cap_guard`, pour sérialiser la
+  fenêtre lecture-du-solde → apply — le bug exact que porte l'ancien
+  `consume_gas`, dont le read-modify-write n'est protégé par rien.
+
+### Added (P2a — fondation du pool à réserve réelle)
+
+- **feat(types)** : `SponsorPool` — comptabilité du pool d'un asset (`deposited`,
+  `franchise`, `consumed`, `settled`, `version`). Quatre cumuls monotones plutôt
+  qu'un solde, parce que la consommation ne dépense **pas** d'UTXO : si chaque
+  transaction sponsorisée en dépensait un, l'adresse de réserve deviendrait un
+  point chaud et deux transactions concurrentes du même token se disputeraient le
+  même UTXO. Même forme que le `FeePool` existant — accumuler, régler
+  périodiquement en un bloc.
+- **feat(types)** : `sponsor_pool_address(asset_id)` = `spool1` + 20 premiers
+  octets de `SHA-256("pms-sponsor-pool-v1" ‖ len ‖ asset_id)`. **Aucune clé
+  privée n'existe pour cette adresse** : `unlock_matches_address` ne peut jamais
+  l'autoriser, donc un `TxUtxo` normal ne peut structurellement pas dépenser la
+  réserve. Publiquement dérivable, donc la preuve de réserve est une somme
+  d'UTXOs que tout auditeur peut refaire.
+- **feat(storage)** : CF `sponsor_pools` (`asset_id` → `SponsorPool`) +
+  `SponsorPoolStorage`. `ensure_sponsor_pool` est idempotent — la franchise
+  d'amorçage n'est offerte qu'une fois par asset.
+
+### Changed (P2a)
+
+- **changed(storage)** : `CURRENT_VER` `13 → 14`. `mig_13_to_14` **purge les
+  soldes `gas_pools`** au lieu de les migrer. Ces soldes n'étaient adossés à
+  rien : `POST /admin/gas-pool/deposit` écrivait le crédit directement en base,
+  sans qu'un seul PMS soit débité ni qu'un bloc DAG soit forgé. Les convertir en
+  pool à réserve réelle aurait transformé du crédit fictif en créance sur le
+  réseau. La migration serait de toute façon indécidable : `GasPool` est keyé par
+  `ledger_id`, n'a pas d'`asset_id`, et aucune table de correspondance
+  ledger→token n'existe. Migration transformante et idempotente.
+  ⚠️ **Les pools existants (testnet uniquement) repartent de zéro** et doivent
+  être approvisionnés en vrai PMS.
+
+### Added (P1 — politique de sponsorisation par asset)
+
+- **feat(types)** : quatre champs additifs sur `TokenMetadata` **et** `SftClass`
+  (propagés par `to_token_metadata()`) — `gas_sponsor_mode` (`Disabled` /
+  `Preferred` / `Required`, défaut `Disabled`), `gas_rate` (prix déclaré d'une
+  unité en PMS, seul pont entre un montant en unités de token et un frais
+  libellé en PMS), `sponsor_limits` (garde-fous anti-vidange) et
+  `sponsor_version` (compteur monotone anti-rejeu, **distinct** de
+  `royalty_version` : les deux politiques ont des autorisateurs différents et ne
+  doivent pas s'invalider mutuellement). Tous `#[serde(default)]` — un registre
+  pré-2.9 se relit à l'identique et vaut `Disabled`.
+- **feat(consensus)** : nouveau `PlainPayload::SponsorPolicyUpdate`, **autorisé
+  par la signature du `creator`** et non par le token admin — la politique
+  engage l'argent du pool, qui appartient à celui qui l'approvisionne, pas à
+  celui qui a le droit d'émettre des unités. Modèle cloné de `RoyaltyUpdate` :
+  message canonique domaine-taggé lié au `network_id` et à la version courante,
+  `verify_detached_signature` + `unlock_matches_address` contre le `creator`
+  résolu du registre, écriture dans le MÊME ordre de résolution que la lecture
+  (token puis classe SFT). Vecteurs golden pinnés côté Rust pour la parité SDK.
+- **feat(api)** : `GET /v1/sponsor/policy/{asset_id}` (public — un utilisateur
+  doit pouvoir savoir avant de transiger s'il devra détenir du PMS, un auditeur
+  doit pouvoir lire les garde-fous), `POST /v1/sponsor/policy/prepare` et
+  `POST /v1/sponsor/policy` (API-key, jamais admin). Les 4 endpoints de création
+  de token / classe SFT acceptent la politique via un `SponsorPolicyInput`
+  aplati — mutualisé pour qu'aucun des quatre ne puisse dériver.
+- **feat(governance)** : `ConfigUpdate::SetGasRateCorridor` — couloir gouverné
+  `[gas_rate_min, gas_rate_max]`, palier `Operator`. Un émetteur a intérêt à
+  **sous**-déclarer son `gas_rate` (son pool se vide moins vite) et le plancher
+  de frais réseau couvre ce cas ; mais en mode `Disabled`/`Preferred` c'est
+  l'**utilisateur** qui paie, donc sur-déclarer ferait brûler le PMS de ses
+  propres utilisateurs. Le couloir ferme les deux côtés. Poser ou resserrer des
+  bornes est classé **`Tighten`** (timelock instantané) : ça réduit la latitude
+  des émetteurs. Élargir ou retirer une borne est un `Loosen` (timelock plein).
+- **feat(validation)** : `validate_sponsor_fields` — source unique partagée par
+  le registre token et l'arm consensus (montants > 0, ≤ 8 décimales, quota
+  `per_address_daily_tx` jamais à 0, qui interdirait toute sponsorisation en
+  affichant un mode actif). Le **couloir** est vérifié séparément là où la
+  `RuntimeConfig` est disponible (handler ET consensus, qui ne fait jamais
+  confiance à la couche HTTP) : c'est un paramètre de gouvernance, pas un
+  invariant de registre — le resserrer n'invalide donc pas rétroactivement des
+  tokens déjà enregistrés et légitimes.
+
+### Changed (P1)
+
+- **changed(protocol)** : `DAG_VERSION` `3.16.0 → 3.17.0` (payload additif,
+  MINOR, migration auto, pas de wipe ; `CURRENT_VER` reste 13 — aucun nouveau
+  CF). ⚠️ Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
+  `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.
+- **changed(api)** : `API_VERSION` `42 → 43`.
+
+### Changed (P0)
+
+- **changed(api)** : `API_VERSION` `41 → 42`. `POST /v1/estimate-fee` renvoie un
+  `fee` différent pour toute requête portant un `asset_id`, et intègre le
+  multiplicateur de congestion.
+- **changed(fees)** : point d'entrée unique `tx_helpers::quote_transfer_fee`
+  pour tous les chemins de cotation et de construction (`prepare_tx`,
+  `send-simple`, `market_settle`, `estimate-fee`, `bridge`). Il charge la
+  `RuntimeConfig` **une seule fois** et en dérive policy + multiplicateur — la
+  composition manuelle chargeait la config deux fois par transfert, soit deux
+  prises du mutex process-global du cache et deux clones complets de la
+  `RuntimeConfig` sur le chemin chaud. `load_fee_policy` ne renvoie plus le
+  ratio, qu'aucun de ses 7 appelants n'utilisait.
+
+---
+
 ## [0.32.0] - Unreleased — Adresse canonique & récupération des fonds « piégés » (hex ↔ bech32m)
 
 > `Cargo.toml` workspace `0.31.0 → 0.32.0` (feature MINOR). `DAG_VERSION`
@@ -3487,7 +5429,7 @@ _See git log for full details (commit bf33f90)._
 
 ### Added
 - **feat(server)**: TPS logger — periodic throughput recording for production diagnostics. Spawns a background task that writes a JSONL line every 10 minutes to `{data_dir}/tps_log.jsonl`. Each deployment gets a unique UUID so operators can distinguish restarts from sustained runs. Fields: `ts`, `epoch_ms`, `deployment_id`, `ledger`, `tps_60s`, `block_count`, `circulating_supply`, `total_burned`, `node_pk`, `uptime_min`.
-- **feat(deploy)**: `deploy-testnet.sh` now supports `--yes`/`-y` non-interactive mode for CI/CD and AI-driven deploys. Auto-answers prompts with defaults, reuses admin token from backup, skips macOS file picker dialog. Backup saved to external drive (`/Volumes/.../pms-key/`) in auto mode.
+- **feat(deploy)**: `deploy-testnet.sh` now supports `--yes`/`-y` non-interactive mode for CI/CD and AI-driven deploys. Auto-answers prompts with defaults, reuses admin token from backup, skips macOS file picker dialog. Backup saved to the operator backup folder in auto mode.
 - **feat(test)**: DAG Sandbox (`dag_sandbox.rs`) — production-like in-process PMS engine for integration tests. Boots full LedgerManager + EventBus + ContractListener + fee distribution on a random port with tempdir RocksDB. Reusable `boot_sandbox()` returns a `Sandbox` struct with helpers: `create_ledger()`, `deposit_gas_pool()`, `faucet_mint()`, `send_simple()`, `get_balance()`, `distribute_fees()`. First test: `test_coordinator_receives_eden_fees` verifies coordinator receives fee revenue from eden transactions via immediate Reward blocks.
 - **feat(test)**: Local TPS Benchmark (`local_bench.rs`) — in-process benchmark simulating 6 vCores (VPS constraint). Achieves ~9,000 TPS locally vs 2,000 TPS on VPS. Dev mode config generation (no coordinator key enforcement).
 - **change(api)**: `FeePoolRefundSink` made `pub` in `api.rs` for integration test wiring.
@@ -4080,6 +6022,9 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.35.0 | 2026-12-19 | Launch profile `closed_loop` (A0→A8): governed switches and boot guard, consensus-bounded native emission, items-only market, internal-only bridge, gated reads and authenticated P2P, governed transfer limits, public CLOSED_LOOP page, end-to-end matrix; Seize/Reverse conservation; internal bridge repaired (change, retry, burned fee) |
+| 0.34.0 | 2026-12-19 | Restricted mode "boucle fermée" (protocol 2.10): governed parameter, custodial surface closed, acceptor registry at consensus, irreversible per-asset transfer policy |
+| 0.33.0 | 2026-12-19 | Gas sponsorship by token issuers (protocol 2.9): backed per-asset reserves, deferred settlement, per-address quota and allowlist |
 | 0.7.4 | 2026-04-25 | Production hardening sprint: admin-auth timing-safe + CSRF defense, coordinator key encrypted-at-rest (AES-256-GCM + Argon2id), enriched /healthz (4 real checks), 10 new Prometheus metrics + 5s sampler, trust model documentation, curative tips rebuild (H3), 4 chaos recovery tests, in-band coordinator key rotation |
 | 0.7.3 | 2026-04-23 | trim_tips zombie eviction (H3), atomic encrypted UTXO delta (H1), persist hot-path clone reduction (H6) |
 | 0.7.2 | 2026-04-22 | Security audit sprint: persist back-pressure, spent-tracking storage fallback, AAD binding, Wallet Debug redaction, bridge multiplier validation, rand unification (no RC), parking_lot migration, treasury misconfig surfacing, freeze/unfreeze race fix |

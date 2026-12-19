@@ -1,7 +1,7 @@
 ---
 tags: [feature]
 created: 2026-02-15
-updated: 2026-07-10
+updated: 2026-12-16
 version: v0.30.1
 ---
 
@@ -252,7 +252,7 @@ Le simulateur est un crate standalone dans `tools/simulator/` (pas un workspace 
 | `pms-simulator` | `tools/simulator/src/agent/smart.rs` | `SmartAgent` : piloté par Gemini AI. Construit un contexte (solde, peers, messages, historique) et exécute les directives Gemini (Send, Wait, Observe, Message). Auto-diagnostic sur erreurs. |
 | `pms-simulator` | `tools/simulator/src/agent/observer.rs` | `ObserverAgent` : agent passif. Alterne entre tips, supply, et balances. Alimente le pipeline de métriques sans transacter. |
 | `pms-simulator` | `tools/simulator/src/agent/coordinator.rs` | `CoordinatorAgent` : utilise le wallet du nœud coordinateur. Envoie des PMS aléatoires aux peers. Pas de refuel (financé par les fees réseau), pas de game loop. |
-| `pms-simulator` | `tools/simulator/src/agent/funder.rs` | `Funder` : bootstrap -- faucet PMS et mint cubes [[nft-system|NFT]] en parallèle (semaphore 30 concurrent). Pré-génère les specs de cubes (rand) avant les appels async. |
+| `pms-simulator` | `tools/simulator/src/agent/funder.rs` | `Funder` : bootstrap -- faucet PMS au coordinateur (dev uniquement ; sur testnet/mainnet ou sous `closed_loop` le faucet renvoie `3075` et le coordinateur finance sur son solde existant, v0.35.0) puis envois aux agents, et mint cubes [[nft-system|NFT]] en parallèle. Pré-génère les specs de cubes (rand) avant les appels async. |
 | `pms-simulator` | `tools/simulator/src/gemini.rs` | `GeminiClient` : intégration Gemini API (API key ou OAuth browser flow). `AgentDirective` enum (Send, Wait, Observe, Message). Cache de tokens OAuth local. Retry 429 avec backoff. |
 | `pms-simulator` | `tools/simulator/src/comms/mod.rs` | `CommsRouter` : routeur de messages P2P local. Inbox par agent (`mpsc(256)`), broadcast, log global. `try_send()` partout pour éviter le blocage. |
 | `pms-simulator` | `tools/simulator/src/comms/types.rs` | `AgentMessage` enum : `Text`, `TxNotification`, `Info`, `Error` (avec self-diagnosis). Sérialisable JSON pour WebSocket. |
@@ -282,7 +282,7 @@ Agent principal pour la génération de trafic. Exécute deux boucles à chaque 
 - **Boucle PMS** : envoie `sends_per_tick` transactions PMS séquentielles à des peers aléatoires selon `send_probability`. Chaque send dépend de l'UTXO du précédent (chaîne séquentielle par wallet). `sends_per_tick` permet de multiplier le débit PMS sans ajouter d'agents.
 - **Boucle Game** (si `[agents.game]` configuré) : burn cubes → gagner EDN → envoyer EDN → re-mint. Lock-free v0.5.17 : write lock tenu uniquement pour les opérations de registre (HashMap insert/remove), jamais pendant les appels HTTP. `burn_cooldown_ticks` empêche le remint immédiat après burn pour laisser `fee_distribution` livrer l'EDN. `edn_sends_per_tick` (v0.5.18) multiplie le nombre d'envois EDN séquentiels en Phase 2 (même pattern que PMS `sends_per_tick`).
 
-Auto-refuel via faucet quand le solde PMS tombe sous 10 PMS (constante `LOW_BALANCE_THRESHOLD`).
+Auto-refuel par un envoi du coordinateur (`REFUEL_AMOUNT`) quand le solde PMS tombe sous 10 PMS (constante `LOW_BALANCE_THRESHOLD`).
 
 **Pourquoi `sends_per_tick` :** Eden agents génèrent ~2000 TPS car chaque `game_tick` mint 80-120 NFT cubes (80-120 blocs). PMS agents ne généraient que ~200 TPS (1 TX par tick par agent). `sends_per_tick` comble cette disparité. Le moteur supporte ~12 000 TPS soutenus sur 3 minutes sans dégradation (prouvé par `test_sustained_tps_stress` : 2.1M TX, 974K blocks, P50=1.6ms, 0% failure, -5.1% degradation). Burst benchmark : `test_pms_throughput_benchmark` (10K+ TPS).
 

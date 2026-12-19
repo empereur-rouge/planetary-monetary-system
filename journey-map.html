@@ -1,0 +1,1847 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>PMS Engine — Journey Maps</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #f5f5f4;
+    --panel: #fafaf9;
+    --panel-2: #fafaf9;
+    --panel-3: #f5f5f4;
+    --border: #e7e5e4;
+    --border-strong: #d6d3d1;
+    --divider: #a8a29e;
+    --text: #1c1917;
+    --muted: #78716c;
+    --muted-2: #a8a29e;
+    --accent: #fcd34d;
+    --accent-soft: #fef3c7;
+    --green: #15803d;
+    --red: #b91c1c;
+    --focus: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  textarea, input, button { font-family: inherit; color: inherit; }
+
+  .app {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 16px;
+    padding: 20px;
+    min-height: 100vh;
+    max-width: 1900px;
+    margin: 0 auto;
+  }
+
+  /* Left rail */
+  .rail {
+    position: sticky;
+    top: 20px;
+    align-self: start;
+    max-height: calc(100vh - 40px);
+    overflow: auto;
+    background: var(--bg);
+    border: none;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+    padding: 14px;
+  }
+  .rail h1 {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0 0 4px 0;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .rail .tagline {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0 0 14px 0;
+  }
+  .toolbar {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .tool-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    flex: 1;
+    min-width: 0;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .tool-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--panel); }
+  .save-status {
+    font-size: 11px;
+    color: var(--muted-2);
+    margin-bottom: 14px;
+    min-height: 14px;
+  }
+  .save-status.flash { color: var(--green); }
+
+  .category-header {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    text-transform: uppercase;
+    padding: 12px 2px 4px 2px;
+  }
+  .category-header:first-of-type { padding-top: 0; }
+  .journey-item {
+    background: transparent;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 0;
+    padding: 8px 10px;
+    text-align: left;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    width: 100%;
+    margin-bottom: 2px;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .journey-item:hover { background: var(--border); }
+  .journey-item.active {
+    border-left-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .journey-item .j-title { font-weight: 600; }
+  .journey-item .j-actor {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Main work area */
+  .main {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+  }
+  .journey-header {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+  }
+  .journey-header h2 {
+    margin: 0 0 4px 0;
+    font-size: clamp(26px, 3vw, 36px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .journey-header .actor-line {
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 18px;
+  }
+  .actor-chip {
+    display: inline-block;
+    font-size: 11px;
+    color: var(--text);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    padding: 1px 7px;
+    border-radius: 4px;
+    margin-left: 4px;
+  }
+  .header-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .field-block label {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 4px;
+  }
+  .field-block textarea {
+    width: 100%;
+    min-height: 50px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    resize: vertical;
+    transition: border-color 150ms ease;
+  }
+  .field-block textarea:focus { outline: none; border-color: var(--focus); }
+  .field-block textarea::placeholder { color: var(--muted-2); }
+
+  /* Grid */
+  .grid-wrap {
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 14px;
+    overflow-x: auto;
+  }
+  .grid {
+    display: grid;
+    --label-col: 130px;
+    --moment-col: 260px;
+    grid-template-columns: var(--label-col) repeat(var(--moments, 1), var(--moment-col));
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+    width: max-content;
+    min-width: 100%;
+  }
+  .cell {
+    background: var(--panel);
+    padding: 10px 11px;
+    min-width: 0;
+  }
+  .cell.label {
+    background: var(--panel-3);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+  }
+  .cell.label .accent-dot {
+    display: none;
+  }
+  .cell.stage {
+    background: var(--panel-3);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 8px 11px;
+    text-align: center;
+    border-left: 1px solid var(--border);
+  }
+  .cell.moment-header {
+    background: var(--panel-3);
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--text);
+    padding: 10px 11px;
+  }
+  .cell.moment-header .moment-num {
+    display: inline-block;
+    width: 18px; height: 18px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--text);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-align: center;
+    line-height: 18px;
+    margin-right: 6px;
+  }
+
+  .cell.readonly {
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .cell.readonly .empty { color: var(--muted-2); font-style: italic; font-size: 12px; }
+
+  /* Per-row semantic colours */
+  .cell[data-row="row-pain"] { color: var(--red); }
+  .cell[data-row="row-pain"] textarea { color: var(--red); }
+  .cell[data-row="row-oppty"] { color: var(--green); }
+  .cell[data-row="row-oppty"] textarea { color: var(--green); }
+  /* Service blueprint rows: subtly greyer */
+  .cell[data-row="row-front"],
+  .cell[data-row="row-back"],
+  .cell[data-row="row-supp"] { background: var(--panel-3); }
+
+  .cell textarea {
+    width: 100%;
+    min-height: 120px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 7px 9px;
+    font-size: 13px;
+    line-height: 1.5;
+    resize: vertical;
+    transition: border-color 150ms ease;
+  }
+  .cell textarea:focus { outline: none; border-color: var(--focus); }
+  .cell textarea::placeholder { color: var(--muted-2); }
+
+  /* Divider rows */
+  .cell.divider {
+    background: transparent;
+    grid-column: 1 / -1;
+    padding: 6px 4px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cell.divider .line {
+    flex: 1;
+    height: 1px;
+    background: var(--border-strong);
+  }
+  .cell.divider .label-text {
+    font-size: 10.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.16em;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* Feeling cells */
+  .feeling-picker {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .feeling-btn {
+    width: 30px;
+    height: 30px;
+    border: 1px solid var(--border);
+    background: #ffffff;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 17px;
+    line-height: 1;
+    padding: 0;
+    transition: border-color 150ms ease, background 150ms ease, opacity 150ms ease;
+    opacity: 0.45;
+  }
+  .feeling-btn:hover { border-color: var(--border-strong); opacity: 0.7; }
+  .feeling-btn.selected {
+    border-color: var(--focus);
+    background: var(--accent-soft);
+    opacity: 1;
+  }
+
+  /* Emotion curve */
+  .curve-wrap {
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    padding: 16px 0;
+  }
+  .curve-wrap h3 {
+    margin: 0 0 4px 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .curve-wrap .curve-empty {
+    color: var(--muted-2);
+    font-size: 13px;
+    font-style: italic;
+    padding: 18px 0;
+    text-align: center;
+  }
+  .curve-svg {
+    width: 100%;
+    height: 110px;
+    display: block;
+  }
+  .curve-svg .grid-line { stroke: var(--border); stroke-width: 1; }
+  .curve-svg .axis-label { fill: var(--muted-2); font-size: 9.5px; }
+  .curve-svg .curve-path { fill: none; stroke: #292524; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .curve-svg .curve-area { fill: rgba(252,211,77,0.15); stroke: none; }
+  .curve-svg .curve-pt { fill: var(--accent); stroke: #292524; stroke-width: 2; }
+
+  /* Free-form notes */
+  .notes-block {
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    padding: 16px 0;
+  }
+  .notes-block label {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+  .notes-block textarea {
+    width: 100%;
+    min-height: 90px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-size: 14px;
+    line-height: 1.5;
+    resize: vertical;
+  }
+  .notes-block textarea:focus { outline: none; border-color: var(--focus); }
+  .notes-block textarea::placeholder { color: var(--muted-2); }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+
+  /* Help modal */
+  .modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(28,25,23,0.4);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 200ms ease;
+  }
+  .modal-overlay.open {
+    opacity: 1;
+    pointer-events: all;
+  }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 28px 32px;
+    max-width: 580px;
+    width: calc(100% - 40px);
+    max-height: calc(100vh - 80px);
+    overflow-y: auto;
+    box-shadow: 0 8px 24px rgba(28,25,23,0.12);
+    transform: translateY(8px);
+    transition: transform 200ms ease;
+  }
+  .modal-overlay.open .modal { transform: translateY(0); }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 20px;
+  }
+  .modal-header h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .modal-close {
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--muted);
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 14px;
+    flex-shrink: 0;
+    transition: border-color 150ms ease, color 150ms ease;
+  }
+  .modal-close:hover { color: var(--text); border-color: var(--border-strong); }
+  .modal h3 {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 20px 0 8px 0;
+  }
+  .modal h3:first-of-type { margin-top: 0; }
+  .modal p {
+    margin: 0 0 8px 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .modal p strong { color: var(--text); font-weight: 600; }
+  .modal ul {
+    margin: 0 0 10px 0;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  .modal ul li strong { color: var(--text); }
+  .modal .chip-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .modal .chip {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    color: var(--text);
+  }
+  .modal .chip.cyan,
+  .modal .chip.violet,
+  .modal .chip.orange,
+  .modal .chip.blue { color: var(--text); border-color: var(--border-strong); }
+  .modal .chip.pink { color: var(--red); border-color: var(--border-strong); }
+  .modal .chip.green { color: var(--green); border-color: var(--border-strong); }
+  .modal .divider {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 16px 0;
+  }
+  .help-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 150ms ease, color 150ms ease;
+  }
+  .help-btn:hover { color: var(--text); border-color: var(--border-strong); }
+</style>
+</head>
+<body>
+
+<!-- Help modal -->
+<div class="modal-overlay" id="help-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-header">
+      <h2 id="modal-title">How to use Journey Maps</h2>
+      <button class="modal-close" id="help-modal-close" aria-label="Close">&#x2715;</button>
+    </div>
+
+    <h3>What this is</h3>
+    <p>An NN/g customer journey map and service blueprint combined into a single grid — one per user journey. The top half is the customer view; the bottom half is the service layer. Both share the same columns (stages and moments).</p>
+
+    <hr class="divider" />
+
+    <h3>Navigating journeys</h3>
+    <p>Select any journey from the left rail. Journeys are grouped by category.</p>
+
+    <hr class="divider" />
+
+    <h3>Reading the grid</h3>
+    <p>Columns are <strong>stages</strong>, each containing one or more <strong>moments</strong>. Within each moment column, rows are stacked top-to-bottom:</p>
+    <div class="chip-row">
+      <span class="chip cyan">Doing</span>
+      <span class="chip violet">Thinking</span>
+      <span class="chip orange">Feeling</span>
+      <span class="chip pink">Pain points</span>
+      <span class="chip green">Opportunities</span>
+      <span class="chip blue">Evidence</span>
+    </div>
+    <p>A <strong>line of interaction</strong> separates the customer journey from the service blueprint. Below it:</p>
+    <div class="chip-row">
+      <span class="chip cyan">Frontstage</span>
+      <span class="chip violet">Backstage</span>
+      <span class="chip">Support processes</span>
+    </div>
+
+    <hr class="divider" />
+
+    <h3>What you can edit</h3>
+    <ul>
+      <li><strong>Scenario & User goal</strong> — editable in the journey header. Your changes shadow the built-in defaults.</li>
+      <li><strong>Thinking</strong> — free-text per moment. What is the user asking themselves at this point?</li>
+      <li><strong>Feeling</strong> — pick one emoji per moment. Drives the emotion curve below the grid.</li>
+      <li><strong>Pain points & Opportunities</strong> — your research findings. One item per line works well.</li>
+      <li><strong>Evidence</strong> — link to a source: an insight, a session recording, a ticket ID.</li>
+      <li><strong>Notes</strong> — a full-width freeform textarea below the grid for anything that doesn't fit a cell.</li>
+    </ul>
+    <p>The <strong>Doing, Frontstage, Backstage, and Support</strong> rows are pre-filled and read-only in the UI. Their content lives in the JSON block at the bottom of the file; edit the JSON directly to change them.</p>
+
+    <hr class="divider" />
+
+    <h3>Emotion curve</h3>
+    <p>As soon as two or more moments in a journey have a feeling set, a curve renders automatically below the grid. It traces sentiment across stages so you can spot where the journey dips.</p>
+
+    <hr class="divider" />
+
+    <h3>Saving & sharing</h3>
+    <ul>
+      <li><strong>Autosave</strong> — every edit saves to <em>this browser's</em> localStorage after a 350 ms pause. The rail shows "Saved" when it commits.</li>
+      <li><strong>Export</strong> — downloads a timestamped JSON of all annotations. Back it up or send it to a teammate.</li>
+      <li><strong>Import</strong> — loads a JSON file. You'll be asked whether to <em>replace</em> your local state or <em>merge</em> a colleague's annotations into yours (safe for collaboration).</li>
+    </ul>
+
+    <hr class="divider" />
+
+    <h3>Keyboard shortcut</h3>
+    <p>Press <strong>?</strong> anywhere on the page to open or close this guide.</p>
+  </div>
+</div>
+
+<div class="app">
+
+  <aside class="rail">
+    <h1>PMS Engine</h1>
+    <p class="tagline">NN/g customer journey + service blueprint, per journey. Edits autosave to this browser.</p>
+    <div class="toolbar">
+      <button class="tool-btn" id="export-btn">Export</button>
+      <button class="tool-btn" id="import-btn">Import</button>
+      <button class="help-btn" id="help-btn" title="How to use this tool">?</button>
+    </div>
+    <div class="save-status" id="save-status"></div>
+    <input type="file" id="import-file" accept="application/json" style="display:none" />
+    <div id="journey-list"></div>
+  </aside>
+
+  <main class="main" id="main">
+    <div class="empty-main">Pick a journey on the left.</div>
+  </main>
+</div>
+
+<!--
+  Schema:
+    actors[]    : { id, name, description }
+    categories[]: { id, title }
+    journeys[]  : {
+      id, title, actor, category, scenario, goal,
+      stages[] : {
+        title,
+        moments[] : { id, title, doing?, frontstage?, backstage?, support?, thinking?, pain?, opportunity?, evidence?, feeling? }
+      }
+    }
+
+  Stable ids on moments are required — annotations are keyed by moment id.
+  Prefix a cell value with [Assumption] to flag it as unvalidated.
+-->
+<script type="application/json" id="journeys-data">
+{
+  "actors": [
+    {
+      "id": "wallet-holder",
+      "name": "Wallet holder / player",
+      "description": "A person who holds PMS or EDN through a client app (game, Heshima dashboard) and sends, sells or plays."
+    },
+    {
+      "id": "integrator",
+      "name": "Client app backend",
+      "description": "A service (Heshima backend, game service, SDK user) that calls the engine with an API key on behalf of its users."
+    },
+    {
+      "id": "operator",
+      "name": "Network operator (Coordinator)",
+      "description": "The single operator holding the Coordinator key and admin token: launches, governs, enforces compliance, recovers."
+    },
+    {
+      "id": "auditor",
+      "name": "Auditor",
+      "description": "Someone the operator gives a `ledger_read` key to check the raw ledger under closed_loop."
+    },
+    {
+      "id": "node-operator",
+      "name": "Follower node operator",
+      "description": "Runs a follower node that replays the Coordinator's DAG over P2P."
+    }
+  ],
+  "categories": [
+    {
+      "id": "onboarding",
+      "title": "Onboarding"
+    },
+    {
+      "id": "everyday",
+      "title": "Everyday use"
+    },
+    {
+      "id": "game-market",
+      "title": "Game & marketplace"
+    },
+    {
+      "id": "launch",
+      "title": "Launch & governance"
+    },
+    {
+      "id": "oversight",
+      "title": "Compliance, audit & recovery"
+    },
+    {
+      "id": "network",
+      "title": "Network"
+    }
+  ],
+  "journeys": [
+    {
+      "id": "create-wallet-and-get-first-funds",
+      "title": "Create a wallet and receive first funds",
+      "actor": "wallet-holder",
+      "category": "onboarding",
+      "scenario": "A new player installs a game or opens the Heshima dashboard. The app creates a wallet for them and the operator or another player sends them their first PMS.",
+      "goal": "Own a wallet with a balance that can be spent.",
+      "stages": [
+        {
+          "title": "Get a wallet",
+          "moments": [
+            {
+              "id": "wallet-create",
+              "title": "App creates the wallet",
+              "doing": "Taps 'create wallet' in the client app; the app calls POST /v1/wallet/create.",
+              "thinking": "[Assumption] Is this wallet really mine if the app made it?",
+              "feeling": 3,
+              "pain": "[Assumption] The response carries the private key (base64) and most write routes later send it back to the server: custody is not obvious to the user.",
+              "opportunity": "[Assumption] Say plainly in the app that the operator's server signs for the user (trust-model 'résumé pour CGV').",
+              "evidence": "",
+              "frontstage": "Client app screen; JSON {address, public_key_hex, private_key_b64}.",
+              "backstage": "wallet_create (api_fn/wallet_factory.rs) generates a secp256k1 key; no block is written.",
+              "support": "pms-wallet (k256), engine HTTP API behind the gateway."
+            },
+            {
+              "id": "wallet-faucet-refused",
+              "title": "No free test coins",
+              "doing": "On a closed_loop network the app tries the dev faucet to seed the wallet.",
+              "thinking": "[Assumption] Why is my new wallet empty?",
+              "feeling": 2,
+              "pain": "[Assumption] POST /admin/faucet answers 403 code 3075 under closed_loop and on mainnet; a new wallet stays at 0 until someone sends funds.",
+              "opportunity": "[Assumption] Onboarding copy that explains first funds come from the treasury or another player.",
+              "evidence": "",
+              "frontstage": "Error 403 {code: 3075, 'the faucet is only available on a dev network outside closed_loop'}.",
+              "backstage": "faucet_mint refuses (FaucetUnavailable); the consensus also rejects any MintClaim::Faucet under closed_loop (native_emission.rs).",
+              "support": "ApiError (api_error.rs), closed_loop_admit."
+            }
+          ]
+        },
+        {
+          "title": "Receive",
+          "moments": [
+            {
+              "id": "wallet-first-credit",
+              "title": "First credit arrives",
+              "doing": "Receives PMS from the treasury or another wallet (TxUtxo).",
+              "thinking": "[Assumption] It worked, I have coins.",
+              "feeling": 4,
+              "pain": "[Assumption] The app has no push signal unless it holds an activity stream open with an owner proof.",
+              "opportunity": "[Assumption] Webhook or stream subscription signed once by the wallet key.",
+              "evidence": "",
+              "frontstage": "Balance shown by the client app after a signed read.",
+              "backstage": "persist_block applies the UTXO delta; transfer_limits records the address's first credit day (CF transfer_limits).",
+              "support": "RocksDB, TransferLimitState."
+            },
+            {
+              "id": "wallet-new-address-cooldown",
+              "title": "Cannot send yet",
+              "doing": "Tries to send right after the first credit.",
+              "thinking": "[Assumption] Why can't I spend what I just received?",
+              "feeling": 1,
+              "pain": "[Assumption] With new_address_cooldown_days set, the send is refused 429 code 5040 with the vague message 'Transfer limit reached'; the user is not told to wait a day.",
+              "opportunity": "[Assumption] Client apps can read transfer_limits from GET /v1/config and show 'available from day D+n' before the user tries.",
+              "evidence": "",
+              "frontstage": "Error 429 {code: 5040, 'Transfer limit reached'}.",
+              "backstage": "transfer_limits::admit refuses: address first credited on DAG day D cannot send before D+n (ChainDay).",
+              "support": "ApiError::from_consensus_rejection, ChainDay task."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "send-pms-to-another-wallet",
+      "title": "Send PMS to another wallet",
+      "actor": "wallet-holder",
+      "category": "everyday",
+      "scenario": "A player wants to pay a friend or a shop (acceptor) in PMS from the client app.",
+      "goal": "The recipient sees the amount, minus nothing unexpected.",
+      "stages": [
+        {
+          "title": "Prepare",
+          "moments": [
+            {
+              "id": "send-estimate-fee",
+              "title": "Check the fee",
+              "doing": "Enters amount and recipient; the app calls POST /v1/estimate-fee.",
+              "thinking": "[Assumption] How much will this cost me?",
+              "feeling": 3,
+              "pain": "[Assumption] Under closed_loop the estimate needs an API key: the app backend must proxy it.",
+              "opportunity": "[Assumption] Show the fee inline as the user types.",
+              "evidence": "",
+              "frontstage": "Send form in the client app.",
+              "backstage": "estimate_fee (api_fn/estimate_fee.rs) applies fee_rate_bps / base_fee from RuntimeConfig.",
+              "support": "read_gate (API key class)."
+            }
+          ]
+        },
+        {
+          "title": "Send",
+          "moments": [
+            {
+              "id": "send-simple",
+              "title": "Confirms the payment",
+              "doing": "Confirms; the app calls POST /v1/wallet/send-simple with {private_key_b64, to, amount, asset_id}.",
+              "thinking": "[Assumption] Hope I typed the right address.",
+              "feeling": 3,
+              "pain": "[Assumption] The private key travels to the server on every send (custodial family).",
+              "opportunity": "[Assumption] A prepare/sign-locally path (/v1/tx/prepare + /submit/block) for apps that can sign.",
+              "evidence": "",
+              "frontstage": "Confirmation screen; 202 with block id.",
+              "backstage": "wallet_send_simple selects UTXOs, signs, persist_block validates (fees, limits, frozen) then applies the delta.",
+              "support": "pms-core persist_block, background persist queue, RocksDB."
+            },
+            {
+              "id": "send-limit-reached",
+              "title": "Hits a transfer limit",
+              "doing": "Sends a large amount or the 101st transfer of the day.",
+              "thinking": "[Assumption] Which limit? When can I try again?",
+              "feeling": 1,
+              "pain": "[Assumption] The public message is deliberately vague (anti-enumeration), so the user cannot tell the cap from the daily count from the cooldown.",
+              "opportunity": "[Assumption] Let the client app compare the request with the public transfer_limits and explain before sending.",
+              "evidence": "",
+              "frontstage": "Error 429 {code: 5040, 'Transfer limit reached'}.",
+              "backstage": "transfer_limits::admit runs before any irreversible step; nothing is consumed; pms_transfer_limit_rejections_total increments.",
+              "support": "Prometheus metric, CF transfer_limits."
+            },
+            {
+              "id": "send-frozen",
+              "title": "Account is frozen",
+              "doing": "Tries to send from an address the operator froze.",
+              "thinking": "[Assumption] Why is my money stuck?",
+              "feeling": 1,
+              "pain": "[Assumption] No in-app path to learn why or to appeal.",
+              "opportunity": "[Assumption] A support link with the compliance case reference.",
+              "evidence": "",
+              "frontstage": "Error from the send route (frozen address).",
+              "backstage": "Compliance check in validation (is_frozen) rejects the spend.",
+              "support": "ComplianceStorage (frozen DashSet cache)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "read-own-balance-and-history",
+      "title": "App reads a user's balance and history",
+      "actor": "integrator",
+      "category": "everyday",
+      "scenario": "The Heshima backend or a game server needs to show a user their balance, coins and activity on a closed_loop network, where per-address data is private.",
+      "goal": "Show the user's own data without becoming an operator.",
+      "stages": [
+        {
+          "title": "Authenticate",
+          "moments": [
+            {
+              "id": "read-anonymous-refused",
+              "title": "Anonymous read is refused",
+              "doing": "Calls GET /v1/supply or /v1/config without a key.",
+              "thinking": "[Assumption] This used to be public.",
+              "feeling": 2,
+              "pain": "[Assumption] Clients written for the open profile break silently: 401 code 1001.",
+              "opportunity": "[Assumption] Document the read classes in the SDK and fail with a clear message.",
+              "evidence": "",
+              "frontstage": "401 {code: 1001}.",
+              "backstage": "closed_loop_read_gate (api/read_gate.rs) classifies the route; profile read from main, fail-closed.",
+              "support": "middleware::authenticate_api_key."
+            },
+            {
+              "id": "read-with-api-key",
+              "title": "Uses its API key",
+              "doing": "Sends X-API-Key issued by the operator (POST /admin/api-keys).",
+              "thinking": "[Assumption] Good, network data works again.",
+              "feeling": 4,
+              "pain": "[Assumption] A default '*' key still cannot read raw blocks (1040) or any address's data (1060).",
+              "opportunity": "[Assumption] Explain scopes when the key is issued.",
+              "evidence": "",
+              "frontstage": "200 for supply, config, tokens, SFT.",
+              "backstage": "require_api_key puts a ReadPrincipal in the request extensions; read_gate reuses it.",
+              "support": "api_keys store (RocksDB)."
+            }
+          ]
+        },
+        {
+          "title": "Prove ownership",
+          "moments": [
+            {
+              "id": "read-owner-proof",
+              "title": "Signs the read with the user's key",
+              "doing": "Adds X-PMS-Owner-Pubkey, X-PMS-Owner-Ts, X-PMS-Owner-Sig over owner_read_signing_message (network, method, path+query as sent, body hash, pubkey, ts).",
+              "thinking": "[Assumption] One more signature per request.",
+              "feeling": 3,
+              "pain": "[Assumption] Each proof works once (replay cache) and only within -5 min / +1 min; a backend that retries a request must re-sign.",
+              "opportunity": "[Assumption] SDK helper that signs every read automatically.",
+              "evidence": "",
+              "frontstage": "200 with balance / UTXOs / activity of that address only.",
+              "backstage": "read_gate verifies the ECDSA signature, freshness, one-time use, and that the key controls every address named in path, query and body.",
+              "support": "Replay cache partitioned per API key (20 000 proofs)."
+            },
+            {
+              "id": "read-owner-proof-errors",
+              "title": "A proof is rejected",
+              "doing": "Re-sends the same headers, or signs the path without the /l/{id} prefix.",
+              "thinking": "[Assumption] It worked a second ago.",
+              "feeling": 2,
+              "pain": "[Assumption] 4002 (replayed or stale) and 4001 (signature) look alike to an integrator debugging a proxy.",
+              "opportunity": "[Assumption] Include the canonical message format in error docs (error-codes.md).",
+              "evidence": "",
+              "frontstage": "401 {code: 4001 | 4002}, 403 {code: 1050} for a foreign key, 401 {code: 1060} without proof.",
+              "backstage": "ledger_dispatch forwards OriginalUri so the proof signs the path really sent.",
+              "support": "Gateway forwards X-PMS-Owner-* (FORWARDED_HEADERS)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "play-cubes-earn-edn",
+      "title": "Play the cube game and earn EDN",
+      "actor": "wallet-holder",
+      "category": "game-market",
+      "scenario": "A player on the eden ledger mints cube NFTs, burns them for Edenite (EDN) and may convert EDN into PMS at a fixed rate.",
+      "goal": "Turn play into EDN and spend or convert it.",
+      "stages": [
+        {
+          "title": "Play",
+          "moments": [
+            {
+              "id": "game-mint-cube",
+              "title": "Gets a cube",
+              "doing": "The game mints a cube NFT on /l/eden/v1/nft/mint with obfuscated attributes.",
+              "thinking": "[Assumption] Is it rare?",
+              "feeling": 4,
+              "pain": "[Assumption] Rarity is cosmetic only; players may expect it to pay more.",
+              "opportunity": "[Assumption] Show what drives the EDN amount (weight x size x density).",
+              "evidence": "",
+              "frontstage": "Cube in the game UI.",
+              "backstage": "mint_nft writes a signed NFT block on the eden ledger.",
+              "support": "pms-ledger LedgerInstance (eden), simulator game engine."
+            },
+            {
+              "id": "game-burn-cube",
+              "title": "Burns the cube for EDN",
+              "doing": "Burns the cube (POST /l/eden/v1/nft/burn-simple).",
+              "thinking": "[Assumption] How much EDN will I get, and when?",
+              "feeling": 2,
+              "pain": "[Assumption] The EDN is not credited at once: the edenite-cube-burn contract accrues it in the in-memory FeePool.burn_refunds and pays it at the next fee distribution; a crash before that loses it (B1 retires this path).",
+              "opportunity": "[Assumption] Pay game EDN from a budgeted game pool with batch settlement (planned B1, game_settlement switch).",
+              "evidence": "",
+              "frontstage": "Burn confirmation; EDN appears later.",
+              "backstage": "ContractListener evaluates OnNftBurn -> AccumulateRefund(AttributeFormula / 13 700); fee distributor mints the refunds.",
+              "support": "pms-contracts engine, fee_distribution task."
+            }
+          ]
+        },
+        {
+          "title": "Convert",
+          "moments": [
+            {
+              "id": "game-convert-edn",
+              "title": "Converts EDN to PMS",
+              "doing": "Calls POST /v1/wallet/token/burn {private_key_b64, asset_id: edenite, amount}.",
+              "thinking": "[Assumption] Is the rate fair?",
+              "feeling": 3,
+              "pain": "[Assumption] The rate R lives in a contract the operator registers; changing it needs no governance notice.",
+              "opportunity": "[Assumption] Put the conversion rate behind a governed, announced change (plan decision 4).",
+              "evidence": "",
+              "frontstage": "{burned, converted_pms, mint_block_id}.",
+              "backstage": "Budget reserved before the burn (EmissionGate, Voie TokenConversion); closed_loop_admits pre-checks the consensus rule; Mint carries MintClaim::TokenConversion{epoch}.",
+              "support": "emission_mint::emit_native_gated, native_emission.rs."
+            },
+            {
+              "id": "game-convert-budget-empty",
+              "title": "Budget for the period is used up",
+              "doing": "Converts near the end of an emission period.",
+              "thinking": "[Assumption] Why did nothing happen?",
+              "feeling": 2,
+              "pain": "[Assumption] The whole operation is refused (nothing burned) but the player is not told when the next period opens.",
+              "opportunity": "[Assumption] Return the next epoch start in the error detail available to the app.",
+              "evidence": "",
+              "frontstage": "Budget error from the burn route; no tokens burned.",
+              "backstage": "EmissionGate::reserve fails before any block is forged.",
+              "support": "pms_config::emission_budget."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sell-item-on-market",
+      "title": "Sell an item on the marketplace",
+      "actor": "wallet-holder",
+      "category": "game-market",
+      "scenario": "A player sells a semi-fungible item (SFT class) to another player for PMS; the creator receives a royalty.",
+      "goal": "Item and payment change hands atomically.",
+      "stages": [
+        {
+          "title": "Settle",
+          "moments": [
+            {
+              "id": "market-settle-item",
+              "title": "Sells an item",
+              "doing": "Buyer and seller agree; the app posts POST /v1/market/settle.",
+              "thinking": "[Assumption] Did I get paid and did they get the item?",
+              "feeling": 4,
+              "pain": "[Assumption] Each side also counts as a transfer for the transfer limits (buyer sends price, seller sends item).",
+              "opportunity": "[Assumption] Show remaining daily transfers before settling.",
+              "evidence": "",
+              "frontstage": "Settlement confirmation in both apps.",
+              "backstage": "market_settle (api_fn/market.rs) forges a MarketSettle block; persist_block checks asset_sold is a registered SFT class, pays royalty.",
+              "support": "SFT registry, validations/market.rs."
+            },
+            {
+              "id": "market-settle-fungible-refused",
+              "title": "Tries to sell a token",
+              "doing": "Tries to sell EDN (a fungible token) for PMS.",
+              "thinking": "[Assumption] Why can't I trade my EDN?",
+              "feeling": 2,
+              "pain": "[Assumption] Refused 403 code 3073: under closed_loop no market price between two currencies may exist.",
+              "opportunity": "[Assumption] Hide fungible listings in client apps when features.fungible_market is false.",
+              "evidence": "",
+              "frontstage": "403 {code: 3073, 'the fungible_market feature is forbidden by the network's closed_loop launch profile'}.",
+              "backstage": "require_feature(FungibleMarket) in the handler; persist_block rejects the same sale as a raw block.",
+              "support": "Feature::forbidden_by_closed_loop (pms-config launch.rs)."
+            }
+          ]
+        },
+        {
+          "title": "Review",
+          "moments": [
+            {
+              "id": "market-see-own-sales",
+              "title": "Sees own sales",
+              "doing": "Opens activity for the address (signed read).",
+              "thinking": "[Assumption] Only I can see this, right?",
+              "feeling": 4,
+              "pain": "[Assumption] Third parties cannot see the sale; only the operator and ledger_read keys see raw MarketSettle blocks.",
+              "opportunity": "[Assumption] Explain the privacy model in the app.",
+              "evidence": "",
+              "frontstage": "Activity list in the app.",
+              "backstage": "GET /v1/wallet/{a}/activity under the address read class (owner proof).",
+              "support": "activity system, read_gate."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "launch-closed-loop-network",
+      "title": "Launch a closed_loop network",
+      "actor": "operator",
+      "category": "launch",
+      "scenario": "The operator starts a new mainnet-mode engine with [launch] profile = 'closed_loop', a genesis supply and conservative transfer limits.",
+      "goal": "The DAG records closed_loop, the genesis mint and the limits; later boots verify them.",
+      "stages": [
+        {
+          "title": "Declare",
+          "moments": [
+            {
+              "id": "launch-edit-toml",
+              "title": "Writes the launch section",
+              "doing": "Edits config.mainnet.toml: [launch] profile, genesis_supply, [launch.limits], [p2p] allowed_node_keys.",
+              "thinking": "[Assumption] Leaving this later costs 45 days; am I sure?",
+              "feeling": 2,
+              "pain": "[Assumption] One file decides an irreversible-for-45-days commitment.",
+              "opportunity": "[Assumption] deploy-mainnet.sh already prints the declared profile; a dry-run that prints the exact blocks to be written would help.",
+              "evidence": "",
+              "frontstage": "TOML file; deploy-mainnet.sh shows the profile before continuing.",
+              "backstage": "LaunchSettings parsed; unknown keys in [launch] fail the config load.",
+              "support": "pms-config settings.rs, launch.rs."
+            }
+          ]
+        },
+        {
+          "title": "First boot",
+          "moments": [
+            {
+              "id": "launch-adopt",
+              "title": "Engine adopts closed_loop",
+              "doing": "Starts the engine for the first time.",
+              "thinking": "[Assumption] Did it take?",
+              "feeling": 4,
+              "pain": "[Assumption] Adoption, genesis and limits are written in several steps; a failure between them needs a re-run.",
+              "opportunity": "[Assumption] A single boot report line listing every block written.",
+              "evidence": "",
+              "frontstage": "Logs; GET /v1/config shows launch_profile=closed_loop; GET /v1/governance/history lists the proposal and enact.",
+              "backstage": "enforce_launch_profile proposes and enacts SetLaunchProfile (zero timelock tighten), mints MintClaim::Genesis to the treasury, adopts [launch.limits] with Coordinator addresses exempt, forges today's ChainDay.",
+              "support": "launch_guard.rs, spawn_chain_day_task, sync_ledger_profiles for custom ledgers."
+            }
+          ]
+        },
+        {
+          "title": "Later boots",
+          "moments": [
+            {
+              "id": "launch-boot-refused",
+              "title": "Boot refused on a mismatch",
+              "doing": "Restarts with a TOML that says open, a different genesis_supply, a [features] key or looser limits.",
+              "thinking": "[Assumption] Why won't it start?",
+              "feeling": 2,
+              "pain": "[Assumption] The engine exits before any network with a message naming the cause; an operator under pressure may be tempted to edit the DAG.",
+              "opportunity": "[Assumption] Runbook entry per refusal message.",
+              "evidence": "",
+              "frontstage": "Process exits 1 with the reason in logs.",
+              "backstage": "bin/main.rs step 4b runs check_launch_expectations right after RocksDB opens, before P2P, sync or HTTP.",
+              "support": "scripts/e2e-launch-profile.sh reproduces each case (24/24)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "change-a-rule-through-governance",
+      "title": "Change a rule through governance",
+      "actor": "operator",
+      "category": "launch",
+      "scenario": "The operator wants to change a fee, turn a switch on or off, or raise a transfer limit.",
+      "goal": "The change is announced, waits its notice period, then applies.",
+      "stages": [
+        {
+          "title": "Propose",
+          "moments": [
+            {
+              "id": "gov-propose",
+              "title": "Proposes a change",
+              "doing": "POST /admin/governance/propose {update, tier, reason} or POST /admin/config.",
+              "thinking": "[Assumption] How long will this take?",
+              "feeling": 3,
+              "pain": "[Assumption] The tier (7 / 15 / 45 days) is derived from the change; operators learn it only from the response.",
+              "opportunity": "[Assumption] Show required_timelock_ms before submitting.",
+              "evidence": "",
+              "frontstage": "Proposal id and enact_after.",
+              "backstage": "do_propose forges a GovernanceProposal block; governance_policy::direction decides tighten (instant) or loosen (timelocked).",
+              "support": "pms-config governance_policy.rs."
+            },
+            {
+              "id": "gov-forbidden",
+              "title": "Tries to turn on a forbidden switch",
+              "doing": "Proposes SetFeature{fiat_onramp, enabled: true} under closed_loop.",
+              "thinking": "[Assumption] I just wanted to prepare it.",
+              "feeling": 2,
+              "pain": "[Assumption] Refused at once with 3073: the only way is to leave closed_loop first (45 days, public).",
+              "opportunity": "[Assumption] Clear doc that the forbidden list is a code constant.",
+              "evidence": "",
+              "frontstage": "403 {code: 3073}.",
+              "backstage": "RuntimeConfig::feature_forbidden_by at propose; apply_update invariant at enact and in raw blocks.",
+              "support": "runtime.rs, persist.rs."
+            }
+          ]
+        },
+        {
+          "title": "Announce and enact",
+          "moments": [
+            {
+              "id": "gov-pending-public",
+              "title": "The change is public",
+              "doing": "Anyone reads GET /v1/governance/pending.",
+              "thinking": "[Assumption] Users can see what is coming.",
+              "feeling": 4,
+              "pain": "[Assumption] Pending changes are public but the rest of the config needs an API key under closed_loop.",
+              "opportunity": "[Assumption] Link pending changes to a human-readable explanation.",
+              "evidence": "",
+              "frontstage": "JSON list of pending proposals.",
+              "backstage": "Public read class in read_gate.",
+              "support": "Governance history in the DAG."
+            },
+            {
+              "id": "gov-enact",
+              "title": "Enacts after the notice",
+              "doing": "POST /admin/governance/enact/{proposal_id} after enact_after.",
+              "thinking": "[Assumption] Finally.",
+              "feeling": 4,
+              "pain": "[Assumption] If the config moved since the proposal, enact is refused ('re-propose it') and the wait starts again.",
+              "opportunity": "[Assumption] Warn at propose time when another pending change touches the same field.",
+              "evidence": "",
+              "frontstage": "Enact block id, or a refusal naming the reason.",
+              "backstage": "apply_config_update_checked under the store write lock; notice_elapsed re-derived from the current config.",
+              "support": "ConfigStorage (pms-storage)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "freeze-seize-reverse",
+      "title": "Act on fraud: freeze, seize, reverse",
+      "actor": "operator",
+      "category": "oversight",
+      "scenario": "The operator detects a stolen-account pattern and must stop the funds, then return them.",
+      "goal": "Funds stop moving, are returned, and every act is a signed block.",
+      "stages": [
+        {
+          "title": "Stop",
+          "moments": [
+            {
+              "id": "compliance-freeze",
+              "title": "Freezes an address",
+              "doing": "POST /admin/compliance/freeze.",
+              "thinking": "[Assumption] Did I get it before it moved?",
+              "feeling": 3,
+              "pain": "[Assumption] Freezing is per address; the same person may hold many.",
+              "opportunity": "[Assumption] Group addresses known to belong to one case.",
+              "evidence": "",
+              "frontstage": "Freeze block id; GET /admin/compliance/frozen.",
+              "backstage": "Freeze block in the DAG; frozen DashSet cache updated after persistence.",
+              "support": "ComplianceStorage, audit log."
+            }
+          ]
+        },
+        {
+          "title": "Repair",
+          "moments": [
+            {
+              "id": "compliance-seize-reverse",
+              "title": "Seizes or reverses",
+              "doing": "POST /admin/compliance/seize or /admin/compliance/reverse.",
+              "thinking": "[Assumption] Is the accounting right after this?",
+              "feeling": 2,
+              "pain": "[Assumption] A reversal only works when the reversed transaction and its inputs' creator blocks are plain; under closed_loop almost every user credit is encrypted (send-simple), so a user payment cannot be reversed (422 cannot resolve original output). Freeze and seize still work.",
+              "opportunity": "[Assumption] Resolve original senders without reading the creator block (e.g. keep the spent output record), so a reversal works on encrypted credits; property tests for conservation on every payload (B7).",
+              "evidence": "",
+              "frontstage": "Block ids; refunded_addresses; GET /admin/compliance/log. Reverse refunds the original inputs minus the burned fee.",
+              "backstage": "Coordinator-signed Seize / Reverse blocks. Under closed_loop, persist_block runs validate_compliance_move (compliance_moves.rs): existing inputs, bound to from_address / original_block_id, per-asset conservation, before any compliance-log write.",
+              "support": "compliance.rs (admin_seize, admin_reverse, refunds_net_of_burn), net_adapter/compliance_moves.rs."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "audit-the-ledger",
+      "title": "Audit the raw ledger",
+      "actor": "auditor",
+      "category": "oversight",
+      "scenario": "An auditor appointed by the operator needs to check supply, emissions and sales on a closed_loop network, where raw blocks are private.",
+      "goal": "Replay what happened and reconcile it with the published figures.",
+      "stages": [
+        {
+          "title": "Get access",
+          "moments": [
+            {
+              "id": "audit-key-without-scope",
+              "title": "Key without ledger_read",
+              "doing": "Calls GET /v1/blocks/range with a '*' key.",
+              "thinking": "[Assumption] I thought '*' meant everything.",
+              "feeling": 2,
+              "pain": "[Assumption] 403 code 1040 (scope_required: ledger_read): the wildcard deliberately excludes it.",
+              "opportunity": "[Assumption] Name the scope in the key-issuing UI.",
+              "evidence": "",
+              "frontstage": "403 {code: 1040}.",
+              "backstage": "api_keys::has_ledger_read is never implied by '*'.",
+              "support": "API key store."
+            },
+            {
+              "id": "audit-key-with-scope",
+              "title": "Reads raw blocks",
+              "doing": "Uses a key with scopes ['*', 'ledger_read'] on /v1/blocks/range, /v1/history/plain, /blocks/stream.",
+              "thinking": "[Assumption] Now I can reconcile.",
+              "feeling": 4,
+              "pain": "[Assumption] No published proof of liabilities yet; checking depends on access the operator grants (B5 planned).",
+              "opportunity": "[Assumption] Merkle-sum proof of liabilities (B5).",
+              "evidence": "",
+              "frontstage": "Paged JSON of blocks.",
+              "backstage": "Raw-ledger read class in read_gate.",
+              "support": "RocksDB block store."
+            }
+          ]
+        },
+        {
+          "title": "Reconcile",
+          "moments": [
+            {
+              "id": "audit-supply-ceiling",
+              "title": "Checks the supply ceiling",
+              "doing": "Compares /v1/supply with the supply at entry plus budgeted emissions.",
+              "thinking": "[Assumption] Does it add up?",
+              "feeling": 3,
+              "pain": "[Assumption] The ClosedLoopSupply figures are not exposed by a dedicated route.",
+              "opportunity": "[Assumption] Expose the ceiling, entry supply and per-epoch consumption.",
+              "evidence": "",
+              "frontstage": "Supply JSON; emission gauges in Prometheus.",
+              "backstage": "ClosedLoopSupply frozen at the entry block; every native mint counted at persist_block.",
+              "support": "pms_emission_* metrics."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "recover-from-read-only",
+      "title": "Recover from read-only mode",
+      "actor": "operator",
+      "category": "oversight",
+      "scenario": "Memory, disk or RocksDB pressure arms the safety valve; writes are refused until it clears.",
+      "goal": "Writes resume without data loss.",
+      "stages": [
+        {
+          "title": "Notice",
+          "moments": [
+            {
+              "id": "readonly-armed",
+              "title": "Writes start failing",
+              "doing": "Users' sends fail; the operator gets the EngineReadOnly alert.",
+              "thinking": "[Assumption] Is it losing data?",
+              "feeling": 1,
+              "pain": "[Assumption] Users see 503 with Retry-After 30 and no explanation in the client app.",
+              "opportunity": "[Assumption] Client apps show a maintenance banner on read_only.",
+              "evidence": "",
+              "frontstage": "503 {error: read_only, reason: memory|disk|rocksdb|manual}; Telegram alert.",
+              "backstage": "spawn_resource_guard_task samples every 5 s; arms after 2 ticks; block-producing tasks pause.",
+              "support": "Prometheus, Alertmanager, pms_engine_read_only."
+            }
+          ]
+        },
+        {
+          "title": "Recover",
+          "moments": [
+            {
+              "id": "readonly-disarm",
+              "title": "Clears the pressure",
+              "doing": "Runs /admin/compact or purges, then POST /admin/read-only/disarm if armed manually.",
+              "thinking": "[Assumption] Back to normal.",
+              "feeling": 4,
+              "pain": "[Assumption] Backups are 3 local checkpoints on the same volume; no automated off-host copy exists.",
+              "opportunity": "[Assumption] Automate an off-host copy of the latest checkpoint.",
+              "evidence": "",
+              "frontstage": "GET /admin/read-only/status.",
+              "backstage": "Recovery routes are not gated; auto-disarm after 6 ticks below the low watermark.",
+              "support": "RocksStore maintenance (rotate_checkpoints keep 3)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "join-as-follower-node",
+      "title": "Join the network as a follower node",
+      "actor": "node-operator",
+      "category": "network",
+      "scenario": "A partner runs a follower node that must sync the Coordinator's DAG on a closed_loop network.",
+      "goal": "The node syncs and validates the same history.",
+      "stages": [
+        {
+          "title": "Connect",
+          "moments": [
+            {
+              "id": "p2p-not-allowed",
+              "title": "Key not on the allow-list",
+              "doing": "Starts the node pointing at the Coordinator.",
+              "thinking": "[Assumption] Why does it disconnect at once?",
+              "feeling": 1,
+              "pain": "[Assumption] HelloAck{ok:false, 'node key not allowed'}; an empty allowed_node_keys refuses everyone, as shipped in config.mainnet.toml.",
+              "opportunity": "[Assumption] Operator runbook to add a node key and restart.",
+              "evidence": "",
+              "frontstage": "Node logs.",
+              "backstage": "Hello with wants_auth; the Coordinator checks [p2p] allowed_node_keys under closed_loop (fail-closed).",
+              "support": "pms-server P2P listener, TLS."
+            },
+            {
+              "id": "p2p-authenticated",
+              "title": "Proves its key and syncs",
+              "doing": "Is added to the list; reconnects.",
+              "thinking": "[Assumption] Synced.",
+              "feeling": 4,
+              "pain": "[Assumption] The follower must also declare closed_loop in its TOML or it refuses to start once synced.",
+              "opportunity": "[Assumption] Ship a follower config template.",
+              "evidence": "",
+              "frontstage": "Node logs show sync progress.",
+              "backstage": "HelloAuth: dialer proves first over p2p_auth_message(network, nonce, ids); then GetBlocks; the follower replays persist_block with the same rules.",
+              "support": "NetDagAdapter::closed_loop_status, Server::expect_closed_loop."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+</script>
+
+<script>
+(function () {
+  const data = JSON.parse(document.getElementById("journeys-data").textContent);
+  const STORAGE_KEY = "journey-map-annotations";
+  const FEELINGS = [
+    { score: 1, emoji: "\u{1F621}", label: "Very frustrated" },
+    { score: 2, emoji: "\u{1F641}", label: "Frustrated" },
+    { score: 3, emoji: "\u{1F610}", label: "Neutral" },
+    { score: 4, emoji: "\u{1F642}", label: "Pleased" },
+    { score: 5, emoji: "\u{1F604}", label: "Delighted" }
+  ];
+
+  const actorById = Object.fromEntries(data.actors.map(a => [a.id, a]));
+
+  // ---- Storage ----
+  function loadAll() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  }
+  function saveAll(state) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  }
+  let state = loadAll();
+  function ensureJourneyState(jid) {
+    if (!state[jid]) state[jid] = { _meta: {}, moments: {} };
+    if (!state[jid].moments) state[jid].moments = {};
+    if (!state[jid]._meta) state[jid]._meta = {};
+    return state[jid];
+  }
+
+  let saveTimer = null;
+  const saveStatusEl = document.getElementById("save-status");
+  function flashSaved() {
+    saveStatusEl.textContent = "Saved · " + new Date().toLocaleTimeString();
+    saveStatusEl.classList.add("flash");
+    clearTimeout(flashSaved._t);
+    flashSaved._t = setTimeout(() => saveStatusEl.classList.remove("flash"), 1200);
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveAll(state); flashSaved(); }, 350);
+  }
+
+  // ---- Journey list ----
+  const listEl = document.getElementById("journey-list");
+  const journeysByCategory = {};
+  data.journeys.forEach(j => {
+    (journeysByCategory[j.category] = journeysByCategory[j.category] || []).push(j);
+  });
+
+  let activeJourneyId = null;
+  data.categories.forEach(cat => {
+    const flows = journeysByCategory[cat.id];
+    if (!flows || !flows.length) return;
+    const h = document.createElement("div");
+    h.className = "category-header";
+    h.textContent = cat.title;
+    listEl.appendChild(h);
+    flows.forEach(j => {
+      const btn = document.createElement("button");
+      btn.className = "journey-item";
+      btn.dataset.id = j.id;
+      const actor = actorById[j.actor];
+      btn.innerHTML = `
+        <div class="j-title">${j.title}</div>
+        <div class="j-actor">${actor ? actor.name : ""}</div>
+      `;
+      btn.addEventListener("click", () => selectJourney(j.id));
+      listEl.appendChild(btn);
+    });
+  });
+
+  // ---- Render journey ----
+  const mainEl = document.getElementById("main");
+
+  function selectJourney(id) {
+    activeJourneyId = id;
+    document.querySelectorAll(".journey-item").forEach(el => {
+      el.classList.toggle("active", el.dataset.id === id);
+    });
+    const j = data.journeys.find(x => x.id === id);
+    if (!j) return;
+    renderJourney(j);
+  }
+
+  function renderJourney(j) {
+    const actor = actorById[j.actor] || {};
+    const jstate = ensureJourneyState(j.id);
+
+    // Flatten all moments to know total count
+    const allMoments = [];
+    j.stages.forEach(stage => {
+      stage.moments.forEach(m => {
+        allMoments.push({ stage, moment: m });
+      });
+    });
+
+    mainEl.innerHTML = "";
+
+    // Header block
+    const header = document.createElement("section");
+    header.className = "journey-header";
+    header.innerHTML = `
+      <h2>${j.title}</h2>
+      <div class="actor-line">Primary actor <span class="actor-chip">${actor.name || ""}</span></div>
+      <div class="header-fields">
+        <div class="field-block">
+          <label>Scenario</label>
+          <textarea data-meta="scenario" placeholder="Who is this user, what's bringing them here?"></textarea>
+        </div>
+        <div class="field-block">
+          <label>User goal</label>
+          <textarea data-meta="goal" placeholder="What does success look like for them?"></textarea>
+        </div>
+      </div>
+    `;
+    mainEl.appendChild(header);
+
+    // Prefill meta fields (use stored value if any, otherwise fall back to JSON's scenario/goal)
+    const scenarioTA = header.querySelector('[data-meta="scenario"]');
+    const goalTA = header.querySelector('[data-meta="goal"]');
+    scenarioTA.value = jstate._meta.scenario != null ? jstate._meta.scenario : (j.scenario || "");
+    goalTA.value     = jstate._meta.goal     != null ? jstate._meta.goal     : (j.goal     || "");
+    [scenarioTA, goalTA].forEach(ta => {
+      ta.addEventListener("input", () => {
+        jstate._meta[ta.dataset.meta] = ta.value;
+        scheduleSave();
+        autoSize(ta);
+      });
+      autoSize(ta);
+    });
+
+    // Grid
+    const gridWrap = document.createElement("section");
+    gridWrap.className = "grid-wrap";
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    grid.style.setProperty("--moments", allMoments.length);
+    gridWrap.appendChild(grid);
+
+    // Row 1: Stage headers (with colspan via repeating cells -- each stage spans its moments count)
+    grid.appendChild(cell("label", "Stage"));
+    j.stages.forEach(stage => {
+      stage.moments.forEach((m, i) => {
+        const c = document.createElement("div");
+        c.className = "cell stage";
+        if (i === 0) c.textContent = stage.title;
+        if (i > 0) c.style.borderLeft = "none";
+        grid.appendChild(c);
+      });
+    });
+
+    // Row 2: Moment headers
+    grid.appendChild(cell("label", "Moment"));
+    let momentIdx = 0;
+    allMoments.forEach(({ moment }) => {
+      momentIdx++;
+      const c = document.createElement("div");
+      c.className = "cell moment-header";
+      c.innerHTML = `<span class="moment-num">${momentIdx}</span>${moment.title}`;
+      grid.appendChild(c);
+    });
+
+    // -------- Customer journey rows --------
+    addReadonlyRow(grid, allMoments, "Doing", "row-doing", m => m.doing);
+    addEditableRow(grid, j, allMoments, "Thinking", "row-think", "thinking", "What is going through their head?");
+    addFeelingRow(grid, j, allMoments);
+    addEditableRow(grid, j, allMoments, "Pain points", "row-pain", "pain", "What hurts here?");
+    addEditableRow(grid, j, allMoments, "Opportunities", "row-oppty", "opportunity", "What could we improve?");
+    addEditableRow(grid, j, allMoments, "Evidence", "row-evid", "evidence", "Artefacts they take away (email, doc, screen).");
+
+    // Divider -- line of interaction
+    addDivider(grid, "Line of interaction");
+
+    // -------- Service blueprint rows --------
+    addReadonlyRow(grid, allMoments, "Frontstage", "row-front", m => m.frontstage);
+    addDivider(grid, "Line of visibility");
+    addReadonlyRow(grid, allMoments, "Backstage", "row-back", m => m.backstage);
+    addDivider(grid, "Line of internal interaction");
+    addReadonlyRow(grid, allMoments, "Support processes", "row-supp", m => m.support);
+
+    mainEl.appendChild(gridWrap);
+
+    // Emotion curve
+    const curveWrap = document.createElement("section");
+    curveWrap.className = "curve-wrap";
+    curveWrap.innerHTML = `<h3>Emotion curve</h3><div id="curve-body"></div>`;
+    mainEl.appendChild(curveWrap);
+    renderCurve(j, allMoments);
+
+    // Notes
+    const notes = document.createElement("section");
+    notes.className = "notes-block";
+    notes.innerHTML = `
+      <label>Free-form notes for this journey</label>
+      <textarea data-meta="notes" placeholder="Hypotheses, research links, things to test, anything else."></textarea>
+    `;
+    const notesTA = notes.querySelector("textarea");
+    notesTA.value = jstate._meta.notes || "";
+    notesTA.addEventListener("input", () => {
+      jstate._meta.notes = notesTA.value;
+      scheduleSave();
+      autoSize(notesTA);
+    });
+    autoSize(notesTA);
+    mainEl.appendChild(notes);
+  }
+
+  function cell(extraClass, text) {
+    const c = document.createElement("div");
+    c.className = "cell " + (extraClass || "");
+    if (text != null) {
+      if (extraClass && extraClass.includes("label")) {
+        c.innerHTML = `<span class="accent-dot"></span>${text}`;
+      } else {
+        c.textContent = text;
+      }
+    }
+    return c;
+  }
+
+  function addReadonlyRow(grid, allMoments, labelText, rowColor, getter) {
+    const lbl = cell("label", labelText);
+    lbl.dataset.row = rowColor;
+    grid.appendChild(lbl);
+    allMoments.forEach(({ moment }) => {
+      const c = document.createElement("div");
+      c.className = "cell readonly";
+      c.dataset.row = rowColor;
+      const v = getter(moment);
+      if (v && v.trim()) c.textContent = v;
+      else c.innerHTML = `<span class="empty">—</span>`;
+      grid.appendChild(c);
+    });
+  }
+
+  function addEditableRow(grid, journey, allMoments, labelText, rowColor, field, placeholder) {
+    const lbl = cell("label", labelText);
+    lbl.dataset.row = rowColor;
+    grid.appendChild(lbl);
+    const jstate = ensureJourneyState(journey.id);
+    allMoments.forEach(({ moment }) => {
+      const c = document.createElement("div");
+      c.className = "cell";
+      c.dataset.row = rowColor;
+      const ta = document.createElement("textarea");
+      ta.placeholder = placeholder || "";
+      const mstate = jstate.moments[moment.id] = jstate.moments[moment.id] || {};
+      ta.value = mstate[field] != null ? mstate[field] : (moment[field] || "");
+      autoSize(ta);
+      ta.addEventListener("input", () => {
+        mstate[field] = ta.value;
+        scheduleSave();
+        autoSize(ta);
+      });
+      c.appendChild(ta);
+      grid.appendChild(c);
+    });
+  }
+
+  function addFeelingRow(grid, journey, allMoments) {
+    const lbl = cell("label", "Feeling");
+    grid.appendChild(lbl);
+    const jstate = ensureJourneyState(journey.id);
+    allMoments.forEach(({ moment }) => {
+      const c = document.createElement("div");
+      c.className = "cell";
+      const picker = document.createElement("div");
+      picker.className = "feeling-picker";
+      const mstate = jstate.moments[moment.id] = jstate.moments[moment.id] || {};
+      const effectiveFeeling = () => (mstate.feeling != null ? mstate.feeling : moment.feeling);
+      FEELINGS.forEach(f => {
+        const btn = document.createElement("button");
+        btn.className = "feeling-btn" + (effectiveFeeling() === f.score ? " selected" : "");
+        btn.title = f.label;
+        btn.textContent = f.emoji;
+        btn.addEventListener("click", () => {
+          const current = effectiveFeeling();
+          mstate.feeling = (current === f.score) ? null : f.score;
+          picker.querySelectorAll(".feeling-btn").forEach((b, i) => {
+            b.classList.toggle("selected", FEELINGS[i].score === effectiveFeeling());
+          });
+          scheduleSave();
+          renderCurve(journey, allMoments);
+        });
+        picker.appendChild(btn);
+      });
+      c.appendChild(picker);
+      grid.appendChild(c);
+    });
+  }
+
+  function addDivider(grid, text) {
+    const d = document.createElement("div");
+    d.className = "cell divider";
+    d.innerHTML = `<span class="line"></span><span class="label-text">${text}</span><span class="line"></span>`;
+    grid.appendChild(d);
+  }
+
+  function renderCurve(j, allMoments) {
+    const body = document.getElementById("curve-body");
+    if (!body) return;
+    body.innerHTML = "";
+    const jstate = ensureJourneyState(j.id);
+    const points = allMoments.map(({ moment }, i) => {
+      const stored = (jstate.moments[moment.id] || {}).feeling;
+      const f = stored != null ? stored : moment.feeling;
+      return f != null ? { x: i, score: f } : null;
+    });
+    const present = points.filter(Boolean);
+    if (present.length < 2) {
+      body.innerHTML = `<div class="curve-empty">Pick a feeling on at least two moments to see the curve.</div>`;
+      return;
+    }
+    const W = body.clientWidth || 800;
+    const H = 110;
+    const padL = 30, padR = 16, padT = 14, padB = 18;
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const xFor = i => padL + (allMoments.length === 1 ? innerW/2 : (i / (allMoments.length - 1)) * innerW);
+    const yFor = score => padT + (1 - (score - 1) / 4) * innerH;
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "curve-svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    // Grid lines
+    [1, 2, 3, 4, 5].forEach(s => {
+      const y = yFor(s);
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      line.setAttribute("class", "grid-line");
+      line.setAttribute("x1", padL);
+      line.setAttribute("x2", W - padR);
+      line.setAttribute("y1", y);
+      line.setAttribute("y2", y);
+      svg.appendChild(line);
+      const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      lbl.setAttribute("class", "axis-label");
+      lbl.setAttribute("x", 4);
+      lbl.setAttribute("y", y + 3);
+      lbl.textContent = FEELINGS[s-1].emoji;
+      svg.appendChild(lbl);
+    });
+
+    // Curve path through known points (skip nulls, draw straight segments between known)
+    let d = "";
+    let first = true;
+    points.forEach((p, i) => {
+      if (p == null) return;
+      const x = xFor(i);
+      const y = yFor(p.score);
+      d += (first ? "M" : " L") + " " + x.toFixed(1) + " " + y.toFixed(1);
+      first = false;
+    });
+    if (d) {
+      // Area fill under the curve
+      const firstPt = present[0];
+      const lastPt = present[present.length - 1];
+      const areaD = d + ` L ${xFor(lastPt.x).toFixed(1)} ${yFor(1).toFixed(1)} L ${xFor(firstPt.x).toFixed(1)} ${yFor(1).toFixed(1)} Z`;
+      const area = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      area.setAttribute("class", "curve-area");
+      area.setAttribute("d", areaD);
+      svg.appendChild(area);
+
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("class", "curve-path");
+      path.setAttribute("d", d);
+      svg.appendChild(path);
+    }
+
+    // Points
+    points.forEach((p, i) => {
+      if (p == null) return;
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("class", "curve-pt");
+      c.setAttribute("cx", xFor(i));
+      c.setAttribute("cy", yFor(p.score));
+      c.setAttribute("r", 4);
+      svg.appendChild(c);
+    });
+
+    body.appendChild(svg);
+  }
+
+  function autoSize(ta) {
+    ta.style.height = "auto";
+    ta.style.height = Math.max(120, ta.scrollHeight + 2) + "px";
+  }
+
+  // ---- Toolbar ----
+  document.getElementById("export-btn").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 16).replace(":", "");
+    a.href = url;
+    a.download = `journey-annotations-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
+
+  const importInput = document.getElementById("import-file");
+  document.getElementById("import-btn").addEventListener("click", () => importInput.click());
+  importInput.addEventListener("change", () => {
+    const file = importInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const incoming = JSON.parse(reader.result);
+        if (typeof incoming !== "object" || incoming === null) throw new Error("Not an object");
+        if (!confirm("Replace your current annotations with the imported file? (Cancel to merge instead.)")) {
+          // Merge per-journey
+          Object.keys(incoming).forEach(jid => {
+            const cur = ensureJourneyState(jid);
+            const inc = incoming[jid] || {};
+            cur._meta = Object.assign({}, cur._meta, inc._meta || {});
+            cur.moments = Object.assign({}, cur.moments, inc.moments || {});
+          });
+        } else {
+          state = incoming;
+        }
+        saveAll(state);
+        flashSaved();
+        if (activeJourneyId) {
+          const j = data.journeys.find(x => x.id === activeJourneyId);
+          if (j) renderJourney(j);
+        }
+      } catch (e) {
+        alert("Couldn't import: " + e.message);
+      } finally {
+        importInput.value = "";
+      }
+    };
+    reader.readAsText(file);
+  });
+
+  // Auto-select first journey
+  if (data.journeys[0]) selectJourney(data.journeys[0].id);
+
+  // Help modal
+  const helpModal = document.getElementById("help-modal");
+  const helpBtn = document.getElementById("help-btn");
+  const helpClose = document.getElementById("help-modal-close");
+
+  function openHelp() { helpModal.classList.add("open"); }
+  function closeHelp() { helpModal.classList.remove("open"); }
+
+  helpBtn.addEventListener("click", openHelp);
+  helpClose.addEventListener("click", closeHelp);
+  helpModal.addEventListener("click", e => { if (e.target === helpModal) closeHelp(); });
+  document.addEventListener("keydown", e => {
+    if (e.key === "?" && !e.target.matches("input, textarea")) openHelp();
+    if (e.key === "Escape") closeHelp();
+  });
+})();
+</script>
+
+</body>
+</html>

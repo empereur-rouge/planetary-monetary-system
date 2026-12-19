@@ -441,8 +441,8 @@ Header:               Authorization: Bearer pms_admin_secret
 # Health check
 curl -k https://127.0.0.1:8443/livez
 
-# Get tips
-curl -k https://127.0.0.1:8443/v1/tips
+# Governance announcements (public in every profile; gateway alias /v1/tips removed in 0.35.0 A5c)
+curl -k https://127.0.0.1:8443/v1/governance/pending
 
 # Get supply
 curl -k https://127.0.0.1:8443/v1/supply

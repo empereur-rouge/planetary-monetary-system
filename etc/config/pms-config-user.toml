@@ -75,3 +75,33 @@ max_fee_per_tx = 1000
 enforce_parent_existence = true
 enforce_fee_recipient = true
 coordinator_public_key = "03XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+
+# ── Profil de lancement (0.35.0) ────────────────────────────────────────────
+# Ce que le moteur ATTEND du DAG. L'état réel est gouverné (blocs DAG
+# `SetLaunchProfile` / `SetFeature`), jamais lu d'ici. Au premier démarrage, le
+# Coordinator écrit `closed_loop` au DAG (resserrage, instantané) : plus d'émission
+# contre de l'argent réel, de marché à prix, de rémunération de la détention ni de
+# vote contraignant ou pondéré. Le quitter exige une proposition Constitution
+# (45 jours de préavis) — remettre "open" ici ferait refuser le démarrage.
+# Facultatif : [features] <nom> = true|false fait aussi vérifier un interrupteur.
+[launch]
+profile = "closed_loop"
+# Allocation initiale (PMS natif) mintée UNE fois vers la trésorerie au premier
+# démarrage. Sans elle, un réseau closed_loop neuf reste à 0 PMS (le budget
+# d'émission est un pourcentage de la supply). Tous les nœuds doivent déclarer la
+# même valeur ; la clé Coordinator doit figurer dans [admin] signer_pubkeys.
+# genesis_supply = "1000000"
+
+# Limites de transfert (0.35.0 A6), PAR ADRESSE (pas par personne). Au premier
+# démarrage, le Coordinator les écrit au DAG (resserrage, instantané) et ajoute
+# ses propres adresses (trésorerie, shards, frais) aux exemptions. Ensuite le DAG
+# doit égaler ces valeurs : les baisser ici est adopté au démarrage ; les relever
+# exige une proposition Policy (15 jours de préavis) — sinon refus de démarrer.
+# Le jour compté est celui du DAG (blocs ChainDay écrits par le Coordinator).
+[launch.limits]
+max_native_per_transfer = "10000"
+max_transfers_per_day = 100
+new_address_cooldown_days = 1
+# exempt = []                     # adresses de jeu, partenaires (hors Coordinator)
+# [launch.limits.max_asset_per_transfer]
+# edenite = "1000"

@@ -21,7 +21,6 @@ use std::sync::{Arc, Once};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt};
 
-
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
@@ -171,7 +170,11 @@ async fn main() -> Result<()> {
     for instance in ledger_mgr.list_all() {
         let dag_size = instance.dag.len();
         let persisted = instance.store.block_count_estimate().await.unwrap_or(0);
-        let dag_ver = instance.store.get_dag_version().await.unwrap_or_else(|_| "?".into());
+        let dag_ver = instance
+            .store
+            .get_dag_version()
+            .await
+            .unwrap_or_else(|_| "?".into());
         let schema_ver = instance.store.get_version().await.unwrap_or(0);
         pms_server::metrics::PMS_BLOCKS_TOTAL
             .with_label_values(&[&instance.id])
@@ -194,6 +197,21 @@ async fn main() -> Result<()> {
     let store = default_ledger.store.clone();
     let adapter = default_ledger.adapter.clone();
 
+    // 4b) Profil de lancement (0.35.0 A2) — refus AVANT tout réseau : ni P2P, ni
+    // sync, ni API interne, ni API HTTP n'ont démarré. Un DAG qui diverge du
+    // `[launch]` / `[features]` du TOML arrête le processus ici. L'adoption de
+    // `closed_loop` (qui forge des blocs de gouvernance) se fait dans `serve_api`,
+    // avant de servir HTTP.
+    {
+        use pms_storage::ConfigStorage;
+        let dag_cfg = store.get_runtime_config()?;
+        if let Err(reason) = pms_config::check_launch_expectations(&settings, &dag_cfg) {
+            eprintln!("❌ FATAL: refusing to start — launch profile check failed: {reason}");
+            tracing::error!(target = "pms_launch", "launch profile check failed: {reason}");
+            std::process::exit(1);
+        }
+    }
+
     // NOTE: bootstrap_once_for_production() (flush + full compaction) removed from
     // startup — too expensive on large DBs (971K+ blocks). Background maintenance
     // in server.rs already handles periodic flush (10min) and compaction (1h).
@@ -207,6 +225,10 @@ async fn main() -> Result<()> {
         &settings.p2p,
         Some(ledger_mgr.clone()),
     );
+    // 0.35.0 A5b : sous `closed_loop`, seuls les pairs de
+    // `[p2p] allowed_node_keys` qui PROUVENT leur clé sont servis. Le TOML qui
+    // attend `closed_loop` suffit (suiveur pas encore synchronisé).
+    srv.expect_closed_loop(settings.launch.profile == Some(pms_config::LaunchProfile::ClosedLoop));
 
     // Capture admin_token before move
     let admin_api_token = settings.auth.admin_api_token.clone();
@@ -282,7 +304,8 @@ async fn main() -> Result<()> {
                                     "[P2P Connector] Failed to connect to {}: {} (attempt {}/{}). Retrying in {}s...",
                                     addr, e, attempts, max_retries, delay_secs
                                 );
-                                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                                tokio::time::sleep(std::time::Duration::from_secs(delay_secs))
+                                    .await;
                                 // Exponential backoff: 5s → 10s → 20s → 40s → 60s (cap)
                                 delay_secs = (delay_secs * 2).min(60);
                             }
@@ -304,8 +327,9 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 8) Auto-Launch Dashboard
-    {
+    // 8) Auto-Launch Dashboard — skipped when `PMS_NO_BROWSER` is set
+    // (headless runs, CI, end-to-end harnesses).
+    if std::env::var_os("PMS_NO_BROWSER").is_none() {
         let scheme = if cfg.tls.is_some() { "https" } else { "http" };
         let url = format!("{}://{}/dashboard/", scheme, cfg.api_addr);
         eprintln!("🖥️  Launching Dashboard at {}", url);
@@ -350,7 +374,9 @@ async fn main() -> Result<()> {
                     None,
                 ),
             ),
-            activity_cache: std::sync::Arc::new(pms_server::api_fn::activity::ActivityCache::new(10_000, 30)),
+            activity_cache: std::sync::Arc::new(pms_server::api_fn::activity::ActivityCache::new(
+                10_000, 30,
+            )),
             tps_tracker: std::sync::Arc::new(pms_economics::dynamic_fee::TpsTracker::new(60)),
             contract_event_bus: None, // Internal API doesn't need contract events
             contract_store: store.clone(),
@@ -363,9 +389,7 @@ async fn main() -> Result<()> {
             // gating (which only fire on the main router).
             compliance_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             coord_shard_wallets: std::sync::Arc::new(Vec::new()),
-            coord_shard_round_robin: std::sync::Arc::new(
-                std::sync::atomic::AtomicUsize::new(0),
-            ),
+            coord_shard_round_robin: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             // Internal API shares the same read-only flag as the main
             // engine so a `Manual` arm via /admin/read-only/arm gates
             // both routers consistently. Fresh ReadOnlyMode here would
@@ -605,12 +629,10 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to register SIGTERM handler");
-        let mut sighup =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                .expect("failed to register SIGHUP handler");
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to register SIGTERM handler");
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .expect("failed to register SIGHUP handler");
         tokio::select! {
             _ = ctrl_c => {
                 tracing::warn!(

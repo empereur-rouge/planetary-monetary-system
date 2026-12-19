@@ -88,15 +88,16 @@ cmd_verify() {
 cmd_functional() {
     echo -e "${BLUE}🔍 Tests Fonctionnels Approfondis...${NC}"
 
-    # 1. Test Gateway Proxy (Tips)
-    echo -n "   API /v1/tips (Proxy -> Engine): "
-    TIPS_HTTP=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/v1/tips)
+    # 1. Test Gateway Proxy — route publique dans tous les profils
+    #    (l'alias gateway /v1/tips a été retiré en 0.35.0 A5c).
+    echo -n "   API /v1/governance/pending (Proxy -> Engine): "
+    TIPS_HTTP=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/v1/governance/pending)
     if [ "$TIPS_HTTP" == "200" ]; then
         echo -e "${GREEN}OK (200)${NC}"
     else
         echo -e "${RED}FAIL ($TIPS_HTTP)${NC}"
         echo "   Réponse:"
-        curl -s http://localhost:8080/v1/tips
+        curl -s http://localhost:8080/v1/governance/pending
         exit 1
     fi
 
@@ -106,7 +107,7 @@ cmd_functional() {
     # Si on voulait tester le blocage, il faudrait en envoyer > 2000.
     # Ici on vérifie juste que ça ne bloque PAS prématurément.
     for i in {1..5}; do
-        curl -s -o /dev/null http://localhost:8080/v1/tips
+        curl -s -o /dev/null http://localhost:8080/v1/governance/pending
     done
     echo -e "${GREEN}OK (Pas de blocage prématuré)${NC}"
 

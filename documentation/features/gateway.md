@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure]
 created: 2026-03-14
-updated: 2026-07-10
-version: v0.30.2
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # Gateway (Proxy Public)
@@ -14,7 +14,7 @@ Le Gateway est le point d'entree public unique du reseau PMS. C'est un reverse p
 1. **Proxy transparent** : toute requete HTTP (GET, POST, PUT, PATCH, DELETE) est relayee au Engine via un fallback catch-all. Les nouveaux endpoints Engine sont automatiquement disponibles sans modification du Gateway.
 2. **Rate limiting per-IP + protection DoS au bord** : limitation de debit par adresse IP via `tower-governor` (token bucket RPS + burst), plus (v0.30.2) un `TimeoutLayer` (→ 408 sur requete lente) et un `ConcurrencyLimitLayer` (plafond de requetes in-flight), en miroir de la pile du Engine. La construction du router est extraite dans `build_app()` (testable via `oneshot`).
 3. **Streaming SSE** : deux endpoints de streaming temps reel (`/blocks/stream` et `/v1/wallet/{address}/activity/stream`) sont proxifies en mode streaming (non buffered) pour maintenir la connexion SSE ouverte. Sains vis-a-vis de Timeout/Concurrency : le handler retourne des l'arrivee des headers amont, donc ces deux couches ne bornent pas / ne tiennent pas de slot sur le flux vivant (le timeout total reqwest amont de 30s le borne deja, independamment de ce changement).
-4. **Forward d'authentification + IP client** : les headers `Authorization`, `X-API-Key` **et `X-Forwarded-For`** (v0.30.2, whitelist stricte `FORWARDED_HEADERS`) sont transmis au Engine. Le forward de l'IP client permet au rate limiter du Engine de key par vrai client (voir prerequis Caddy en section Configuration). Aucun autre header (Cookie, X-Real-IP, etc.) n'est proxifie.
+4. **Forward d'authentification + IP client** : les headers `Authorization`, `X-API-Key`, `X-Admin-Token`, **`X-Forwarded-For`** (v0.30.2) et la preuve de propriétaire `X-PMS-Owner-{Pubkey,Ts,Sig}` (v0.35.0 A5c, lectures `closed_loop`, cf. [[launch-profile]]) — whitelist stricte `FORWARDED_HEADERS` — sont transmis au Engine. Le forward de l'IP client permet au rate limiter du Engine de key par vrai client (voir prerequis Caddy en section Configuration). Aucun autre header (Cookie, X-Real-IP, etc.) n'est proxifie.
 5. **TLS termination** : support natif HTTPS via `axum-server` + `rustls` (certificats PEM configurables). En production, un Caddy en amont gere Let's Encrypt et proxifie vers le Gateway en TLS interne.
 6. **Health monitoring** (v0.5.0) : background health checker qui poll tous les services d'infrastructure (Engine, Prometheus, Simulator, Caddy) toutes les 20s et cache le resultat. Endpoint `GET /services/status` pour le dashboard. Voir [[service-monitoring]].
 
@@ -64,18 +64,28 @@ Le Engine n'est **jamais** expose directement a Internet. Seul le Gateway a acce
 
 Le Gateway utilise deux categories de routes :
 
-#### 1. Routes explicites (7 routes)
+#### 1. Routes explicites (3 routes depuis 0.35.0 A5c)
+
+> **0.35.0 A5c — routes typées retirées.** `/v1/tips`, `/v1/utxos/{address}`,
+> `/v1/blocks/{id}`, `/submit/block` et `/v1/config` étaient servies par le
+> gateway lui-même via `/internal/*`, **sans transmettre aucun en-tête** : pointé
+> sur le port interne (sans auth), le gateway donnait à n'importe qui les UTXOs
+> d'une adresse et les blocs bruts, hors des gardes `closed_loop` ; pointé sur le
+> port public (compose actuels), ces routes répondaient 502. Elles passent
+> désormais par le fallback vers les routes publiques de l'engine
+> (`/v1/blocks/{id}`, `/submit/block`, `/v1/config` à l'identique ; UTXOs :
+> `/v1/wallet/{a}/utxos` ; tips : `POST /v1/dag/tips`). Test :
+> `gateway_keeps_closed_loop_reads_gated` (vrai routeur engine en `closed_loop`
+> derrière le vrai `build_app`). Le fallback refuse aussi `/internal/*` et les
+> chemins à segment `.`/`..` ou encodé (`forbidden_upstream_path`, test
+> `internal_api_is_never_proxied`). Résidu : le health checker sonde
+> `/internal/health` (absent du port public : « degraded » permanent).
 
 Ces routes necessitent un traitement special car elles utilisent l'API interne du Engine (`/internal/*`) avec des payloads types (serialisation/deserialisation JSON explicite) ou necessitent un proxy streaming :
 
 | Route Gateway | Methode | API Engine | Raison |
 |---------------|---------|------------|--------|
 | `/healthz` | GET | `/internal/health` | Reponse typee `HealthResp` |
-| `/v1/tips` | GET | `/internal/tips` | Reponse typee `TipsResp` |
-| `/v1/utxos/{address}` | GET | `/internal/utxos/{address}` | Reponse typee `UtxosResp` |
-| `/v1/blocks/{id}` | GET | `/internal/block/{id}` | Reponse typee `BlockResp` |
-| `/submit/block` | POST | `/internal/submit_block` | Requete typee `SubmitBlockReq` / reponse `SubmitBlockResp` |
-| `/v1/config` | GET | `/internal/config` | Reponse typee `ConfigResp` |
 | `/blocks/stream` | GET | `/blocks/stream` | Proxy streaming SSE (non buffered) |
 | `/v1/wallet/{address}/activity/stream` | GET | idem | Proxy streaming SSE (non buffered) |
 
@@ -268,11 +278,6 @@ Le Gateway ne valide aucune cle -- c'est le Engine qui applique le middleware `r
 | `build_cors_layer()` | `crates/pms-gateway/src/main.rs` | Construit le layer CORS : permissif si aucune origine configuree, restrictif sinon |
 | `main()` | `crates/pms-gateway/src/main.rs` | Point d'entree : init rustls, init tracing, construit router Axum, demarre HTTP ou HTTPS |
 | `healthz()` | `crates/pms-gateway/src/routes.rs` | Health check : appelle `/internal/health` sur le Engine, retourne `503` si Engine injoignable |
-| `get_tips()` | `crates/pms-gateway/src/routes.rs` | Recupere les tips du DAG via `/internal/tips` |
-| `get_utxos()` | `crates/pms-gateway/src/routes.rs` | Recupere les UTXOs d'une adresse via `/internal/utxos/{address}` |
-| `get_block()` | `crates/pms-gateway/src/routes.rs` | Recupere un bloc par ID via `/internal/block/{id}` — retourne `404` si absent |
-| `submit_block()` | `crates/pms-gateway/src/routes.rs` | Soumet un bloc au Engine via `/internal/submit_block` — retourne `201` (inserted), `409` (duplicate), `400` (rejected) |
-| `get_config()` | `crates/pms-gateway/src/routes.rs` | Recupere la configuration des fees via `/internal/config` |
 | `proxy_fallback()` | `crates/pms-gateway/src/routes.rs` | Catch-all : proxifie toute requete non matchee vers le Engine en preservant methode, path, query, headers et body |
 | `proxy_stream()` | `crates/pms-gateway/src/routes.rs` | Proxy streaming : relaye les flux SSE chunk-par-chunk via `Body::from_stream()` |
 | `EngineClient::new()` | `crates/pms-gateway/src/client.rs` | Cree le client HTTP avec timeout 30s et acceptation des certificats auto-signes. Panic si la creation echoue (v0.4.3). Logue l'URL upstream au demarrage |

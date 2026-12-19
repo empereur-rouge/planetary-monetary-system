@@ -3,7 +3,6 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-
 fn make_block(id: &str, parents: Vec<&str>) -> Block {
     Block {
         id: id.to_string(),
@@ -624,16 +623,27 @@ fn prune_under_tip_flood_evicts_oldest_tips_keeps_recent_and_bounds_ram() {
     );
 
     // RAM bornée malgré le flood de tips.
-    assert_eq!(dag.len(), 10, "RAM doit être bornée à max_blocks sous flood, got {}", dag.len());
+    assert_eq!(
+        dag.len(),
+        10,
+        "RAM doit être bornée à max_blocks sous flood, got {}",
+        dag.len()
+    );
     // >= 1 tip survit (continuité fee-distribution / parent-selection).
-    assert!(!survivors.is_empty(), "au moins 1 tip doit survivre sous flood");
+    assert!(
+        !survivors.is_empty(),
+        "au moins 1 tip doit survivre sous flood"
+    );
     // Les plus RÉCENTS survivent, les plus ANCIENS sont élagués.
     assert_eq!(
         survivors,
         (40..50).collect::<Vec<_>>(),
         "les 10 tips les plus récents survivent, les 40 plus anciens sont élagués"
     );
-    assert!(!dag.contains_block("g"), "genesis (non-tip le plus ancien) doit être élagué en premier");
+    assert!(
+        !dag.contains_block("g"),
+        "genesis (non-tip le plus ancien) doit être élagué en premier"
+    );
 }
 
 // ─── Edge: prune on empty / single-block DAG ───────────────────
@@ -928,27 +938,43 @@ fn test_tips_set_consistency_chain() {
 
     dag.insert_block(make_block("g", vec![]));
     let tips = dag.find_tips();
-    println!("[tips_chain] after g: tips={:?}, tips_set_len={}", tips, dag.tips.len());
+    println!(
+        "[tips_chain] after g: tips={:?}, tips_set_len={}",
+        tips,
+        dag.tips.len()
+    );
     assert_eq!(tips.len(), 1);
     assert!(tips.contains(&"g".to_string()));
     assert_eq!(dag.tips.len(), 1);
 
     dag.insert_block(make_block("b1", vec!["g"]));
     let tips = dag.find_tips();
-    println!("[tips_chain] after b1: tips={:?}, tips_set_len={}", tips, dag.tips.len());
+    println!(
+        "[tips_chain] after b1: tips={:?}, tips_set_len={}",
+        tips,
+        dag.tips.len()
+    );
     assert_eq!(tips.len(), 1);
     assert!(tips.contains(&"b1".to_string()));
     assert!(!dag.tips.contains("g"), "g should no longer be a tip");
 
     dag.insert_block(make_block("b2", vec!["b1"]));
     let tips = dag.find_tips();
-    println!("[tips_chain] after b2: tips={:?}, tips_set_len={}", tips, dag.tips.len());
+    println!(
+        "[tips_chain] after b2: tips={:?}, tips_set_len={}",
+        tips,
+        dag.tips.len()
+    );
     assert_eq!(tips.len(), 1);
     assert!(tips.contains(&"b2".to_string()));
 
     dag.insert_block(make_block("b3", vec!["b2"]));
     let tips = dag.find_tips();
-    println!("[tips_chain] after b3: tips={:?}, tips_set_len={}", tips, dag.tips.len());
+    println!(
+        "[tips_chain] after b3: tips={:?}, tips_set_len={}",
+        tips,
+        dag.tips.len()
+    );
     assert_eq!(tips.len(), 1);
     assert!(tips.contains(&"b3".to_string()));
 }
@@ -1003,7 +1029,9 @@ fn test_tips_set_after_pruning() {
     let tips = dag.find_tips();
     println!(
         "[tips_prune] dag_len={}, tips={:?}, tips_set_len={}",
-        dag.len(), tips, dag.tips.len()
+        dag.len(),
+        tips,
+        dag.tips.len()
     );
 
     // Every tip must exist in the DAG
@@ -1046,10 +1074,7 @@ fn test_tips_set_matches_children_count() {
     let expected_tips: Vec<String> = dag
         .children_count
         .iter()
-        .filter(|e| {
-            dag.blocks.contains_key(e.key())
-                && e.value().load(Ordering::Relaxed) == 0
-        })
+        .filter(|e| dag.blocks.contains_key(e.key()) && e.value().load(Ordering::Relaxed) == 0)
         .map(|e| e.key().clone())
         .collect();
 

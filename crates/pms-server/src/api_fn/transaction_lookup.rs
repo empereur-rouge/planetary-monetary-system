@@ -185,10 +185,7 @@ pub async fn get_transaction_by_block_id(
 /// Resolve each `TxInput` to the address+amount of the parent block's
 /// matching output. Best-effort: missing parents (pruned / encrypted) yield
 /// `None` fields rather than failing the whole lookup.
-async fn resolve_inputs(
-    state: &AppState,
-    tx: &pms_types::Transaction,
-) -> Vec<TxLookupInput> {
+async fn resolve_inputs(state: &AppState, tx: &pms_types::Transaction) -> Vec<TxLookupInput> {
     let mut out = Vec::with_capacity(tx.inputs.len());
     for input in &tx.inputs {
         let txid = input.out.txid.clone();

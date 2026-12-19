@@ -48,7 +48,7 @@ pub async fn gather_wallet_utxos_dec(
         };
 
         match p {
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()
@@ -78,10 +78,21 @@ pub async fn gather_wallet_utxos_dec(
                     }
                 }
             }
-            PlainPayload::BridgeLock { inputs, .. } => {
-                // Track spent inputs (funds leaving this ledger)
+            PlainPayload::BridgeLock { inputs, change, .. } => {
+                // Inputs spent: `amount` leaves this ledger; the change
+                // (0.35.0 A8) comes back to the sender as new outputs.
                 for inp in inputs {
                     spent.insert((inp.out.txid.clone(), inp.out.index));
+                }
+                for (i, o) in change.iter().enumerate() {
+                    if candidates
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&o.address))
+                    {
+                        if let Ok(d) = Decimal::from_str_exact(&o.amount) {
+                            earned.insert((b.id.clone(), i as u32), d);
+                        }
+                    }
                 }
             }
             PlainPayload::BridgeMint { outputs, .. } => {
@@ -186,7 +197,7 @@ pub async fn gather_address_utxos_dec(
         };
 
         match p {
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()
@@ -213,10 +224,21 @@ pub async fn gather_address_utxos_dec(
                     }
                 }
             }
-            PlainPayload::BridgeLock { inputs, .. } => {
-                // Track spent inputs (funds leaving this ledger)
+            PlainPayload::BridgeLock { inputs, change, .. } => {
+                // Inputs spent: `amount` leaves this ledger; the change
+                // (0.35.0 A8) comes back to the sender as new outputs.
                 for inp in inputs {
                     spent.insert((inp.out.txid.clone(), inp.out.index));
+                }
+                for (i, o) in change.iter().enumerate() {
+                    if candidates
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&o.address))
+                    {
+                        if let Ok(d) = Decimal::from_str_exact(&o.amount) {
+                            earned.insert((b.id.clone(), i as u32), d);
+                        }
+                    }
                 }
             }
             PlainPayload::BridgeMint { outputs, .. } => {

@@ -65,13 +65,30 @@ impl Funder {
             agents.len(),
             faucet_amount
         );
-        let faucet_resp = client.faucet(&coordinator_wallet.address, &total_str).await?;
-        let block_id = faucet_resp.data.block_id.unwrap_or_default();
-        tracing::info!(
-            "[coordinator] Faucet {} PMS → block {}",
-            total_str,
-            &block_id[..16.min(block_id.len())]
-        );
+        // Depuis 0.35.0 le faucet n'existe qu'en mode réseau `dev`, hors profil
+        // `closed_loop` (403 + code 3075 sinon). Sur testnet / mainnet le
+        // coordinateur finance les agents sur son solde existant (frais +
+        // émission de base budgétée) — c'est le chemin réel d'une monnaie en
+        // boucle fermée. Toute autre erreur reste fatale.
+        match client.faucet(&coordinator_wallet.address, &total_str).await {
+            Ok(faucet_resp) => {
+                let block_id = faucet_resp.data.block_id.unwrap_or_default();
+                tracing::info!(
+                    "[coordinator] Faucet {} PMS → block {}",
+                    total_str,
+                    &block_id[..16.min(block_id.len())]
+                );
+            }
+            Err(crate::error::SimError::ServerError { status: 403, message })
+                if message.contains("3075") =>
+            {
+                tracing::warn!(
+                    "[coordinator] faucet unavailable on this network (code 3075) — \
+                     funding agents from the coordinator's existing balance"
+                );
+            }
+            Err(e) => return Err(e),
+        }
 
         // ── Phase 1b: Coordinator distributes to each agent via send_simple ──
         tracing::info!(

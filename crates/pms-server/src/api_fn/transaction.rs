@@ -26,11 +26,6 @@ pub async fn wallet_send_tx(
     Json(body): Json<WalletSendTxRequest>,
 ) -> impl IntoResponse {
     // ============================================================
-    // 0a) Gas pool check (custom ledgers only)
-    // ============================================================
-    if let Err(e) = tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e })));
-    }
 
     // ============================================================
     // 0) Use settings from AppState (configured at startup/test time)
@@ -94,39 +89,22 @@ pub async fn wallet_send_tx(
     // `out ≤ in`, phase 2a). On vérifie ici qu'il couvre le minimum attendu
     // (anti-spam / revenu). `taxable` = les outputs vers d'autres que le sender
     // (le change retourne au sender et n'est pas taxé).
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
+    let fee_policy = tx_helpers::load_fee_policy(&state.store);
     let sender_address: Option<String> = input_outputs.first().map(|u| u.address.clone());
 
-    let native_in: Decimal = input_outputs
-        .iter()
-        .filter(|u| u.asset_id.is_none())
-        .filter_map(|u| Decimal::from_str_exact(&u.amount).ok())
-        .sum();
-    let native_out: Decimal = tx
-        .outputs
-        .iter()
-        .filter(|o| o.asset_id.is_none())
-        .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
-        .sum();
+    // `sender = None` ⇒ aucun output n'est exclu : on somme TOUT le natif des
+    // deux côtés pour mesurer le burn réel. Même fonction que l'assiette
+    // ci-dessous, donc le filtre « natif » ne peut pas diverger entre les deux.
+    let native_in = tx_helpers::native_taxable_amount(&input_outputs, None);
+    let native_out = tx_helpers::native_taxable_amount(&tx.outputs, None);
     // ≥ 0 garanti par la conservation (`out ≤ in` pour le PMS natif).
     let burned_fee = native_in - native_out;
 
-    let taxable_amount: Decimal = tx
-        .outputs
-        .iter()
-        .filter(|o| {
-            sender_address
-                .as_ref()
-                .map(|s| !s.eq_ignore_ascii_case(&o.address))
-                .unwrap_or(true)
-        })
-        .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
-        .sum();
-
-    let expected_fee = fee_policy
-        .compute_fee(&taxable_amount.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    // Assiette NATIVE, change du sender exclu. Le multiplicateur de congestion
+    // n'est délibérément PAS appliqué ici — c'est un plancher de validation,
+    // cf. le bloc de commentaires de `quote_transfer_fee`.
+    let taxable_amount = tx_helpers::native_taxable_amount(&tx.outputs, sender_address.as_deref());
+    let expected_fee = tx_helpers::compute_protocol_fee(&fee_policy, taxable_amount);
 
     if burned_fee < expected_fee {
         return (
@@ -216,14 +194,18 @@ pub async fn wallet_send_tx(
     // (e.g. `LedgerOwnershipTransfer`) there's no UTXO delta to apply,
     // so we fall back to the delta-less path.
     let persist_result = if let PlainPayload::TxUtxo(ref tx) = plain {
-        tx_helpers::persist_and_broadcast_with_delta(&state, &wb, &tx.inputs, &tx.outputs).await
+        // `None` : sur ce chemin le client bâtit et signe sa transaction, donc
+        // il brûle son propre PMS. La sponsorisation d'une tx client-signée
+        // exigerait qu'il connaisse d'avance le verdict de payeur — cf.
+        // `pms-spec-gas-sponsorship.md` §13.
+        tx_helpers::persist_and_broadcast_with_delta(&state, &wb, &tx.inputs, &tx.outputs, None)
+            .await
     } else {
         tx_helpers::persist_and_broadcast(&state, &wb).await
     };
 
     match persist_result {
         Ok(PutResult::Inserted) => {
-
             // Index activity for encrypted payload (both untyped + typed).
             // Plain payloads are indexed automatically in append_block_atomic_with_utxo,
             // but encrypted payloads need explicit indexing since the coordinator
@@ -241,12 +223,16 @@ pub async fn wallet_send_tx(
                     }
                 }
                 let precomputed = pms_storage::helpers::precompute_all_items(
-                    &plain, &addrs, sender_addr.as_deref(),
+                    &plain,
+                    &addrs,
+                    sender_addr.as_deref(),
                 );
-                if let Err(e) = state
-                    .store
-                    .write_addr_activity_entries_with_categories(&wb.id, &addrs, &typed, Some(&precomputed))
-                {
+                if let Err(e) = state.store.write_addr_activity_entries_with_categories(
+                    &wb.id,
+                    &addrs,
+                    &typed,
+                    Some(&precomputed),
+                ) {
                     tracing::warn!("addr_activity index for encrypted block: {e}");
                 }
             }
@@ -267,10 +253,13 @@ pub async fn wallet_send_tx(
             StatusCode::CONFLICT,
             Json(json!({ "id": wb.id, "status": "duplicate" })),
         ),
-        Ok(PutResult::Rejected(reason)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "status": "rejected", "reason": reason })),
-        ),
+        Ok(PutResult::Rejected(reason)) => match crate::api_error::ApiError::from_consensus_rejection(&reason) {
+            Some(e) => e.into_json_reply(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "rejected", "reason": reason })),
+            ),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -365,14 +354,12 @@ pub async fn prepare_tx(
     // ════════════════════════════════════════════════════════════════════════
     // 2) Charger la policy de frais depuis la config runtime
     // ════════════════════════════════════════════════════════════════════════
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
-
-    // Calcul des frais sur le montant envoyé (taxable = amount vers destination)
-    // compute_fee() retourne un Amount arrondi à 8 décimales
-    let fee_dec = fee_policy
-        .compute_fee(&amount_dec.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    let fee_dec = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.asset_id.as_deref(),
+        amount_dec,
+    );
 
     // ════════════════════════════════════════════════════════════════════════
     // 2.a) Évaluer les contrats de frais de transfert (smart contract fees)
@@ -484,11 +471,19 @@ pub async fn prepare_tx(
     let mut tx_outputs: Vec<TxOutput> = Vec::new();
 
     // Output destination
-    tx_outputs.push(TxOutput::new(req.to.clone(), amount_dec.to_string(), req.asset_id.clone()));
+    tx_outputs.push(TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        req.asset_id.clone(),
+    ));
 
     // Outputs frais de transfert (smart contract) — même asset que le transfert
     for fee_result in &transfer_fees {
-        tx_outputs.push(TxOutput::new(fee_result.beneficiary_address.clone(), fee_result.fee_amount.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            fee_result.beneficiary_address.clone(),
+            fee_result.fee_amount.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // Change (retour vers l'expéditeur) — same asset as the transfer.
@@ -496,13 +491,21 @@ pub async fn prepare_tx(
     // est minoré du frais → `in − out = fee` (brûlé).
     let change = selected_sum - total_needed;
     if change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(req.from.clone(), change.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            req.from.clone(),
+            change.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // PMS change (only for custom token transfers where we also spent PMS for fees).
     // `pms_change = pms_sum − fee_dec` : le frais PMS est brûlé (pas d'output).
     if pms_change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(req.from.clone(), pms_change.to_string(), None,));
+        tx_outputs.push(TxOutput::new(
+            req.from.clone(),
+            pms_change.to_string(),
+            None,
+        ));
     }
 
     // ════════════════════════════════════════════════════════════════════════

@@ -90,7 +90,8 @@ pub fn rotate_checkpoints(backup_root: &str, keep_last: usize) -> Result<()> {
     if total <= keep_last {
         tracing::info!(
             "[rocks] rotate_checkpoints: total ({}) <= keep_last ({}), skip",
-            total, keep_last
+            total,
+            keep_last
         );
         return Ok(());
     }
@@ -103,7 +104,8 @@ pub fn rotate_checkpoints(backup_root: &str, keep_last: usize) -> Result<()> {
 
     tracing::info!(
         "[rocks] rotate_checkpoints: suppression des {} plus anciens (on gardera {})",
-        to_remove, keep_last
+        to_remove,
+        keep_last
     );
 
     // ------------------------------------------------------------

@@ -1,15 +1,14 @@
 // pms-server/src/api/ledger_dispatch — Dynamic per-ledger request routing.
 
 use super::middleware::{require_api_key, require_writable};
-use super::routes::{build_ledger_scoped_routes, build_ledger_admin_routes};
+use super::routes::{build_ledger_admin_routes, build_ledger_scoped_routes};
 use super::state::AppState;
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::middleware;
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use std::sync::Arc;
 use tower::ServiceExt as _;
 
 /// Dynamic handler for per-ledger routes: `/l/{ledger_id}/{*rest}`
@@ -44,21 +43,7 @@ pub(super) async fn dynamic_ledger_handler(
     };
 
     // Build per-ledger AppState
-    let mut ledger_state = state.clone();
-    ledger_state.srv = crate::Server::api_only(
-        instance.adapter.clone(),
-        &instance.def.network_id,
-        instance.def.protocol_version,
-        state.node_wallet.clone(),
-        Some(state.srv.broadcast_sender()),
-    );
-    ledger_state.store = instance.store.clone();
-    ledger_state.ledger_id = ledger_id.clone();
-    ledger_state.fee_pool = state.fee_pool_registry.get_or_create(&ledger_id);
-    ledger_state.effective_fees = Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
-        &state.settings.fees,
-        instance.def.fees.as_ref(),
-    ));
+    let ledger_state = state.for_ledger(&instance);
 
     // Build a router with ledger-scoped routes + per-ledger admin routes.
     //
@@ -69,7 +54,8 @@ pub(super) async fn dynamic_ledger_handler(
     // 503 with `error: read_only` when the resource guard has armed read-only
     // mode (cgroup memory / disk / RocksDB pressure). Read routes keep
     // serving normally on custom ledgers — same semantics as the main ledger.
-    let (public_routes, auth_read_routes, auth_write_routes) = build_ledger_scoped_routes();
+    let (public_routes, auth_read_routes, auth_write_routes) =
+        build_ledger_scoped_routes(&ledger_state);
     let auth_read_routes = auth_read_routes.route_layer(middleware::from_fn_with_state(
         ledger_state.clone(),
         require_api_key,
@@ -94,6 +80,13 @@ pub(super) async fn dynamic_ledger_handler(
     // (ledger_id, rest) into the inner router. Without this, handlers like
     // `get_utxos_by_address(Path(address))` see 3 params instead of 1 → 500.
     let (mut parts, body) = req.into_parts();
+    // L'URI telle que le client l'a envoyée (`/l/{id}/…`) : la preuve de
+    // propriétaire des lectures `closed_loop` signe CE chemin (read_gate).
+    let sent_uri = parts
+        .extensions
+        .get::<axum::extract::OriginalUri>()
+        .map(|o| o.0.clone())
+        .unwrap_or_else(|| parts.uri.clone());
     let query = parts
         .uri
         .query()
@@ -104,6 +97,7 @@ pub(super) async fn dynamic_ledger_handler(
         .parse()
         .unwrap_or_else(|_| http::Uri::from_static("/"));
     parts.extensions = http::Extensions::new();
+    parts.extensions.insert(axum::extract::OriginalUri(sent_uri));
     let forwarded = Request::from_parts(parts, body);
 
     match router.oneshot(forwarded).await {

@@ -27,17 +27,18 @@ fn market_settle_items(plain: &PlainPayload, addr: &str) -> Vec<ActivityItem> {
         .filter(|o| o.address == addr && o.asset_id.as_deref() == price_asset.as_deref())
         .filter_map(|o| o.amount.parse::<rust_decimal::Decimal>().ok())
         .sum();
-    let mk = |activity_type: &str, direction: &str, amount: String, counterparty: &str| ActivityItem {
-        block_id: String::new(),
-        ts_ms: 0,
-        activity_type: activity_type.to_string(),
-        direction: direction.to_string(),
-        amount: Some(amount),
-        asset_id: price_asset.clone(),
-        counterparty: Some(counterparty.to_string()),
-        ledger_id: None,
-        payload: serde_json::to_value(plain).unwrap_or_default(),
-    };
+    let mk =
+        |activity_type: &str, direction: &str, amount: String, counterparty: &str| ActivityItem {
+            block_id: String::new(),
+            ts_ms: 0,
+            activity_type: activity_type.to_string(),
+            direction: direction.to_string(),
+            amount: Some(amount),
+            asset_id: price_asset.clone(),
+            counterparty: Some(counterparty.to_string()),
+            ledger_id: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        };
     if addr == buyer {
         vec![mk("market_buy", "out", price.clone(), seller)]
     } else if addr == seller {
@@ -57,8 +58,7 @@ pub(crate) async fn classify_activity(
     adapter: &dyn pms_interface::NetDagAdapter,
 ) -> Vec<ActivityItem> {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => {
+        PlainPayload::Mint { outputs, .. } | PlainPayload::CustodialMint { outputs, .. } => {
             let my_outputs: Vec<_> = outputs.iter().filter(|o| o.address == addr).collect();
             my_outputs
                 .iter()
@@ -291,6 +291,89 @@ pub(crate) async fn classify_activity(
             }]
         }
 
+        // Sponsorisation (2.9) — mouvements de réserve, rendus du point de vue
+        // de `addr`. Sans ces arms, le catch-all les avalait : un émetteur ne
+        // voyait ni ses dépôts, ni ses retraits, ni les règlements.
+        PlainPayload::SponsorDeposit { asset_id, tx } => tx
+            .outputs
+            .iter()
+            .filter(|o| o.address == *addr && o.asset_id.is_none())
+            .map(|o| ActivityItem {
+                block_id: String::new(),
+                ts_ms: 0,
+                ledger_id: None,
+                activity_type: "sponsor_deposit".to_string(),
+                direction: "in".to_string(),
+                amount: Some(o.amount.clone()),
+                asset_id: Some(asset_id.clone()),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            })
+            .collect(),
+        PlainPayload::SponsorSettle { asset_id, .. } => vec![ActivityItem {
+            block_id: String::new(),
+            ts_ms: 0,
+            ledger_id: None,
+            activity_type: "sponsor_settle".to_string(),
+            direction: "out".to_string(),
+            amount: None,
+            asset_id: Some(asset_id.clone()),
+            counterparty: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        }],
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            to,
+            amount,
+            ..
+        } => {
+            let reserve = pms_types::sponsor_pool_address(asset_id);
+            let (activity_type, direction) = if *addr == reserve {
+                ("sponsor_withdraw", "out")
+            } else {
+                ("sponsor_withdraw_received", "in")
+            };
+            vec![ActivityItem {
+                block_id: String::new(),
+                ts_ms: 0,
+                ledger_id: None,
+                activity_type: activity_type.to_string(),
+                direction: direction.to_string(),
+                amount: Some(amount.clone()),
+                asset_id: Some(asset_id.clone()),
+                counterparty: Some(to.clone()),
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+
+        // Mutations de la politique de sponsorisation (2.9). Rendues pour
+        // l'adresse de RÉSERVE : elles ne déplacent aucun fonds mais décident
+        // qui dépense la réserve et à quel prix, donc elles appartiennent au
+        // journal d'audit du pool. Le créateur n'est pas adressable ici — le
+        // payload ne porte que sa pubkey secp, dont on ne peut pas
+        // reconstruire son adresse bech32m.
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. }
+            if pms_types::sponsor_pool_address(asset_id) == addr =>
+        {
+            let activity_type = if matches!(plain, PlainPayload::SponsorPolicyUpdate { .. }) {
+                "sponsor_policy_update"
+            } else {
+                "sponsor_allowlist_update"
+            };
+            vec![ActivityItem {
+                block_id: String::new(),
+                ts_ms: 0,
+                ledger_id: None,
+                activity_type: activity_type.to_string(),
+                direction: "info".to_string(),
+                amount: None,
+                asset_id: Some(asset_id.clone()),
+                counterparty: None,
+                payload: serde_json::to_value(plain).unwrap_or_default(),
+            }]
+        }
+
         PlainPayload::RoyaltyUpdate {
             asset_id,
             royalty_beneficiary,
@@ -466,8 +549,7 @@ pub(crate) async fn classify_activity(
 /// Sync version for SSE (no UTXO lookup, outputs-only for TxUtxo sender detection).
 pub(crate) fn classify_activity_sync(plain: &PlainPayload, addr: &str) -> Vec<ActivityItem> {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => outputs
+        PlainPayload::Mint { outputs, .. } | PlainPayload::CustodialMint { outputs, .. } => outputs
             .iter()
             .filter(|o| o.address == addr)
             .map(|o| ActivityItem {

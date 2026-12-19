@@ -30,7 +30,14 @@ fn validate_with_collateral(
     locked_collateral: &HashMap<String, Decimal>,
 ) -> Result<(), pms_errors::ValidationError> {
     let minted = minted_amounts_by_custom_asset(outputs)?;
-    validate_custom_asset_mints(outputs, signer, &minted, metadata, circulating, locked_collateral)
+    validate_custom_asset_mints(
+        outputs,
+        signer,
+        &minted,
+        metadata,
+        circulating,
+        locked_collateral,
+    )
 }
 use pms_types::{TokenMetadata, TxOutput};
 use rust_decimal::Decimal;
@@ -42,6 +49,7 @@ const OTHER_PK: &str = "04ffeeddccbbaa99887766554433221100";
 
 fn meta(asset_id: &str, decimals: u8, max_supply: Option<&str>) -> TokenMetadata {
     TokenMetadata {
+        transfer_policy: Default::default(),
         asset_id: asset_id.into(),
         symbol: "TST".into(),
         name: "Test Token".into(),
@@ -56,6 +64,10 @@ fn meta(asset_id: &str, decimals: u8, max_supply: Option<&str>) -> TokenMetadata
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     }
 }
 
@@ -68,6 +80,10 @@ fn meta_collateralized(asset_id: &str, ratio_bps: u32) -> TokenMetadata {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
         ..meta(asset_id, 8, None)
     }
 }
@@ -111,7 +127,10 @@ fn mint_of_unregistered_asset_keeps_legacy_behavior() {
         &supply(&[]),
     );
     println!("UNREGISTERED asset mint (legacy) → {result:?}");
-    assert!(result.is_ok(), "unregistered asset must keep legacy behavior: {result:?}");
+    assert!(
+        result.is_ok(),
+        "unregistered asset must keep legacy behavior: {result:?}"
+    );
 }
 
 #[test]
@@ -132,7 +151,12 @@ fn mint_by_non_authority_rejected() {
 fn mint_exceeding_max_supply_rejected() {
     // circulating 900 + mint 200 > max 1000
     let outputs = mint_outputs("capped", &["200"]);
-    let result = validate(&outputs, AUTHORITY_PK, &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]), &supply(&[("capped", "900")]));
+    let result = validate(
+        &outputs,
+        AUTHORITY_PK,
+        &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]),
+        &supply(&[("capped", "900")]),
+    );
     println!("OVER-CAP mint (900 + 200 > 1000) → {result:?}");
     let err = format!("{:?}", result.expect_err("must reject"));
     assert!(err.contains("MaxSupplyExceeded"), "got: {err}");
@@ -142,7 +166,12 @@ fn mint_exceeding_max_supply_rejected() {
 fn mint_violating_decimals_rejected() {
     // asset decimals=0 → un montant fractionnaire est invalide
     let outputs = mint_outputs("integer-only", &["0.5"]);
-    let result = validate(&outputs, AUTHORITY_PK, &metas(&[("integer-only", Some(meta("integer-only", 0, None)))]), &supply(&[]));
+    let result = validate(
+        &outputs,
+        AUTHORITY_PK,
+        &metas(&[("integer-only", Some(meta("integer-only", 0, None)))]),
+        &supply(&[]),
+    );
     println!("DECIMALS violation (0.5 sur decimals=0) → {result:?}");
     let err = format!("{:?}", result.expect_err("must reject"));
     assert!(err.contains("InvalidAmount"), "got: {err}");
@@ -166,7 +195,12 @@ fn mint_with_negative_or_zero_amount_rejected() {
 fn mint_by_authority_within_cap_accepted() {
     // circulating 900 + mint 100 == max 1000 → exactement à la cap, OK
     let outputs = mint_outputs("capped", &["100"]);
-    let result = validate(&outputs, AUTHORITY_PK, &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]), &supply(&[("capped", "900")]));
+    let result = validate(
+        &outputs,
+        AUTHORITY_PK,
+        &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]),
+        &supply(&[("capped", "900")]),
+    );
     println!("AT-CAP mint (900 + 100 == 1000) → {result:?}");
     assert!(result.is_ok(), "mint at exact cap must pass: {result:?}");
 }
@@ -174,7 +208,12 @@ fn mint_by_authority_within_cap_accepted() {
 #[test]
 fn mint_unlimited_supply_accepted() {
     let outputs = mint_outputs("unlimited", &["999999999"]);
-    let result = validate(&outputs, AUTHORITY_PK, &metas(&[("unlimited", Some(meta("unlimited", 8, None)))]), &supply(&[("unlimited", "123456789")]));
+    let result = validate(
+        &outputs,
+        AUTHORITY_PK,
+        &metas(&[("unlimited", Some(meta("unlimited", 8, None)))]),
+        &supply(&[("unlimited", "123456789")]),
+    );
     println!("UNLIMITED supply mint → {result:?}");
     assert!(result.is_ok(), "no cap = no limit: {result:?}");
 }
@@ -182,7 +221,12 @@ fn mint_unlimited_supply_accepted() {
 #[test]
 fn mint_authority_comparison_is_case_insensitive() {
     let outputs = mint_outputs("edenite", &["10"]);
-    let result = validate(&outputs, &AUTHORITY_PK.to_uppercase(), &metas(&[("edenite", Some(meta("edenite", 8, None)))]), &supply(&[]));
+    let result = validate(
+        &outputs,
+        &AUTHORITY_PK.to_uppercase(),
+        &metas(&[("edenite", Some(meta("edenite", 8, None)))]),
+        &supply(&[]),
+    );
     println!("CASE-INSENSITIVE authority → {result:?}");
     assert!(result.is_ok(), "hex case must not matter: {result:?}");
 }
@@ -193,7 +237,10 @@ fn native_pms_outputs_ignored_by_custom_asset_checks() {
     let outputs = vec![TxOutput::new("8e1recipient", "1000", None)];
     let result = validate(&outputs, OTHER_PK, &metas(&[]), &supply(&[]));
     println!("NATIVE-ONLY mint → {result:?}");
-    assert!(result.is_ok(), "native outputs are out of scope: {result:?}");
+    assert!(
+        result.is_ok(),
+        "native outputs are out of scope: {result:?}"
+    );
 }
 
 #[test]
@@ -204,9 +251,17 @@ fn multi_output_amounts_are_summed_per_asset() {
     println!("summed minted: {minted:?}");
     assert_eq!(minted["capped"], Decimal::from(1200));
 
-    let result = validate(&outputs, AUTHORITY_PK, &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]), &supply(&[]));
+    let result = validate(
+        &outputs,
+        AUTHORITY_PK,
+        &metas(&[("capped", Some(meta("capped", 8, Some("1000"))))]),
+        &supply(&[]),
+    );
     println!("SPLIT over-cap mint (3×400 > 1000) → {result:?}");
-    let err = format!("{:?}", result.expect_err("sum must be checked, not per-output"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("sum must be checked, not per-output")
+    );
     assert!(err.contains("MaxSupplyExceeded"), "got: {err}");
 }
 
@@ -241,7 +296,10 @@ fn collateralized_mint_exceeding_reserve_rejected() {
         &supply(&[("backed", "1000")]),
     );
     println!("COLLATERAL (500+600) > 1000 → {result:?}");
-    let err = format!("{:?}", result.expect_err("émission totale > réserve doit être rejetée"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("émission totale > réserve doit être rejetée")
+    );
     assert!(err.contains("InsufficientCollateral"), "got: {err}");
 }
 
@@ -267,13 +325,21 @@ fn collateral_ratio_is_applied() {
     let metas_over = metas(&[("over", Some(meta_collateralized("over", 15_000)))]);
 
     let rejected = validate_with_collateral(
-        &outputs, AUTHORITY_PK, &metas_over, &supply(&[]), &supply(&[("over", "140")]),
+        &outputs,
+        AUTHORITY_PK,
+        &metas_over,
+        &supply(&[]),
+        &supply(&[("over", "140")]),
     );
     println!("RATIO 150%: locked 140 < 150 → {rejected:?}");
     assert!(format!("{rejected:?}").contains("InsufficientCollateral"));
 
     let accepted = validate_with_collateral(
-        &outputs, AUTHORITY_PK, &metas_over, &supply(&[]), &supply(&[("over", "150")]),
+        &outputs,
+        AUTHORITY_PK,
+        &metas_over,
+        &supply(&[]),
+        &supply(&[("over", "150")]),
     );
     println!("RATIO 150%: locked 150 == 150 → {accepted:?}");
     assert!(accepted.is_ok(), "{accepted:?}");
@@ -299,17 +365,29 @@ fn sum_locked_collateral_filters_unlocked_expired_and_wrong_asset() {
     use pms_core::validations::mint::sum_locked_collateral;
     use pms_types::OutputId;
     let now: u64 = 1_000_000;
-    let oid = |i: u32| OutputId { txid: "rsv".into(), index: i };
+    let oid = |i: u32| OutputId {
+        txid: "rsv".into(),
+        index: i,
+    };
 
     let utxos = vec![
         // compte : natif, lock futur
-        (oid(0), TxOutput::new_locked("8e1reserveaddr", "100", None, now + 1)),
+        (
+            oid(0),
+            TxOutput::new_locked("8e1reserveaddr", "100", None, now + 1),
+        ),
         // ne compte pas : lock EXPIRÉ (l'émetteur peut retirer)
-        (oid(1), TxOutput::new_locked("8e1reserveaddr", "50", None, now)),
+        (
+            oid(1),
+            TxOutput::new_locked("8e1reserveaddr", "50", None, now),
+        ),
         // ne compte pas : pas de lock du tout
         (oid(2), TxOutput::new("8e1reserveaddr", "25", None)),
         // ne compte pas : mauvais asset
-        (oid(3), TxOutput::new_locked("8e1reserveaddr", "999", Some("other".into()), now + 1)),
+        (
+            oid(3),
+            TxOutput::new_locked("8e1reserveaddr", "999", Some("other".into()), now + 1),
+        ),
     ];
     let locked = sum_locked_collateral(&utxos, &None, now);
     println!("sum_locked_collateral: {locked} (attendu 100 : exclut expiré/sans-lock/autre asset)");

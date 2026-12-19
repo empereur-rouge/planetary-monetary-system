@@ -156,7 +156,10 @@ mod tests {
             t.record_block();
         }
         let info = t.info(100, 5.0);
-        println!("info: tps={} target={} mult={}", info.current_tps, info.target_tps, info.multiplier);
+        println!(
+            "info: tps={} target={} mult={}",
+            info.current_tps, info.target_tps, info.multiplier
+        );
         assert_eq!(info.current_tps, 5.0);
         assert_eq!(info.target_tps, 100);
         assert_eq!(info.multiplier, 1.0); // 5/100 < 1.0, clamped to 1.0

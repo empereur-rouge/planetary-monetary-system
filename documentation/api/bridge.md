@@ -137,17 +137,23 @@ Execute un transfert cross-ledger. Le mecanisme est lock-and-mint : les fonds so
   "from_ledger": "main",
   "to_ledger": "gaming",
   "amount": "100.0",
-  "asset_id": null
+  "asset_id": null,
+  "fee": "3.0000002"
 }
 ```
+
+L'emetteur paie `amount + fee` (PMS natif ; `fee` = `"0"` pour un token) ;
+l'excedent de ses UTXOs selectionnes lui revient en rendu de monnaie sur le
+ledger source (0.35.0 A8).
 
 ### Erreurs
 
 | HTTP | Description |
 |------|-------------|
-| 400 | Pont inexistant, desactive, ou direction non autorisee |
+| 400 | Pont inexistant, desactive, direction non autorisee, solde insuffisant (`amount + fee`) |
 | 401 | Non autorise |
 | 503 | Multi-ledger non active |
+| 503 | `{"code": 3076}` — le lock est persiste mais le mint a ete refuse : fonds verrouilles, pas perdus. Relancer avec `POST /admin/bridge/retry` et le `lock_block_id` du message |
 
 ### Exemple
 
@@ -163,6 +169,28 @@ curl -k -X POST -H "Authorization: Bearer $TOKEN" \
   }' \
   https://localhost:8443/admin/bridge/transfer
 ```
+
+---
+
+## POST `/admin/bridge/retry`
+
+(0.35.0 A8) Livre le `BridgeMint` d'un lock dont le mint a echoue (code
+`3076`). Destination, destinataire, montant et actif sont relus dans le bloc du
+lock ; la destination refuse un second mint du meme lock. Autorise meme si le
+pont a ete desactive depuis (le transfert est du).
+
+```json
+{ "from_ledger": "main", "lock_block_id": "1f47c754…" }
+```
+
+| HTTP | Description |
+|------|-------------|
+| 201 | Meme reponse qu'un transfert (`fee` = `"0"`) |
+| 401 | Non autorise |
+| 403 | `3072` mode restreint |
+| 404 | `3040` — aucun `BridgeLock` de cet id sur `from_ledger` |
+| 409 | `3050` — deja livre |
+| 503 | `3076` — mint encore refuse ; multi-ledger non active ; read-only ; kill-switch d'emission coupe (lock de PMS natif) |
 
 ---
 

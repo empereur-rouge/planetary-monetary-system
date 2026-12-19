@@ -79,6 +79,7 @@ pub async fn try_mint_expect_failure(
 ) -> Result<String> {
     let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
     let mut block = Block::new(parents, payload, 0, None, compute_block_id).unwrap();
@@ -144,6 +145,7 @@ pub async fn mine_mint(
 ) -> Result<String> {
     let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![output],
     }));
     let mut block = Block::new(parents, payload, 0, None, compute_block_id).unwrap();
@@ -239,7 +241,7 @@ pub async fn send_tx_with_split_fee(
             },
         }],
         outputs: vec![
-            TxOutput::new(to, amount, None), // idx 0 - payment
+            TxOutput::new(to, amount, None),                 // idx 0 - payment
             TxOutput::new(change_addr, change_amount, None), // idx 1 - change
             TxOutput::new(platform_addr, platform_part.to_string(), None), // idx 2 - platform fee
             // STRICT VALIDATION: Explicitly pay miner fee to admin/coordinator
@@ -253,7 +255,8 @@ pub async fn send_tx_with_split_fee(
     // Sign
     let msg = tx.signing_message(NETWORK_ID).unwrap();
     let sig = sender.sign(&msg).unwrap();
-    tx.unlocks.push(Unlock::new(sender.encoded_public_key(), sig));
+    tx.unlocks
+        .push(Unlock::new(sender.encoded_public_key(), sig));
 
     // 3. Build Block
     let payload = PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx));
@@ -324,7 +327,7 @@ pub async fn send_tx(
             },
         }],
         outputs: vec![
-            TxOutput::new(to, amount, None), // idx 0 - payment
+            TxOutput::new(to, amount, None),                 // idx 0 - payment
             TxOutput::new(change_addr, change_amount, None), // idx 1 - change
         ],
         fee: "0".into(),
@@ -334,7 +337,8 @@ pub async fn send_tx(
     // Sign
     let msg = tx.signing_message(NETWORK_ID).unwrap();
     let sig = sender.sign(&msg).unwrap();
-    tx.unlocks.push(Unlock::new(sender.encoded_public_key(), sig));
+    tx.unlocks
+        .push(Unlock::new(sender.encoded_public_key(), sig));
 
     // Build Block
     let payload = PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx));

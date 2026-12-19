@@ -29,7 +29,9 @@ fn all_v074_metrics_are_exposed() {
     metrics::PERSIST_QUEUE_CAPACITY
         .with_label_values(&["main"])
         .set(2000);
-    metrics::FEE_POOL_TOTAL.with_label_values(&["main"]).set(0.0);
+    metrics::FEE_POOL_TOTAL
+        .with_label_values(&["main"])
+        .set(0.0);
     metrics::FEES_DISTRIBUTED
         .with_label_values(&["main", "treasury"])
         .inc_by(0.0);

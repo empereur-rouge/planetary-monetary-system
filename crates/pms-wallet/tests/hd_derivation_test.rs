@@ -37,16 +37,29 @@ fn known_mnemonic_yields_stable_first_address() {
     println!("  x25519 pub[0]  : {}", &w0.x25519_pub_hex[..16]);
 
     // Bech32m + 52-byte payload = ~ 90+ chars. Sanity-check the format.
-    assert!(addr0.starts_with("8e1"), "address must start with hrp '8e1'");
-    assert!(addr0.len() > 80 && addr0.len() < 110, "unexpected address length: {}", addr0.len());
-    assert_ne!(addr0, addr1, "different indices must produce different addresses");
+    assert!(
+        addr0.starts_with("8e1"),
+        "address must start with hrp '8e1'"
+    );
+    assert!(
+        addr0.len() > 80 && addr0.len() < 110,
+        "unexpected address length: {}",
+        addr0.len()
+    );
+    assert_ne!(
+        addr0, addr1,
+        "different indices must produce different addresses"
+    );
 
     // Re-derivation reproduces the same wallet bytes (regression canary).
     let w0_again = derive_child_wallet_at_index(&master, 0, 0).unwrap();
     assert_eq!(w0.public_key_hex, w0_again.public_key_hex);
     assert_eq!(w0.private_key_b64, w0_again.private_key_b64);
     assert_eq!(w0.x25519_pub_hex, w0_again.x25519_pub_hex);
-    println!("RE-DERIVATION SAME → {} (16 hex chars)", &w0_again.public_key_hex[..16]);
+    println!(
+        "RE-DERIVATION SAME → {} (16 hex chars)",
+        &w0_again.public_key_hex[..16]
+    );
 }
 
 /// 1000 derived addresses must all be unique (collision = catastrophic).
@@ -68,7 +81,10 @@ fn one_thousand_derived_addresses_all_unique() {
         let w = derive_child_wallet_at_index(&master, 0, i).unwrap();
         let addr = w.get_address("8e");
         decode_address(&addr).unwrap_or_else(|e| panic!("address {addr} fails decode: {e}"));
-        assert!(addresses.insert(addr.clone()), "duplicate address at index {i}: {addr}");
+        assert!(
+            addresses.insert(addr.clone()),
+            "duplicate address at index {i}: {addr}"
+        );
         assert!(
             secp_pubkeys.insert(w.public_key_hex.clone()),
             "duplicate secp pubkey at {i}"
@@ -81,8 +97,12 @@ fn one_thousand_derived_addresses_all_unique() {
 
     println!(
         "DERIVED {n} ADDRESSES — all unique:\n  first: {}\n  last:  {}",
-        derive_child_wallet_at_index(&master, 0, 0).unwrap().get_address("8e"),
-        derive_child_wallet_at_index(&master, 0, n - 1).unwrap().get_address("8e"),
+        derive_child_wallet_at_index(&master, 0, 0)
+            .unwrap()
+            .get_address("8e"),
+        derive_child_wallet_at_index(&master, 0, n - 1)
+            .unwrap()
+            .get_address("8e"),
     );
     assert_eq!(addresses.len(), n as usize);
     assert_eq!(secp_pubkeys.len(), n as usize);
@@ -124,8 +144,14 @@ fn passphrase_produces_independent_chain() {
     let w_yes = derive_child_wallet_at_index(&master_with_pass, 0, 0).unwrap();
 
     println!("BIP39 PASSPHRASE PROTECTION:");
-    println!("  no passphrase  index 0 secp_pub: {}", &w_no.public_key_hex[..16]);
-    println!("  passphrase=TREZOR index 0 secp_pub: {}", &w_yes.public_key_hex[..16]);
+    println!(
+        "  no passphrase  index 0 secp_pub: {}",
+        &w_no.public_key_hex[..16]
+    );
+    println!(
+        "  passphrase=TREZOR index 0 secp_pub: {}",
+        &w_yes.public_key_hex[..16]
+    );
 
     assert_ne!(w_no.public_key_hex, w_yes.public_key_hex);
 }
@@ -170,7 +196,10 @@ fn derived_wallet_can_sign_tx_with_network_binding() {
     // Cross-network sanity: signing for a different network MUST yield a
     // different message hash (Phase 1 replay protection invariant).
     let other_net_msg = tx.signing_message("pms-testnet-v1").unwrap();
-    assert_ne!(msg, other_net_msg, "different network_id must yield different msg");
+    assert_ne!(
+        msg, other_net_msg,
+        "different network_id must yield different msg"
+    );
     println!(
         "CROSS-NETWORK MSG DIFFERS: mainnet[0..16]={}  testnet[0..16]={}",
         &msg[..16],
@@ -188,8 +217,14 @@ fn arbitrary_path_works() {
     let w_custom = derive_child_wallet(&master, "m/0'/0/0").unwrap();
 
     println!("ARBITRARY PATHS:");
-    println!("  BIP44 m/44'/{PMS_COIN_TYPE}'/0'/0/0  → {}", &w_bip44.public_key_hex[..16]);
-    println!("  custom m/0'/0/0                       → {}", &w_custom.public_key_hex[..16]);
+    println!(
+        "  BIP44 m/44'/{PMS_COIN_TYPE}'/0'/0/0  → {}",
+        &w_bip44.public_key_hex[..16]
+    );
+    println!(
+        "  custom m/0'/0/0                       → {}",
+        &w_custom.public_key_hex[..16]
+    );
 
     assert_ne!(w_bip44.public_key_hex, w_custom.public_key_hex);
 }

@@ -71,6 +71,10 @@ pub struct CreateTokenRequest {
     /// à chaque `MarketSettle` où ce token est l'`asset_sold`. Absent/0 = aucune.
     #[serde(default)]
     pub royalty_bps: Option<u32>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     /// Bénéficiaire de la royalty (Bech32). Absent ⇒ défaut = créateur (coordinateur).
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
@@ -136,7 +140,20 @@ pub async fn admin_create_token(
         }
     };
 
+    // Politique de sponsorisation (2.9) : format + couloir gouverné. Le registre
+    // re-valide le format ; le couloir n'existe qu'ici (config runtime).
+    if let Err(e) = req.sponsor.validate(&state) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.public_message() })),
+        );
+    }
+
     let metadata = TokenMetadata {
+        // Tout actif naît OUVERT (2.10 P4). Le graver est un acte explicite
+        // et séparé (`AssetTransferPolicySet`) : un actif ne devient jamais
+        // restreint par un défaut de configuration.
+        transfer_policy: pms_types_payload::TransferPolicy::Open,
         asset_id: req.asset_id.clone(),
         symbol: req.symbol,
         name: req.name,
@@ -151,6 +168,10 @@ pub async fn admin_create_token(
         royalty_bps: req.royalty_bps.filter(|bps| *bps > 0),
         royalty_beneficiary: req.royalty_beneficiary.clone(),
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
 
     // Register in the token registry (RocksDB)
@@ -160,6 +181,11 @@ pub async fn admin_create_token(
             Json(json!({ "error": format!("failed to register token: {}", e) })),
         );
     }
+
+    // Franchise d'amorçage (2.9 §7) : sans elle, un asset sponsorisé neuf est
+    // bloqué en écriture tant que son émetteur n'a pas déposé — l'œuf et la
+    // poule. Dérivable du bloc de création, donc pas de bloc dédié.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &req.asset_id);
 
     // Create TokenCreate block on-chain
     use pms_storage::PutResult;
@@ -386,30 +412,44 @@ pub async fn admin_mint_token(
     }
 
     // Compute mint fee (if configured)
+    // Assiette NATIVE : le fee de mint est payé en PMS (output `asset_id: None`
+    // plus bas), or `amount_dec` est libellé en unités de `req.asset_id`. Le
+    // taxer proportionnellement reviendrait à facturer `ratio × N unités` en
+    // PMS — minter 1 000 000 EDN aurait coûté `mint_fee_ratio × 1 000 000` PMS.
+    // Même règle que les transferts, cf. `native_taxable_for_transfer`.
     let mint_fee_dec = if let Some(mint_fee_policy) =
         crate::api_fn::tx_helpers::load_mint_fee_policy(&state.store, Some(&state.effective_fees))
     {
-        mint_fee_policy
-            .compute_fee(&amount_dec.to_string())
-            .map(|a| a.inner())
-            .unwrap_or(Decimal::ZERO)
+        crate::api_fn::tx_helpers::compute_protocol_fee(&mint_fee_policy, Decimal::ZERO)
     } else {
         Decimal::ZERO
     };
 
     // Build Mint block
-    let mut outputs = vec![TxOutput::new(req.to.clone(), amount_dec.to_string(), Some(req.asset_id.clone()))];
+    let mut outputs = vec![TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        Some(req.asset_id.clone()),
+    )];
 
     // Add fee output if configured (fee always in PMS native token).
     // Routes through coord shards when sharding is enabled — see
     // AppState::fee_recipient_address.
-    if mint_fee_dec > Decimal::ZERO {
+    //
+    // Ce frais n'est PAS payé par un input : c'est du PMS natif créé de rien.
+    // Sous `closed_loop`, le consensus refuse tout PMS natif sans voie
+    // budgétée — on n'ajoute donc pas cette sortie (le mint de token passe, le
+    // frais n'est pas perçu). Hors `closed_loop`, comportement inchangé.
+    if mint_fee_dec > Decimal::ZERO
+        && state.launch_profile() != pms_config::LaunchProfile::ClosedLoop
+    {
         if let Some(addr) = state.fee_recipient_address() {
-            outputs.push(TxOutput::new(addr, mint_fee_dec.to_string(), None,));
+            outputs.push(TxOutput::new(addr, mint_fee_dec.to_string(), None));
         }
     }
 
     let mint_payload = PlainPayload::Mint {
+        claim: None,
         outputs: outputs.clone(),
     };
 

@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-13
-updated: 2026-03-13
-version: v0.1.0
+updated: 2026-12-19
+version: v0.35.0
 ---
 
 # Bridge (Transferts Cross-Ledger)
@@ -136,7 +136,8 @@ La clé de stockage est normalisée par tri alphabétique des deux ledger IDs (`
 |---------|------|-------------|-------------|
 | POST | `/admin/bridge/enable` | Active un pont entre deux ledgers | 201 |
 | POST | `/admin/bridge/disable` | Désactive un pont entre deux ledgers | 200 |
-| POST | `/admin/bridge/transfer` | Exécute un transfert cross-ledger (lock-and-mint) | 201 |
+| POST | `/admin/bridge/transfer` | Exécute un transfert cross-ledger (lock-and-mint). Réponse : `lock_block_id`, `mint_block_id`, `amount`, `asset_id`, `fee` (brûlé dans le lock). Mint refusé après le lock : `503` `{"code": 3076}` avec le `lock_block_id` | 201 |
+| POST | `/admin/bridge/retry` | (0.35.0 A8) Livre le mint d'un lock dont le mint a échoué. Corps `{"from_ledger", "lock_block_id"}` ; tout est relu dans le lock ; `400` si inconnu, pas un `BridgeLock`, ou `already minted on ledger '…'` | 201 |
 
 ### Routes Publiques (lecture seule)
 
@@ -149,7 +150,7 @@ La clé de stockage est normalisée par tri alphabétique des deux ledger IDs (`
 
 | Variante | Ledger | Direction | Description |
 |----------|--------|-----------|-------------|
-| `PlainPayload::BridgeLock` | Source | Sortant | Verrouille (détruit) les UTXOs sur le ledger source. Champs : `inputs`, `amount`, `asset_id`, `dest_ledger_id`, `dest_address` |
+| `PlainPayload::BridgeLock` | Source | Sortant | Dépense les UTXOs sur le ledger source : `amount` quitte le ledger, `change` (0.35.0 A8, omis s'il est vide) revient à l'émetteur, l'écart est le frais brûlé. Champs : `inputs`, `amount`, `asset_id`, `dest_ledger_id`, `dest_address`, `change` |
 | `PlainPayload::BridgeMint` | Destination | Entrant | Crée les UTXOs sur le ledger destination. Champs : `outputs`, `lock_block_id`, `source_ledger_id` |
 
 ## RocksDB Column Families
@@ -163,15 +164,29 @@ Les deux CFs sont déclarées dans `crates/pms-storage/src/rocks_store/store.rs`
 
 ## Mécanisme de Transfert (execute_transfer)
 
-Le transfert cross-ledger s'effectue en 7 étapes atomiques :
+1. **Frais** (handler) : pour du PMS natif, frais cross-ledger = cotation d'un
+   transfert × `[fees].cross_ledger_fee_multiplier`, calculé AVANT le transfert.
+   Un bridge de token ne paie pas de frais (un lock ne dépense qu'un actif).
+2. **Vérification du bridge link** : le pont est actif dans le sens `from -> to`.
+3. **Coin selection** : UTXOs de `from_address` dans l'actif, les plus gros
+   d'abord, jusqu'à `amount + fee`. L'excédent devient le **rendu de monnaie**
+   (`change`, à `from_address`). Avant 0.35.0 A8, il était détruit.
+4. **BridgeLock** : signé par le Coordinator avec le `network_id` /
+   `protocol_version` qu'attend l'adapter du ledger
+   (`NetDagAdapter::wire_meta`), persisté sur la source. Le frais est brûlé
+   (`Σ inputs − amount − Σ change`), puis crédité au pool de frais du ledger
+   SOURCE.
+5. **BridgeMint** : forgé depuis le lock (destinataire, montant, actif),
+   signé avec la meta de l'adapter de destination, persisté. La destination
+   le réconcilie avec le lock réel et refuse un second mint du même lock.
+6. **Index de statut** : `lock_block_id -> mint_block_id` (`transfer_status`).
 
-1. **Vérification du bridge link** : vérifie que le pont est actif et autorise la direction `from -> to` (`is_bridge_enabled`).
-2. **Résolution des ledgers** : récupère les instances `LedgerInstance` source et destination depuis le `LedgerManager`.
-3. **Coin selection** : sélectionne les UTXOs du `from_address` sur le ledger source, filtre par `asset_id`, tri largest-first, et accumule jusqu'à couvrir le montant. Échoue si `sum(selected) < amount`.
-4. **BridgeLock** : construit et persiste un bloc `BridgeLock` signé par le Coordinator sur le ledger source. Ce bloc consomme les UTXOs sélectionnés (ils sont marqués comme dépensés).
-5. **Anti-replay check** : vérifie que le `lock_block_id` n'a pas déjà été consommé dans `bridge_consumed`.
-6. **BridgeMint** : construit et persiste un bloc `BridgeMint` signé par le Coordinator sur le ledger destination. Ce bloc crée un UTXO pour `to_address` avec le montant transféré.
-7. **Marquage anti-replay** : enregistre `lock_block_id -> mint_block_id` dans la CF `bridge_consumed`.
+**Si le mint est refusé** après le lock, les fonds sont verrouillés, pas perdus :
+le handler renvoie `503` `3076 BridgeMintPending` avec le `lock_block_id`, et
+`POST /admin/bridge/retry` livre le mint (relu dans le lock, une fois au plus :
+`409/3050` ensuite ; mêmes gardes qu'un transfert — mode restreint, kill-switch
+natif). Un `BridgeMint` refusé après sa claim anti-rejeu la rend
+(`unconsume_bridge_lock`), pour que la relance reste possible.
 
 ### Diagramme de flux
 
@@ -211,6 +226,53 @@ La CF `bridge_consumed` empêche un `BridgeLock` d'être utilisé deux fois pour
 - Chaque input existe dans l'UTXO set
 - L'`asset_id` de chaque input correspond à celui du transfert
 - La somme des inputs est >= au montant demandé
+
+### Destination interne uniquement (v0.35.0 A4)
+
+Le bridge relie des ledgers **internes** du même moteur ; aucune chaîne externe
+n'est branchée (aucune crate de chaîne dans le workspace). C'est désormais une
+règle de consensus, quel que soit le profil : avant même la validation UTXO,
+`persist_block` rejette un `BridgeLock` dont `dest_ledger_id` n'est pas un **autre**
+ledger enregistré (`BridgeLockResolver::is_internal_bridge_destination`, méthode
+requise, implémentée par `LedgerStoreResolver` sur le registre de ledgers du
+nœud — les nœuds d'un réseau doivent porter le même jeu de ledgers, comme pour la
+réconciliation d'un `BridgeMint`). Sans registre câblé, rien ne
+prouve que la destination existe : rejet (des fonds verrouillés vers nulle part
+seraient détruits). Raison : `bridge lock: destination '…' is not another
+registered internal ledger`.
+
+Le type `PlainPayload` porte aussi la classification `value_reach()` (match
+exhaustif, sans joker) : seuls `BridgeLock` / `BridgeMint` sont
+`OtherInternalLedger`, tout le reste `WithinLedger`. Une future variante de
+paiement sortant ne peut pas compiler sans être classée
+(`crates/pms-types-payload/tests/closed_loop_guards.rs`).
+
+### Rendu de monnaie au consensus (0.35.0 A8)
+
+`validate_bridge_lock` (sur les inputs résolus par `fetch_spent_outputs`) :
+inputs non dépensés, chacun une fois, tous dans l'actif du transfert ; un
+`change` va au propriétaire des inputs (identité d'adresse unique), sans verrou
+ni condition de dépense. **Strict** (le ledger est `closed_loop`, ou le bloc
+porte un `change`) : inputs déverrouillés et simples (ni MultiSig ni HashLock —
+le bridge les rendrait libres), puis `check_conservation` entre les inputs et
+`change + amount` (valeur effective d'un actif à démurrage, égalité pour un
+token, frais natif brûlé). Sinon (bloc antérieur hors `closed_loop`) :
+`Σ inputs ≥ amount`, la règle d'avant. Le delta UTXO crée le `change`.
+**Mixed-version** : un nœud < 3.33.0 recalcule l'id d'un `BridgeLock` sans son
+`change`, refuse le bloc et cale — upgrade coordonné avant d'utiliser le bridge.
+
+La sélection de coins de l'engine ne prend que des UTXOs libres (pas de
+time-lock en cours, clé simple).
+
+### Corrigé en 0.35.0 A8 (trouvé par la matrice)
+
+Avant : `BridgeEngine` signait avec le `network_id` déclaré du ledger (le
+`BridgeMint` vers un ledger créé avec son propre `network_id` était refusé), le
+`BridgeLock` détruisait tout l'UTXO sélectionné, et un mint refusé laissait les
+fonds détruits sans recours (50 PMS demandés, solde 500 → 0). Le frais
+cross-ledger était crédité au pool sans que personne ne l'ait payé. Test :
+`the_internal_bridge_moves_value_without_loss`
+(`crates/pms-server/tests/closed_loop_profile.rs`).
 
 ### Vérification de gel ([[compliance|Compliance]])
 

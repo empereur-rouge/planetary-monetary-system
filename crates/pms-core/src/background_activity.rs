@@ -77,8 +77,7 @@ where
             }
 
             let n = batch.len();
-            let refs: Vec<(&StoredBlock, i64)> =
-                batch.iter().map(|j| (&j.block, j.ts)).collect();
+            let refs: Vec<(&StoredBlock, i64)> = batch.iter().map(|j| (&j.block, j.ts)).collect();
             match store.append_activity_batch(&refs).await {
                 Ok(_) => {
                     written += n as u64;

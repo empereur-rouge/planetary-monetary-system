@@ -156,10 +156,8 @@ impl ValidatePolicy {
             match settings.network.mode {
                 pms_config::NetworkMode::Dev => {
                     // Dev mode must NOT use production keys
-                    let is_mainnet_key =
-                        custom_key == pms_config::COORDINATOR_PUBLIC_KEY_MAINNET;
-                    let is_testnet_key =
-                        custom_key == pms_config::COORDINATOR_PUBLIC_KEY_TESTNET;
+                    let is_mainnet_key = custom_key == pms_config::COORDINATOR_PUBLIC_KEY_MAINNET;
+                    let is_testnet_key = custom_key == pms_config::COORDINATOR_PUBLIC_KEY_TESTNET;
 
                     if is_mainnet_key || is_testnet_key {
                         return Err(ValidationError::ProdKeyInDevMode {
@@ -302,7 +300,7 @@ pub fn validate_block(
         None => { /* MVP: bloc sans payload = OK si structure ok */ }
         Some(PayloadEnvelope::Plain(pp)) => match pp {
             PlainPayload::Genesis => genesis_rules(dag, b)?,
-            PlainPayload::Mint { outputs } => {
+            PlainPayload::Mint { outputs, .. } => {
                 amounts_positive_outputs(outputs)?;
                 // Protocole 2.2 : les conditions portées par des outputs
                 // mintés doivent être bien formées (même règle que TxUtxo).
@@ -387,6 +385,13 @@ pub fn validate_block(
             | PlainPayload::TokenCreate(_)
             | PlainPayload::SftClassCreate(_)
             | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::SponsorDeposit { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::SponsorWithdraw { .. }
             | PlainPayload::BridgeLock { .. }
             | PlainPayload::BridgeMint { .. }
             | PlainPayload::Freeze { .. }
@@ -397,7 +402,8 @@ pub fn validate_block(
             | PlainPayload::ContractUpdate { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::CoordinatorKeyRotate { .. }
-            | PlainPayload::ReserveSnapshot { .. } => {}
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::ChainDay { .. } => {}
         },
         Some(PayloadEnvelope::Encrypted(_ep)) => {
             // MVP privé : on ne peut pas valider le contenu → on se limite à la structure.

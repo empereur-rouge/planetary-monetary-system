@@ -145,8 +145,16 @@ async fn signed_plain_block_is_accepted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("rocks-signed-plain");
 
-    let store =
-        Arc::new(RocksStore::new(db_path.to_string_lossy().as_ref(), 256, "pms:test", None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            db_path.to_string_lossy().as_ref(),
+            256,
+            "pms:test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
 
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
@@ -303,6 +311,7 @@ async fn non_authorized_mint_is_rejected_by_persist() -> Result<()> {
     let addr = attacker.get_address("8e");
 
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, "1000".to_string(), None)],
     };
     // Parents from current tips (non-mutating). NOT dag.forge_block: it inserts
@@ -326,7 +335,8 @@ async fn non_authorized_mint_is_rejected_by_persist() -> Result<()> {
         PutResult::Rejected(reason) => {
             let r = reason.to_lowercase();
             assert!(
-                r.contains("mint") && (r.contains("policy") || r.contains("unauthor") || r.contains("security")),
+                r.contains("mint")
+                    && (r.contains("policy") || r.contains("unauthor") || r.contains("security")),
                 "rejection must come from the mint-authority gate, got: {reason}"
             );
         }
@@ -340,8 +350,16 @@ async fn signed_encrypted_mint_is_accepted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("rocks-signed-mint");
 
-    let store =
-        Arc::new(RocksStore::new(db_path.to_string_lossy().as_ref(), 256, "pms:test", None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            db_path.to_string_lossy().as_ref(),
+            256,
+            "pms:test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
 
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
@@ -359,6 +377,7 @@ async fn signed_encrypted_mint_is_accepted() -> Result<()> {
     // 1) Payload Mint clair
     let addr = wallet.get_address(&settings.address.hrp);
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr, "1000".to_string(), None)],
     };
 

@@ -67,10 +67,7 @@ pub const PMS_COIN_TYPE: u32 = 0x7FFF_FFFF;
 /// `change = 0` is the standard external (receive) chain — use this for
 /// per-user deposit addresses. `change = 1` is the internal (change) chain.
 pub fn pms_bip44_path(account: u32, change: u32, index: u32) -> String {
-    format!(
-        "m/44'/{}'/{}'/{}/{}",
-        PMS_COIN_TYPE, account, change, index
-    )
+    format!("m/44'/{}'/{}'/{}/{}", PMS_COIN_TYPE, account, change, index)
 }
 
 /// Convert a BIP39 mnemonic + optional passphrase into a BIP32 master xprv.
@@ -117,11 +114,7 @@ pub fn derive_child_wallet(master: &XPrv, path: &str) -> Result<Wallet> {
 /// `account` is typically `0` for a single-tenant SaaS; bump it per logical
 /// account (e.g. one per platform tenant). `index` is the per-user counter
 /// stored in the SaaS DB and incremented on each new deposit address.
-pub fn derive_child_wallet_at_index(
-    master: &XPrv,
-    account: u32,
-    index: u32,
-) -> Result<Wallet> {
+pub fn derive_child_wallet_at_index(master: &XPrv, account: u32, index: u32) -> Result<Wallet> {
     derive_child_wallet(master, &pms_bip44_path(account, 0, index))
 }
 

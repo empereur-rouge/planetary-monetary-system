@@ -13,8 +13,10 @@ pub trait GovernanceStorage: Send + Sync {
     fn put_governance_proposal(&self, record: &GovernanceProposalRecord) -> Result<()>;
 
     /// Récupère une proposition par id (`None` si inconnue).
-    fn get_governance_proposal(&self, proposal_id: &str)
-    -> Result<Option<GovernanceProposalRecord>>;
+    fn get_governance_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<GovernanceProposalRecord>>;
 
     /// Mute le statut d'une proposition existante (erreur si inconnue) et mémorise
     /// le bloc qui a provoqué la transition (`action_block_id` = bloc enact/cancel).

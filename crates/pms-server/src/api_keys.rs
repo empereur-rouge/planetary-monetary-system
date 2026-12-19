@@ -16,6 +16,10 @@
 //! - `"tokens"` : `/v1/tokens`, `/v1/tokens/{id}`
 //! - `"history"` : `/v1/history/*`, `/wallet/history`
 //! - `"coordinator"` : `/v1/coordinator/*`
+//! - `"ledger_read"` : capacité d'opérateur sous le profil `closed_loop`
+//!   (registre brut, données de toute adresse). Elle **s'ajoute** au scope de
+//!   la route, ne le remplace pas, et `"*"` ne la contient pas
+//!   (cf. [`has_ledger_read`], `api::read_gate`).
 //! - Ou un path exact comme `"/v1/nft/mint"` pour granularité individuelle
 //!
 //! Voir chapitre 15 du Rust Book sur les Smart Pointers (Arc, RwLock)
@@ -364,12 +368,19 @@ pub const KNOWN_SCOPES: &[&str] = &[
     "sft",
     "history",
     "coordinator",
+    LEDGER_READ_SCOPE,
 ];
+
+/// Scope d'opérateur des lectures `closed_loop` (registre brut, données de
+/// toute adresse). Il **s'ajoute** au scope de la route (ex.
+/// `["dag", "ledger_read"]`) : il ne l'accorde pas, et le joker `"*"` ne
+/// l'accorde pas non plus — une clé par défaut n'est pas une clé d'opérateur.
+pub const LEDGER_READ_SCOPE: &str = "ledger_read";
 
 /// Détermine le scope d'une requête HTTP à partir de son path.
 ///
 /// # Exemples
-/// ```ignore
+/// ```text
 /// resolve_scope("/v1/balance")          → "wallet"
 /// resolve_scope("/v1/nft/mint")         → "nft"
 /// resolve_scope("/v1/dag/tips")         → "dag"
@@ -468,6 +479,15 @@ pub fn has_permission(entry: &ApiKeyEntry, request_path: &str) -> bool {
     }
 
     false
+}
+
+/// La clé porte-t-elle la capacité d'opérateur `ledger_read` ?
+///
+/// Comparaison EXACTE : le joker `"*"` (scope par défaut d'une clé neuve) ne
+/// l'accorde pas, sinon toute clé distribuée deviendrait une clé d'opérateur
+/// sous `closed_loop`.
+pub fn has_ledger_read(entry: &ApiKeyEntry) -> bool {
+    entry.scopes.iter().any(|s| s == LEDGER_READ_SCOPE)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -622,6 +642,24 @@ mod tests {
         assert!(has_permission(&entry, "/v1/balance")); // wallet scope
         assert!(has_permission(&entry, "/v1/nft/mint")); // exact path
         assert!(!has_permission(&entry, "/v1/nft/burn")); // not in scopes
+    }
+
+    #[test]
+    fn ledger_read_is_explicit_and_never_implied_by_wildcard() {
+        let wildcard = make_entry(vec!["*"]);
+        let operator = make_entry(vec!["dag", "ledger_read"]);
+        println!(
+            "'*' → ledger_read={} ; ['dag','ledger_read'] → ledger_read={} dag={}",
+            has_ledger_read(&wildcard),
+            has_ledger_read(&operator),
+            has_permission(&operator, "/v1/blocks/abc")
+        );
+        assert!(!has_ledger_read(&wildcard), "a default key is not an operator key");
+        assert!(has_ledger_read(&operator));
+        assert!(has_permission(&operator, "/v1/blocks/abc"));
+        // `ledger_read` ne donne pas la route : il s'ajoute à son scope.
+        let only = make_entry(vec!["ledger_read"]);
+        assert!(!has_permission(&only, "/v1/blocks/abc"));
     }
 
     #[test]

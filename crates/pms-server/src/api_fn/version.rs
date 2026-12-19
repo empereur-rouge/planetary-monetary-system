@@ -127,7 +127,87 @@ use crate::api::AppState;
 /// le solde **unit les formes-propriétaire** (adresse interrogée + pubkey hex),
 /// levant l'asymétrie « dépensable mais invisible ». Rétro-compatible (champ
 /// absent = comportement historique, une seule forme).
-pub const API_VERSION: u32 = 41;
+/// v42 (protocole 2.9 phase 0) : l'assiette du frais de protocole est restreinte
+/// aux outputs NATIFS — un transfert / mint / bridge de token custom n'est plus
+/// taxé sur ses unités de token converties en PMS. `POST /v1/estimate-fee`
+/// renvoie donc un `fee` différent pour toute requête portant un `asset_id`, et
+/// intègre désormais le multiplicateur de congestion (jusque-là code mort).
+/// v43 (protocole 2.9 phase 1) : politique de sponsorisation du gaz par asset —
+/// `GET /v1/sponsor/policy/{asset_id}` (public), `POST /v1/sponsor/policy` et
+/// `/prepare` (API-key, autorisés par la SIGNATURE du `creator`, PAS admin).
+/// Les 4 endpoints de création de token / classe SFT acceptent en plus
+/// `gas_sponsor_mode`, `gas_rate` et `sponsor_limits`. Nouveau
+/// `PlainPayload::SponsorPolicyUpdate` (DAG_VERSION 3.17.0).
+/// v44 (protocole 2.9 phase 2) : réserve de gaz adossée —
+/// `POST /v1/sponsor/deposit` (API-key, PAS admin : les inputs sont signés par
+/// le déposant) et `GET /v1/sponsor/pool/{asset_id}` (public, pour que
+/// l'invariant de réserve soit vérifiable par tous). Nouveau
+/// `PlainPayload::SponsorDeposit` (DAG_VERSION 3.18.0).
+/// v45 (protocole 2.9 P2e) : le gas pool **per-ledger** est retiré —
+/// `POST /admin/gas-pool/{deposit,withdraw}` et `GET /v1/gas-pool/{ledger_id}`
+/// renvoient 404, et le code d'erreur `5010` (GasPoolEmpty) n'existe plus. Son
+/// crédit n'était adossé à aucun PMS ; il est remplacé par la réserve PAR ASSET
+/// à contrepartie UTXO vérifiable (`GET /v1/sponsor/pool/{asset_id}`).
+/// v46 (protocole 2.9 phase 3) : `PlainPayload::SponsorSettle` + tâche de
+/// règlement — `GET /v1/sponsor/pool/{asset_id}` voit désormais `settled` et
+/// `settleable` évoluer (DAG_VERSION 3.19.0).
+/// v47 (protocole 2.9 phase 4) : **plafond journalier** appliqué au consensus et
+/// pré-contrôlé côté serveur. Nouveau code `5012` `SponsorQuotaExceeded` (429),
+/// distinct de `5011` (503, réserve vide) : « réessaie demain » n'est pas
+/// « l'émetteur n'a plus d'argent ». `GET /v1/sponsor/pool/{asset_id}` expose
+/// `window_spent` et `window_start_ms`.
+/// v48 (protocole 2.9 phase 3b) : `POST /v1/sponsor/withdraw` et
+/// `/v1/sponsor/withdraw/prepare` — le `creator` récupère ses dépôts, borné par
+/// `withdrawable` (calculé sur `consumed`, JAMAIS sur `settled`), autorisé par
+/// sa signature détachée à compteur monotone. Nouveau
+/// `PlainPayload::SponsorWithdraw` (DAG_VERSION 3.20.0).
+///
+/// v57 (0.35.0 phase A2) : profil de lancement. `GET /v1/config` expose
+/// `launch_profile` et `features` ; `POST /admin/governance/propose` et
+/// `POST /admin/config` acceptent `SetLaunchProfile` / `SetFeature` ; nouveau code
+/// `3073` `FeatureForbidden` (403) quand `closed_loop` interdit l'interrupteur.
+///
+/// v58 (0.35.0 phase A3) : `POST /admin/onramp` refuse selon l'interrupteur
+/// `fiat_onramp` (`3073` sous `closed_loop`, nouveau `3074` `FeatureDisabled` en
+/// profil `open`) ; `POST /admin/faucet` est refusé en mainnet et sous
+/// `closed_loop` (nouveau `3075` `FaucetUnavailable`, au lieu d'un JSON ad hoc
+/// sur mainnet) ; `PlainPayload::Mint` porte `claim`.
+///
+/// v59 (0.35.0 phase A4) : `POST /v1/market/settle` d'un actif qui n'est pas une
+/// classe SFT passe par l'interrupteur `fungible_market` (`3073` sous
+/// `closed_loop`, `3074` en `open` éteint) ; `/submit/block` rejette un
+/// `BridgeLock` vers un ledger non enregistré.
+///
+/// v60 (0.35.0) : `POST /admin/ledgers/create` fait entrer le nouveau ledger en
+/// `closed_loop` si le main y est, renvoie `ledger.launch_profile`, et répond
+/// `500` si cet alignement échoue ; `/l/{id}/v1/config` d'un ledger custom
+/// suit le profil du main.
+///
+/// v61 (0.35.0 phase A5) : sous `closed_loop`, toute lecture hors
+/// `/livez`, `/live`, `/healthz`, `/ready`, `/v1/governance/{pending,history}`
+/// et `/v1/acceptors` exige une clé API (`1001`) ; le registre brut
+/// (`/v1/blocks/*`, `/v1/transaction/*`, `/blocks/stream`, `/v1/history/*`)
+/// exige le scope `ledger_read` (`1040`) ; les données d'une adresse
+/// (`/v1/wallet/{a}/{utxos,nfts,activity…}`, `/v1/activity/stream`,
+/// `/v1/balance`, `/wallet/{balance,history}`, `/v1/tx/prepare`) exigent la
+/// preuve du propriétaire `X-PMS-Owner-{Pubkey,Ts,Sig}` (`1060` absente) ou
+/// `ledger_read`. Profil `open` inchangé.
+///
+/// v62 (0.35.0 phase A6) : limites de transfert gouvernées. Un transfert
+/// refusé par une limite (plafond, nombre du jour, délai d'adresse neuve)
+/// renvoie `429` `{"code": 5040}` sur `/v1/wallet/tx/send`,
+/// `/v1/wallet/send-simple`, `/submit/block` et `/v1/market/settle` ;
+/// `GET /v1/config` expose `transfer_limits`.
+///
+/// v63 (0.35.0 phase A8) : `POST /admin/compliance/reverse` rend les inputs
+/// d'origine MOINS ce que la transaction inversée a brûlé (le consensus exige
+/// la conservation sous `closed_loop`), et répond `422` (au lieu de `500`)
+/// quand un input vient d'un bloc chiffré dont l'émetteur n'est pas lisible.
+/// Bridge : `POST /admin/bridge/transfer` fait payer `amount + fee` (frais
+/// brûlé dans le lock, rendu de monnaie à l'émetteur), sa réponse porte `fee`,
+/// un mint refusé après le lock renvoie `503` `{"code": 3076}` ; nouvelle route
+/// `POST /admin/bridge/retry`.
+pub const API_VERSION: u32 = 63;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,9 +227,7 @@ pub struct VersionResponse {
 /// GET /v1/version
 ///
 /// Retourne toutes les informations de version du noeud.
-pub async fn get_version(
-    State(st): State<AppState>,
-) -> (StatusCode, Json<VersionResponse>) {
+pub async fn get_version(State(st): State<AppState>) -> (StatusCode, Json<VersionResponse>) {
     let software_version = env!("CARGO_PKG_VERSION").to_string();
     let dag_version = st
         .store
@@ -189,9 +267,14 @@ mod tests {
         println!("Version API response JSON:\n{json}");
 
         let parsed: VersionResponse = serde_json::from_str(&json).unwrap();
-        println!("Parsed back: software={}, dag={}, schema={}, protocol={}, api={}",
-            parsed.software_version, parsed.dag_version,
-            parsed.schema_version, parsed.protocol_version, parsed.api_version);
+        println!(
+            "Parsed back: software={}, dag={}, schema={}, protocol={}, api={}",
+            parsed.software_version,
+            parsed.dag_version,
+            parsed.schema_version,
+            parsed.protocol_version,
+            parsed.api_version
+        );
 
         assert_eq!(parsed.software_version, "0.1.3");
         assert_eq!(parsed.dag_version, "1.0.0");
@@ -247,6 +330,57 @@ mod tests {
         //          POST /v1/wallet/canonical-address) puis
         //          40 → 41 (P5 : champ optionnel public_key_hex sur /v1/balance
         //          → solde unifié par forme d'adresse).
-        assert_eq!(parsed.api_version, 41);
+        // v0.33.0: 41 → 42 (protocole 2.9 phase 0 : l'assiette du frais de
+        //          protocole est restreinte aux outputs NATIFS — un transfert de
+        //          token custom ne paie plus 3 % de son montant en unités de
+        //          token converti en PMS ; POST /v1/estimate-fee renvoie donc un
+        //          `fee` différent pour une requête portant un `asset_id`. Le
+        //          multiplicateur de congestion est appliqué aux cotations).
+        // v0.33.0: 42 → 43 (protocole 2.9 phase 1 : GET /v1/sponsor/policy/{asset_id},
+        //          POST /v1/sponsor/policy[/prepare], + champs gas_sponsor_mode /
+        //          gas_rate / sponsor_limits acceptés par les 4 endpoints de
+        //          création de token et de classe SFT).
+        // v0.33.0: 43 → 44 (protocole 2.9 phase 2 : POST /v1/sponsor/deposit +
+        //          GET /v1/sponsor/pool/{asset_id} ; PlainPayload::SponsorDeposit).
+        // v0.33.0: 44 → 45 (protocole 2.9 P2e : retrait du gas pool per-ledger —
+        //          POST /admin/gas-pool/{deposit,withdraw} et
+        //          GET /v1/gas-pool/{ledger_id} SUPPRIMÉS, code 5010 retiré).
+        // v0.33.0: 45 → 46 (protocole 2.9 phase 3 : PlainPayload::SponsorSettle
+        //          + tâche de règlement ; GET /v1/sponsor/pool expose `settled`
+        //          et `settleable` qui bougent désormais).
+        // v0.33.0: 46 → 47 (protocole 2.9 phase 4 : plafond journalier appliqué,
+        //          code 5012 SponsorQuotaExceeded rendu au client, champs
+        //          `window_spent`/`window_start_ms` sur GET /v1/sponsor/pool).
+        // v0.33.0: 47 → 48 (protocole 2.9 phase 3b : POST /v1/sponsor/withdraw
+        //          et /withdraw/prepare, PlainPayload::SponsorWithdraw).
+        // v0.33.0: 48 → 49 (classification : les mouvements de réserve
+        //          apparaissent dans GET /v1/wallet/{addr}/activity).
+        // v0.33.0: 49 → 50 (le cache d'activité est désormais invalidé sur
+        //          BlockPersisted — l'activité n'est plus périmée jusqu'à 30 s).
+        // v0.33.0: 50 → 51 (protocole 2.9 P4b : allowlist de sponsorisation —
+        //          POST /v1/sponsor/allowlist{,/prepare},
+        //          GET /v1/sponsor/allowlist/{asset_id},
+        //          PlainPayload::SponsorAllowlistUpdate ; quota par adresse
+        //          appliqué, code 5012 rendu aussi pour ce motif).
+        // v0.33.0: 51 → 52 (protocole 2.9 P2f : `market_settle` ne waive plus
+        //          le frais — il refuse en 5011 quand aucune réserve ne couvre ;
+        //          GET /v1/sponsor/allowlist/{asset_id} répond 404 sur un asset
+        //          inconnu au lieu d'un « 200 count:0 » ; les mutations de
+        //          politique apparaissent dans l'activité du pool).
+        // v0.34.0: 52 → 56 (protocole 2.10 phases 2–5 : surface custodiale
+        //          fermée en mode restreint (code 3072), registre d'accepteurs
+        //          POST /admin/acceptors + GET /v1/acceptors, gravure
+        //          /v1/asset/transfer-policy{,/prepare}, plafond d'accepteurs).
+        // v0.35.0: 56 → 57 (profil de lancement : SetLaunchProfile / SetFeature,
+        //          champs launch_profile / features dans GET /v1/config, code 3073).
+        // v0.35.0: 57 → 58 (A3 : on-ramp 3073/3074, faucet dev-only 3075,
+        //          `PlainPayload::Mint.claim`).
+        // v0.35.0: 58 → 59 (A4 : market/settle fongible derrière
+        //          `fungible_market`, BridgeLock vers ledger interne seulement).
+        // v0.35.0: 59 → 60 (ledgers custom alignés sur closed_loop, création de
+        //          ledger renvoie `launch_profile`).
+        // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
+        //          ledger_read, preuve de propriétaire, code 1060).
+        assert_eq!(parsed.api_version, 63);
     }
 }

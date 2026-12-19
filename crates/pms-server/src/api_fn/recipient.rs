@@ -55,7 +55,9 @@ use serde_json::{Value, json};
 pub fn validate_recipient_address(to: &str) -> Result<(), ApiError> {
     let t = to.trim();
     if t.is_empty() {
-        return Err(ApiError::InvalidAddress { addr: to.to_string() });
+        return Err(ApiError::InvalidAddress {
+            addr: to.to_string(),
+        });
     }
 
     // 1) bech32m single-key (checksum + payload 52 octets validés).
@@ -76,13 +78,17 @@ pub fn validate_recipient_address(to: &str) -> Result<(), ApiError> {
         return Ok(());
     }
 
-    Err(ApiError::InvalidAddress { addr: to.to_string() })
+    Err(ApiError::InvalidAddress {
+        addr: to.to_string(),
+    })
 }
 
 /// `true` si `s` est non vide et composé uniquement de `[0-9a-f]` (hex
 /// canonique minuscule — aucune majuscule tolérée, cf. contrainte de casse).
 fn is_lower_hex(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Variante « tuple » de [`validate_recipient_address`] pour les handlers legacy
@@ -120,8 +126,14 @@ mod tests {
         let w = Wallet::from_seed(&[4u8; 32], None).unwrap();
         let pk = w.public_key_hex.clone();
         println!("pubkey={pk}");
-        assert!(validate_recipient_address(&pk).is_ok(), "bare lowercase pubkey");
-        assert!(validate_recipient_address(&format!("0x{pk}")).is_ok(), "0x-prefixed");
+        assert!(
+            validate_recipient_address(&pk).is_ok(),
+            "bare lowercase pubkey"
+        );
+        assert!(
+            validate_recipient_address(&format!("0x{pk}")).is_ok(),
+            "0x-prefixed"
+        );
     }
 
     #[test]
@@ -140,7 +152,10 @@ mod tests {
         println!("UPPER pubkey={upper}");
         let r = validate_recipient_address(&upper);
         println!("→ {r:?}");
-        assert!(r.is_err(), "uppercase hex must be rejected (non-canonical case)");
+        assert!(
+            r.is_err(),
+            "uppercase hex must be rejected (non-canonical case)"
+        );
     }
 
     #[test]
@@ -151,18 +166,27 @@ mod tests {
         let last = addr.pop().unwrap();
         addr.push(if last == 'q' { 'p' } else { 'q' });
         println!("corrupted bech32m={addr}");
-        assert!(validate_recipient_address(&addr).is_err(), "bad checksum must be rejected");
+        assert!(
+            validate_recipient_address(&addr).is_err(),
+            "bad checksum must be rejected"
+        );
     }
 
     #[test]
     fn rejects_truncated_pubkey_and_garbage() {
-        assert!(validate_recipient_address("04deadbeef").is_err(), "trop court pour une pubkey");
+        assert!(
+            validate_recipient_address("04deadbeef").is_err(),
+            "trop court pour une pubkey"
+        );
         assert!(validate_recipient_address("not-an-address").is_err());
         assert!(validate_recipient_address("").is_err());
         assert!(validate_recipient_address("   ").is_err());
         // 65 octets hex mais point hors-courbe (04 + 128 zéros) → rejeté.
         let off_curve = format!("04{}", "0".repeat(128));
         println!("off-curve len={}", off_curve.len());
-        assert!(validate_recipient_address(&off_curve).is_err(), "point hors-courbe rejeté");
+        assert!(
+            validate_recipient_address(&off_curve).is_err(),
+            "point hors-courbe rejeté"
+        );
     }
 }

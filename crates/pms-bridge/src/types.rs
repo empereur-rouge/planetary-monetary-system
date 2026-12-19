@@ -90,6 +90,10 @@ pub struct BridgeTransferResponse {
     pub amount: String,
     /// Asset ID
     pub asset_id: Option<String>,
+    /// Frais cross-ledger brûlé dans le `BridgeLock` (PMS natif, `"0"` pour
+    /// un token ou une relance). L'émetteur paie `amount + fee`, le reste de
+    /// ses inputs lui revient en rendu de monnaie (0.35.0 A8).
+    pub fee: String,
 }
 
 /// Requête d'activation d'un pont.

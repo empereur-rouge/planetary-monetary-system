@@ -316,10 +316,7 @@ async fn main() -> Result<()> {
 
         println!("PMS Version Info");
         println!("  Software:  {}", env!("CARGO_PKG_VERSION"));
-        println!(
-            "  Protocol:  {}",
-            settings.network.protocol_version
-        );
+        println!("  Protocol:  {}", settings.network.protocol_version);
         println!("  Network:   {}", settings.network.network_id);
         println!("  Mode:      {:?}", settings.network.mode);
         println!();
@@ -334,7 +331,10 @@ async fn main() -> Result<()> {
 
         match store_res {
             Ok(store) => {
-                let dag_version = store.get_dag_version().await.unwrap_or_else(|_| "1.0.0".into());
+                let dag_version = store
+                    .get_dag_version()
+                    .await
+                    .unwrap_or_else(|_| "1.0.0".into());
                 let schema_version = store.get_version().await.unwrap_or(0);
                 let block_count = store.block_count().await.unwrap_or(0);
 
@@ -460,8 +460,12 @@ async fn main() -> Result<()> {
                 "Usage: tools-cli encrypt-coordinator-key <in_plain_key_path> <out_enc_path>"
             );
             eprintln!();
-            eprintln!("  in_plain_key_path : 64-hex coordinator key (same format as gen-coordinator output)");
-            eprintln!("  out_enc_path      : destination JSON envelope (e.g. /opt/pms/etc/pms/node.key.enc)");
+            eprintln!(
+                "  in_plain_key_path : 64-hex coordinator key (same format as gen-coordinator output)"
+            );
+            eprintln!(
+                "  out_enc_path      : destination JSON envelope (e.g. /opt/pms/etc/pms/node.key.enc)"
+            );
             eprintln!();
             eprintln!("  Passphrase source, in order:");
             eprintln!("    1. env var PMS_COORDINATOR_KEY_PASSPHRASE");
@@ -472,15 +476,13 @@ async fn main() -> Result<()> {
         let out_path = &args[3];
 
         // Read the plain key file — same parsing as Wallet::load_from_node_key_file
-        let raw = std::fs::read(in_path)
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", in_path))?;
+        let raw = std::fs::read(in_path).map_err(|e| anyhow::anyhow!("read {}: {e}", in_path))?;
         let trimmed = String::from_utf8(raw.clone())
             .unwrap_or_default()
             .trim()
             .to_string();
         let priv_bytes: [u8; 32] = if trimmed.len() == 64 {
-            let v = hex::decode(&trimmed)
-                .map_err(|e| anyhow::anyhow!("parse hex key: {e}"))?;
+            let v = hex::decode(&trimmed).map_err(|e| anyhow::anyhow!("parse hex key: {e}"))?;
             v.as_slice()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("decoded key must be 32 bytes"))?
@@ -520,8 +522,7 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
 
         let json = serde_json::to_string_pretty(&env)?;
-        std::fs::write(out_path, json)
-            .map_err(|e| anyhow::anyhow!("write {}: {e}", out_path))?;
+        std::fs::write(out_path, json).map_err(|e| anyhow::anyhow!("write {}: {e}", out_path))?;
 
         // 0600 on unix — same hardening as gen-coordinator
         #[cfg(unix)]
@@ -533,11 +534,21 @@ async fn main() -> Result<()> {
         println!("✅ Wrote encrypted coordinator key to {}", out_path);
         println!();
         println!("Deployment checklist:");
-        println!("  1. Move {} out of source control. Keep an offline backup.", in_path);
-        println!("  2. On the server, set PMS_COORDINATOR_KEY_PASSPHRASE via systemd EnvironmentFile,");
+        println!(
+            "  1. Move {} out of source control. Keep an offline backup.",
+            in_path
+        );
+        println!(
+            "  2. On the server, set PMS_COORDINATOR_KEY_PASSPHRASE via systemd EnvironmentFile,"
+        );
         println!("     Docker secret, or a sourced shell script — never inline in config.toml.");
-        println!("  3. Update [secrets].node_identity_key_encrypted_path = \"{}\" in config.", out_path);
-        println!("  4. When the engine boots, it will prefer the encrypted file over the plain one.");
+        println!(
+            "  3. Update [secrets].node_identity_key_encrypted_path = \"{}\" in config.",
+            out_path
+        );
+        println!(
+            "  4. When the engine boots, it will prefer the encrypted file over the plain one."
+        );
         return Ok(());
     }
 
@@ -647,8 +658,8 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
     let nonce: u64 = 0;
     let id = compute_block_id(&parents, &Some(envelope.clone()), nonce);
 
-    let payload_json = serde_json::to_string(&envelope)
-        .map_err(|e| anyhow::anyhow!("serialize payload: {e}"))?;
+    let payload_json =
+        serde_json::to_string(&envelope).map_err(|e| anyhow::anyhow!("serialize payload: {e}"))?;
 
     let mut wire = WireBlock {
         id: id.clone(),

@@ -215,7 +215,10 @@ mod tests {
         assert_eq!(*asset_id, None);
         assert_eq!(*amount, Decimal::from(8));
         assert_eq!(pool.total_burn_refunds(), Decimal::from(8));
-        println!("PMS native refund: addr={}, asset={:?}, amount={}", addr, asset_id, amount);
+        println!(
+            "PMS native refund: addr={}, asset={:?}, amount={}",
+            addr, asset_id, amount
+        );
     }
 
     #[test]
@@ -232,7 +235,10 @@ mod tests {
         assert_eq!(*amount, Decimal::from(17));
         // Custom assets should NOT count towards total_burn_refunds (PMS stats)
         assert_eq!(pool.total_burn_refunds(), Decimal::ZERO);
-        println!("Custom asset refund: addr={}, asset={:?}, amount={}", addr, asset_id, amount);
+        println!(
+            "Custom asset refund: addr={}, asset={:?}, amount={}",
+            addr, asset_id, amount
+        );
     }
 
     #[test]
@@ -242,7 +248,11 @@ mod tests {
         pool.add_burn_refund("wallet_c", Decimal::from(100), Some("edenite".into()));
 
         let refunds = pool.get_burn_refunds();
-        assert_eq!(refunds.len(), 2, "Same address, different assets = separate entries");
+        assert_eq!(
+            refunds.len(),
+            2,
+            "Same address, different assets = separate entries"
+        );
 
         let pms_entry = refunds.iter().find(|(_, a, _)| a.is_none()).unwrap();
         let edn_entry = refunds
@@ -260,7 +270,9 @@ mod tests {
 
         println!(
             "Multi-asset: PMS={}, EDN={}, total_pms={}",
-            pms_entry.2, edn_entry.2, pool.total_burn_refunds()
+            pms_entry.2,
+            edn_entry.2,
+            pool.total_burn_refunds()
         );
     }
 
@@ -270,9 +282,20 @@ mod tests {
         assert!(!pool.has_fees());
 
         pool.add_burn_refund("wallet_d", Decimal::from(50), Some("edenite".into()));
-        assert!(pool.has_fees(), "Pool should have fees even with only custom-asset refunds");
-        assert_eq!(pool.total_burn_refunds(), Decimal::ZERO, "PMS total should be 0");
-        println!("has_fees={} with custom asset only, total_pms={}", pool.has_fees(), pool.total_burn_refunds());
+        assert!(
+            pool.has_fees(),
+            "Pool should have fees even with only custom-asset refunds"
+        );
+        assert_eq!(
+            pool.total_burn_refunds(),
+            Decimal::ZERO,
+            "PMS total should be 0"
+        );
+        println!(
+            "has_fees={} with custom asset only, total_pms={}",
+            pool.has_fees(),
+            pool.total_burn_refunds()
+        );
     }
 
     #[test]
@@ -308,7 +331,10 @@ mod tests {
         let pool_a2 = registry.get_or_create("eden");
 
         // Same Arc — must be the exact same pool
-        assert!(Arc::ptr_eq(&pool_a1, &pool_a2), "get_or_create must return the same Arc");
+        assert!(
+            Arc::ptr_eq(&pool_a1, &pool_a2),
+            "get_or_create must return the same Arc"
+        );
 
         // Mutate via first handle, visible through second
         pool_a1.write().await.add_fee(Decimal::from(42), "node1");
@@ -330,22 +356,30 @@ mod tests {
         let eden_pool = registry.get_or_create("eden");
 
         // They must be DIFFERENT pools
-        assert!(!Arc::ptr_eq(&main_pool, &eden_pool), "Different ledgers must have separate pools");
+        assert!(
+            !Arc::ptr_eq(&main_pool, &eden_pool),
+            "Different ledgers must have separate pools"
+        );
 
         // Add fees to main only
         main_pool.write().await.add_fee(Decimal::from(100), "node1");
         // Add burn refund to eden only
-        eden_pool
-            .write()
-            .await
-            .add_burn_refund("wallet_a", Decimal::from(50), Some("edenite".into()));
+        eden_pool.write().await.add_burn_refund(
+            "wallet_a",
+            Decimal::from(50),
+            Some("edenite".into()),
+        );
 
         let main_total = main_pool.read().await.total_fees;
         let eden_total = eden_pool.read().await.total_fees;
         let eden_refunds = eden_pool.read().await.get_burn_refunds();
 
         assert_eq!(main_total, Decimal::from(100));
-        assert_eq!(eden_total, Decimal::ZERO, "Eden pool must not have main's fees");
+        assert_eq!(
+            eden_total,
+            Decimal::ZERO,
+            "Eden pool must not have main's fees"
+        );
         assert_eq!(eden_refunds.len(), 1);
         assert_eq!(eden_refunds[0].2, Decimal::from(50));
 
@@ -417,7 +451,10 @@ mod tests {
             "after restore: total_fees={} (was {pre_total}), tx_count={} (was {pre_tx})",
             pool.total_fees, pool.tx_count
         );
-        assert_eq!(pool.total_fees, pre_total, "restored total must equal pre-swap");
+        assert_eq!(
+            pool.total_fees, pre_total,
+            "restored total must equal pre-swap"
+        );
         assert_eq!(pool.tx_count, pre_tx);
         assert_eq!(pool.node_contributions, snapshot.node_contributions);
         assert_eq!(pool.get_burn_refunds().len(), 1);

@@ -33,9 +33,15 @@ async fn rocks_checkpoints_are_created_and_rotated() -> Result<()> {
     //    - path: db_path
     //    - tip_limit: 256 (valeur arbitraire pour le test)
     //    - prefix: "it:test"
-    let store = RocksStore::new(db_path.to_string_lossy().as_ref(), 256, "it:test", None, &RocksMemoryConfig::default())
-        .await
-        .expect("RocksStore::new doit réussir en test");
+    let store = RocksStore::new(
+        db_path.to_string_lossy().as_ref(),
+        256,
+        "it:test",
+        None,
+        &RocksMemoryConfig::default(),
+    )
+    .await
+    .expect("RocksStore::new doit réussir en test");
 
     // (optionnel) ensure_schema() si tu l'utilises dans ton code
     if let Err(e) = store.ensure_schema().await {

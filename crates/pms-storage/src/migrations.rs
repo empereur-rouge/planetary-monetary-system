@@ -15,7 +15,7 @@ use thiserror::Error;
 
 /// Version logique du schéma attendu par ce binaire.
 /// Incrémentez lorsqu'une nouvelle migration est introduite.
-pub const CURRENT_VER: i64 = 13;
+pub const CURRENT_VER: i64 = 18;
 
 /// Version du protocole DAG (SemVer).
 /// - MAJOR : changement incompatible (refus de démarrer, migration manuelle requise)
@@ -111,7 +111,155 @@ pub const CURRENT_VER: i64 = 13;
 // CURRENT_VER reste 13) → MINOR, migration auto, pas de wipe. (Mixed-version P2P :
 // un nœud 3.15.x REJETTE un settlement/burn hex-form qu'un 3.16.x accepte →
 // divergence consensus ; upgrade coordonné requis avant d'émettre de tels blocs.)
-pub const DAG_VERSION: &str = "3.16.0";
+// 3.16.0 → 3.17.0 (protocole 2.9 phase 1, sponsorisation du gaz) : nouveau payload
+// `PlainPayload::SponsorPolicyUpdate` — politique de sponsorisation (mode, `gas_rate`,
+// garde-fous) d'un token/classe SFT, autorisée par la SIGNATURE du `creator`
+// embarquée (PAS l'admin du DAG), anti-replay par compteur monotone
+// `sponsor_version` porté par l'entrée de registre. Quatre champs additifs sur
+// `TokenMetadata`/`SftClass`, tous `#[serde(default)]` : un JSON de registre
+// pré-2.9 se relit à l'identique et vaut `Disabled` (pas de sponsorisation). Aucun
+// nouveau CF en phase 1. Additif → MINOR, migration auto, pas de wipe. (La phase 2
+// porte CURRENT_VER 13→14 pour le CF `sponsor_pools` — cf. `mig_13_to_14`, qui
+// purge au passage les soldes `gas_pools`, non adossés à du PMS réel.)
+// (Mixed-version P2P : un nœud 3.16.x ne sait pas désérialiser un
+// `SponsorPolicyUpdate` — upgrade coordonné requis AVANT d'émettre une politique.)
+// 3.17.0 → 3.18.0 (protocole 2.9 phase 2, réserve de gaz) : nouveau payload
+// `PlainPayload::SponsorDeposit` — verrouille du PMS sur l'adresse de réserve
+// d'un asset, owner-signé (les inputs de sa `tx` sont déverrouillés par le
+// déposant), montant crédité RE-DÉRIVÉ des outputs au consensus. Nouveau CF
+// `sponsor_pools` → CURRENT_VER 13→14 (cf. `mig_13_to_14`). Additif → MINOR,
+// migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.17.x ne sait pas
+// désérialiser un `SponsorDeposit` — upgrade coordonné requis AVANT tout dépôt.)
+// 3.18.0 → 3.19.0 (protocole 2.9 phase 3, règlement des réserves) : nouveau
+// payload `PlainPayload::SponsorSettle` — brûle depuis la réserve d'un asset la
+// dette de gaz que ses utilisateurs ont consommée. Coordinator-only, dépense
+// SANS `unlocks` (personne ne détient la clé d'une adresse `spool1…`, donc
+// aucune signature ne pourrait exister — même modèle que `BridgeLock`), montant
+// RE-DÉRIVÉ au consensus depuis `SponsorPool::settleable()`. Additif → MINOR,
+// migration auto, pas de wipe. (Mixed-version P2P : un nœud 3.18.x ne sait pas
+// désérialiser un `SponsorSettle` — upgrade coordonné requis.)
+// 3.19.0 → 3.20.0 (protocole 2.9 phase 3b, retrait de réserve) : nouveau payload
+// `PlainPayload::SponsorWithdraw` — rend au `creator` ce qu'il a déposé et que
+// ses utilisateurs n'ont pas consommé. Composition de deux mécanismes existants :
+// dépense SANS `unlocks` (`BridgeLock`, obligée puisque nul ne détient la clé
+// d'une adresse `spool1…`) + signature détachée à compteur monotone
+// (`RoyaltyUpdate`, qui porte l'autorité). Additif → MINOR, migration auto, pas
+// de wipe. (Mixed-version P2P : un nœud 3.19.x ne sait pas désérialiser un
+// `SponsorWithdraw` — upgrade coordonné requis avant tout retrait.)
+// 3.21.0 → 3.22.0 (protocole 2.10 phase 1, mode restreint) : nouvelle variante
+// `ConfigUpdate::SetRestrictedMode { enabled }`, transportée par les payloads de
+// gouvernance existants (`GovernanceProposal`/`Enact`) — aucun nouveau payload,
+// aucun nouveau CF. Le champ `RuntimeConfig::restricted_mode` est `#[serde(default)]`
+// : une config persistée avant 2.10 se relit en mode OUVERT (prouvé par
+// `legacy_config_without_the_field_deserializes_open`), donc **CURRENT_VER reste
+// 16** — pas de migration RocksDB. Additif → MINOR, migration auto, pas de wipe.
+// (Mixed-version P2P : un nœud 3.21.x ne sait pas désérialiser un
+// `SetRestrictedMode` — upgrade coordonné requis AVANT toute proposition.)
+// 3.22.0 → 3.23.0 (protocole 2.10 phase 3, registre d'accepteurs) : nouveau
+// payload `PlainPayload::AcceptorUpdate { add, remove }`, coordinator-only, et
+// nouveau CF `acceptors` (CURRENT_VER 16→17, `mig_16_to_17`, auto-migrating).
+// Nouvelle RÈGLE DE CONSENSUS : quand `restricted_mode` est actif, une sortie de
+// TxUtxo doit viser un accepteur inscrit, une identité émettrice (rendu de
+// monnaie) ou une adresse de frais du protocole — sinon le bloc est rejeté au
+// persist. La règle est INERTE tant que `restricted_mode = false` (le défaut),
+// donc aucun bloc existant ne devient invalide. Additif → MINOR, migration auto,
+// pas de wipe. (Mixed-version P2P : un nœud 3.22.x ne sait pas désérialiser un
+// `AcceptorUpdate` ET n'applique pas la règle — en mode restreint il ACCEPTERAIT
+// des blocs qu'un 3.23.x rejette, donc divergence de consensus : upgrade
+// coordonné OBLIGATOIRE avant d'activer le mode restreint.)
+// 3.23.0 → 3.24.0 (protocole 2.10 phase 4, politique de transfert par actif) :
+// nouveau payload `PlainPayload::AssetTransferPolicySet` (gravure à SENS UNIQUE,
+// signée par le `creator`, refusée si l'actif est déjà gravé) et champ additif
+// `transfer_policy` sur `TokenMetadata`/`SftClass` (serde default = `Open`, donc
+// tout actif existant se relit OUVERT — pas de bump de CURRENT_VER, qui reste 17).
+// Nouvelle règle de consensus : une sortie portant un actif GRAVÉ doit viser un
+// accepteur, un émetteur (rendu) ou une adresse de frais, **quel que soit l'état
+// du `restricted_mode` global** — c'est ce qui rend la restriction irréversible
+// alors que le mode réseau, lui, se lève en 45 jours. Additif → MINOR, migration
+// auto, pas de wipe. (Mixed-version P2P : un nœud 3.23.x n'applique pas la
+// politique par actif — upgrade coordonné requis AVANT toute gravure.)
+// 3.26.0 → 3.27.0 (0.35.0 phase A1, fermeture du contournement du timelock) :
+// nouvelle RÈGLE DE CONSENSUS — un `PlainPayload::ConfigUpdate` BRUT n'est admis
+// que s'il RESSERRE (`governance_policy::direction == Tighten` : couper le mint,
+// fermer la boucle, baisser un plafond). Tout desserrage doit passer par
+// `GovernanceProposal` → timelock → `GovernanceEnact`. Aucun payload ni CF
+// nouveau (CURRENT_VER reste 17). Le serveur ne forge plus de `ConfigUpdate` brut
+// depuis v0.16.0 (`/admin/config` → propose/enact) et, avant, les changements de
+// config ne passaient pas par le DAG : aucun bloc brut de desserrage n'est attendu
+// dans un historique existant. MINOR, pas de wipe. (Mixed-version P2P : un nœud
+// 3.26.x ACCEPTERAIT un desserrage brut qu'un 3.27.x rejette — upgrade coordonné.)
+// 3.27.0 → 3.28.0 (0.35.0 phase A2, profil de lancement) : deux variantes de
+// `ConfigUpdate` — `SetLaunchProfile { profile }` et `SetFeature { feature,
+// enabled }` — et deux champs `RuntimeConfig` (`launch_profile`, `features`),
+// `#[serde(default)]` : une config persistée avant 3.28 se relit en profil
+// `open` avec les interrupteurs par défaut (CURRENT_VER reste 17, aucun CF).
+// Nouvelle RÈGLE DE CONSENSUS : sous `closed_loop`, aucune mise à jour (brute,
+// enact ou batch) ne peut allumer un interrupteur interdit
+// (`RuntimeConfig::apply_update`), et une proposition qui le ferait est refusée
+// dès l'annonce. Inerte tant que le profil est `open` (le défaut). MINOR, pas de
+// wipe. (Mixed-version P2P : un nœud 3.27.x ne désérialise pas ces variantes —
+// upgrade coordonné AVANT d'entrer en `closed_loop`.)
+// 3.28.0 → 3.29.0 (0.35.0 phase A3, émission de PMS natif au consensus) :
+// champ additif `claim: Option<MintClaim>` sur `PlainPayload::Mint`
+// (`#[serde(default, skip_serializing_if = "Option::is_none")]` : un bloc
+// existant se relit sans voie et garde son id). Nouvelles RÈGLES DE CONSENSUS :
+// (1) tous profils — une voie budgétée est refusée si `mint_enabled = false` ;
+// (2) sous `closed_loop` — tout mint natif doit déclarer sa voie, l'émission
+// consomme le budget de la période et le recyclage ne peut rendre que ce que les
+// frais ont détruit (`ClosedLoopSupply`, clé `closed_loop_supply` du CF
+// `node_fee_pool` : CURRENT_VER reste 17) ; `Reward`, `EncryptedReward` et le
+// `Milestone` distributeur sont refusés ; (3) un `ContractRegister` avec refund en
+// PMS natif est refusé. Le plafond par bloc de mint devient
+// `RuntimeConfig::max_mint_per_block` (défaut identique, 1 000 000). Inerte hors
+// `closed_loop` sauf (1) et (3). MINOR, pas de wipe. (Mixed-version P2P : un nœud
+// 3.28.x ne connaît pas `claim` et accepterait des mints qu'un 3.29.x refuse —
+// upgrade coordonné.)
+// 3.29.0 → 3.30.0 (0.35.0 phase A4, garde-fous de boucle fermée) : deux
+// RÈGLES DE CONSENSUS, aucun format changé. (1) Tous profils — la destination
+// d'un `BridgeLock` doit être un AUTRE ledger interne enregistré
+// (`BridgeLockResolver::is_internal_bridge_destination`) ; sans registre câblé,
+// rejet. (2) Interrupteur `fungible_market` éteint (toujours sous `closed_loop`)
+// — un `MarketSettle` ne vend qu'une classe SFT (item). CURRENT_VER reste 17. MINOR, pas de wipe.
+// (Mixed-version P2P : un nœud 3.29.x accepterait ces blocs qu'un 3.30.x refuse
+// — upgrade coordonné.)
+// 3.30.0 → 3.31.0 (0.35.0, les ledgers custom suivent `closed_loop`) : chaque
+// ledger porte son profil dans SON DAG (le Coordinator y forge la même
+// proposition + enact que pour le main) ; nouvelle RÈGLE DE CONSENSUS : sous
+// `closed_loop`, un mint `Genesis` n'est admis que sur le ledger main (sinon un
+// `SetLaunchProfile` brut avec `genesis_supply` sur un ledger custom ouvrirait un
+// mint hors budget, porté au main par le bridge). Aucun format changé,
+// CURRENT_VER reste 17. MINOR, pas de wipe, upgrade coordonné.
+// 3.31.0 → 3.32.0 (0.35.0 phase A6, limites de transfert) : nouveau payload
+// `PlainPayload::ChainDay { day }` (Coordinator seulement, jour strictement
+// croissant, jamais en avance de plus de 5 min sur l'horloge du validateur) et
+// variante `ConfigUpdate::SetTransferLimits`. Nouveau CF `transfer_limits`
+// (CURRENT_VER 17→18, `mig_17_to_18`, additif). Nouvelle RÈGLE DE CONSENSUS :
+// quand `RuntimeConfig::transfer_limits` est actif, un transfert (TxUtxo clair ou
+// chiffré, MarketSettle, SponsorDeposit, BridgeLock) qui dépasse le plafond par
+// transfert, le nombre de transferts du jour du DAG ou le délai d'adresse neuve
+// est rejeté au persist. Inerte tant qu'aucune limite n'est posée (le défaut) :
+// aucun bloc existant ne devient invalide. MINOR, pas de wipe. (Mixed-version
+// P2P : un nœud 3.31.x ne désérialise pas `ChainDay` et n'applique pas la règle —
+// upgrade coordonné AVANT de poser une limite.)
+//
+// 3.33.0 (0.35.0 phase A8) : nouvelle RÈGLE DE CONSENSUS sous `closed_loop` —
+// un `Seize` ou un `Reverse` ne dépense que des UTXOs existants (une fois
+// chacun, hors réserves de sponsorisation), liés au payload (`from_address` /
+// `original_block_id`), et conserve la valeur par actif (valeur effective pour
+// un actif à démurrage) ; ses outputs passent `validate_output_conditions`.
+// Avant, un `Seize` brut pouvait verser plus qu'il ne prenait (mint hors
+// budget). Inerte en profil `open` : un historique testnet qui contient une
+// inversion rendant les frais brûlés (ancien handler) se rejoue à l'identique.
+// Même version, même phase : `BridgeLock` porte un rendu de monnaie
+// (`change`, omis vide — les blocs antérieurs gardent leur id), créé par le
+// delta UTXO ; sous `closed_loop` ou dès qu'il y a un rendu, le lock passe la
+// conservation canonique (valeur effective pour le démurrage, égalité pour un
+// token), n'accepte que des inputs déverrouillés et simples, et un rendu sans
+// verrou ni condition. Un nœud 3.32.x recalcule l'id du bloc depuis un payload
+// sans `change` : id différent, bloc refusé, le suiveur cale — upgrade
+// coordonné avant d'utiliser le bridge.
+// MINOR, pas de wipe, CURRENT_VER inchangé.
+pub const DAG_VERSION: &str = "3.33.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

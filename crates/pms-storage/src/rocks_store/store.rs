@@ -19,8 +19,7 @@
 use crate::{PutResult, StoredBlock};
 use anyhow::{Context, Result};
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBWithThreadMode,
-    MultiThreaded, Options,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBWithThreadMode, MultiThreaded, Options,
 };
 
 /// Thread-safe DB handle usable with `Arc<PmsDb>`.
@@ -69,7 +68,25 @@ pub struct RocksStore {
     pub(crate) cf_names: HashMap<String, String>,
     /// Cached RuntimeConfig with 500ms TTL. Avoids RocksDB read + JSON deser
     /// on every `persist_block()` call. Write-through on `set_runtime_config()`.
-    pub(crate) runtime_config_cache: parking_lot::Mutex<Option<(std::time::Instant, pms_config::RuntimeConfig)>>,
+    pub(crate) runtime_config_cache:
+        parking_lot::Mutex<Option<(std::time::Instant, pms_config::RuntimeConfig)>>,
+    /// Rend `apply_config_update_checked` atomique (cf. sa doc sur le trait).
+    pub(crate) config_write_lock: parking_lot::Mutex<()>,
+    /// Sérialise les mises à jour de l'état `closed_loop` du PMS natif.
+    pub(crate) closed_loop_supply_lock: parking_lot::Mutex<()>,
+    /// Politique de sponsorisation **pré-parsée** par asset (protocole 2.9).
+    ///
+    /// Le chemin de facturation la lit à chaque transaction sponsorisée. Sans
+    /// cache, c'est un point-read RocksDB + un `serde_json::from_slice` du
+    /// `TokenMetadata` entier + quatre `Decimal::from_str_exact`, par
+    /// transaction, sur un moteur qui tient 10k TPS.
+    ///
+    /// **Pas de TTL** — contrairement au cache de `RuntimeConfig` : l'entrée est
+    /// invalidée explicitement par les deux SEULS écrivains du registre
+    /// (`put_token`/`register_token` et `put_sft_class`), donc l'invalidation est
+    /// close par construction. Un TTL n'apporterait qu'un délai de cohérence.
+    pub(crate) asset_policy_cache:
+        dashmap::DashMap<String, std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>,
     /// In-memory set of frozen addresses. Populated at bootstrap from the
     /// `compliance_frozen` CF. Updated on freeze/unfreeze. Turns O(N) RocksDB
     /// reads per TxUtxo into O(N) DashSet lookups (lock-free, no I/O).
@@ -91,9 +108,8 @@ pub struct RocksStore {
     /// the `multi_get_cf` dedup lookup in `append_blocks_batch` —
     /// negative answers (after warm-up) skip the LSM read entirely.
     /// See `recent_blocks_bloom.rs` for sizing and correctness notes.
-    pub(crate) recent_blocks_bloom: parking_lot::RwLock<
-        super::recent_blocks_bloom::RecentBlocksBloom,
-    >,
+    pub(crate) recent_blocks_bloom:
+        parking_lot::RwLock<super::recent_blocks_bloom::RecentBlocksBloom>,
     /// Counters of bloom outcomes since boot, exported by the metrics
     /// sampler as `pms_persist_bloom_*_total`.
     pub bloom_skips: std::sync::atomic::AtomicU64,
@@ -268,7 +284,7 @@ impl RocksStore {
         let prefix = prefix.into();
         // Défaut 24h si None
         let checkpoint_interval =
-            Duration::from_secs(checkpoint_interval_secs.unwrap_or(24 * 3600));
+            Duration::from_secs(checkpoint_interval_secs.unwrap_or(pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS));
 
         let path = PathBuf::from(path);
         tracing::info!(path = %path.display(), "RocksDB init");
@@ -299,8 +315,8 @@ impl RocksStore {
             "utxo",
             "utxo_spent",
             "tx_applied",
-            "nft_ownership",     // NFT ownership tracking: token_id -> owner_address
-            "nfts_by_owner",     // Reverse index: owner_address -> list of token_ids (JSON)
+            "nft_ownership",  // NFT ownership tracking: token_id -> owner_address
+            "nfts_by_owner",  // Reverse index: owner_address -> list of token_ids (JSON)
             "nft_block_ids", // NFT block references: token_id -> block_id (encrypted metadata in DAG)
             "runtime_config", // Current runtime config (single key "current")
             "config_history", // History of config changes (block_id -> entry)
@@ -308,10 +324,10 @@ impl RocksStore {
             "sft_classes", // Semi-fungible class registry: asset_id ("collection:class") -> SftClass
             "sft_collections", // SFT collection ownership (anti-squat, 2.8): collection_id -> owner
             "custodial_mint_consumed", // CustodialMint anti-replay (2.8): "asset\0nonce" -> mint_block_id
-            "node_block_counts", // Block count per node: node_pk -> count
-            "node_fee_pool", // Fee pool: single key "pool" -> amount (u64)
-            "node_reward_addresses", // Reward addresses: node_pk -> address
-            "token_registry", // Token registry: asset_id -> TokenMetadata (JSON)
+            "node_block_counts",       // Block count per node: node_pk -> count
+            "node_fee_pool",           // Fee pool: single key "pool" -> amount (u64)
+            "node_reward_addresses",   // Reward addresses: node_pk -> address
+            "token_registry",          // Token registry: asset_id -> TokenMetadata (JSON)
             // Bridge CFs — MUST mirror CF_NAMES (multi-prefix open list). They
             // were historically only in CF_NAMES, so a single-prefix store
             // opened via `RocksStore::new` lacked them and any `cf("bridge_*")`
@@ -320,14 +336,29 @@ impl RocksStore {
             "bridge_consumed", // BridgeMint anti-replay: lock_block_id -> mint_block_id
             "bridge_links",    // Enabled bridges: "a|b" -> BridgeLink (JSON)
             "compliance_frozen", // Frozen addresses: address -> FrozenEntry (JSON)
-            "compliance_log", // Compliance audit trail: block_id -> ComplianceLogEntry (JSON)
-            "addr_activity", // Per-address activity index: [addr][0x00][ts:8][block_id] -> ""
+            "compliance_log",  // Compliance audit trail: block_id -> ComplianceLogEntry (JSON)
+            "addr_activity",   // Per-address activity index: [addr][0x00][ts:8][block_id] -> ""
             "addr_type_activity", // Per-address-per-type index: [addr][0x00][cat:1][ts:8][block_id] -> ""
             "activity_items", // Pre-computed activity items: same key as addr_activity -> JSON(Vec<StoredActivityItem>)
-            "contracts",     // Declarative smart contracts: contract_id -> Contract (JSON)
-            "gas_pools",     // Gas pools per ledger: ledger_id -> GasPool (JSON)
+            "contracts",      // Declarative smart contracts: contract_id -> Contract (JSON)
+            // DÉPRÉCIÉE (2.9) : vidée par `mig_13_to_14`, plus jamais écrite.
+            // Conservée dans la liste parce qu'une base existante la contient et
+            // que RocksDB refuse d'ouvrir une DB dont un CF n'est pas déclaré.
+            "gas_pools",
+            "sponsor_pools", // Sponsor pools per asset (2.9): asset_id -> SponsorPool (JSON)
+            // Allowlist de sponsorisation (2.9 P4b) : `asset_id\0identity` -> ()
+            // L'identité est un `ownership::address_identity`, pas une adresse
+            // brute — cf. `SponsorAllowlistStorage`.
+            "sponsor_allowlist",
+            // Registre des accepteurs du réseau (2.10 P3) : `identity` -> ()
+            // Consulté par la validation quand `restricted_mode` est actif —
+            // cf. `AcceptorStorage`.
+            "acceptors",
+            // Limites de transfert (0.35.0 A6) : jour du DAG, compteurs
+            // journaliers, premier crédit — cf. `transfer_limit_store`.
+            "transfer_limits",
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
-            "ledger_defs",   // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
+            "ledger_defs",          // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)
             // Coordinator key rotation history (audit item 8, v0.7.4):
             // key = applied_at_ts_ms_be:8 + applied_at_block_id ;
             // value = JSON KeyRotationRecord. Iterated chronologically
@@ -411,8 +442,7 @@ impl RocksStore {
 
         let cf_names = Self::build_cf_names(&prefix);
         // Canonicalize the DB path so backup derivation is always absolute.
-        let db_path = std::fs::canonicalize(&path)
-            .unwrap_or_else(|_| path.clone());
+        let db_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         Ok(Self {
             db: Arc::new(db),
             tip_limit,
@@ -423,6 +453,9 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            config_write_lock: parking_lot::Mutex::new(()),
+            closed_loop_supply_lock: parking_lot::Mutex::new(()),
+            asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),
@@ -493,6 +526,10 @@ impl RocksStore {
         "activity_items",
         "contracts",
         "gas_pools",
+        "sponsor_pools",
+        "sponsor_allowlist",
+        "acceptors",
+        "transfer_limits",
         "ledger_subscriptions",
         "ledger_defs",
         "coordinator_key_history",
@@ -583,7 +620,7 @@ impl RocksStore {
         checkpoint_interval_secs: Option<u64>,
     ) -> Self {
         let checkpoint_interval =
-            Duration::from_secs(checkpoint_interval_secs.unwrap_or(24 * 3600));
+            Duration::from_secs(checkpoint_interval_secs.unwrap_or(pms_config::DEFAULT_CHECKPOINT_INTERVAL_SECS));
         let prefix = prefix.into();
         let cf_names = Self::build_cf_names(&prefix);
         let db_path = db.path().to_path_buf();
@@ -597,6 +634,9 @@ impl RocksStore {
             top_tips_cache: parking_lot::Mutex::new(None),
             cf_names,
             runtime_config_cache: parking_lot::Mutex::new(None),
+            config_write_lock: parking_lot::Mutex::new(()),
+            closed_loop_supply_lock: parking_lot::Mutex::new(()),
+            asset_policy_cache: dashmap::DashMap::new(),
             frozen_set: dashmap::DashSet::new(),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),

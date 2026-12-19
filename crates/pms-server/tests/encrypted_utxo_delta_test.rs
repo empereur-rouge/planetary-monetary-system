@@ -15,7 +15,9 @@
 //! ============================================================
 
 use pms_storage::ConfigStorage;
-use pms_testkit::{make_test_ctx_with_admin, mint_to_wallet_and_get_inputs, post_json, sign_tx_inputs};
+use pms_testkit::{
+    make_test_ctx_with_admin, mint_to_wallet_and_get_inputs, post_json, sign_tx_inputs,
+};
 use pms_types::{OutputId, Transaction, TxInput, TxOutput};
 use pms_wallet::{SignerBackend, Wallet};
 use rust_decimal::Decimal;

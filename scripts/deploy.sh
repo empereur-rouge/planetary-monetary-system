@@ -19,8 +19,10 @@
 
 set -e
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${1:-}"
-VPS_USER="${2:-pms}"
+VPS_USER="${2:-${PMS_VPS_USER:-}}"
+require_vps_user "$VPS_USER"
 
 # Domaine hardcodé
 DOMAIN_NAME="pms-network.com"
@@ -33,7 +35,7 @@ NC='\033[0m'
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: $0 <VPS_IP> [USER]"
-    echo "Example: $0 87.106.50.82 pms"
+    echo "Example: $0 <VPS_IP> <USER>"
     exit 1
 fi
 

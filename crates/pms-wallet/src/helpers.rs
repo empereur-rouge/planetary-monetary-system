@@ -75,7 +75,11 @@ pub fn build_utxo_tx_with_fee_checked(
     // Change si nécessaire
     let change = sum_in.0 - (sum_out.0 + fee.0);
     if !change.is_zero() {
-        outs.push(TxOutput::new(from_address, Amount(change).to_string(), None));
+        outs.push(TxOutput::new(
+            from_address,
+            Amount(change).to_string(),
+            None,
+        ));
     }
 
     Ok(Transaction {

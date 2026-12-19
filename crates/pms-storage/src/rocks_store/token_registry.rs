@@ -81,6 +81,19 @@ impl RocksStore {
         )
         .map_err(|e| anyhow::anyhow!(e))?;
 
+        // sponsorisation du gaz (2.9) : format des montants + quotas non nuls.
+        // Source unique partagée avec l'arm consensus `SponsorPolicyUpdate` et
+        // `put_sft_class` (le pendant classe SFT). Le COULOIR gouverné sur `gas_rate` n'est PAS
+        // vérifié ici : c'est un paramètre de gouvernance, contrôlé à l'écriture
+        // d'une politique (handler + consensus), pas un invariant de registre —
+        // sinon resserrer le couloir invaliderait rétroactivement des tokens
+        // déjà enregistrés et légitimes.
+        pms_types_payload::validate_sponsor_fields(
+            metadata.gas_rate.as_deref(),
+            metadata.sponsor_limits.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+
         // mint collatéralisé (2.3 v2) : cohérence des trois champs
         match (&metadata.collateral_address, metadata.collateral_ratio_bps) {
             (Some(addr), ratio) => {
@@ -109,6 +122,45 @@ impl RocksStore {
 
     /// Enregistre un nouveau token dans le registre.
     /// Retourne une erreur si le token existe déjà ou metadata is invalid.
+    /// Politique de sponsorisation **pré-parsée** d'un asset (token OU classe
+    /// SFT), mise en cache. `None` = asset inconnu.
+    ///
+    /// Version CACHÉE de [`crate::AssetPolicyStorage::resolve_asset_policy`] —
+    /// méthode inhérente, donc prioritaire sur le default du trait pour tout
+    /// appelant qui tient un `RocksStore` concret. Le trait sert les appelants
+    /// génériques (`Arc<S: EngineStorage>`), qui passent par
+    /// `cached_asset_policy` ci-dessous.
+    pub fn resolve_asset_policy(
+        &self,
+        asset_id: &str,
+    ) -> Result<Option<std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>> {
+        if let Some(hit) = self.asset_policy_cache.get(asset_id) {
+            return Ok(Some(hit.clone()));
+        }
+        let meta = match self.get_token(asset_id)? {
+            Some(m) => Some(m),
+            None => {
+                use crate::SftClassStorage;
+                self.get_sft_class(asset_id)?.map(|c| c.to_token_metadata())
+            }
+        };
+        let Some(meta) = meta else {
+            // Un asset inconnu n'est PAS mis en cache : sinon un asset créé après
+            // coup resterait invisible jusqu'au redémarrage.
+            return Ok(None);
+        };
+        let resolved = std::sync::Arc::new(meta.resolve_sponsor_policy());
+        self.asset_policy_cache
+            .insert(asset_id.to_string(), resolved.clone());
+        Ok(Some(resolved))
+    }
+
+    /// Purge l'entrée de cache d'un asset. Appelée par TOUS les écrivains du
+    /// registre — c'est ce qui rend l'invalidation close par construction.
+    pub(crate) fn invalidate_asset_policy(&self, asset_id: &str) {
+        self.asset_policy_cache.remove(asset_id);
+    }
+
     pub fn register_token(&self, metadata: &TokenMetadata) -> Result<()> {
         // Validate metadata format
         Self::validate_token_metadata(metadata)?;
@@ -123,6 +175,7 @@ impl RocksStore {
 
         let json = serde_json::to_vec(metadata)?;
         self.db.put_cf(&cf, key, json)?;
+        self.invalidate_asset_policy(&metadata.asset_id);
         Ok(())
     }
 
@@ -134,6 +187,7 @@ impl RocksStore {
         let cf = self.cf_token_registry();
         let json = serde_json::to_vec(metadata)?;
         self.db.put_cf(&cf, metadata.asset_id.as_bytes(), json)?;
+        self.invalidate_asset_policy(&metadata.asset_id);
         Ok(())
     }
 
@@ -170,5 +224,19 @@ impl crate::token_store::TokenRegistryStorage for RocksStore {
     }
     fn put_token(&self, metadata: &TokenMetadata) -> Result<()> {
         RocksStore::put_token(self, metadata)
+    }
+}
+
+/// Surcharge du trait par la version cachée : un appelant générique
+/// (`Arc<S: EngineStorage>`, typiquement le consensus) doit bénéficier du cache
+/// exactement comme un appelant qui tient un `RocksStore` concret. Sans cette
+/// impl explicite, le blanket impl du trait s'appliquerait et referait un
+/// point-read + un parse complet à chaque transaction sponsorisée.
+impl crate::AssetPolicyStorage for RocksStore {
+    fn resolve_asset_policy(
+        &self,
+        asset_id: &str,
+    ) -> Result<Option<std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>> {
+        RocksStore::resolve_asset_policy(self, asset_id)
     }
 }

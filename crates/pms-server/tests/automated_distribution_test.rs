@@ -132,9 +132,15 @@ async fn test_automated_fee_distribution() {
     // 1. Setup Temp RocksDB
     let temp_dir = TempDir::new().unwrap();
     let rocks_store_arc = Arc::new(
-        RocksStore::new(temp_dir.path().to_str().unwrap(), 100, "test", None, &RocksMemoryConfig::default())
-            .await
-            .unwrap(),
+        RocksStore::new(
+            temp_dir.path().to_str().unwrap(),
+            100,
+            "test",
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await
+        .unwrap(),
     );
 
     // 2. Setup MockAdapter
@@ -217,6 +223,7 @@ async fn test_automated_fee_distribution() {
             enforce_single_writer: false, // Tests need multi-writer flexibility
         },
         fees: FeesSettings {
+            sponsor_settle_interval_sec: 0,
             epsilon: "0.0".into(),
             ratio: "0.0".into(),
             base_fee: "0.0".into(),
@@ -248,8 +255,6 @@ async fn test_automated_fee_distribution() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -263,6 +268,7 @@ async fn test_automated_fee_distribution() {
             bind_addr: Some("127.0.0.1:0".to_string()),
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,
@@ -273,6 +279,8 @@ async fn test_automated_fee_distribution() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     // 5. Create Server with MockAdapter

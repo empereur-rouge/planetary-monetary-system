@@ -168,14 +168,10 @@ impl ContractAction {
                 }
                 for (i, split) in splits.iter().enumerate() {
                     if split.share_bps == 0 {
-                        return Err(format!(
-                            "TransferFee: split[{i}] has zero share_bps"
-                        ));
+                        return Err(format!("TransferFee: split[{i}] has zero share_bps"));
                     }
                     if split.address.trim().is_empty() {
-                        return Err(format!(
-                            "TransferFee: split[{i}] has empty address"
-                        ));
+                        return Err(format!("TransferFee: split[{i}] has empty address"));
                     }
                 }
                 Ok(())
@@ -333,8 +329,14 @@ mod tests {
             actions: vec![ContractAction::TransferFee {
                 formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
                 splits: vec![
-                    TransferFeeSplit { address: "pms1creator".into(), share_bps: 6000 },
-                    TransferFeeSplit { address: "pms1treasury".into(), share_bps: 4000 },
+                    TransferFeeSplit {
+                        address: "pms1creator".into(),
+                        share_bps: 6000,
+                    },
+                    TransferFeeSplit {
+                        address: "pms1treasury".into(),
+                        share_bps: 4000,
+                    },
                 ],
             }],
             enabled: true,
@@ -355,8 +357,14 @@ mod tests {
         let action = ContractAction::TransferFee {
             formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
             splits: vec![
-                TransferFeeSplit { address: "pms1a".into(), share_bps: 6000 },
-                TransferFeeSplit { address: "pms1b".into(), share_bps: 4000 },
+                TransferFeeSplit {
+                    address: "pms1a".into(),
+                    share_bps: 6000,
+                },
+                TransferFeeSplit {
+                    address: "pms1b".into(),
+                    share_bps: 4000,
+                },
             ],
         };
         assert!(action.validate().is_ok());
@@ -366,8 +374,14 @@ mod tests {
         let bad_sum = ContractAction::TransferFee {
             formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
             splits: vec![
-                TransferFeeSplit { address: "pms1a".into(), share_bps: 5000 },
-                TransferFeeSplit { address: "pms1b".into(), share_bps: 4000 },
+                TransferFeeSplit {
+                    address: "pms1a".into(),
+                    share_bps: 5000,
+                },
+                TransferFeeSplit {
+                    address: "pms1b".into(),
+                    share_bps: 4000,
+                },
             ],
         };
         let err = bad_sum.validate().unwrap_err();
@@ -387,8 +401,14 @@ mod tests {
         let zero_share = ContractAction::TransferFee {
             formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
             splits: vec![
-                TransferFeeSplit { address: "pms1a".into(), share_bps: 10_000 },
-                TransferFeeSplit { address: "pms1b".into(), share_bps: 0 },
+                TransferFeeSplit {
+                    address: "pms1a".into(),
+                    share_bps: 10_000,
+                },
+                TransferFeeSplit {
+                    address: "pms1b".into(),
+                    share_bps: 0,
+                },
             ],
         };
         let err = zero_share.validate().unwrap_err();
@@ -398,9 +418,10 @@ mod tests {
         // Invalid: empty address
         let empty_addr = ContractAction::TransferFee {
             formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
-            splits: vec![
-                TransferFeeSplit { address: "".into(), share_bps: 10_000 },
-            ],
+            splits: vec![TransferFeeSplit {
+                address: "".into(),
+                share_bps: 10_000,
+            }],
         };
         let err = empty_addr.validate().unwrap_err();
         println!("Empty address rejected: {err}");

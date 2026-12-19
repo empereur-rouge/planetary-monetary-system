@@ -4,7 +4,7 @@ use crate::concurrent_dag::ConcurrentDag;
 use crate::utxo::{ShardedUtxoSet, UtxoFetcher};
 use crate::{DagRef, ValidatePolicy};
 use parking_lot::RwLock;
-use pms_config::{load_config, Settings};
+use pms_config::{Settings, load_config};
 use pms_event::EventBus;
 use pms_storage::coordinator_key_store::KeyRotationRecord;
 use pms_wire::WireMeta;
@@ -144,9 +144,7 @@ mod key_rotation_state_tests {
 /// - `dag` : DAG concurrent (lock-free) pour haute performance (IOTA-like).
 /// - `store` : persistance (RocksDB, …).
 /// - `server` : lien **faible** vers le serveur réseau pour éviter un cycle Arc.
-pub struct CoreAdapter<
-    S: pms_storage::EngineStorage,
-> {
+pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// DAG concurrent lock-free (IOTA-like architecture)
     pub dag: Arc<ConcurrentDag>,
     /// Stockage persistant.
@@ -179,6 +177,10 @@ pub struct CoreAdapter<
     /// never allow a silent, unreconciled bridge mint).
     pub(crate) bridge_resolver:
         Arc<RwLock<Option<(Arc<dyn pms_interface::BridgeLockResolver>, String)>>>,
+    /// Identifiant du ledger de CET adapter, fixé à la construction par
+    /// `LedgerInstance::bootstrap` (`set_ledger_id`). Vide = moteur à un seul
+    /// ledger (le main). Indépendant du câblage du bridge.
+    pub(crate) ledger_id: std::sync::OnceLock<String>,
     /// Locks async **par asset** sérialisant la fenêtre lecture-cap → apply d'un
     /// `CustodialMint` (protocole 2.8, anti-TOCTOU d'inflation). Sans ça, deux
     /// mints custodiaux concurrents du MÊME asset (nonces distincts) liraient la
@@ -188,12 +190,29 @@ pub struct CoreAdapter<
     /// par asset ; jamais purgé (un `Arc<Mutex<()>>` vide est négligeable et les
     /// assets mintés custodialement sont peu nombreux).
     pub(crate) custodial_mint_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Verrou des mouvements de PMS natif soumis à la règle `closed_loop`
+    /// (mints natifs, entrée en boucle, bridge natif), 0.35.0 A3. Tenu de la
+    /// règle jusqu'à l'insertion du bloc dans le DAG.
+    pub(crate) native_mint_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Locks async **par asset** sérialisant la fenêtre lecture-du-solde → apply
+    /// d'un pool de sponsorisation (protocole 2.9). Sans eux, deux blocs
+    /// concurrents touchant le MÊME pool liraient le même solde : un dépôt
+    /// perdrait un crédit, une consommation dépenserait deux fois le même solde
+    /// — le bug exact que porte l'ancien `consume_gas`, dont le
+    /// read-modify-write n'est protégé par rien. Init paresseuse par asset,
+    /// jamais purgée (même politique que `custodial_mint_locks`).
+    pub(crate) sponsor_pool_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Compteurs RAM du quota de transactions sponsorisées **par adresse**
+    /// (protocole 2.9 P4b). Consommés au commit-point, sous le
+    /// `sponsor_pool_locks` de l'asset. Cf. [`crate::sponsor_quota`] pour le
+    /// pourquoi de la RAM et ce que ça coûte.
+    pub sponsor_quota: Arc<crate::sponsor_quota::SponsorQuota>,
+    /// Limites de transfert (0.35.0 A6) : jour du DAG, compteurs du jour,
+    /// premiers crédits récents — autorité RAM, cf. [`crate::transfer_limits`].
+    pub transfer_limits: Arc<crate::transfer_limits::TransferLimitState>,
 }
 
-impl<
-    S: pms_storage::EngineStorage,
-> CoreAdapter<S>
-{
+impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
     /// Étape 1/2 : construit l'adapter **sans** serveur attaché.
     ///
     /// On met `server` à `Weak::new()` ; il sera renseigné par `set_server` (étape 2/2).
@@ -223,8 +242,7 @@ impl<
         // activity_items CFs out-of-band). The buffer is intentionally
         // generous — activity events are non-critical, so we'd rather
         // absorb spikes than drop dashboard rows during prod load.
-        let (activity_tx, _activity_handle) =
-            spawn_activity_writer(store.clone(), 50_000);
+        let (activity_tx, _activity_handle) = spawn_activity_writer(store.clone(), 50_000);
 
         // Spawn background persist task. v0.7.28: buffer 5 K blocks
         // (was 2 K) — gives the v0.7.27 read-only resource guard more
@@ -234,11 +252,8 @@ impl<
         // forwards each freshly-persisted block to the activity writer
         // via `activity_tx` so the dashboard's history is populated
         // without blocking the critical persist `db.write()` slot.
-        let (persist_tx, _handle) = spawn_background_persist_with_activity(
-            store.clone(),
-            5_000,
-            activity_tx,
-        );
+        let (persist_tx, _handle) =
+            spawn_background_persist_with_activity(store.clone(), 5_000, activity_tx);
 
         // Event bus avec capacité 4096 (haut débit)
         let event_bus = EventBus::new(4096);
@@ -248,6 +263,7 @@ impl<
         // are logged but don't abort startup — a fresh DB has no
         // history and the default empty Vec is correct.
         let key_rotation_state = Self::initial_key_rotation_state(&p, &store);
+        let transfer_limits = Self::initial_transfer_limits(&store);
 
         Arc::new(Self {
             dag,
@@ -260,8 +276,25 @@ impl<
             wire_meta,
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
+            ledger_id: std::sync::OnceLock::new(),
             custodial_mint_locks: dashmap::DashMap::new(),
+            native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sponsor_pool_locks: dashmap::DashMap::new(),
+            sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
+            transfer_limits,
         })
+    }
+
+    /// État des limites de transfert au démarrage : le jour du DAG persisté
+    /// (0 si aucun `ChainDay`). Illisible ⇒ 0 : les compteurs s'accumulent
+    /// alors sur un jour figé jusqu'au prochain `ChainDay` — plus strict,
+    /// jamais plus lâche.
+    fn initial_transfer_limits(store: &Arc<S>) -> Arc<crate::transfer_limits::TransferLimitState> {
+        let chain_day = store.chain_day().unwrap_or_else(|e| {
+            tracing::error!(target = "pms_limits", "chain day unreadable at boot: {e}");
+            0
+        });
+        Arc::new(crate::transfer_limits::TransferLimitState::new(chain_day))
     }
 
     fn initial_key_rotation_state(
@@ -339,8 +372,7 @@ impl<
         // activity_items CFs out-of-band). The buffer is intentionally
         // generous — activity events are non-critical, so we'd rather
         // absorb spikes than drop dashboard rows during prod load.
-        let (activity_tx, _activity_handle) =
-            spawn_activity_writer(store.clone(), 50_000);
+        let (activity_tx, _activity_handle) = spawn_activity_writer(store.clone(), 50_000);
 
         // Spawn background persist task. v0.7.28: buffer 5 K blocks
         // (was 2 K) — gives the v0.7.27 read-only resource guard more
@@ -350,16 +382,14 @@ impl<
         // forwards each freshly-persisted block to the activity writer
         // via `activity_tx` so the dashboard's history is populated
         // without blocking the critical persist `db.write()` slot.
-        let (persist_tx, _handle) = spawn_background_persist_with_activity(
-            store.clone(),
-            5_000,
-            activity_tx,
-        );
+        let (persist_tx, _handle) =
+            spawn_background_persist_with_activity(store.clone(), 5_000, activity_tx);
 
         // Event bus avec capacité 4096
         let event_bus = EventBus::new(4096);
 
         let key_rotation_state = Self::initial_key_rotation_state(&policy, &store);
+        let transfer_limits = Self::initial_transfer_limits(&store);
 
         Arc::new(Self {
             dag,
@@ -372,7 +402,12 @@ impl<
             wire_meta,
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
+            ledger_id: std::sync::OnceLock::new(),
             custodial_mint_locks: dashmap::DashMap::new(),
+            native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sponsor_pool_locks: dashmap::DashMap::new(),
+            sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
+            transfer_limits,
         })
     }
 
@@ -451,7 +486,7 @@ impl<
             let b = r.value();
             let outputs_with_base_idx: Option<(Vec<pms_types::TxOutput>, u32)> = match &b.payload {
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::Mint {
-                    outputs,
+                    outputs, ..
                 })) => Some((outputs.clone(), 0)),
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::TxUtxo(tx))) => {
                     Some((tx.outputs.clone(), 0))
@@ -460,10 +495,9 @@ impl<
                 // change outputs — replay them on rebuild exactly like a TxUtxo
                 // (audit B1), else the buyer's item and the seller's proceeds
                 // vanish after a restart.
-                Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::MarketSettle {
-                    tx,
-                    ..
-                })) => Some((tx.outputs.clone(), 0)),
+                Some(pms_types::PayloadEnvelope::Plain(
+                    pms_types::PlainPayload::MarketSettle { tx, .. },
+                )) => Some((tx.outputs.clone(), 0)),
                 Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::BridgeMint {
                     outputs,
                     ..
@@ -476,6 +510,11 @@ impl<
                     outputs,
                     ..
                 })) => Some((outputs.clone(), 0)),
+                // BridgeLock : son rendu de monnaie reste sur CE ledger.
+                Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::BridgeLock {
+                    change,
+                    ..
+                })) => Some((change.clone(), 0)),
                 _ => None,
             };
 

@@ -56,10 +56,7 @@ impl CountingFailStore {
 
 #[async_trait]
 impl DagStorage for CountingFailStore {
-    async fn append_blocks_batch(
-        &self,
-        blocks: &[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])],
-    ) -> Result<usize> {
+    async fn append_blocks_batch(&self, blocks: &[pms_storage::BlockWrite<'_>]) -> Result<usize> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         if n < self.fail_first {
             return Err(anyhow!("injected transient failure (call #{n})"));
@@ -160,6 +157,8 @@ fn make_job(id: &str) -> PersistJob {
         delta: None,
         newly_finalized: vec![],
         parent_count_updates: vec![],
+        sponsor_pool_updates: vec![],
+        transfer_limit_writes: None,
     }
 }
 

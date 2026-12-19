@@ -55,6 +55,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `1020` | 503 | `ReadOnly { reason }` | `Service temporarily unavailable (<reason>): retry in 30s` | `read-only mode armed (reason: <r>)` |
 | `1030` | 403 | `IpNotAllowed { ip }` | `Insufficient privileges` | `IP not in admin allowlist: <ip>` |
 | `1040` | 403 | `InsufficientScope { required, granted }` | `Insufficient permissions (required: <scope>)` | `insufficient scope: required=<r> granted=<g>` |
+| `1050` | 403 | `Forbidden { reason }` | `Operation forbidden` | (reason — ex. `owner proof key does not control <addr>`) |
+| `1060` | 401 | `OwnerProofRequired` | `This read needs the owner's signature (X-PMS-Owner-Pubkey, X-PMS-Owner-Ts, X-PMS-Owner-Sig) or an operator key` | `closed_loop: per-address read without owner proof or ledger_read scope` |
 
 ### 2xxx — Validation (spécifique OK)
 
@@ -83,6 +85,26 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3060` | 422 | `AddressFrozen(addr)` | `Operation forbidden` | `address frozen: <addr>` |
 | `3070` | 409 | `Conflict(reason)` | `Operation conflict` | (reason) |
 | `3071` | 409 | `GovernanceRejected { reason }` | (reason, **surfacée**) | (reason) |
+| `3072` | **403** | `RestrictedMode { surface }` | `{surface} surface is disabled: the network runs in restricted mode (closed loop)` (+ la voie de remplacement pour `custodial`) | `{surface} surface refused: restricted_mode=true` |
+| `3073` | **403** | `FeatureForbidden { feature }` | `the {feature} feature is forbidden by the network's closed_loop launch profile` | `feature {feature} refused: launch_profile=closed_loop` |
+| `3074` | **403** | `FeatureDisabled { feature }` | `the {feature} feature is turned off on this network` | `feature {feature} refused: off` |
+| `3075` | **403** | `FaucetUnavailable { reason }` | `the faucet is only available on a dev network outside closed_loop` | `faucet refused: {reason}` |
+| `3076` | **503** | `BridgeMintPending { lock_block_id, reason }` | `bridge lock {lock_block_id} is recorded but its mint is pending; retry with POST /admin/bridge/retry` | `bridge mint for lock {lock_block_id} failed: {reason}` |
+
+> **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
+> autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une
+> propriété **publique et permanente** du réseau : n'importe qui la lit dans
+> `GET /v1/config` et la voit changer dans `/v1/governance/history`. Vaguer le
+> message ne protégerait rien et rendrait le refus indébuggable. Et **403, pas
+> 404** : l'endpoint existe, il est refusé par une politique — un 404 enverrait
+> un intégrateur chercher une faute de route.
+>
+> **Action attendue côté client** : sur `surface = "custodial"`, basculer sur
+> `POST /v1/tx/prepare` puis signer localement et `POST /wallet/tx/send` (le SDK
+> le fait déjà dans `client.send()`). Sur `surface = "bridge"`, il n'y a **pas**
+> de contournement : sortir de la boucle est ce que le mode interdit.
+> Le mode ne se lève que par la gouvernance, palier `Constitution` — 45 jours de
+> préavis public. Inutile de retenter.
 
 > **Pourquoi `3071 GovernanceRejected` surface sa raison** (contrairement aux
 > autres `3xxx` vagues) : l'enact/cancel de gouvernance est une surface
@@ -114,10 +136,14 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | Code | HTTP | Variant | Message public | Détail interne |
 |------|------|---------|----------------|-----------------|
 | `5001` | 429 | `RateLimited` | `Rate limit exceeded` | `rate limit exceeded` |
-| `5010` | 503 | `GasPoolEmpty(ledger_id)` | `Service temporarily unavailable` | `gas pool empty for ledger: <id>` |
+| ~~`5010`~~ | — | ~~`GasPoolEmpty(ledger_id)`~~ | — | **RETIRÉ en v0.33.0** (protocole 2.9 P2e) avec le gas pool per-ledger, qui n'était adossé à aucun PMS. Remplacé par `5011`. Ne pas réattribuer ce numéro : d'anciens clients peuvent encore le tester. |
+| `5011` | 503 | `SponsorPoolEmpty{asset_id}` | `Service temporarily unavailable` | `sponsor reserve exhausted: <asset>` — la réserve de l'émetteur n'a plus de quoi payer. **Action client** : rien à réessayer tant que l'émetteur n'a pas ré-approvisionné. |
+| `5012` | 429 | `SponsorQuotaExceeded{asset_id}` | `Rate limit exceeded` | Deux causes distinctes, volontairement indistinctes côté public (anti-enumeration de la politique d'un émetteur) : le **plafond journalier** de la réserve (P4a) ou le **quota par adresse** (P4b). **Action client** : réessayer plus tard — contrairement au `5011`, la réserve a des fonds. Le motif exact est loggé et porté par `pms_sponsor_refusals_total{reason}`. |
+| `5013` | 422 | `SponsorNotEligible{asset_id}` | `Operation failed` | Un garde-fou de l'émetteur écarte cette transaction : montant sous `min_transfer_amount`, frais au-dessus de `max_fee_per_tx_pms`, ou dépensier absent de l'allowlist en mode `allowlist_only`. **Action client** : la transaction ne passera pas telle quelle ; détenir du PMS reste une issue si le mode est `Preferred`. |
 | `5020` | 503 | `SubscriptionInactive(ledger_id)` | `Subscription required` | `subscription inactive: <id>` |
 | `5030` | 503 | `EmissionBudgetExhausted{reason}` | `Emission budget exhausted for this period` | `voie=<v> requested=<x> remaining=<y> budget=<z>` (montants jamais publics) |
 | `5031` | 503 | `MintDisabled` | `Native mint is disabled` | `native PMS mint disabled by governance (mint_enabled=false)` — kill-switch d'émission, distinct du 5030 (épuisement, récupère à l'epoch suivant) : halt délibéré jusqu'à réactivation par la gouvernance |
+| `5040` | 429 | `TransferLimitExceeded{reason}` | `Transfer limit reached` | `transfer limit: <plafond / nombre du jour / délai d'adresse neuve>` — refus au consensus d'une limite gouvernée (0.35.0 A6, [[transfer-limits]]) ; lequel, et l'ancienneté de l'adresse, restent internes. Renvoyé par `/submit/block`, `/v1/wallet/tx/send`, `/v1/wallet/send-simple`, `/v1/market/settle` |
 
 ### 9xxx — Internal (jamais explicite)
 

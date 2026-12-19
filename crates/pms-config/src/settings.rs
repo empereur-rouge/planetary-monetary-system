@@ -36,19 +36,31 @@ pub struct Settings {
     #[serde(default)]
     pub reserves: ReservesSettings,
     /// Multi-ledger definitions. Si absent, un seul ledger "main" est créé
-    /// automatiquement à partir de [rocks] et [network].
+    /// automatiquement à partir de `[rocks]` et `[network]`.
     #[serde(default)]
     pub ledgers: Vec<LedgerDef>,
+    /// Profil de lancement ATTENDU (`[launch]`, 0.35.0 A2). L'état réel vit dans
+    /// le DAG ; le démarrage compare les deux (`check_launch_expectations`).
+    /// Obligatoire en testnet / mainnet.
+    #[serde(default)]
+    pub launch: crate::LaunchSettings,
+    /// État ATTENDU des interrupteurs (`[features]`, clés facultatives).
+    #[serde(default)]
+    pub features: crate::ExpectedFeatures,
 }
+
+/// Identifiant du ledger principal : celui qui porte le PMS natif émis, la
+/// genèse et le profil de lancement de référence du réseau.
+pub const MAIN_LEDGER_ID: &str = "main";
 
 impl Settings {
     /// Retourne les définitions de ledgers effectives.
     /// Si aucun `[[ledgers]]` n'est défini dans la config, génère automatiquement
-    /// un seul ledger "main" à partir de [rocks] et [network] (rétrocompatibilité).
+    /// un seul ledger "main" à partir de `[rocks]` et `[network]` (rétrocompatibilité).
     pub fn effective_ledgers(&self) -> Vec<LedgerDef> {
         if self.ledgers.is_empty() {
             vec![LedgerDef {
-                id: "main".to_string(),
+                id: MAIN_LEDGER_ID.to_string(),
                 network_id: self.network.network_id.clone(),
                 prefix: self.rocks.prefix.clone(),
                 protocol_version: self.network.protocol_version,
@@ -147,9 +159,7 @@ impl Settings {
         // throughput that needs more than a few hundred shards.
         let n = self.fees.coord_shard_count;
         if n == 1 || n > 256 {
-            bail!(
-                "fees.coord_shard_count must be 0 (disabled) or in [2, 256], got {n}"
-            );
+            bail!("fees.coord_shard_count must be 0 (disabled) or in [2, 256], got {n}");
         }
 
         Ok(())

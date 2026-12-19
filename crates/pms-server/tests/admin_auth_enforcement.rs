@@ -44,6 +44,7 @@ fn admin_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/admin/ping"),
         ("POST", "/admin/compact"),
         ("POST", "/admin/distribute_fees"),
+        ("POST", "/admin/acceptors"),
         ("GET", "/admin/config"),
         ("POST", "/admin/config"),
         ("POST", "/admin/tokens/create"),
@@ -81,8 +82,6 @@ fn admin_routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/admin/contracts/some-contract"),
         ("PUT", "/admin/contracts/some-contract"),
         ("POST", "/admin/contracts/some-contract/toggle"),
-        ("POST", "/admin/gas-pool/deposit"),
-        ("POST", "/admin/gas-pool/withdraw"),
     ]
 }
 
@@ -95,9 +94,7 @@ async fn make_app_with_admin_token() -> anyhow::Result<axum::Router> {
 
 #[tokio::test]
 async fn every_admin_route_rejects_missing_token() {
-    let app = make_app_with_admin_token()
-        .await
-        .expect("test app builds");
+    let app = make_app_with_admin_token().await.expect("test app builds");
 
     let mut failures = Vec::new();
 
@@ -147,9 +144,7 @@ async fn admin_route_rejects_wrong_token() {
     // Sanity check: a syntactically valid but wrong token is still rejected.
     // This exercises the constant-time compare path (helper::is_admin_authorized)
     // — the success path returns `false`, the middleware responds 401.
-    let app = make_app_with_admin_token()
-        .await
-        .expect("test app builds");
+    let app = make_app_with_admin_token().await.expect("test app builds");
 
     let req = Request::builder()
         .method("GET")
@@ -188,9 +183,7 @@ async fn admin_route_rejects_wrong_token() {
 /// `test_node_register_crypto_auth`.)
 #[tokio::test]
 async fn peers_connect_requires_admin_from_non_loopback() {
-    let app = make_app_with_admin_token()
-        .await
-        .expect("test app builds");
+    let app = make_app_with_admin_token().await.expect("test app builds");
 
     let req = inject_remote_ip(
         Request::builder()
@@ -211,9 +204,7 @@ async fn peers_connect_requires_admin_from_non_loopback() {
 /// client-side node discovery). They must NOT be gated behind admin.
 #[tokio::test]
 async fn node_read_routes_stay_public() {
-    let app = make_app_with_admin_token()
-        .await
-        .expect("test app builds");
+    let app = make_app_with_admin_token().await.expect("test app builds");
 
     for path in ["/v1/nodes", "/v1/peers"] {
         let req = inject_remote_ip(
@@ -238,9 +229,7 @@ async fn node_read_routes_stay_public() {
 /// (`/internal/utxos/{addr}`) or config disclosure (`/internal/config`).
 #[tokio::test]
 async fn internal_routes_absent_from_public_router() {
-    let app = make_app_with_admin_token()
-        .await
-        .expect("test app builds");
+    let app = make_app_with_admin_token().await.expect("test app builds");
 
     for path in [
         "/internal/config",

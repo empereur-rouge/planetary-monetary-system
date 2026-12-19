@@ -3,6 +3,34 @@ use anyhow::Result;
 use async_trait::async_trait;
 use pms_wire::WireBlock;
 
+/// Un bloc et tout ce que sa persistance doit écrire **dans le même
+/// `WriteBatch` que lui**.
+///
+/// Struct nommée plutôt qu'un uplet : chaque état dérivé qu'on ajoute ici suit
+/// la même règle — « calculé par le producteur sous l'autorité RAM, écrit en
+/// valeur ABSOLUE par le consommateur ». Ce n'est pas un détail de style : un
+/// `WriteBatch` ne retient que le DERNIER `put_cf` d'une clé donnée, donc deux
+/// blocs du même lot qui muteraient la même clé par delta perdraient
+/// silencieusement une des deux mutations. L'ordre FIFO mono-consommateur
+/// garantit que la dernière valeur absolue écrite est la plus récente.
+pub struct BlockWrite<'a> {
+    pub block: &'a StoredBlock,
+    pub delta: Option<&'a UtxoDelta>,
+    /// `children_count` post-insertion de chaque parent, capturé depuis le DAG
+    /// RAM par le producteur. Évite au consommateur un `multi_get_cf` par lot,
+    /// qui devenait le coût dominant à mesure que le DAG grossissait. `&[]` =
+    /// inconnu, l'implémentation retombe sur la lecture LSM.
+    pub parent_counts: &'a [(String, u64)],
+    /// État post-mutation des pools de sponsorisation touchés par ce bloc
+    /// (protocole 2.9). Calculé au commit-point sous le lock par asset, écrit
+    /// en absolu — cf. la règle ci-dessus.
+    pub sponsor_pools: &'a [pms_types_economics::SponsorPool],
+    /// Mutations des limites de transfert causées par ce bloc (0.35.0 A6) :
+    /// compteurs du jour, premiers crédits, nouveau jour du DAG. Calculées au
+    /// commit-point par le producteur, écrites en absolu (même règle).
+    pub transfer_limits: Option<&'a crate::TransferLimitWrites>,
+}
+
 #[async_trait]
 pub trait DagStorage: Send + Sync {
     async fn put_block(&self, b: &StoredBlock) -> Result<PutResult>;
@@ -114,22 +142,10 @@ pub trait DagStorage: Send + Sync {
     /// Default implementation falls back to calling `append_block_atomic_with_utxo`
     /// for each block sequentially. RocksStore overrides with a single `WriteBatch`
     /// for all blocks — reducing WAL appends and mutex acquisitions by up to 64×.
-    ///
-    /// `parent_counts` carries the post-insert `children_count` value for
-    /// each parent of each block, snapshotted from the in-memory DAG by
-    /// the producer. The optimised RocksStore implementation uses these
-    /// directly instead of re-reading the values from RocksDB on every
-    /// batch — eliminating a per-batch LSM-tree walk that was scaling
-    /// poorly with DAG size. Pass `&[]` for any block whose counts are
-    /// unknown; the implementation falls back to the legacy LSM read in
-    /// that case.
-    async fn append_blocks_batch(
-        &self,
-        blocks: &[(&StoredBlock, Option<&UtxoDelta>, &[(String, u64)])],
-    ) -> Result<usize> {
+    async fn append_blocks_batch(&self, blocks: &[BlockWrite<'_>]) -> Result<usize> {
         let mut count = 0usize;
-        for (b, delta, _parent_counts) in blocks {
-            if self.append_block_atomic_with_utxo(b, *delta).await? {
+        for w in blocks {
+            if self.append_block_atomic_with_utxo(w.block, w.delta).await? {
                 count += 1;
             }
         }
@@ -151,10 +167,7 @@ pub trait DagStorage: Send + Sync {
     /// Default impl is a no-op so non-RocksDB backends (mocks) don't
     /// need to maintain a separate index. The RocksStore override is
     /// what actually persists to disk.
-    async fn append_activity_batch(
-        &self,
-        _blocks: &[(&StoredBlock, i64)],
-    ) -> Result<usize> {
+    async fn append_activity_batch(&self, _blocks: &[(&StoredBlock, i64)]) -> Result<usize> {
         Ok(0)
     }
 

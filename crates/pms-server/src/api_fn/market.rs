@@ -29,7 +29,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use pms_core::validations::market;
-use pms_storage::{PutResult, SftClassStorage};
+use pms_storage::{PutResult, SftClassStorage, SponsorAllowlistStorage, SponsorPoolStorage};
 use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock};
 use pms_types_payload::TokenMetadata;
 use pms_wallet::SignerBackend;
@@ -123,33 +123,108 @@ pub(crate) async fn forge_persist_plain(
             kind: "block",
             id: wb.id,
         }),
-        Ok(PutResult::Rejected(r)) => Err(ApiError::Conflict(format!("{label} rejected: {r}"))),
+        Ok(PutResult::Rejected(r)) => Err(ApiError::from_consensus_rejection(&r)
+            .unwrap_or_else(|| ApiError::Conflict(format!("{label} rejected: {r}")))),
         Err(e) => Err(ApiError::StorageError {
             reason: format!("{label} persist: {e}"),
         }),
     }
 }
 
+/// Résout `(auth_pubkey_hex, auth_signature_b64)` pour une mutation de registre
+/// autorisée par signature détachée : soit le serveur signe avec la clé
+/// custodiée fournie (après avoir vérifié qu'elle EST l'autorisateur attendu),
+/// soit l'appelant fournit une signature pré-calculée et le coordinateur ne voit
+/// jamais la clé.
+///
+/// **Source unique** partagée par `royalty_update` (2.7) et `sponsor_policy_update`
+/// (2.9) — et destinée aux futures mutations signées du créateur. C'est le chemin
+/// d'AUTORISATION : deux copies manuscrites signifient qu'un durcissement futur
+/// (comparaison à temps constant, refus d'une clé ET d'une signature fournies
+/// ensemble, rate-limit) atterrit sur l'une et silencieusement pas sur l'autre.
+///
+/// `role` n'apparaît QUE dans la raison interne loggée — le message public d'un
+/// 403 reste volontairement vague (anti-enumeration).
+///
+/// # Mode restreint (protocole 2.10)
+///
+/// `restricted` ferme la branche « clé privée » sans toucher à la voie
+/// pré-signée : les six surfaces duales restent utilisables, mais uniquement
+/// par `auth_pubkey_hex` + `auth_signature_b64`. C'est volontairement un
+/// **paramètre** et non une lecture de config interne — la fonction reste pure
+/// et testable, et le compilateur force chaque appelant à se prononcer. Un
+/// futur appelant ne peut pas « oublier » le mode restreint : il ne compile pas
+/// sans passer la valeur.
+pub(crate) fn resolve_authorization(
+    private_key_b64: Option<&str>,
+    auth_pubkey_hex: Option<&str>,
+    auth_signature_b64: Option<&str>,
+    msg: &str,
+    expected_authorizer: &str,
+    role: &'static str,
+    restricted: bool,
+) -> Result<(String, String), ApiError> {
+    if restricted && private_key_b64.is_some() {
+        return Err(ApiError::RestrictedMode {
+            surface: "custodial",
+        });
+    }
+    if let Some(pk_b64) = private_key_b64 {
+        let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
+            field: "authorizer_private_key_b64",
+            reason: e.to_string(),
+        })?;
+        if !pms_core::validations::ownership::unlock_matches_address(
+            &wallet.public_key_hex,
+            expected_authorizer,
+        ) {
+            return Err(ApiError::Forbidden {
+                reason: format!("provided key is not the {role}"),
+            });
+        }
+        let sig = wallet.sign(msg).map_err(|e| ApiError::Internal {
+            reason: format!("authorizer sign failed: {e:?}"),
+        })?;
+        return Ok((wallet.public_key_hex.clone(), sig));
+    }
+    match (auth_pubkey_hex, auth_signature_b64) {
+        // Voie pré-signée : le consensus re-vérifie tout (défense en profondeur).
+        (Some(pk), Some(sig)) => Ok((pk.to_string(), sig.to_string())),
+        _ => Err(ApiError::InvalidField {
+            field: "authorization",
+            reason: "provide authorizer_private_key_b64 OR (auth_pubkey_hex + auth_signature_b64)"
+                .into(),
+        }),
+    }
+}
+
+/// `resolve_meta` + 404 typé — le motif exact répété par tous les handlers de
+/// politique d'asset.
+pub(crate) fn resolve_meta_or_404(
+    state: &AppState,
+    asset_id: &str,
+) -> Result<TokenMetadata, ApiError> {
+    resolve_meta(state, asset_id).ok_or_else(|| ApiError::NotFound {
+        kind: "asset",
+        id: asset_id.to_string(),
+    })
+}
+
 pub async fn market_settle(
     State(state): State<AppState>,
     Json(req): Json<SettleRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // 0) Gas pool (custom ledgers only).
-    tx_helpers::try_consume_gas(&state).map_err(|_| ApiError::GasPoolEmpty(state.ledger_id.clone()))?;
-
     // 1) Wallets + adresses.
-    let seller_wallet = wallet_from_b64(&req.seller_private_key_b64).map_err(|e| {
-        ApiError::InvalidField {
+    let seller_wallet =
+        wallet_from_b64(&req.seller_private_key_b64).map_err(|e| ApiError::InvalidField {
             field: "seller_private_key_b64",
             reason: e.to_string(),
-        }
-    })?;
-    let buyer_wallet = wallet_from_b64(&req.buyer_private_key_b64).map_err(|e| {
-        ApiError::InvalidField {
+        })?;
+    let buyer_wallet =
+        wallet_from_b64(&req.buyer_private_key_b64).map_err(|e| ApiError::InvalidField {
             field: "buyer_private_key_b64",
             reason: e.to_string(),
-        }
-    })?;
+        })?;
     let hrp = &state.settings.address.hrp;
     let seller = seller_wallet.get_address(hrp);
     let buyer = buyer_wallet.get_address(hrp);
@@ -158,10 +233,16 @@ pub async fn market_settle(
     // (forme SDK) reste dépensable, alors que `settle` dérive le bech32m.
     // Sans ça, l'item du vendeur minté en hex → `3001 InsufficientBalance`
     // (fonds piégés). Les OUTPUTS de settlement restent en forme canonique.
-    let seller_forms =
-        pms_wallet::spend_address_forms(hrp, &seller_wallet.public_key_hex, &seller_wallet.x25519_pub_hex);
-    let buyer_forms =
-        pms_wallet::spend_address_forms(hrp, &buyer_wallet.public_key_hex, &buyer_wallet.x25519_pub_hex);
+    let seller_forms = pms_wallet::spend_address_forms(
+        hrp,
+        &seller_wallet.public_key_hex,
+        &seller_wallet.x25519_pub_hex,
+    );
+    let buyer_forms = pms_wallet::spend_address_forms(
+        hrp,
+        &buyer_wallet.public_key_hex,
+        &buyer_wallet.x25519_pub_hex,
+    );
 
     // 2) Montants + sanity (le validateur re-vérifie tout au consensus).
     let max_amount = Decimal::from(market::MAX_SETTLEMENT_AMOUNT);
@@ -194,39 +275,57 @@ pub async fn market_settle(
         });
     }
 
+    // 2b) Interrupteur `fungible_market` (0.35.0 A4) : vendre un token
+    // FONGIBLE contre une autre monnaie fait apparaître un prix entre deux
+    // monnaies. Sans l'interrupteur (interdit sous `closed_loop`), seuls les items
+    // (classes SFT) se vendent : 3073 sous `closed_loop`, 3074 en profil `open`.
+    // Le consensus applique la même règle (arm `MarketSettle` de `persist_block`).
+    let is_item = state
+        .store
+        .get_sft_class(&req.asset_sold)
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?
+        .is_some();
+    if !is_item {
+        state.require_feature(pms_config::Feature::FungibleMarket)?;
+    }
+
     // 3) Politique royalty de l'ASSET VENDU (registre) → montant + bénéficiaire.
     //    Pas de politique → royalty 0 (swap atomique pur). Décimales du prix
     //    résolues via le MÊME chemin que le validateur (aucune divergence).
-    let (royalty, beneficiary) = match resolve_meta(&state, &req.asset_sold)
-        .and_then(|m| m.effective_royalty())
-    {
-        Some((bps, b)) => {
-            let price_dec_places = market::price_decimals(
-                req.price_asset
-                    .as_deref()
-                    .and_then(|a| resolve_meta(&state, a))
-                    .map(|m| m.decimals),
-            );
-            // Shares the validator's exact formula; None = overflow (rejected there too).
-            match market::compute_royalty(price, bps, price_dec_places) {
-                Some(r) => (r, Some(b)),
-                None => {
-                    return Err(ApiError::InvalidAmount {
-                        reason: "price too large: royalty computation overflow".into(),
-                    });
+    let (royalty, beneficiary) =
+        match resolve_meta(&state, &req.asset_sold).and_then(|m| m.effective_royalty()) {
+            Some((bps, b)) => {
+                let price_dec_places = market::price_decimals(
+                    req.price_asset
+                        .as_deref()
+                        .and_then(|a| resolve_meta(&state, a))
+                        .map(|m| m.decimals),
+                );
+                // Shares the validator's exact formula; None = overflow (rejected there too).
+                match market::compute_royalty(price, bps, price_dec_places) {
+                    Some(r) => (r, Some(b)),
+                    None => {
+                        return Err(ApiError::InvalidAmount {
+                            reason: "price too large: royalty computation overflow".into(),
+                        });
+                    }
                 }
             }
-        }
-        None => (Decimal::ZERO, None),
-    };
+            None => (Decimal::ZERO, None),
+        };
     let net_to_seller = price - royalty;
 
     // 4) Frais de gas (PMS, brûlé) — calculé sur le prix, comme un transfert.
-    let (fee_policy, _r) = tx_helpers::load_fee_policy(&state.store);
-    let mut gas = fee_policy
-        .compute_fee(&price.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    //    Assiette native uniquement : un prix libellé en asset custom ne peut
+    //    pas être converti en PMS par le moteur (cf. `native_taxable_for_transfer`).
+    let mut gas = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.price_asset.as_deref(),
+        price,
+    );
 
     let adapter = state.srv.adapter_arc();
     let price_asset = req.price_asset.clone();
@@ -234,14 +333,15 @@ pub async fn market_settle(
 
     // 5) Sélection des UTXOs.
     // 5.a) Item du VENDEUR.
-    let (item_inputs, item_sum) = tx_helpers::select_utxos_multi(&adapter, &seller_forms, quantity, &sold)
-        .await
-        .map_err(|_| ApiError::InsufficientBalance {
-            addr: seller.clone(),
-            asset_id: sold.clone(),
-            requested: quantity.to_string(),
-            available: "0".into(),
-        })?;
+    let (item_inputs, item_sum) =
+        tx_helpers::select_utxos_multi(&adapter, &seller_forms, quantity, &sold)
+            .await
+            .map_err(|_| ApiError::InsufficientBalance {
+                addr: seller.clone(),
+                asset_id: sold.clone(),
+                requested: quantity.to_string(),
+                available: "0".into(),
+            })?;
     let item_change = item_sum - quantity;
 
     // 5.b) Paiement de l'ACHETEUR (+ gas selon l'asset de paiement).
@@ -257,21 +357,109 @@ pub async fn market_settle(
                 available: "0".into(),
             })?;
 
-    // 5.c) Gas séparé en PMS pour un paiement en asset custom (waivable si l'acheteur
-    //      n'a pas de PMS sur ce ledger — parité avec send-simple).
+    // 5.c) Gas séparé en PMS pour un paiement en asset custom.
+    //
+    //      C'était le DERNIER waiver du moteur : quand l'acheteur n'avait pas de
+    //      PMS, le frais était simplement annulé — donc vider son solde PMS
+    //      suffisait à acheter gratuitement. Le protocole 2.9 l'a retiré partout
+    //      ailleurs ; ici il survivait parce qu'un règlement touche DEUX actifs
+    //      custom (l'objet et le paiement) et que le résolveur du chemin
+    //      ordinaire abandonne dès qu'il en voit deux. D'où un arbitrage
+    //      explicite : une réserve paie, ou l'acheteur paie, ou la vente est
+    //      REFUSÉE — jamais gratuite.
     let mut gas_inputs: Vec<(pms_types::OutputId, TxOutput, Decimal)> = Vec::new();
     let mut gas_change = Decimal::ZERO;
-    if !pms_native_price && gas > Decimal::ZERO {
+    // `price_asset.is_some()` EST `!pms_native_price` : le lier ici évite un
+    // `unwrap_or_else` de repli plus bas qui serait mort et laisserait croire
+    // qu'un prix natif peut atterrir dans l'arbitrage. Même forme que l'arm de
+    // consensus, qui s'ouvre sur le même `if let Some(price_a)`.
+    if let Some(price_a) = price_asset.as_deref()
+        && gas > Decimal::ZERO
+    {
         match tx_helpers::select_utxos_multi(&adapter, &buyer_forms, gas, &None).await {
             Ok((gi, gs)) => {
                 gas_change = gs - gas;
                 gas_inputs = gi;
             }
             Err(_) => {
-                tracing::info!(
-                    "market_settle: no PMS for gas on ledger '{}', waiving fee",
-                    state.ledger_id
+                // L'acheteur n'a pas de PMS : une réserve peut-elle régler ?
+                let price_pol = state.store.resolve_asset_policy(price_a).ok().flatten();
+                let sold_pol = state
+                    .store
+                    .resolve_asset_policy(&req.asset_sold)
+                    .ok()
+                    .flatten();
+                // Le verdict n'est PAS transmis au consensus : celui-ci le
+                // re-dérive avec la MÊME fonction et les mêmes entrées, toutes
+                // lisibles du payload et du registre. Un serveur menteur ne peut
+                // donc pas désigner une réserve qui n'aurait pas dû payer.
+                // L'allowlist s'oppose à l'ACHETEUR : c'est lui qui consomme
+                // le service sponsorisé. Identité normalisée, comme partout
+                // ailleurs — sinon la même clé sous une autre forme
+                // contournerait l'inscription.
+                let buyer_id = pms_core::validations::ownership::address_identity(&buyer);
+                let allowed = |asset: &str| {
+                    state
+                        .store
+                        .is_sponsor_allowed(asset, &buyer_id)
+                        .unwrap_or(false)
+                };
+                use pms_economics::sponsored_gas::MarketSponsorCandidate;
+                let side = pms_economics::sponsored_gas::arbitrate_market_sponsor(
+                    MarketSponsorCandidate {
+                        policy: price_pol.as_deref(),
+                        base: price,
+                        buyer_allowed: allowed(price_a),
+                    },
+                    MarketSponsorCandidate {
+                        policy: sold_pol.as_deref(),
+                        base: quantity,
+                        buyer_allowed: allowed(&req.asset_sold),
+                    },
+                    gas,
                 );
+                let Some(side) = side else {
+                    // Aucune réserve ne couvre et l'acheteur ne peut pas payer.
+                    // Refus net, code STABLE — c'est exactement ce que 2.9 est
+                    // venu remplacer, le silence qui rendait la vente gratuite.
+                    return Err(ApiError::SponsorPoolEmpty {
+                        asset_id: price_a.to_string(),
+                    });
+                };
+                // La politique du payeur est celle qui vient d'arbitrer : la
+                // relire du registre donnerait le même objet.
+                let (payer_asset, payer_pol) = match side {
+                    pms_economics::sponsored_gas::SponsorSide::Price => {
+                        (price_a.to_string(), price_pol)
+                    }
+                    pms_economics::sponsored_gas::SponsorSide::Sold => {
+                        (req.asset_sold.clone(), sold_pol)
+                    }
+                };
+                // Pré-contrôle sur une COPIE : disponibilité + plafond
+                // journalier. Le consensus refera le contrôle et appliquera le
+                // débit réel ; celui-ci ne sert qu'à rendre un code stable.
+                let cap = payer_pol.and_then(|p| p.daily_cap_pms);
+                // `pool` est déjà une copie détachée du store : la muter ici ne
+                // persiste rien.
+                let covers = state
+                    .store
+                    .get_sponsor_pool(&payer_asset)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|mut pool| {
+                        pool.try_charge(gas, pms_utils::ts_ms() as i64, cap).is_ok()
+                    });
+                if !covers {
+                    return Err(ApiError::SponsorPoolEmpty {
+                        asset_id: payer_asset,
+                    });
+                }
+                tracing::info!(
+                    "market_settle: gaz réglé par la réserve de '{payer_asset}' ({side:?})"
+                );
+                // La transaction ne brûle RIEN côté acheteur : le frais sort de
+                // la réserve, hors de cette tx (comme un transfert sponsorisé).
                 gas = Decimal::ZERO;
             }
         }
@@ -281,7 +469,11 @@ pub async fn market_settle(
     //    On mémorise combien d'inputs appartiennent au vendeur pour l'unlock.
     let seller_input_count = item_inputs.len();
     let mut tx_inputs: Vec<TxInput> = Vec::new();
-    for (oid, _, _) in item_inputs.iter().chain(pay_inputs.iter()).chain(gas_inputs.iter()) {
+    for (oid, _, _) in item_inputs
+        .iter()
+        .chain(pay_inputs.iter())
+        .chain(gas_inputs.iter())
+    {
         tx_inputs.push(TxInput { out: oid.clone() });
     }
 
@@ -304,7 +496,11 @@ pub async fn market_settle(
     }
     push(&seller, net_to_seller, price_asset.clone());
     // Change de paiement → acheteur (PMS natif : le gas est brûlé, in − out).
-    let pay_change = if pms_native_price { pay_sum - price - gas } else { pay_sum - price };
+    let pay_change = if pms_native_price {
+        pay_sum - price - gas
+    } else {
+        pay_sum - price
+    };
     push(&buyer, pay_change, price_asset.clone());
     // Change de gas PMS → acheteur (paiement en asset custom seulement).
     push(&buyer, gas_change, None);
@@ -325,12 +521,16 @@ pub async fn market_settle(
     // 9) Co-signature : le MÊME message est signé par les DEUX parties ; chaque
     //    input porte l'unlock de SON propriétaire (vendeur pour l'item, acheteur
     //    pour le paiement/gas) — appariement positionnel `input[i] ↔ unlock[i]`.
-    let seller_sig = seller_wallet.sign(&tx_hash).map_err(|e| ApiError::Internal {
-        reason: format!("seller sign: {e:?}"),
-    })?;
-    let buyer_sig = buyer_wallet.sign(&tx_hash).map_err(|e| ApiError::Internal {
-        reason: format!("buyer sign: {e:?}"),
-    })?;
+    let seller_sig = seller_wallet
+        .sign(&tx_hash)
+        .map_err(|e| ApiError::Internal {
+            reason: format!("seller sign: {e:?}"),
+        })?;
+    let buyer_sig = buyer_wallet
+        .sign(&tx_hash)
+        .map_err(|e| ApiError::Internal {
+            reason: format!("buyer sign: {e:?}"),
+        })?;
     let unlocks: Vec<Unlock> = (0..unsigned.inputs.len())
         .map(|i| {
             if i < seller_input_count {
@@ -340,7 +540,10 @@ pub async fn market_settle(
             }
         })
         .collect();
-    let signed = Transaction { unlocks, ..unsigned };
+    let signed = Transaction {
+        unlocks,
+        ..unsigned
+    };
 
     // 10) Payload MarketSettle (PLAIN) + forge bloc Coordinator + persist.
     let payload = PlainPayload::MarketSettle {
@@ -527,37 +730,15 @@ pub async fn royalty_update(
         current.royalty_version,
     );
 
-    // Obtenir (auth_pubkey_hex, auth_signature_b64).
-    let (auth_pubkey_hex, auth_signature_b64) = if let Some(pk_b64) = &req.authorizer_private_key_b64
-    {
-        // Voie custodiale : reconstruit le wallet, vérifie qu'il EST le
-        // bénéficiaire courant (403 Forbidden sinon), puis signe.
-        let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
-            field: "authorizer_private_key_b64",
-            reason: e.to_string(),
-        })?;
-        if !pms_core::validations::ownership::unlock_matches_address(
-            &wallet.public_key_hex,
-            &authorizer,
-        ) {
-            return Err(ApiError::Forbidden {
-                reason: "provided key is not the current royalty beneficiary".into(),
-            });
-        }
-        let sig = wallet.sign(&msg).map_err(|e| ApiError::Internal {
-            reason: format!("authorizer sign failed: {e:?}"),
-        })?;
-        (wallet.public_key_hex.clone(), sig)
-    } else if let (Some(pk), Some(sig)) = (&req.auth_pubkey_hex, &req.auth_signature_b64) {
-        // Voie pré-signée : le coordinateur ne voit jamais la clé. Persist vérifie.
-        (pk.clone(), sig.clone())
-    } else {
-        return Err(ApiError::InvalidField {
-            field: "authorization",
-            reason: "provide authorizer_private_key_b64 OR (auth_pubkey_hex + auth_signature_b64)"
-                .into(),
-        });
-    };
+    let (auth_pubkey_hex, auth_signature_b64) = resolve_authorization(
+        req.authorizer_private_key_b64.as_deref(),
+        req.auth_pubkey_hex.as_deref(),
+        req.auth_signature_b64.as_deref(),
+        &msg,
+        &authorizer,
+        "current royalty beneficiary",
+        state.is_restricted(),
+    )?;
 
     let payload = PlainPayload::RoyaltyUpdate {
         asset_id: req.asset_id.clone(),

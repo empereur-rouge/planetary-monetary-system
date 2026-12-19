@@ -195,8 +195,12 @@ async fn test_freeze_blocks_outgoing_tx() {
     // Adresses bech32m VALIDES : le garde-fou destinataire (`reject_bad_recipient`,
     // v0.32.0) rejette une adresse malformée AVANT le check de gel — les anciens
     // placeholders (`"8e1receiver_test"`) faisaient `400` avant d'atteindre le `403`.
-    let sender_addr = Wallet::from_seed(&[210u8; 32], None).unwrap().get_address("8e");
-    let receiver_addr = Wallet::from_seed(&[211u8; 32], None).unwrap().get_address("8e");
+    let sender_addr = Wallet::from_seed(&[210u8; 32], None)
+        .unwrap()
+        .get_address("8e");
+    let receiver_addr = Wallet::from_seed(&[211u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     // Add UTXOs for the sender so prepare_tx would normally succeed
     let adapter = ctx.srv.adapter_arc();
@@ -205,7 +209,7 @@ async fn test_freeze_blocks_outgoing_tx() {
             "mint_block_001".into(),
             0,
             pms_types::TxOutput::new(sender_addr.as_str(), "100.0", None),
-            )
+        )
         .await;
 
     // Freeze the sender
@@ -238,8 +242,12 @@ async fn test_freeze_blocks_outgoing_tx() {
 async fn test_freeze_blocks_incoming_tx() {
     let ctx = boot_ctx().await;
 
-    let sender_addr = Wallet::from_seed(&[212u8; 32], None).unwrap().get_address("8e");
-    let receiver_addr = Wallet::from_seed(&[213u8; 32], None).unwrap().get_address("8e");
+    let sender_addr = Wallet::from_seed(&[212u8; 32], None)
+        .unwrap()
+        .get_address("8e");
+    let receiver_addr = Wallet::from_seed(&[213u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     // Add UTXOs for sender
     let adapter = ctx.srv.adapter_arc();
@@ -248,7 +256,7 @@ async fn test_freeze_blocks_incoming_tx() {
             "mint_block_002".into(),
             0,
             pms_types::TxOutput::new(sender_addr.as_str(), "100.0", None),
-            )
+        )
         .await;
 
     // Freeze the receiver
@@ -285,8 +293,12 @@ async fn test_freeze_blocks_incoming_tx() {
 async fn test_unfreeze_restores_tx() {
     let ctx = boot_ctx().await;
 
-    let sender_addr = Wallet::from_seed(&[214u8; 32], None).unwrap().get_address("8e");
-    let receiver_addr = Wallet::from_seed(&[215u8; 32], None).unwrap().get_address("8e");
+    let sender_addr = Wallet::from_seed(&[214u8; 32], None)
+        .unwrap()
+        .get_address("8e");
+    let receiver_addr = Wallet::from_seed(&[215u8; 32], None)
+        .unwrap()
+        .get_address("8e");
 
     // Add UTXOs for sender
     let adapter = ctx.srv.adapter_arc();
@@ -295,7 +307,7 @@ async fn test_unfreeze_restores_tx() {
             "mint_block_003".into(),
             0,
             pms_types::TxOutput::new(sender_addr.as_str(), "100.0", None),
-            )
+        )
         .await;
 
     // Freeze sender
@@ -392,10 +404,18 @@ async fn test_shadow_balance_endpoint() {
 
     // Add UTXOs to the addresses
     adapter
-        .add_utxo("mint_001".into(), 0, pms_types::TxOutput::new(addr1, "200.0", None))
+        .add_utxo(
+            "mint_001".into(),
+            0,
+            pms_types::TxOutput::new(addr1, "200.0", None),
+        )
         .await;
     adapter
-        .add_utxo("mint_002".into(), 0, pms_types::TxOutput::new(addr2, "300.0", None))
+        .add_utxo(
+            "mint_002".into(),
+            0,
+            pms_types::TxOutput::new(addr2, "300.0", None),
+        )
         .await;
 
     // Freeze both

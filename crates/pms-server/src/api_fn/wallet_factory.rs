@@ -1,4 +1,5 @@
 use crate::api::AppState;
+use crate::api_error::ApiError;
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -8,6 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use pms_contracts::engine::evaluate_transfer;
 use pms_storage::{ConfigStorage, PutResult};
+use pms_storage::{SponsorAllowlistStorage, SponsorPoolStorage};
 use pms_types::{Transaction, TxInput, TxOutput};
 use pms_types_payload::{EncryptedPayload, PayloadEnvelope, PlainPayload};
 use pms_wallet::SignerBackend;
@@ -132,7 +134,10 @@ pub async fn wallet_canonical_address(
     Json(req): Json<CanonicalAddressRequest>,
 ) -> Result<impl IntoResponse, crate::api_error::ApiError> {
     use crate::api_error::ApiError;
-    let wallet = match (req.private_key_b64.as_deref(), req.private_key_hex.as_deref()) {
+    let wallet = match (
+        req.private_key_b64.as_deref(),
+        req.private_key_hex.as_deref(),
+    ) {
         (Some(b64), _) => wallet_from_b64(b64).map_err(|e| ApiError::InvalidField {
             field: "private_key_b64",
             reason: e,
@@ -328,17 +333,32 @@ pub struct FaucetResponse {
     pub amount: String,
 }
 
+/// `POST /admin/faucet` — mint de PMS natif de développement.
+///
+/// Disponible en mode réseau `dev` et `testnet`, **jamais** en `mainnet` ni sous
+/// le profil `closed_loop` (0.35.0 A3) : sinon `403` + code `3075`. Le consensus
+/// refuse de toute façon un mint `Faucet` sous `closed_loop`.
 pub async fn faucet_mint(
     State(state): State<AppState>,
     Json(req): Json<FaucetRequest>,
-) -> impl IntoResponse {
-    // 0) Dev/testnet only — reject on mainnet
+) -> axum::response::Response {
+    use crate::api_error::ApiError;
     if state._cfg.network.mode.is_prod() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "faucet is disabled on mainnet" })),
-        );
+        return ApiError::FaucetUnavailable {
+            reason: "network mode",
+        }
+        .into_response();
     }
+    if state.launch_profile() == pms_config::LaunchProfile::ClosedLoop {
+        return ApiError::FaucetUnavailable {
+            reason: "closed_loop",
+        }
+        .into_response();
+    }
+    faucet_mint_inner(state, req).await.into_response()
+}
+
+async fn faucet_mint_inner(state: AppState, req: FaucetRequest) -> impl IntoResponse {
 
     // 0.5) Kill-switch d'émission (gouvernance) — `mint_enabled = false` coupe
     // TOUTE émission de PMS natif, faucet inclus (c'est une voie de mint natif).
@@ -382,6 +402,7 @@ pub async fn faucet_mint(
     };
 
     let mint_payload = PlainPayload::Mint {
+        claim: Some(pms_types::MintClaim::Faucet),
         outputs: vec![mint_output.clone()],
     };
     let payload = Some(PayloadEnvelope::Plain(mint_payload));
@@ -423,23 +444,24 @@ pub async fn faucet_mint(
     // index (LRU re-insert evicts the existing entry, then addr_index_remove deletes the
     // outpoint that addr_index_add just re-added).
     match tx_helpers::persist_and_broadcast(&state, &wb).await {
-        Ok(PutResult::Inserted) => {
-            (
-                StatusCode::CREATED,
-                Json(json!(FaucetResponse {
-                    block_id: wb.id,
-                    amount: amount_dec.to_string(),
-                })),
-            )
-        }
+        Ok(PutResult::Inserted) => (
+            StatusCode::CREATED,
+            Json(json!(FaucetResponse {
+                block_id: wb.id,
+                amount: amount_dec.to_string(),
+            })),
+        ),
         Ok(PutResult::AlreadyExists) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "block already exists" })),
         ),
-        Ok(PutResult::Rejected(reason)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("rejected: {reason}") })),
-        ),
+        Ok(PutResult::Rejected(reason)) => match crate::api_error::ApiError::from_consensus_rejection(&reason) {
+            Some(e) => e.into_json_reply(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("rejected: {reason}") })),
+            ),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -456,16 +478,26 @@ pub fn wallet_from_b64(priv_b64: &str) -> Result<Wallet, String> {
     Wallet::from_hex(&priv_hex)
 }
 
+/// Réponse d'un refus de sponsorisation, au format d'erreur stable du projet.
+///
+/// Factorise ce que le chemin de refus historique faisait déjà en ligne, pour
+/// que les pré-contrôles P4b (allowlist, quota par adresse) rendent exactement
+/// la même forme : `{"code": NNNN, "message": "..."}` + le statut de la
+/// variante, avec le détail interne loggé et jamais exposé.
+fn sponsor_refusal(e: ApiError) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    let (code, msg) = (e.code(), e.public_message());
+    tracing::info!("send-simple refused: {}", e.internal_detail());
+    (
+        e.http_status(),
+        Json(json!({ "code": code, "message": msg })),
+    )
+}
+
 pub async fn wallet_send_simple(
     State(state): State<AppState>,
     Json(req): Json<SendSimpleRequest>,
 ) -> impl IntoResponse {
     // ════════════════════════════════════════════════════════════════════
-    // 0) Gas pool check (custom ledgers only)
-    // ════════════════════════════════════════════════════════════════════
-    if let Err(e) = crate::api_fn::tx_helpers::try_consume_gas(&state) {
-        return (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e })));
-    }
 
     // ════════════════════════════════════════════════════════════════════
     // 1) Reconstruire le wallet depuis la clé privée
@@ -521,12 +553,12 @@ pub async fn wallet_send_simple(
     // ════════════════════════════════════════════════════════════════════
     let settings = &*state.settings;
 
-    let (fee_policy, _ratio_dec) = tx_helpers::load_fee_policy(&state.store);
-
-    let mut fee_dec = fee_policy
-        .compute_fee(&amount_dec.to_string())
-        .map(|a| a.inner())
-        .unwrap_or(Decimal::ZERO);
+    let mut fee_dec = tx_helpers::quote_transfer_fee(
+        &state.store,
+        &state.tps_tracker,
+        req.asset_id.as_deref(),
+        amount_dec,
+    );
 
     // ════════════════════════════════════════════════════════════════════
     // 3.a) Évaluer les contrats de frais de transfert (smart contract fees)
@@ -550,22 +582,18 @@ pub async fn wallet_send_simple(
     // ════════════════════════════════════════════════════════════════════
     let adapter = state.srv.adapter_arc();
 
-    let (selected_inputs, selected_sum) = match tx_helpers::select_utxos_multi(
-        &adapter,
-        &from_forms,
-        total_needed,
-        &req.asset_id,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": e })),
-            );
-        }
-    };
+    let (selected_inputs, selected_sum) =
+        match tx_helpers::select_utxos_multi(&adapter, &from_forms, total_needed, &req.asset_id)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": e })),
+                );
+            }
+        };
 
     // ════════════════════════════════════════════════════════════════════
     // 5) Build inputs
@@ -577,12 +605,19 @@ pub async fn wallet_send_simple(
         })
         .collect();
 
-    // PMS inputs for fee (custom token transfers)
-    // If sender has no PMS on this ledger, gracefully skip the protocol fee.
-    // This solves the bootstrap problem on custom ledgers where PMS doesn't
-    // exist yet (chicken-and-egg: need PMS to pay fees, need fees to mint PMS).
-    // Smart contract transfer fees (in the custom asset) still apply.
+    // PMS inputs for fee (custom token transfers).
+    //
+    // ─── Le waiver a disparu (protocole 2.9) ───────────────────────────────
+    // Jusqu'en v0.32.0, un sender sans PMS voyait son frais SILENCIEUSEMENT
+    // annulé. C'était censé résoudre l'amorçage d'un ledger custom (personne
+    // n'a de PMS au jour 0), mais en pratique vider son solde PMS suffisait à
+    // transiger gratuitement à l'infini.
+    //
+    // Désormais, quand l'utilisateur ne peut pas payer, c'est la RÉSERVE de
+    // l'émetteur qui paie — si sa politique le prévoit et si elle a de quoi.
+    // Sinon la transaction est REFUSÉE. Jamais gratuite.
     let mut pms_change = Decimal::ZERO;
+    let mut sponsor_charge: Option<pms_types_economics::SponsorCharge> = None;
     if req.asset_id.is_some() && fee_dec > Decimal::ZERO {
         match tx_helpers::select_utxos_multi(&adapter, &from_forms, fee_dec, &None).await {
             Ok((pms_selected, pms_sum)) => {
@@ -594,14 +629,124 @@ pub async fn wallet_send_simple(
                 pms_change = pms_sum - fee_dec;
             }
             Err(_) => {
-                // No PMS available — waive protocol fee for this custom-asset transfer.
-                // The smart contract transfer fee (if configured) still provides
-                // fee revenue to the ledger creator.
-                tracing::info!(
-                    "Custom asset transfer: no PMS available for protocol fee on ledger '{}', waiving fee",
-                    state.ledger_id
+                // L'utilisateur n'a pas de PMS : la réserve de l'émetteur
+                // prend-elle le relais ? On re-cote avec `user_can_pay = false`
+                // pour obtenir le verdict de payeur.
+                let asset = req.asset_id.as_deref().unwrap_or_default();
+                let quote = tx_helpers::quote_transfer_gas(
+                    &state.store,
+                    &state.tps_tracker,
+                    Some(asset),
+                    amount_dec,
+                    false,
                 );
-                fee_dec = Decimal::ZERO;
+                // Identité du dépensier : sert au quota par adresse ET à
+                // l'allowlist. Normalisée comme au consensus — sinon la MÊME
+                // clé détenue en bech32m et en pubkey-hex compterait pour deux
+                // adresses, et le quota serait contournable en changeant de forme.
+                let spender_id = pms_core::validations::ownership::address_identity(&from_address);
+                let now_ms = pms_utils::ts_ms();
+                let err = match quote.payer {
+                    pms_economics::sponsored_gas::GasPayer::Pool => {
+                        // Pré-contrôles des garde-fous P4b, dans le même esprit
+                        // que celui du plafond journalier : ils ne DÉCIDENT pas
+                        // (le consensus refait tout), ils rendent au client un
+                        // code stable au lieu d'un rejet consensus en 400.
+                        // Politique lue UNE fois : allowlist, quota par adresse
+                        // et plafond journalier en sortent tous les trois.
+                        let pol = state.store.resolve_asset_policy(asset).ok().flatten();
+                        let allowlist_only = pol.as_ref().is_some_and(|p| p.allowlist_only);
+                        if allowlist_only
+                            && !state
+                                .store
+                                .is_sponsor_allowed(asset, &spender_id)
+                                .unwrap_or(false)
+                        {
+                            // Message public volontairement indistinct de
+                            // « pas éligible » : révéler « tu n'es pas sur
+                            // l'allowlist » énumère la politique d'un émetteur.
+                            return sponsor_refusal(ApiError::SponsorNotEligible {
+                                asset_id: asset.to_string(),
+                            });
+                        }
+                        let quota_full = pol
+                            .as_ref()
+                            .and_then(|p| p.per_address_daily_tx)
+                            .is_some_and(|limit| {
+                                adapter.sponsor_quota_used(asset, &spender_id, now_ms) >= limit
+                            });
+                        if quota_full {
+                            return sponsor_refusal(ApiError::SponsorQuotaExceeded {
+                                asset_id: asset.to_string(),
+                            });
+                        }
+                        // Pré-contrôle COMPLET sur une copie : disponibilité ET
+                        // plafond journalier. Le consensus refera le même
+                        // contrôle (il ne fait jamais confiance au serveur),
+                        // mais le faire ici évite de forger un bloc voué au
+                        // rejet et rend un code d'erreur STABLE au client — un
+                        // rejet consensus remonterait en 400 générique.
+                        let cap = pol.as_ref().and_then(|p| p.daily_cap_pms);
+                        let charge = state
+                            .store
+                            .get_sponsor_pool(asset)
+                            .ok()
+                            .flatten()
+                            .map(|p| p.clone().try_charge(quote.fee, now_ms as i64, cap));
+                        if matches!(charge, Some(Ok(()))) {
+                            // La réserve couvre : la transaction ne brûle RIEN
+                            // côté utilisateur, et la charge est transmise au
+                            // persist (payload chiffré → le consensus ne peut
+                            // pas la re-dériver lui-même).
+                            fee_dec = Decimal::ZERO;
+                            // Le dépensier (déjà normalisé en identité ci-dessus)
+                            // est porté jusqu'au commit-point : c'est là que le
+                            // quota par adresse (2.9 P4b) le décompte.
+                            sponsor_charge = Some(pms_types_economics::SponsorCharge {
+                                asset_id: asset.to_string(),
+                                fee: quote.fee,
+                                spender: spender_id,
+                            });
+                            None
+                        } else if matches!(
+                            charge,
+                            Some(Err(
+                                pms_types_economics::SponsorChargeError::DailyCapReached
+                            ))
+                        ) {
+                            // La réserve a du fonds : c'est un garde-fou de
+                            // l'émetteur, pas un épuisement. Code distinct pour
+                            // que le client sache qu'un retry demain marchera.
+                            Some(ApiError::SponsorQuotaExceeded {
+                                asset_id: asset.to_string(),
+                            })
+                        } else {
+                            Some(ApiError::SponsorPoolEmpty {
+                                asset_id: asset.to_string(),
+                            })
+                        }
+                    }
+                    // Un garde-fou de l'émetteur a écarté la sponsorisation
+                    // (poussière, frais au-dessus de sa borne), ou l'asset n'est
+                    // pas sponsorisé du tout.
+                    pms_economics::sponsored_gas::GasPayer::User => {
+                        if quote.ineligible.is_some() {
+                            Some(ApiError::SponsorNotEligible {
+                                asset_id: asset.to_string(),
+                            })
+                        } else {
+                            Some(ApiError::InsufficientBalance {
+                                addr: from_address.clone(),
+                                asset_id: None,
+                                requested: fee_dec.to_string(),
+                                available: "0".into(),
+                            })
+                        }
+                    }
+                };
+                if let Some(e) = err {
+                    return sponsor_refusal(e);
+                }
             }
         }
     }
@@ -612,11 +757,19 @@ pub async fn wallet_send_simple(
     let mut tx_outputs: Vec<TxOutput> = Vec::new();
 
     // Destination
-    tx_outputs.push(TxOutput::new(req.to.clone(), amount_dec.to_string(), req.asset_id.clone()));
+    tx_outputs.push(TxOutput::new(
+        req.to.clone(),
+        amount_dec.to_string(),
+        req.asset_id.clone(),
+    ));
 
     // Transfer fee outputs (smart contract) — same asset as the transfer
     for fee_result in &transfer_fees {
-        tx_outputs.push(TxOutput::new(fee_result.beneficiary_address.clone(), fee_result.fee_amount.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            fee_result.beneficiary_address.clone(),
+            fee_result.fee_amount.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // Change. `total_needed` includes `fee_dec` (native), so the change is
@@ -624,13 +777,21 @@ pub async fn wallet_send_simple(
     // gas-fee output to the coordinator/admin/shard anymore.
     let change = selected_sum - total_needed;
     if change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(from_address.clone(), change.to_string(), req.asset_id.clone()));
+        tx_outputs.push(TxOutput::new(
+            from_address.clone(),
+            change.to_string(),
+            req.asset_id.clone(),
+        ));
     }
 
     // PMS change (custom token). `pms_change = pms_sum − fee_dec`: the PMS gas
     // fee is burned (no fee output).
     if pms_change > Decimal::ZERO {
-        tx_outputs.push(TxOutput::new(from_address.clone(), pms_change.to_string(), None));
+        tx_outputs.push(TxOutput::new(
+            from_address.clone(),
+            pms_change.to_string(),
+            None,
+        ));
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -802,11 +963,11 @@ pub async fn wallet_send_simple(
         &wb,
         &signed_tx.inputs,
         &signed_tx.outputs,
+        sponsor_charge,
     )
     .await
     {
         Ok(PutResult::Inserted) => {
-
             // Index activity for encrypted payload (both untyped + typed + precomputed items).
             {
                 let mut addrs = pms_storage::helpers::extract_involved_addresses(&plain);
@@ -819,12 +980,16 @@ pub async fn wallet_send_simple(
                     }
                 }
                 let precomputed = pms_storage::helpers::precompute_all_items(
-                    &plain, &addrs, sender_addr.as_deref(),
+                    &plain,
+                    &addrs,
+                    sender_addr.as_deref(),
                 );
-                if let Err(e) = state
-                    .store
-                    .write_addr_activity_entries_with_categories(&wb.id, &addrs, &typed, Some(&precomputed))
-                {
+                if let Err(e) = state.store.write_addr_activity_entries_with_categories(
+                    &wb.id,
+                    &addrs,
+                    &typed,
+                    Some(&precomputed),
+                ) {
                     tracing::warn!("addr_activity index for encrypted block: {e}");
                 }
             }
@@ -845,10 +1010,13 @@ pub async fn wallet_send_simple(
             StatusCode::CONFLICT,
             Json(json!({ "error": "block already exists" })),
         ),
-        Ok(PutResult::Rejected(reason)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("rejected: {reason}") })),
-        ),
+        Ok(PutResult::Rejected(reason)) => match crate::api_error::ApiError::from_consensus_rejection(&reason) {
+            Some(e) => e.into_json_reply(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("rejected: {reason}") })),
+            ),
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),

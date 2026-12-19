@@ -2,7 +2,12 @@
 
 use super::routes::build_api_router;
 use super::state::{AppState, FeePoolRefundSink};
-use super::tasks::{spawn_activity_backfill_task, spawn_activity_retention_task, spawn_consolidation_task, spawn_fee_distributor_task, spawn_governance_enact_task, spawn_inflation_mint_task, spawn_metrics_sampler_task, spawn_reserve_snapshot_task, spawn_resource_guard_task};
+use super::tasks::{
+    spawn_activity_backfill_task, spawn_activity_retention_task, spawn_consolidation_task,
+    spawn_fee_distributor_task, spawn_governance_enact_task, spawn_inflation_mint_task,
+    spawn_metrics_sampler_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,
+    spawn_chain_day_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
+};
 use crate::Server;
 use crate::api_keys;
 use crate::helper::resolve_admin_token;
@@ -11,15 +16,12 @@ use crate::tls::load_tls;
 use anyhow::Result;
 use axum_server::bind_rustls;
 use axum_server::tls_rustls::RustlsConfig;
-use pms_config::{TreasuryWallets, ServerConfig, load_config, load_treasury_wallets};
+use pms_config::{ServerConfig, TreasuryWallets, load_config, load_treasury_wallets};
 use pms_storage::DagStorage;
 use pms_storage::rocks_store::store::RocksStore;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{
-    Arc,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// Derives a wallet address from Ed25519 and X25519 public keys.
 /// This mirrors the logic in `pms_wallet::Wallet::get_address()`.
@@ -314,6 +316,18 @@ pub async fn serve_api(
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // PROFIL DE LANCEMENT (0.35.0 A2) — avant les tâches de fond de l'API et
+    // avant de servir HTTP. Les refus sont déjà tombés dans `bin/main.rs`, avant
+    // tout réseau ; ici on revérifie puis on ADOPTE `closed_loop` si le TOML le
+    // demande. Une erreur arrête le processus (watchdog de l'API).
+    // ═══════════════════════════════════════════════════════════════════════
+    if let Err(e) = super::launch_guard::enforce_launch_profile(&state, &settings).await {
+        eprintln!("❌ FATAL: {e:#}");
+        tracing::error!(target = "pms_launch", "{e:#}");
+        return Err(e);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // WEBHOOK DELIVERY LOOP (Phase 4) — subscribes to BlockPersisted and
     // POSTs HMAC-signed bodies to registered SaaS callbacks. Cheap when no
     // subscriptions exist (early-exit on `store.is_empty()`).
@@ -330,9 +344,31 @@ pub async fn serve_api(
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // ACTIVITY CACHE INVALIDATION — la clé de cache (TTL 30 s) est
+    // (adresse, filtres, pagination) et ne porte AUCUNE information de
+    // contenu. Sans cette boucle, la première réponse calculée pour une
+    // adresse masque pendant 30 s tout bloc ultérieur qui la touche, même
+    // parfaitement persisté et indexé. Reproduit en sandbox sur 2.9 —
+    // cf. `run_cache_invalidation_loop`.
+    // ═══════════════════════════════════════════════════════════════════════
+    if let Some(bus) = state.srv.adapter_arc().event_bus() {
+        let cache = state.activity_cache.clone();
+        let rx = bus.subscribe();
+        tokio::spawn(crate::api_fn::activity::run_cache_invalidation_loop(
+            cache, rx,
+        ));
+    } else {
+        tracing::warn!(
+            target: "pms_activity",
+            "pas de bus d'événements — invalidation du cache d'activité DÉSACTIVÉE (péremption jusqu'à 30 s)"
+        );
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // AUTOMATED FEE DISTRIBUTION TASK
     // ═══════════════════════════════════════════════════════════════════════
     spawn_fee_distributor_task(state.clone());
+    spawn_sponsor_settlement_task(state.clone());
 
     // ═══════════════════════════════════════════════════════════════════════
     // SCHEDULED INFLATION MINT TASK
@@ -345,6 +381,10 @@ pub async fn serve_api(
     // Auto-enact de gouvernance (plan §4) — applique les propositions dont le
     // timelock est écoulé. Check read-only intégré.
     spawn_governance_enact_task(state.clone());
+    // Alignement des ledgers custom sur le profil `closed_loop` du main (0.35.0).
+    spawn_ledger_profile_sync_task(state.clone());
+    // Jour du DAG des limites de transfert (0.35.0 A6) — produit des blocs.
+    spawn_chain_day_task(state.clone());
 
     // ═══════════════════════════════════════════════════════════════════════
     // ACTIVITY ITEMS BACKFILL (one-time, 30s delayed)
@@ -416,9 +456,10 @@ pub async fn serve_api(
             }
 
             if let Some(instance) = mgr.get(&ledger_id) {
-                if let (Some(owner_pk), Some(owner_x25519)) =
-                    (&instance.def.owner_pubkey, &instance.def.owner_x25519_pubkey)
-                {
+                if let (Some(owner_pk), Some(owner_x25519)) = (
+                    &instance.def.owner_pubkey,
+                    &instance.def.owner_x25519_pubkey,
+                ) {
                     // Derive wallet address from owner's public keys
                     match derive_address_from_keys(owner_pk, owner_x25519, "8e") {
                         Ok(wallet_addr) => {
@@ -474,8 +515,9 @@ pub async fn serve_api(
 
     // TLS / HTTP
     if use_api_tls {
-        let tls = cfg.tls.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("api_tls_enabled=true but [tls] section missing from config"))?;
+        let tls = cfg.tls.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("api_tls_enabled=true but [tls] section missing from config")
+        })?;
         let cert_path = Path::new(&tls.cert_pem);
         let key_path = Path::new(&tls.key_pem);
         let files_exist = cert_path.exists() && key_path.exists();
@@ -531,8 +573,8 @@ pub async fn serve_api(
 #[cfg(test)]
 mod slowloris_tests {
     use super::apply_header_read_timeout;
-    use axum::routing::get;
     use axum::Router;
+    use axum::routing::get;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -590,9 +632,9 @@ mod slowloris_tests {
                 );
             }
             Ok(Err(e)) => println!("slowloris fermé (reset: {e}) après {elapsed:?}"),
-            Err(_) => panic!(
-                "connexion slowloris NON fermée après 3s — header_read_timeout inopérant"
-            ),
+            Err(_) => {
+                panic!("connexion slowloris NON fermée après 3s — header_read_timeout inopérant")
+            }
         }
         assert!(
             elapsed >= Duration::from_millis(300),
@@ -623,7 +665,10 @@ mod slowloris_tests {
             .unwrap();
         let s = String::from_utf8_lossy(&resp);
         println!("requête complète → {:?}", s.lines().next().unwrap_or(""));
-        assert!(s.contains("200"), "la requête complète doit être servie (200): {s:?}");
+        assert!(
+            s.contains("200"),
+            "la requête complète doit être servie (200): {s:?}"
+        );
         assert!(s.contains("ok"), "le corps du handler doit être présent");
     }
 }

@@ -25,6 +25,7 @@ fn mined(parents: Vec<BlockId>, payload: Option<PayloadEnvelope>) -> Block {
 fn mint_block(addr: &str, amount: &str, parent: &str) -> (Block, OutputId) {
     let txo = TxOutput::new(addr, amount, None);
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+        claim: None,
         outputs: vec![txo],
     }));
     let b = mined(vec![parent.into()], payload);
@@ -238,6 +239,9 @@ fn accept_tx_signed_for_matching_network() -> Result<()> {
         Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx_signed))),
     );
     validate_block(&dag, &b2, &policy).expect("matching-network tx must validate");
-    println!("CONTROL: TX signed for {} accepted on matching verifier", policy.network_id);
+    println!(
+        "CONTROL: TX signed for {} accepted on matching verifier",
+        policy.network_id
+    );
     Ok(())
 }

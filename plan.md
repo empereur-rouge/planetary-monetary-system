@@ -33,10 +33,10 @@ DAG multi-ledger, un seul consensus (Single Writer). Deux actifs aux rôles dist
 
 | | **Scrip** (ledger farm) | **PMS** (ledger natif) |
 |---|---|---|
-| Rôle | Monnaie de labeur | Monnaie de réserve du réseau |
+| Rôle | Monnaie de labeur | Monnaie du réseau |
 | Nature | Inflationniste, jetable | Rare, élastique, crédible |
 | Obtention | Produit par effort (farm) | Voir règles de mint (§3) |
-| Valeur | Ticket vers le PMS | Adossée à la demande réseau |
+| Valeur | Ticket vers le PMS | Ne s'échange pas contre de l'argent réel (`closed_loop`) ; quantité bornée par le budget d'émission |
 
 Le **scrip** absorbe l'inflation du farm sans contaminer le **PMS**. C'est le modèle à deux jetons (cf. Axie SLP/AXS, STEPN GST/GMT), plus sain qu'un actif unique.
 
@@ -131,7 +131,9 @@ Sans ce budget commun, N voies de mint = N planches à billets. Avec lui, on peu
 ✅ **Les quatre sont en cible**, mais **déployées en séquence** (conçues toutes, activées une à une) :
 
 ```
-Phase 1 : Achat direct seul   → donne la valeur, amorce la liquidité, 1 surface à sécuriser
+Phase 1 : Genèse + émission de base budgétée sous closed_loop
+          (voie A interdite par le profil ; la rouvrir impose de quitter
+          closed_loop, avec 45 j de préavis public)
 Phase 2 : + Farm/scrip        → fait entrer le volume une fois la valeur établie
 Phase 3 : + Contribution      → quand il y a une infra à soutenir
 Phase 4 : + Contenu vendu     → quand l'écosystème créateur existe
@@ -220,7 +222,7 @@ Tout changement : **annoncé à l'avance**, **timelocké** (délai avant effet),
 ```
 Farmeur ──effort/VR──> Scrip ──[burn, taux R]──> PMS (sous budget d'émission)
                                                    │
-                                  Acheteur ──fiat──┘ (voie A, amorçage & valeur)
+                       Genèse + émission de base ──┘ (closed_loop : pas de voie A fiat)
                                                    │
                           dépense en PMS ──> Vidéos / NFT / tokens / accès
                                                    │
@@ -258,7 +260,7 @@ Farmeur ──effort/VR──> Scrip ──[burn, taux R]──> PMS (sous budge
 
 ### Phase 1 — Monnaie de base
 - [ ] Émission **taux cible seul** (2 %, couloir 10 %) inscrite dans le DAG.
-- [ ] Voie de mint **A (achat direct / on-ramp)** + amorçage de liquidité (genesis 🔧).
+- [ ] Genèse + émission de base budgétée sous `closed_loop` (supply genesis 🔧). La voie **A (achat direct / on-ramp)** est interdite par le profil ; la rouvrir impose de quitter `closed_loop`, avec 45 j de préavis public.
 - [ ] Rake + burn sur les transferts PMS.
 - [ ] **Proof-of-reserves** (snapshot ancré) — rend les mains liées vérifiables.
 
@@ -302,4 +304,4 @@ Dès qu'il y a **conversion PMS ↔ argent réel**, et *a fortiori* avec des **v
 
 1. **Qu'est-ce qui rend le contenu assez désirable** pour soutenir toute l'économie ? (tout repose là-dessus)
 2. **Le plancher d'émission** et la **forme de la courbe FX** — à calibrer.
-3. **L'amorçage de liquidité** au lancement (genesis + on-ramp).
+3. **L'amorçage** au lancement : montant de la genèse et part de l'émission de base (pas d'on-ramp sous `closed_loop`).

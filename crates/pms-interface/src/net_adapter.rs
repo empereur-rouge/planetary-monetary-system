@@ -37,6 +37,17 @@ pub trait BridgeLockResolver: Send + Sync {
         source_ledger_id: &str,
         lock_block_id: &str,
     ) -> Result<Option<BridgeLockInfo>>;
+
+    /// Un `BridgeLock` émis sur `from_ledger_id` peut-il viser `dest_ledger_id` ?
+    /// Oui seulement si la destination est un AUTRE ledger interne enregistré de
+    /// ce moteur (0.35.0 A4) : le bridge ne relie que des ledgers internes, et des
+    /// fonds verrouillés vers une destination inconnue n'auraient aucune
+    /// contrepartie. Méthode requise : chaque implémentation doit trancher.
+    ///
+    /// Le registre est celui du nœud (comme pour la réconciliation d'un
+    /// `BridgeMint`, qui exige déjà le ledger source) : les nœuds d'un réseau
+    /// doivent porter le même jeu de ledgers.
+    fn is_internal_bridge_destination(&self, from_ledger_id: &str, dest_ledger_id: &str) -> bool;
 }
 
 /// Trait que le serveur réseau utilisera pour interagir avec le core.
@@ -64,11 +75,21 @@ pub trait NetDagAdapter: Send + Sync {
     /// Production implementations MUST override this to apply the delta
     /// in the same critical section as the block insert (see
     /// `CoreAdapter::persist_block_with_delta`).
+    ///
+    /// `sponsor_charge` (protocole 2.9) : ce que la RÉSERVE de
+    /// l'émetteur doit régler pour cette transaction. Fourni par le handler et
+    /// non re-dérivé par le consensus, pour la même raison que le delta — le
+    /// payload est CHIFFRÉ, le hot-path ne voit que du ciphertext. Le handler
+    /// est déjà l'autorité de validation sur ce chemin
+    /// (`validate_txutxo_full`) ; il l'est donc aussi pour la facturation.
+    /// `None` sur un transfert non sponsorisé.
     async fn persist_block_with_delta(
         &self,
         wb: &WireBlock,
         delta: UtxoDelta,
+        sponsor_charge: Option<pms_types_economics::SponsorCharge>,
     ) -> Result<PutResult> {
+        let _ = &sponsor_charge;
         let res = self.persist_block(wb).await?;
         if matches!(res, PutResult::Inserted) {
             for (txid, idx) in &delta.spend {
@@ -83,6 +104,22 @@ pub trait NetDagAdapter: Send + Sync {
             }
         }
         Ok(res)
+    }
+
+    /// Transactions sponsorisées déjà décomptées pour `(asset_id, identité)`
+    /// dans la fenêtre de 24 h courante (protocole 2.9 P4b).
+    ///
+    /// Sert au **pré-contrôle** du handler, jamais à une décision d'écriture :
+    /// le gate autoritaire est consommé au commit-point, sous le lock de
+    /// l'asset. Le pré-contrôle n'existe que pour rendre au client un code
+    /// d'erreur STABLE (`5012`) au lieu d'un rejet consensus remonté en `400`
+    /// générique — c'est la même raison qui justifie le pré-contrôle du
+    /// plafond journalier.
+    ///
+    /// Défaut `0` : les mocks et adapters sans compteur ne bloquent personne.
+    fn sponsor_quota_used(&self, asset_id: &str, identity: &str, now_ms: u64) -> u32 {
+        let _ = (asset_id, identity, now_ms);
+        0
     }
 
     /// Helper: build a `UtxoDelta` from plaintext `inputs` / `outputs` of an
@@ -129,7 +166,10 @@ pub trait NetDagAdapter: Send + Sync {
     /// (no Vec clone, no BFS) — used by `GET /v1/dag/status` polled by SaaS
     /// watchers. Default impl falls back to `top_tips(usize::MAX).len()`.
     async fn tip_count_estimate(&self) -> usize {
-        self.top_tips(usize::MAX).await.map(|v| v.len()).unwrap_or(0)
+        self.top_tips(usize::MAX)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0)
     }
 
     /// Number of distinct descendants of `block_id` in the RAM DAG, capped at
@@ -153,7 +193,16 @@ pub trait NetDagAdapter: Send + Sync {
     async fn last_milestone(&self) -> Option<String> {
         None
     }
-    /// [DEPRECATED] PoW is disabled for Private DAG. Returns 0.
+    /// `network_id` et `protocol_version` qu'un bloc doit porter pour être
+    /// accepté par CET adapter (comparés au tout début de `persist_block`).
+    /// Un forgeur hors pipeline HTTP (le `BridgeEngine`) doit signer avec cette
+    /// valeur, pas avec celle déclarée par la définition du ledger (0.35.0 A8).
+    /// `None` (défaut des adapters de test) : inconnu — l'appelant refuse.
+    fn wire_meta(&self) -> Option<pms_wire::WireMeta> {
+        None
+    }
+
+    /// \[DEPRECATED\] PoW is disabled for Private DAG. Returns 0.
     /// Kept for API compatibility, will be removed in a future version.
     fn min_pow_leading_zero_bits(&self) -> u8;
 
@@ -197,7 +246,11 @@ pub trait NetDagAdapter: Send + Sync {
         target: rust_decimal::Decimal,
         limit: usize,
     ) -> (
-        Vec<(pms_types::OutputId, pms_types::TxOutput, rust_decimal::Decimal)>,
+        Vec<(
+            pms_types::OutputId,
+            pms_types::TxOutput,
+            rust_decimal::Decimal,
+        )>,
         rust_decimal::Decimal,
     ) {
         let all = self.utxos_by_address(address).await;
@@ -299,10 +352,29 @@ pub trait NetDagAdapter: Send + Sync {
     /// mocks. A production adapter that receives `BridgeMint` blocks but has NO
     /// resolver wired rejects them (fail-closed; see `CoreAdapter`).
     /// (audit rang 3, B3)
-    fn set_bridge_resolver(
-        &self,
-        _resolver: Arc<dyn BridgeLockResolver>,
-        _ledger_id: String,
-    ) {
+    fn set_bridge_resolver(&self, _resolver: Arc<dyn BridgeLockResolver>, _ledger_id: String) {}
+
+    /// Donne à l'adapter l'identifiant de SON ledger, à la construction
+    /// (`LedgerInstance::bootstrap`), avant tout bloc. Les règles de consensus
+    /// propres au ledger main (genèse `closed_loop`, 0.35.0) en dépendent. Une
+    /// seule affectation : un second appel est ignoré. Non appelé = moteur à un
+    /// seul ledger, donc le main. No-op par défaut pour les mocks.
+    fn set_ledger_id(&self, _ledger_id: String) {}
+
+    /// Le ledger de cet adapter est-il sous le profil `closed_loop` ?
+    ///
+    /// Lu par le serveur P2P pour exiger l'authentification des pairs
+    /// (0.35.0 A5b). Une erreur doit être traitée comme `closed_loop`
+    /// (fail-closed) par l'appelant. Défaut `Ok(false)` pour les adapters de
+    /// test qui n'ont pas de config.
+    fn closed_loop_status(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Jour courant du DAG de ce ledger (dernier `ChainDay` appliqué, 0.35.0
+    /// A6), lu dans l'état RAM autoritaire. `None` pour les adapters de test
+    /// sans état de consensus.
+    fn chain_day(&self) -> Option<u64> {
+        None
     }
 }

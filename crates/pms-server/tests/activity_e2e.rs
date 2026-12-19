@@ -1,3 +1,4 @@
+use pms_storage::DagStorage;
 use pms_testkit::{
     forge_signed_wire_block_for_test, get_json, make_test_ctx, make_test_ctx_with_admin,
     mint_to_wallet_and_get_inputs, post_json, post_json_admin, sign_tx_inputs,
@@ -5,7 +6,6 @@ use pms_testkit::{
 use pms_types::{OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
 use pms_types_nft::{NftAction, NftMetadata};
 use pms_types_payload::TokenMetadata;
-use pms_storage::DagStorage;
 use pms_wallet::{SignerBackend, Wallet};
 use pms_wire::WireMeta;
 
@@ -110,7 +110,10 @@ async fn activity_mint_appears() -> anyhow::Result<()> {
     let (inputs, minted) = mint_to_wallet_and_get_inputs(&ctx, &wallet, "10.00").await?;
     println!("\n=== [MINT] Setup ===");
     println!("  Minted {} to {}", minted, addr);
-    println!("  Input UTXO: txid={}, index={}", inputs[0].id.txid, inputs[0].id.index);
+    println!(
+        "  Input UTXO: txid={}, index={}",
+        inputs[0].id.txid, inputs[0].id.index
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -119,19 +122,31 @@ async fn activity_mint_appears() -> anyhow::Result<()> {
     print_api("MINT query", status, &json);
     print_activity("MINT", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
 
     let items = json["items"].as_array().expect("items should be an array");
-    assert!(!items.is_empty(), "expected at least 1 activity item, got 0");
+    assert!(
+        !items.is_empty(),
+        "expected at least 1 activity item, got 0"
+    );
 
     let mint_item = items.iter().find(|i| i["activity_type"] == "mint");
-    assert!(mint_item.is_some(), "expected a 'mint' activity item, items={json}");
+    assert!(
+        mint_item.is_some(),
+        "expected a 'mint' activity item, items={json}"
+    );
 
     let mint = mint_item.unwrap();
     assert_eq!(mint["direction"], "in");
     assert_eq!(mint["amount"], "10.00");
 
-    println!("  [OK] mint: direction={}, amount={}", mint["direction"], mint["amount"]);
+    println!(
+        "  [OK] mint: direction={}, amount={}",
+        mint["direction"], mint["amount"]
+    );
     Ok(())
 }
 
@@ -156,7 +171,10 @@ async fn activity_transfer_in_encrypted() -> anyhow::Result<()> {
 
     let (inputs, _) = mint_to_wallet_and_get_inputs(&ctx, &w_from, "5.00").await?;
     let u = inputs.first().expect("need at least one input from mint");
-    println!("  Minted 5.00 to sender, UTXO: {}#{}", u.id.txid, u.id.index);
+    println!(
+        "  Minted 5.00 to sender, UTXO: {}#{}",
+        u.id.txid, u.id.index
+    );
 
     // Force manual UTXO persistence for the mint
     {
@@ -171,7 +189,9 @@ async fn activity_transfer_in_encrypted() -> anyhow::Result<()> {
     let taxable_amount = "4.00";
     let fee_policy =
         pms_token::fee::FeePolicy::new(&ctx.settings.fees.base_fee, &ctx.settings.fees.ratio);
-    let fee_dec = fee_policy.compute_fee(taxable_amount).expect("fee computation");
+    let fee_dec = fee_policy
+        .compute_fee(taxable_amount)
+        .expect("fee computation");
     let fee = fee_dec.to_string();
 
     let input_dec: rust_decimal::Decimal = u.amount.parse().unwrap();
@@ -217,15 +237,24 @@ async fn activity_transfer_in_encrypted() -> anyhow::Result<()> {
     print_api("TRANSFER_IN query", status, &json);
     print_activity("TRANSFER_IN_ENCRYPTED", &to_addr, &json);
 
-    assert!(status.is_success(), "receiver activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "receiver activity failed: {status} body={json}"
+    );
 
     let items = json["items"].as_array().expect("items should be an array");
     let transfer_in = items.iter().find(|i| i["activity_type"] == "transfer_in");
-    assert!(transfer_in.is_some(), "expected 'transfer_in' for receiver, items={json}");
+    assert!(
+        transfer_in.is_some(),
+        "expected 'transfer_in' for receiver, items={json}"
+    );
 
     let ti = transfer_in.unwrap();
     assert_eq!(ti["direction"], "in");
-    println!("  [OK] transfer_in: direction={}, amount={}", ti["direction"], ti["amount"]);
+    println!(
+        "  [OK] transfer_in: direction={}, amount={}",
+        ti["direction"], ti["amount"]
+    );
 
     // ── Now test with type filter (the path used by Heshima Network server) ──
     println!("\n=== [TRANSFER_IN_ENCRYPTED] With type=transfer_in filter ===");
@@ -237,12 +266,18 @@ async fn activity_transfer_in_encrypted() -> anyhow::Result<()> {
     let (status2, json2) = get_json(&ctx.app, &path_typed).await;
     print_api("TRANSFER_IN typed query", status2, &json2);
     print_activity("TRANSFER_IN_ENCRYPTED (typed)", &to_addr, &json2);
-    assert!(status2.is_success(), "typed activity failed: {status2} body={json2}");
+    assert!(
+        status2.is_success(),
+        "typed activity failed: {status2} body={json2}"
+    );
 
     let items2 = json2["items"].as_array().expect("items should be an array");
     println!("  Typed items count: {}", items2.len());
     for (i, item) in items2.iter().enumerate() {
-        println!("  [{i}] type={}, dir={}, amount={}", item["activity_type"], item["direction"], item["amount"]);
+        println!(
+            "  [{i}] type={}, dir={}, amount={}",
+            item["activity_type"], item["direction"], item["amount"]
+        );
     }
     let transfer_in2 = items2.iter().find(|i| i["activity_type"] == "transfer_in");
     assert!(
@@ -323,11 +358,9 @@ async fn activity_transfer_with_change() -> anyhow::Result<()> {
         &meta,
         &ctx.node_wallet,
         2,
-        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(sign_tx_inputs(
-            &sender,
-            &tx,
-            &meta.network_id,
-        )))),
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(
+            sign_tx_inputs(&sender, &tx, &meta.network_id),
+        ))),
     );
     println!("  Forged TxUtxo block: {}", wb.id);
 
@@ -345,7 +378,10 @@ async fn activity_transfer_with_change() -> anyhow::Result<()> {
     print_api("TRANSFER sender query", status, &json);
     print_activity("TRANSFER_SENDER", &sender_addr, &json);
 
-    assert!(status.is_success(), "sender activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "sender activity failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     // Plain path: resolve_sender returns None → sender sees transfer_in (change output)
@@ -357,10 +393,13 @@ async fn activity_transfer_with_change() -> anyhow::Result<()> {
         has_transfer,
         "expected sender to see transfer activity for TxUtxo block, items={json}"
     );
-    let tx_item = items.iter().find(|i| {
-        let at = i["activity_type"].as_str().unwrap_or("");
-        at == "transfer_in" || at == "transfer_out"
-    }).unwrap();
+    let tx_item = items
+        .iter()
+        .find(|i| {
+            let at = i["activity_type"].as_str().unwrap_or("");
+            at == "transfer_in" || at == "transfer_out"
+        })
+        .unwrap();
     println!(
         "  [OK] sender sees: type={}, dir={}, amount={} (plain path: resolve_sender=None → transfer_in)",
         tx_item["activity_type"], tx_item["direction"], tx_item["amount"]
@@ -444,11 +483,9 @@ async fn activity_transfer_self() -> anyhow::Result<()> {
         &meta,
         &ctx.node_wallet,
         2,
-        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(sign_tx_inputs(
-            &wallet,
-            &tx,
-            &meta.network_id,
-        )))),
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(
+            sign_tx_inputs(&wallet, &tx, &meta.network_id),
+        ))),
     );
     println!("  Forged self-transfer block: {}", wb.id);
 
@@ -462,7 +499,10 @@ async fn activity_transfer_self() -> anyhow::Result<()> {
     print_api("TRANSFER_SELF query", status, &json);
     print_activity("TRANSFER_SELF", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     // Plain path: resolve_sender returns None → sender sees transfer_in.
@@ -474,12 +514,18 @@ async fn activity_transfer_self() -> anyhow::Result<()> {
         let at = i["activity_type"].as_str().unwrap_or("");
         at == "transfer_in" || at == "transfer_out"
     });
-    assert!(has_transfer, "expected transfer activity for consolidation, items={json}");
+    assert!(
+        has_transfer,
+        "expected transfer activity for consolidation, items={json}"
+    );
 
-    let tx_item = items.iter().find(|i| {
-        let at = i["activity_type"].as_str().unwrap_or("");
-        at == "transfer_in" || at == "transfer_out"
-    }).unwrap();
+    let tx_item = items
+        .iter()
+        .find(|i| {
+            let at = i["activity_type"].as_str().unwrap_or("");
+            at == "transfer_in" || at == "transfer_out"
+        })
+        .unwrap();
     println!(
         "  [OK] consolidation: type={}, direction={}, amount={} (plain path: resolve_sender=None)",
         tx_item["activity_type"], tx_item["direction"], tx_item["amount"]
@@ -532,13 +578,14 @@ async fn activity_transfer_out_via_precompute() -> anyhow::Result<()> {
     // Sender might not be in output addresses if no change — add it
     if !addrs.contains(&sender_addr.to_string()) {
         addrs.push(sender_addr.to_string());
-        typed.push((sender_addr.to_string(), pms_storage::helpers::ActivityCategory::Transfer));
+        typed.push((
+            sender_addr.to_string(),
+            pms_storage::helpers::ActivityCategory::Transfer,
+        ));
     }
     println!("  Involved addresses: {:?}", addrs);
 
-    let precomputed = pms_storage::helpers::precompute_all_items(
-        &plain, &addrs, Some(sender_addr),
-    );
+    let precomputed = pms_storage::helpers::precompute_all_items(&plain, &addrs, Some(sender_addr));
 
     // Debug: show what was precomputed
     for (addr, items) in &precomputed {
@@ -551,7 +598,9 @@ async fn activity_transfer_out_via_precompute() -> anyhow::Result<()> {
     }
 
     // === Sender should get transfer_out ===
-    let sender_items = precomputed.get(sender_addr).expect("sender should have items");
+    let sender_items = precomputed
+        .get(sender_addr)
+        .expect("sender should have items");
     assert_eq!(sender_items.len(), 1, "sender should have exactly 1 item");
     let si = &sender_items[0];
     assert_eq!(si.activity_type, "transfer_out");
@@ -565,7 +614,9 @@ async fn activity_transfer_out_via_precompute() -> anyhow::Result<()> {
     );
 
     // === Receiver should get transfer_in ===
-    let recv_items = precomputed.get(receiver_addr).expect("receiver should have items");
+    let recv_items = precomputed
+        .get(receiver_addr)
+        .expect("receiver should have items");
     assert_eq!(recv_items.len(), 1, "receiver should have exactly 1 item");
     let ri = &recv_items[0];
     assert_eq!(ri.activity_type, "transfer_in");
@@ -579,7 +630,9 @@ async fn activity_transfer_out_via_precompute() -> anyhow::Result<()> {
 
     // === Admin (fee recipient) should get fee_received ===
     // Since admin_fee receives exactly the tx fee (0.50), it is classified as fee_received
-    let admin_items = precomputed.get(admin_addr).expect("admin should have items");
+    let admin_items = precomputed
+        .get(admin_addr)
+        .expect("admin should have items");
     assert_eq!(admin_items.len(), 1);
     let ai = &admin_items[0];
     assert_eq!(ai.activity_type, "fee_received");
@@ -590,13 +643,14 @@ async fn activity_transfer_out_via_precompute() -> anyhow::Result<()> {
     );
 
     // === Without sender resolution → sender sees transfer_in (the bug we fixed) ===
-    let precomputed_no_sender = pms_storage::helpers::precompute_all_items(
-        &plain, &addrs, None,
-    );
-    let sender_no_resolve = precomputed_no_sender.get(sender_addr)
+    let precomputed_no_sender = pms_storage::helpers::precompute_all_items(&plain, &addrs, None);
+    let sender_no_resolve = precomputed_no_sender
+        .get(sender_addr)
         .expect("sender should have items even without sender resolution");
-    assert_eq!(sender_no_resolve[0].activity_type, "transfer_in",
-        "without sender resolution, sender sees transfer_in (known limitation of plain path)");
+    assert_eq!(
+        sender_no_resolve[0].activity_type, "transfer_in",
+        "without sender resolution, sender sees transfer_in (known limitation of plain path)"
+    );
     println!(
         "  [OK] without sender resolution: sender sees {} (expected behavior for plain path)",
         sender_no_resolve[0].activity_type
@@ -631,7 +685,10 @@ async fn activity_seize_and_seize_received() -> anyhow::Result<()> {
     let (status, seize_json) =
         post_json_admin(&ctx.app, "/admin/compliance/seize", ADMIN_TOKEN, seize_body).await;
     print_api("SEIZE", status, &seize_json);
-    assert!(status.is_success(), "seize failed: {status} body={seize_json}");
+    assert!(
+        status.is_success(),
+        "seize failed: {status} body={seize_json}"
+    );
 
     let treasury_addr = seize_json["treasury_address"]
         .as_str()
@@ -646,33 +703,60 @@ async fn activity_seize_and_seize_received() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("SEIZED_VICTIM", &victim_addr, &json);
 
-    assert!(status.is_success(), "victim activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "victim activity failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let has_mint = items.iter().any(|i| i["activity_type"] == "mint");
     let has_seized = items.iter().any(|i| i["activity_type"] == "seized");
-    assert!(has_mint, "victim should have 'mint' in activity, items={json}");
-    assert!(has_seized, "victim should have 'seized' in activity, items={json}");
+    assert!(
+        has_mint,
+        "victim should have 'mint' in activity, items={json}"
+    );
+    assert!(
+        has_seized,
+        "victim should have 'seized' in activity, items={json}"
+    );
 
-    let seized_item = items.iter().find(|i| i["activity_type"] == "seized").unwrap();
+    let seized_item = items
+        .iter()
+        .find(|i| i["activity_type"] == "seized")
+        .unwrap();
     assert_eq!(seized_item["direction"], "out");
-    println!("  [OK] seized: direction={}, amount={}", seized_item["direction"], seized_item["amount"]);
+    println!(
+        "  [OK] seized: direction={}, amount={}",
+        seized_item["direction"], seized_item["amount"]
+    );
 
     // Treasury should see "seize_received"
     let path = format!("/v1/wallet/{}/activity", treasury_addr);
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("SEIZE_RECEIVED_TREASURY", &treasury_addr, &json);
 
-    assert!(status.is_success(), "treasury activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "treasury activity failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let has_seize_received = items.iter().any(|i| i["activity_type"] == "seize_received");
-    assert!(has_seize_received, "treasury should have 'seize_received', items={json}");
+    assert!(
+        has_seize_received,
+        "treasury should have 'seize_received', items={json}"
+    );
 
-    let sr = items.iter().find(|i| i["activity_type"] == "seize_received").unwrap();
+    let sr = items
+        .iter()
+        .find(|i| i["activity_type"] == "seize_received")
+        .unwrap();
     assert_eq!(sr["direction"], "in");
     assert_eq!(sr["counterparty"], victim_addr);
-    println!("  [OK] seize_received: direction={}, counterparty={}", sr["direction"], sr["counterparty"]);
+    println!(
+        "  [OK] seize_received: direction={}, counterparty={}",
+        sr["direction"], sr["counterparty"]
+    );
 
     Ok(())
 }
@@ -697,8 +781,13 @@ async fn activity_freeze_appears() -> anyhow::Result<()> {
         "address": target_addr,
         "reason": "suspicious activity",
     });
-    let (status, json) =
-        post_json_admin(&ctx.app, "/admin/compliance/freeze", ADMIN_TOKEN, freeze_body).await;
+    let (status, json) = post_json_admin(
+        &ctx.app,
+        "/admin/compliance/freeze",
+        ADMIN_TOKEN,
+        freeze_body,
+    )
+    .await;
     print_api("FREEZE", status, &json);
     assert!(status.is_success(), "freeze failed: {status} body={json}");
 
@@ -708,13 +797,19 @@ async fn activity_freeze_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("FREEZE", &target_addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let has_freeze = items.iter().any(|i| i["activity_type"] == "freeze");
     assert!(has_freeze, "expected 'freeze' in activity, items={json}");
 
-    let freeze_item = items.iter().find(|i| i["activity_type"] == "freeze").unwrap();
+    let freeze_item = items
+        .iter()
+        .find(|i| i["activity_type"] == "freeze")
+        .unwrap();
     assert_eq!(freeze_item["direction"], "info");
     println!("  [OK] freeze: direction={}", freeze_item["direction"]);
 
@@ -742,10 +837,18 @@ async fn activity_unfreeze_appears() -> anyhow::Result<()> {
         "address": target_addr,
         "reason": "investigation pending",
     });
-    let (status, freeze_json) =
-        post_json_admin(&ctx.app, "/admin/compliance/freeze", ADMIN_TOKEN, freeze_body).await;
+    let (status, freeze_json) = post_json_admin(
+        &ctx.app,
+        "/admin/compliance/freeze",
+        ADMIN_TOKEN,
+        freeze_body,
+    )
+    .await;
     print_api("FREEZE (setup)", status, &freeze_json);
-    assert!(status.is_success(), "freeze failed: {status} body={freeze_json}");
+    assert!(
+        status.is_success(),
+        "freeze failed: {status} body={freeze_json}"
+    );
 
     let freeze_block_id = freeze_json["block_id"]
         .as_str()
@@ -761,10 +864,18 @@ async fn activity_unfreeze_appears() -> anyhow::Result<()> {
         "reason": "investigation cleared",
         "freeze_block_id": freeze_block_id,
     });
-    let (status, unfreeze_json) =
-        post_json_admin(&ctx.app, "/admin/compliance/unfreeze", ADMIN_TOKEN, unfreeze_body).await;
+    let (status, unfreeze_json) = post_json_admin(
+        &ctx.app,
+        "/admin/compliance/unfreeze",
+        ADMIN_TOKEN,
+        unfreeze_body,
+    )
+    .await;
     print_api("UNFREEZE", status, &unfreeze_json);
-    assert!(status.is_success(), "unfreeze failed: {status} body={unfreeze_json}");
+    assert!(
+        status.is_success(),
+        "unfreeze failed: {status} body={unfreeze_json}"
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -773,15 +884,24 @@ async fn activity_unfreeze_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("UNFREEZE", &target_addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let has_freeze = items.iter().any(|i| i["activity_type"] == "freeze");
     let has_unfreeze = items.iter().any(|i| i["activity_type"] == "unfreeze");
     assert!(has_freeze, "expected 'freeze' in activity, items={json}");
-    assert!(has_unfreeze, "expected 'unfreeze' in activity, items={json}");
+    assert!(
+        has_unfreeze,
+        "expected 'unfreeze' in activity, items={json}"
+    );
 
-    let unfreeze_item = items.iter().find(|i| i["activity_type"] == "unfreeze").unwrap();
+    let unfreeze_item = items
+        .iter()
+        .find(|i| i["activity_type"] == "unfreeze")
+        .unwrap();
     assert_eq!(unfreeze_item["direction"], "info");
     println!("  [OK] unfreeze: direction={}", unfreeze_item["direction"]);
 
@@ -810,7 +930,10 @@ async fn transfer_fee_is_burned_not_credited_as_fee_received() -> anyhow::Result
 
     let (inputs, _) = mint_to_wallet_and_get_inputs(&ctx, &w_from, "5.00").await?;
     let u = inputs.first().expect("need at least one input");
-    println!("  Minted 5.00 to sender, UTXO: {}#{}", u.id.txid, u.id.index);
+    println!(
+        "  Minted 5.00 to sender, UTXO: {}#{}",
+        u.id.txid, u.id.index
+    );
 
     // Force manual UTXO persistence
     {
@@ -825,7 +948,9 @@ async fn transfer_fee_is_burned_not_credited_as_fee_received() -> anyhow::Result
     let taxable_amount = "4.00";
     let fee_policy =
         pms_token::fee::FeePolicy::new(&ctx.settings.fees.base_fee, &ctx.settings.fees.ratio);
-    let fee_dec = fee_policy.compute_fee(taxable_amount).expect("fee computation");
+    let fee_dec = fee_policy
+        .compute_fee(taxable_amount)
+        .expect("fee computation");
     let fee = fee_dec.to_string();
 
     let input_dec: rust_decimal::Decimal = u.amount.parse().unwrap();
@@ -867,7 +992,10 @@ async fn transfer_fee_is_burned_not_credited_as_fee_received() -> anyhow::Result
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("FEE_BURNED (no fee_received)", &admin_addr, &json);
 
-    assert!(status.is_success(), "admin activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "admin activity failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let has_fee = items.iter().any(|i| i["activity_type"] == "fee_received");
@@ -924,16 +1052,25 @@ async fn activity_reward_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("REWARD", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let reward_item = items.iter().find(|i| i["activity_type"] == "reward");
-    assert!(reward_item.is_some(), "expected 'reward' in activity, items={json}");
+    assert!(
+        reward_item.is_some(),
+        "expected 'reward' in activity, items={json}"
+    );
 
     let r = reward_item.unwrap();
     assert_eq!(r["direction"], "in");
     assert_eq!(r["amount"], "5.00");
-    println!("  [OK] reward: direction={}, amount={}", r["direction"], r["amount"]);
+    println!(
+        "  [OK] reward: direction={}, amount={}",
+        r["direction"], r["amount"]
+    );
 
     Ok(())
 }
@@ -959,6 +1096,7 @@ async fn activity_token_create_appears() -> anyhow::Result<()> {
     let tips = get_tips(&ctx).await;
 
     let token_meta = TokenMetadata {
+        transfer_policy: Default::default(),
         asset_id: "testtkn".to_string(),
         symbol: "TST".to_string(),
         name: "Test Token".to_string(),
@@ -973,6 +1111,10 @@ async fn activity_token_create_appears() -> anyhow::Result<()> {
         royalty_bps: None,
         royalty_beneficiary: None,
         royalty_version: 0,
+        gas_rate: None,
+        gas_sponsor_mode: None,
+        sponsor_limits: None,
+        sponsor_version: 0,
     };
 
     let wb = forge_signed_wire_block_for_test(
@@ -995,16 +1137,25 @@ async fn activity_token_create_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("TOKEN_CREATE", &creator_addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let tc_item = items.iter().find(|i| i["activity_type"] == "token_create");
-    assert!(tc_item.is_some(), "expected 'token_create' in activity, items={json}");
+    assert!(
+        tc_item.is_some(),
+        "expected 'token_create' in activity, items={json}"
+    );
 
     let tc = tc_item.unwrap();
     assert_eq!(tc["direction"], "info");
     assert_eq!(tc["asset_id"], "testtkn");
-    println!("  [OK] token_create: direction={}, asset_id={}", tc["direction"], tc["asset_id"]);
+    println!(
+        "  [OK] token_create: direction={}, asset_id={}",
+        tc["direction"], tc["asset_id"]
+    );
 
     Ok(())
 }
@@ -1067,11 +1218,9 @@ async fn activity_reverse_received_appears() -> anyhow::Result<()> {
         &meta,
         &ctx.node_wallet,
         2,
-        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(sign_tx_inputs(
-            &sender,
-            &tx,
-            &meta.network_id,
-        )))),
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(
+            sign_tx_inputs(&sender, &tx, &meta.network_id),
+        ))),
     );
     let tx_block_id = wb.id.clone();
     println!("  Forged TxUtxo block: {tx_block_id}");
@@ -1086,10 +1235,18 @@ async fn activity_reverse_received_appears() -> anyhow::Result<()> {
         "block_id": tx_block_id,
         "reason": "fraudulent transaction",
     });
-    let (status, reverse_json) =
-        post_json_admin(&ctx.app, "/admin/compliance/reverse", ADMIN_TOKEN, reverse_body).await;
+    let (status, reverse_json) = post_json_admin(
+        &ctx.app,
+        "/admin/compliance/reverse",
+        ADMIN_TOKEN,
+        reverse_body,
+    )
+    .await;
     print_api("REVERSE", status, &reverse_json);
-    assert!(status.is_success(), "reverse failed: {status} body={reverse_json}");
+    assert!(
+        status.is_success(),
+        "reverse failed: {status} body={reverse_json}"
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -1098,10 +1255,15 @@ async fn activity_reverse_received_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("REVERSE_RECEIVED_SENDER", &sender_addr, &json);
 
-    assert!(status.is_success(), "sender activity failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "sender activity failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
-    let reverse_item = items.iter().find(|i| i["activity_type"] == "reverse_received");
+    let reverse_item = items
+        .iter()
+        .find(|i| i["activity_type"] == "reverse_received");
     assert!(
         reverse_item.is_some(),
         "expected 'reverse_received' for sender, items={json}"
@@ -1165,11 +1327,17 @@ async fn activity_nft_mint_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("NFT_MINT", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items should be an array");
 
     let nft_item = items.iter().find(|i| i["activity_type"] == "nft_mint");
-    assert!(nft_item.is_some(), "expected 'nft_mint' in activity, items={json}");
+    assert!(
+        nft_item.is_some(),
+        "expected 'nft_mint' in activity, items={json}"
+    );
 
     let nm = nft_item.unwrap();
     assert_eq!(nm["direction"], "in");
@@ -1250,13 +1418,21 @@ async fn activity_nft_transfer_in_out() -> anyhow::Result<()> {
 
     assert!(status.is_success());
     let items = json["items"].as_array().expect("items");
-    let nft_out = items.iter().find(|i| i["activity_type"] == "nft_transfer_out");
-    assert!(nft_out.is_some(), "expected 'nft_transfer_out' for sender, items={json}");
+    let nft_out = items
+        .iter()
+        .find(|i| i["activity_type"] == "nft_transfer_out");
+    assert!(
+        nft_out.is_some(),
+        "expected 'nft_transfer_out' for sender, items={json}"
+    );
 
     let no = nft_out.unwrap();
     assert_eq!(no["direction"], "out");
     assert_eq!(no["counterparty"], receiver_addr);
-    println!("  [OK] nft_transfer_out: direction={}, counterparty={}", no["direction"], no["counterparty"]);
+    println!(
+        "  [OK] nft_transfer_out: direction={}, counterparty={}",
+        no["direction"], no["counterparty"]
+    );
 
     // Receiver should see nft_transfer_in
     let path = format!("/v1/wallet/{}/activity", receiver_addr);
@@ -1265,13 +1441,21 @@ async fn activity_nft_transfer_in_out() -> anyhow::Result<()> {
 
     assert!(status.is_success());
     let items = json["items"].as_array().expect("items");
-    let nft_in = items.iter().find(|i| i["activity_type"] == "nft_transfer_in");
-    assert!(nft_in.is_some(), "expected 'nft_transfer_in' for receiver, items={json}");
+    let nft_in = items
+        .iter()
+        .find(|i| i["activity_type"] == "nft_transfer_in");
+    assert!(
+        nft_in.is_some(),
+        "expected 'nft_transfer_in' for receiver, items={json}"
+    );
 
     let ni = nft_in.unwrap();
     assert_eq!(ni["direction"], "in");
     assert_eq!(ni["counterparty"], sender_addr);
-    println!("  [OK] nft_transfer_in: direction={}, counterparty={}", ni["direction"], ni["counterparty"]);
+    println!(
+        "  [OK] nft_transfer_in: direction={}, counterparty={}",
+        ni["direction"], ni["counterparty"]
+    );
 
     Ok(())
 }
@@ -1339,7 +1523,10 @@ async fn activity_nft_burn_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("NFT_BURN", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items");
 
     let has_mint = items.iter().any(|i| i["activity_type"] == "nft_mint");
@@ -1347,7 +1534,10 @@ async fn activity_nft_burn_appears() -> anyhow::Result<()> {
     assert!(has_mint, "expected 'nft_mint' in activity, items={json}");
     assert!(has_burn, "expected 'nft_burn' in activity, items={json}");
 
-    let burn = items.iter().find(|i| i["activity_type"] == "nft_burn").unwrap();
+    let burn = items
+        .iter()
+        .find(|i| i["activity_type"] == "nft_burn")
+        .unwrap();
     assert_eq!(burn["direction"], "out");
     println!("  [OK] nft_burn: direction={}", burn["direction"]);
 
@@ -1419,11 +1609,17 @@ async fn activity_nft_use_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("NFT_USE", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items");
 
     let use_item = items.iter().find(|i| i["activity_type"] == "nft_use");
-    assert!(use_item.is_some(), "expected 'nft_use' in activity, items={json}");
+    assert!(
+        use_item.is_some(),
+        "expected 'nft_use' in activity, items={json}"
+    );
 
     let nu = use_item.unwrap();
     assert_eq!(nu["direction"], "info");
@@ -1454,9 +1650,17 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
 
     // BridgeLock requires actual UTXO inputs. Mint first to node_wallet.
     let node_addr = ctx.node_wallet.get_address(hrp);
-    let (inputs, _) = mint_to_wallet_and_get_inputs(&ctx, &Wallet::from_seed(&[7u8; 32], None).unwrap(), "100.00").await?;
+    let (inputs, _) = mint_to_wallet_and_get_inputs(
+        &ctx,
+        &Wallet::from_seed(&[7u8; 32], None).unwrap(),
+        "100.00",
+    )
+    .await?;
     let u = &inputs[0];
-    println!("  Minted 100.00 for bridge lock, UTXO: {}#{}", u.id.txid, u.id.index);
+    println!(
+        "  Minted 100.00 for bridge lock, UTXO: {}#{}",
+        u.id.txid, u.id.index
+    );
 
     // Force UTXO persistence
     {
@@ -1467,6 +1671,19 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
         };
         ctx.store.utxo_apply_tx_atomic(&ua).await?;
     }
+
+    // Depuis 0.35.0 A4, la destination d'un `BridgeLock` doit être un autre
+    // ledger interne enregistré : le test câble un registre qui connaît
+    // `side-ledger` (sans registre, le consensus refuse le lock).
+    ctx.srv.adapter_arc().set_bridge_resolver(
+        std::sync::Arc::new(FixedBridgeResolver(pms_interface::BridgeLockInfo {
+            amount: "100.00".to_string(),
+            asset_id: None,
+            dest_ledger_id: "side-ledger".to_string(),
+            dest_address: addr.clone(),
+        })),
+        "main".to_string(),
+    );
 
     let tips = get_tips(&ctx).await;
 
@@ -1481,6 +1698,7 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
         asset_id: None,
         dest_ledger_id: "side-ledger".to_string(),
         dest_address: addr.clone(),
+        change: vec![],
     };
 
     let wb = forge_signed_wire_block_for_test(
@@ -1501,11 +1719,19 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("BRIDGE_LOCK_IN", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items");
 
-    let lock_item = items.iter().find(|i| i["activity_type"] == "bridge_lock_in");
-    assert!(lock_item.is_some(), "expected 'bridge_lock_in' in activity, items={json}");
+    let lock_item = items
+        .iter()
+        .find(|i| i["activity_type"] == "bridge_lock_in");
+    assert!(
+        lock_item.is_some(),
+        "expected 'bridge_lock_in' in activity, items={json}"
+    );
 
     let bl = lock_item.unwrap();
     assert_eq!(bl["direction"], "in");
@@ -1537,6 +1763,11 @@ impl pms_interface::BridgeLockResolver for FixedBridgeResolver {
         _lock_block_id: &str,
     ) -> anyhow::Result<Option<pms_interface::BridgeLockInfo>> {
         Ok(Some(self.0.clone()))
+    }
+
+    /// La seule destination connue de ce resolver de test est celle de son lock.
+    fn is_internal_bridge_destination(&self, from_ledger_id: &str, dest_ledger_id: &str) -> bool {
+        from_ledger_id != dest_ledger_id && dest_ledger_id == self.0.dest_ledger_id
     }
 }
 
@@ -1592,16 +1823,25 @@ async fn activity_bridge_mint_appears() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("BRIDGE_MINT", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
     let items = json["items"].as_array().expect("items");
 
     let mint_item = items.iter().find(|i| i["activity_type"] == "bridge_mint");
-    assert!(mint_item.is_some(), "expected 'bridge_mint' in activity, items={json}");
+    assert!(
+        mint_item.is_some(),
+        "expected 'bridge_mint' in activity, items={json}"
+    );
 
     let bm = mint_item.unwrap();
     assert_eq!(bm["direction"], "in");
     assert_eq!(bm["amount"], "100.00");
-    println!("  [OK] bridge_mint: direction={}, amount={}", bm["direction"], bm["amount"]);
+    println!(
+        "  [OK] bridge_mint: direction={}, amount={}",
+        bm["direction"], bm["amount"]
+    );
 
     Ok(())
 }
@@ -1631,8 +1871,13 @@ async fn activity_type_filter_works() -> anyhow::Result<()> {
         "address": addr,
         "reason": "test filter",
     });
-    let (status, json) =
-        post_json_admin(&ctx.app, "/admin/compliance/freeze", ADMIN_TOKEN, freeze_body).await;
+    let (status, json) = post_json_admin(
+        &ctx.app,
+        "/admin/compliance/freeze",
+        ADMIN_TOKEN,
+        freeze_body,
+    )
+    .await;
     print_api("FREEZE (setup)", status, &json);
     assert!(status.is_success());
 
@@ -1644,7 +1889,11 @@ async fn activity_type_filter_works() -> anyhow::Result<()> {
     print_activity("NO_FILTER", &addr, &json);
 
     let items = json["items"].as_array().unwrap();
-    assert!(items.len() >= 2, "expected at least 2 items without filter, got {}", items.len());
+    assert!(
+        items.len() >= 2,
+        "expected at least 2 items without filter, got {}",
+        items.len()
+    );
 
     // Filter by mint only
     let path = format!("/v1/wallet/{}/activity?type=mint", addr);
@@ -1670,7 +1919,10 @@ async fn activity_type_filter_works() -> anyhow::Result<()> {
         "expected only 'freeze' with type=freeze filter, items={json}"
     );
     assert!(!items.is_empty(), "expected at least 1 freeze item");
-    println!("  [OK] type=freeze filter: {} items, all freeze", items.len());
+    println!(
+        "  [OK] type=freeze filter: {} items, all freeze",
+        items.len()
+    );
 
     Ok(())
 }
@@ -1694,10 +1946,17 @@ async fn activity_empty_for_unknown_address() -> anyhow::Result<()> {
     let (status, json) = get_json(&ctx.app, &path).await;
     print_activity("EMPTY", &addr, &json);
 
-    assert!(status.is_success(), "activity query failed: {status} body={json}");
+    assert!(
+        status.is_success(),
+        "activity query failed: {status} body={json}"
+    );
 
     let items = json["items"].as_array().expect("items should be an array");
-    assert!(items.is_empty(), "expected empty items for unknown address, got {}", items.len());
+    assert!(
+        items.is_empty(),
+        "expected empty items for unknown address, got {}",
+        items.len()
+    );
     assert_eq!(json["count"], 0);
     assert_eq!(json["has_more"], false);
 

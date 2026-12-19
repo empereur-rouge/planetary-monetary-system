@@ -4,7 +4,9 @@
 //! Les résultats sont des refunds à accumuler via le trait [`RefundSink`](crate::listener::RefundSink).
 
 use pms_storage::{ContractStorage, InMemoryContractStore};
-use pms_types_contract::{Contract, ContractAction, ContractTrigger, MintFormula, TransferFeeFormula};
+use pms_types_contract::{
+    Contract, ContractAction, ContractTrigger, MintFormula, TransferFeeFormula,
+};
 use pms_types_nft::NftMetadata;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -70,7 +72,8 @@ pub fn evaluate_transfer(
     if contracts.is_empty() {
         tracing::debug!(
             "ContractEngine: no transfer contracts for asset={:?} on ledger={}",
-            asset_id, ledger_id,
+            asset_id,
+            ledger_id,
         );
         return vec![];
     }
@@ -88,10 +91,7 @@ pub fn evaluate_transfer(
     for contract in &contracts {
         for action in &contract.actions {
             match action {
-                ContractAction::TransferFee {
-                    formula,
-                    splits,
-                } => {
+                ContractAction::TransferFee { formula, splits } => {
                     match evaluate_transfer_formula(formula, transfer_amount) {
                         Ok(total_fee) => {
                             if total_fee > Decimal::ZERO && !splits.is_empty() {
@@ -103,10 +103,9 @@ pub fn evaluate_transfer(
 
                                 for (i, split) in splits.iter().enumerate() {
                                     let split_amount = if i < last_idx {
-                                        let a = (total_fee
-                                            * Decimal::from(split.share_bps)
+                                        let a = (total_fee * Decimal::from(split.share_bps)
                                             / Decimal::from(10_000u32))
-                                            .round_dp(8);
+                                        .round_dp(8);
                                         distributed += a;
                                         a
                                     } else {
@@ -215,6 +214,16 @@ pub fn evaluate_nft_burn(
         for action in &contract.actions {
             match action {
                 ContractAction::AccumulateRefund { asset_id, formula } => {
+                    // 0.35.0 A3 — un refund en PMS natif minterait du PMS hors
+                    // budget. Interdit à l'enregistrement depuis l'audit B2 ; un
+                    // contrat enregistré AVANT ce correctif n'est plus honoré.
+                    if asset_id.is_none() {
+                        tracing::warn!(
+                            "ContractEngine: contract '{}' declares a native PMS refund — skipped",
+                            contract.name
+                        );
+                        continue;
+                    }
                     match evaluate_formula(formula, token_count, nft_metadata) {
                         Ok(amount) => {
                             if amount > Decimal::ZERO {
@@ -388,9 +397,7 @@ fn evaluate_formula(
             if *divisor == 0 {
                 anyhow::bail!("AttributeFormula: divisor is zero");
             }
-            let extra_json = metadata
-                .and_then(|m| m.extra.as_deref())
-                .unwrap_or("{}");
+            let extra_json = metadata.and_then(|m| m.extra.as_deref()).unwrap_or("{}");
 
             let extra: serde_json::Value = serde_json::from_str(extra_json)
                 .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
@@ -644,15 +651,11 @@ pub fn simulate_contract(
             asset_id,
             transfer_amount,
         } => {
-            let amount = Decimal::from_str(transfer_amount)
-                .map_err(|e| anyhow::anyhow!("Invalid transfer_amount '{}': {}", transfer_amount, e))?;
+            let amount = Decimal::from_str(transfer_amount).map_err(|e| {
+                anyhow::anyhow!("Invalid transfer_amount '{}': {}", transfer_amount, e)
+            })?;
 
-            let all_results = evaluate_transfer(
-                &ephemeral,
-                ledger_id,
-                asset_id.as_deref(),
-                amount,
-            );
+            let all_results = evaluate_transfer(&ephemeral, ledger_id, asset_id.as_deref(), amount);
             transfer_fee_results = all_results
                 .into_iter()
                 .filter(|r| r.contract_id == candidate.contract_id)
@@ -664,9 +667,8 @@ pub fn simulate_contract(
             asset_id,
             burn_amount,
         } => {
-            let amount = Decimal::from_str(burn_amount).map_err(|e| {
-                anyhow::anyhow!("Invalid burn_amount '{}': {}", burn_amount, e)
-            })?;
+            let amount = Decimal::from_str(burn_amount)
+                .map_err(|e| anyhow::anyhow!("Invalid burn_amount '{}': {}", burn_amount, e))?;
             // burner_address est sans importance en dry-run (on montre juste le
             // montant de PMS qui serait minté).
             let all_results =
@@ -705,7 +707,13 @@ pub fn simulate_contract(
                 metadata.as_ref(),
                 *token_count,
             );
-            dedup_existing_matches(&orig_results.iter().map(|r| (&r.contract_id, &r.contract_name)).collect::<Vec<_>>(), &existing_contracts)
+            dedup_existing_matches(
+                &orig_results
+                    .iter()
+                    .map(|r| (&r.contract_id, &r.contract_name))
+                    .collect::<Vec<_>>(),
+                &existing_contracts,
+            )
         }
         SimulationEvent::Transfer {
             ledger_id,
@@ -714,13 +722,15 @@ pub fn simulate_contract(
         } => {
             // Parsing already validated above
             if let Ok(amount) = Decimal::from_str(transfer_amount) {
-                let orig_results = evaluate_transfer(
-                    existing_store,
-                    ledger_id,
-                    asset_id.as_deref(),
-                    amount,
-                );
-                dedup_existing_matches(&orig_results.iter().map(|r| (&r.contract_id, &r.contract_name)).collect::<Vec<_>>(), &existing_contracts)
+                let orig_results =
+                    evaluate_transfer(existing_store, ledger_id, asset_id.as_deref(), amount);
+                dedup_existing_matches(
+                    &orig_results
+                        .iter()
+                        .map(|r| (&r.contract_id, &r.contract_name))
+                        .collect::<Vec<_>>(),
+                    &existing_contracts,
+                )
             } else {
                 vec![]
             }
@@ -766,7 +776,10 @@ fn dedup_existing_matches(
 
     for (contract_id, _) in result_ids {
         if seen.insert(contract_id.as_str()) {
-            if let Some(c) = existing_contracts.iter().find(|c| &c.contract_id == *contract_id) {
+            if let Some(c) = existing_contracts
+                .iter()
+                .find(|c| &c.contract_id == *contract_id)
+            {
                 matches.push(ExistingContractMatch {
                     contract_id: c.contract_id.clone(),
                     contract_name: c.name.clone(),
@@ -794,7 +807,7 @@ mod tests {
                 nft_type: Some("cube".into()),
             },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,
@@ -805,19 +818,40 @@ mod tests {
         }
     }
 
+    /// 0.35.0 A3 — un contrat de refund en PMS natif enregistré AVANT le
+    /// correctif B2 (donc présent en base) n'est plus honoré : il minterait du
+    /// PMS hors de tout budget d'émission.
+    #[test]
+    fn legacy_native_refund_contract_is_not_honored() {
+        let store = InMemoryContractStore::new();
+        let mut legacy = make_cube_contract(ContractScope::Global);
+        legacy.actions = vec![ContractAction::AccumulateRefund {
+            asset_id: None,
+            formula: MintFormula::FixedRate {
+                rate_numerator: 1,
+                rate_denominator: 10,
+            },
+        }];
+        store.put_contract(&legacy).unwrap();
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 5);
+        println!("legacy native refund contract → {} result(s)", results.len());
+        assert!(results.is_empty(), "no native refund may be produced, got {results:?}");
+    }
+
     #[test]
     fn test_fixed_rate_single_burn() {
         let store = InMemoryContractStore::new();
-        store.put_contract(&make_cube_contract(ContractScope::Global)).unwrap();
+        store
+            .put_contract(&make_cube_contract(ContractScope::Global))
+            .unwrap();
 
-        let results =
-            evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
 
         println!("Results: {results:?}");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].refund_amount, Decimal::from_str("0.1").unwrap());
         assert_eq!(results[0].refund_address, "pms1alice");
-        assert!(results[0].asset_id.is_none()); // PMS natif
+        assert_eq!(results[0].asset_id.as_deref(), Some("edenite"));
         println!(
             "Single cube burn → {} PMS refund: OK",
             results[0].refund_amount
@@ -827,10 +861,11 @@ mod tests {
     #[test]
     fn test_fixed_rate_batch_burn() {
         let store = InMemoryContractStore::new();
-        store.put_contract(&make_cube_contract(ContractScope::Global)).unwrap();
+        store
+            .put_contract(&make_cube_contract(ContractScope::Global))
+            .unwrap();
 
-        let results =
-            evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 10);
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 10);
 
         println!("Results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -844,11 +879,12 @@ mod tests {
     #[test]
     fn test_no_matching_contract() {
         let store = InMemoryContractStore::new();
-        store.put_contract(&make_cube_contract(ContractScope::Global)).unwrap();
+        store
+            .put_contract(&make_cube_contract(ContractScope::Global))
+            .unwrap();
 
         // NFT type "ticket" → pas de match avec le contrat "cube"
-        let results =
-            evaluate_nft_burn(&store, "main", "pms1alice", Some("ticket"), None, 1);
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("ticket"), None, 1);
 
         println!("Results for 'ticket' type: {results:?}");
         assert!(results.is_empty());
@@ -862,8 +898,7 @@ mod tests {
         c.enabled = false;
         store.put_contract(&c).unwrap();
 
-        let results =
-            evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
 
         println!("Results with disabled contract: {results:?}");
         assert!(results.is_empty());
@@ -873,19 +908,19 @@ mod tests {
     #[test]
     fn test_scope_ledger_filter() {
         let store = InMemoryContractStore::new();
-        store.put_contract(&make_cube_contract(ContractScope::Ledger(vec![
-            "main".into(),
-        ]))).unwrap();
+        store
+            .put_contract(&make_cube_contract(ContractScope::Ledger(vec![
+                "main".into(),
+            ])))
+            .unwrap();
 
         // Match sur le bon ledger
-        let results =
-            evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
+        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
         assert_eq!(results.len(), 1);
         println!("Contract fires on matching ledger: OK");
 
         // Pas de match sur un autre ledger
-        let results =
-            evaluate_nft_burn(&store, "nft", "pms1alice", Some("cube"), None, 1);
+        let results = evaluate_nft_burn(&store, "nft", "pms1alice", Some("cube"), None, 1);
         assert!(results.is_empty());
         println!("Contract silent on non-matching ledger: OK");
     }
@@ -987,7 +1022,7 @@ mod tests {
             scope: ContractScope::Global,
             trigger: ContractTrigger::OnNftBurn { nft_type: None }, // Wildcard
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedAmount {
                     amount: "0.01".into(),
                 },
@@ -1010,10 +1045,7 @@ mod tests {
 
     // ─── Transfer fee tests ─────────────────────────────────────────────
 
-    fn make_transfer_fee_contract(
-        scope: ContractScope,
-        formula: TransferFeeFormula,
-    ) -> Contract {
+    fn make_transfer_fee_contract(scope: ContractScope, formula: TransferFeeFormula) -> Contract {
         Contract {
             contract_id: "eden-transfer-fee".into(),
             name: "eden-transfer-fee".into(),
@@ -1041,12 +1073,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(
-            &store,
-            "eden",
-            Some("edenite"),
-            Decimal::from(100),
-        );
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
 
         println!("Transfer fee results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -1070,20 +1097,12 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(
-            &store,
-            "eden",
-            Some("edenite"),
-            Decimal::from(100),
-        );
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
 
         println!("Fixed transfer fee results: {results:?}");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].fee_amount, Decimal::from_str("2.5").unwrap());
-        println!(
-            "Fixed 2.5 transfer fee → {}: OK",
-            results[0].fee_amount
-        );
+        println!("Fixed 2.5 transfer fee → {}: OK", results[0].fee_amount);
     }
 
     #[test]
@@ -1097,12 +1116,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(
-            &store,
-            "main",
-            None,
-            Decimal::from(100),
-        );
+        let results = evaluate_transfer(&store, "main", None, Decimal::from(100));
 
         println!("No matching contract results: {results:?}");
         assert!(results.is_empty());
@@ -1223,8 +1237,14 @@ mod tests {
             actions: vec![ContractAction::TransferFee {
                 formula: TransferFeeFormula::PercentageBps { rate_bps: 500 }, // 5%
                 splits: vec![
-                    TransferFeeSplit { address: "pms1creator".into(), share_bps: 6000 },  // 60%
-                    TransferFeeSplit { address: "pms1treasury".into(), share_bps: 4000 }, // 40%
+                    TransferFeeSplit {
+                        address: "pms1creator".into(),
+                        share_bps: 6000,
+                    }, // 60%
+                    TransferFeeSplit {
+                        address: "pms1treasury".into(),
+                        share_bps: 4000,
+                    }, // 40%
                 ],
             }],
             enabled: true,
@@ -1232,12 +1252,7 @@ mod tests {
         };
         store.put_contract(&contract).unwrap();
 
-        let results = evaluate_transfer(
-            &store,
-            "eden",
-            Some("edenite"),
-            Decimal::from(100),
-        );
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
 
         println!("Two-split results: {results:?}");
         assert_eq!(results.len(), 2);
@@ -1250,8 +1265,10 @@ mod tests {
         assert_eq!(results[1].fee_amount, Decimal::from(2));
         let total: Decimal = results.iter().map(|r| r.fee_amount).sum();
         assert_eq!(total, Decimal::from(5));
-        println!("60/40 split of 5 fee: {} + {} = {}: OK",
-            results[0].fee_amount, results[1].fee_amount, total);
+        println!(
+            "60/40 split of 5 fee: {} + {} = {}: OK",
+            results[0].fee_amount, results[1].fee_amount, total
+        );
     }
 
     #[test]
@@ -1265,9 +1282,18 @@ mod tests {
             actions: vec![ContractAction::TransferFee {
                 formula: TransferFeeFormula::PercentageBps { rate_bps: 1000 }, // 10%
                 splits: vec![
-                    TransferFeeSplit { address: "pms1a".into(), share_bps: 3333 },
-                    TransferFeeSplit { address: "pms1b".into(), share_bps: 3333 },
-                    TransferFeeSplit { address: "pms1c".into(), share_bps: 3334 },
+                    TransferFeeSplit {
+                        address: "pms1a".into(),
+                        share_bps: 3333,
+                    },
+                    TransferFeeSplit {
+                        address: "pms1b".into(),
+                        share_bps: 3333,
+                    },
+                    TransferFeeSplit {
+                        address: "pms1c".into(),
+                        share_bps: 3334,
+                    },
                 ],
             }],
             enabled: true,
@@ -1284,8 +1310,11 @@ mod tests {
         println!("Three-split results: {results:?}");
         assert_eq!(results.len(), 3);
         let total: Decimal = results.iter().map(|r| r.fee_amount).sum();
-        assert_eq!(total, Decimal::from_str("0.7").unwrap(),
-            "Dust-free: sum of splits must equal total fee exactly");
+        assert_eq!(
+            total,
+            Decimal::from_str("0.7").unwrap(),
+            "Dust-free: sum of splits must equal total fee exactly"
+        );
         println!("Three-way split of 0.7 fee is dust-free: {total}: OK");
     }
 
@@ -1299,12 +1328,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(
-            &store,
-            "eden",
-            Some("edenite"),
-            Decimal::from(100),
-        );
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
 
         println!("Single split (backward compat) results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -1347,9 +1371,15 @@ mod tests {
         assert!(result.match_reason.is_none());
         assert_eq!(result.transfer_fee_results.len(), 1);
         assert_eq!(result.transfer_fee_results[0].fee_amount, Decimal::from(5));
-        assert_eq!(result.transfer_fee_results[0].beneficiary_address, "pms1creator");
+        assert_eq!(
+            result.transfer_fee_results[0].beneficiary_address,
+            "pms1creator"
+        );
         assert!(result.existing_contract_matches.is_empty());
-        println!("Simulate 5% transfer fee on 100 EDN → {} fee: OK", result.transfer_fee_results[0].fee_amount);
+        println!(
+            "Simulate 5% transfer fee on 100 EDN → {} fee: OK",
+            result.transfer_fee_results[0].fee_amount
+        );
     }
 
     #[test]
@@ -1359,9 +1389,11 @@ mod tests {
             contract_id: "sim-cube-burn".into(),
             name: "cube-burn-pms".into(),
             scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn { nft_type: Some("cube".into()) },
+            trigger: ContractTrigger::OnNftBurn {
+                nft_type: Some("cube".into()),
+            },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,
@@ -1384,9 +1416,15 @@ mod tests {
 
         assert!(result.matched);
         assert_eq!(result.burn_results.len(), 1);
-        assert_eq!(result.burn_results[0].refund_amount, Decimal::from_str("0.3").unwrap());
+        assert_eq!(
+            result.burn_results[0].refund_amount,
+            Decimal::from_str("0.3").unwrap()
+        );
         assert_eq!(result.burn_results[0].refund_address, "pms1alice");
-        println!("Simulate 3 cube burn → {} PMS refund: OK", result.burn_results[0].refund_amount);
+        println!(
+            "Simulate 3 cube burn → {} PMS refund: OK",
+            result.burn_results[0].refund_amount
+        );
     }
 
     #[test]
@@ -1442,7 +1480,10 @@ mod tests {
         assert_eq!(result.transfer_fee_results[0].fee_amount, Decimal::from(2));
         // Existing contract also matches
         assert_eq!(result.existing_contract_matches.len(), 1);
-        assert_eq!(result.existing_contract_matches[0].contract_id, "existing-eden-fee");
+        assert_eq!(
+            result.existing_contract_matches[0].contract_id,
+            "existing-eden-fee"
+        );
         assert_eq!(result.existing_contract_matches[0].version, 2);
         println!(
             "Candidate fee: {}, existing matches: {}: OK",
@@ -1493,9 +1534,11 @@ mod tests {
             contract_id: "burn-contract".into(),
             name: "burn-contract".into(),
             scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn { nft_type: Some("cube".into()) },
+            trigger: ContractTrigger::OnNftBurn {
+                nft_type: Some("cube".into()),
+            },
             actions: vec![ContractAction::AccumulateRefund {
-                asset_id: None,
+                asset_id: Some("edenite".into()),
                 formula: MintFormula::FixedRate {
                     rate_numerator: 1,
                     rate_denominator: 10,
@@ -1549,7 +1592,10 @@ mod tests {
         let result = simulate_contract(&store, &candidate, &event).unwrap();
         println!("TokenBurn (MintNative) simulation result: {result:?}");
 
-        assert!(result.matched, "OnTokenBurn{{edenite}} matches the edenite burn");
+        assert!(
+            result.matched,
+            "OnTokenBurn{{edenite}} matches the edenite burn"
+        );
         assert_eq!(
             result.burn_results.len(),
             1,
@@ -1581,14 +1627,13 @@ mod tests {
             contract_id: "attr-burn".into(),
             name: "edenite-formula".into(),
             scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn { nft_type: Some("cube".into()) },
+            trigger: ContractTrigger::OnNftBurn {
+                nft_type: Some("cube".into()),
+            },
             actions: vec![ContractAction::AccumulateRefund {
                 asset_id: Some("edenite".into()),
                 formula: MintFormula::AttributeFormula {
-                    attribute_names: vec![
-                        "attributes.weight".into(),
-                        "attributes.size".into(),
-                    ],
+                    attribute_names: vec!["attributes.weight".into(), "attributes.size".into()],
                     divisor: 1_000,
                 },
             }],

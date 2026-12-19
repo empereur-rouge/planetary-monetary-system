@@ -1,12 +1,18 @@
 // pms-server/src/api/routes — Router construction (ledger-scoped, admin, full API).
 
 use super::ledger_dispatch::dynamic_ledger_handler;
-use super::middleware::{require_admin_token, require_api_key, require_local_or_admin, require_writable, track_latency};
-use super::state::{sync_all_dag_size_metrics, sync_dag_size_metric, sync_dag_size_metric_for, AppState};
+use super::read_gate::{OwnerSubject, ReadClass, closed_loop_read_gate};
+use super::middleware::{
+    reject_when_restricted, require_admin_token, require_api_key, require_local_or_admin,
+    require_writable, track_latency,
+};
+use super::state::{
+    AppState, sync_all_dag_size_metrics, sync_dag_size_metric, sync_dag_size_metric_for,
+};
 use crate::admin::{
-    admin_compact, admin_get_config, admin_ping, admin_purge_activity,
-    admin_purge_compliance_log, admin_rebuild_tips, admin_reindex_activity,
-    admin_reindex_activity_items, admin_rocksdb_stats, admin_update_config,
+    admin_compact, admin_get_config, admin_ping, admin_purge_activity, admin_purge_compliance_log,
+    admin_rebuild_tips, admin_reindex_activity, admin_reindex_activity_items, admin_rocksdb_stats,
+    admin_update_config,
 };
 use crate::api_fn::activity::{
     get_wallet_activity, stream_multi_address_activity, stream_wallet_activity,
@@ -21,15 +27,12 @@ use crate::api_fn::compliance::{
     admin_shadow_balance, admin_unfreeze,
 };
 use crate::api_fn::contracts::{
-    get_contract, list_contracts, register_contract, simulate_contract_handler,
-    toggle_contract, update_contract,
+    get_contract, list_contracts, register_contract, simulate_contract_handler, toggle_contract,
+    update_contract,
 };
 use crate::api_fn::coordinator::get_coordinator_info;
-use crate::api_fn::gas_pool::{admin_gas_pool_deposit, admin_gas_pool_withdraw, get_gas_pool};
-use crate::api_fn::version::get_version;
 use crate::api_fn::dag::{get_dag_status, get_tips};
 use crate::api_fn::estimate_fee::estimate_fee;
-use crate::api_fn::transaction_lookup::get_transaction_by_block_id;
 use crate::api_fn::history::{get_encrypted_history, get_plain_history, get_wallet_history};
 use crate::api_fn::ledger::{
     admin_create_ledger, admin_get_ledger, admin_list_ledgers, list_ledgers,
@@ -45,6 +48,8 @@ use crate::api_fn::stream_blocks::stream_blocks;
 use crate::api_fn::supply::get_circulating_supply;
 use crate::api_fn::token::{admin_create_token, admin_mint_token, get_token, list_tokens};
 use crate::api_fn::transaction::{prepare_tx, wallet_send_tx};
+use crate::api_fn::transaction_lookup::get_transaction_by_block_id;
+use crate::api_fn::version::get_version;
 use crate::api_fn::wallet::{balance_by_address, wallet_balance};
 use crate::api_fn::wallet_factory::{
     faucet_mint, wallet_canonical_address, wallet_create, wallet_restore_mnemonic,
@@ -56,13 +61,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{
-    Router,
-    middleware,
+    Router, middleware,
     routing::{any, get, post},
 };
+use governor::middleware::NoOpMiddleware;
 use pms_config::Settings;
 use serde_json::json;
-use governor::middleware::NoOpMiddleware;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -91,7 +95,30 @@ use tower_http::{
 ///   - **auth_write** — endpoints qui produisent des blocs (submit/block, tx/send, send-simple,
 ///     nft/mint, nft/burn*). Gated derrière `require_writable` en plus de l'API key, donc ils
 ///     renvoient 503 quand le resource guard a armé le read-only mode.
-pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState>, Router<AppState>) {
+///
+/// **Mode restreint (protocole 2.10)** : les routes qui exigent une clé privée
+/// dans le corps de requête sont regroupées dans `custodial_read` /
+/// `custodial_write` et portent le layer [`reject_when_restricted`]. Le layer est
+/// posé ICI, une seule fois, plutôt que par chaque appelant — deux applications
+/// manuscrites finiraient par diverger, et c'est précisément la classe de bug
+/// dont le durcissement v0.30.1 a déjà tiré les leçons (`/v1/register` anonyme,
+/// `/internal/*` mergé dans le routeur public). D'où le paramètre `state`.
+///
+/// Les routes à autorisation **duale** (clé privée OU signature détachée —
+/// `/v1/royalty/update`, `/v1/sponsor/{policy,allowlist,withdraw}`,
+/// `/v1/{sft,tokens}/mint`) restent OUVERTES : les fermer casserait leur voie
+/// non-custodiale, qui est justement celle qu'on veut. C'est
+/// `resolve_authorization` qui y refuse la branche « clé privée » en mode
+/// restreint — un chokepoint unique pour les six.
+///
+/// **Profil `closed_loop` (0.35.0 A5)** : chaque route de lecture reçoit ici sa
+/// [`ReadClass`] (clé API, registre brut `ledger_read`, ou preuve du
+/// propriétaire de l'adresse) via [`gate`] ; seules la gouvernance
+/// (`pending`/`history`) et les accepteurs restent publics. Posé ICI pour que
+/// `/l/{id}/*` hérite exactement des mêmes classes. Voir `read_gate`.
+pub(super) fn build_ledger_scoped_routes(
+    state: &AppState,
+) -> (Router<AppState>, Router<AppState>, Router<AppState>) {
     // Endpoint: /submit/block (Main ingestion) — produces blocks, write-gated
     let submit = Router::new().route("/submit/block", post(submit_block));
 
@@ -106,14 +133,55 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
     // custodial-by-design key-derivation helpers; restricting them to the
     // operator credential shrinks the surface where a long-term user secret
     // crosses the trust boundary (TLS-terminating gateway, server logs).
+    // Données d'UNE adresse (solde, UTXOs choisis par le brouillon de tx) :
+    // sous `closed_loop`, preuve du propriétaire ou clé `ledger_read` (A5).
+    let owner_bech32_body = gate(
+        Router::new()
+            .route("/wallet/balance", post(wallet_balance))
+            .route("/wallet/history", post(get_wallet_history)),
+        state,
+        ReadClass::Owner(OwnerSubject::BodyFields(&["bech32_addr"])),
+    );
+    let owner_balance_body = gate(
+        Router::new().route("/v1/balance", post(balance_by_address)),
+        state,
+        ReadClass::Owner(OwnerSubject::BodyFields(&["address", "public_key_hex"])),
+    );
+    // Le brouillon renvoie les UTXOs de l'expéditeur : c'est une lecture de
+    // ses avoirs, gardée comme telle.
+    let owner_prepare_body = gate(
+        Router::new().route("/v1/tx/prepare", post(prepare_tx)),
+        state,
+        ReadClass::Owner(OwnerSubject::BodyFields(&["from"])),
+    );
     let wallet_read = Router::new()
-        .route("/wallet/balance", post(wallet_balance))
-        .route("/wallet/history", post(get_wallet_history))
-        .route("/v1/balance", post(balance_by_address))
-        .route("/v1/tx/prepare", post(prepare_tx))
         // Royalty change — returns the canonical message the CURRENT beneficiary
         // must sign to authorize a change (no block; non-custodial signing path).
-        .route("/v1/royalty/prepare", post(crate::api_fn::market::royalty_prepare))
+        .route(
+            "/v1/royalty/prepare",
+            post(crate::api_fn::market::royalty_prepare),
+        )
+        // Politique de transfert par actif (2.10 P4) — voie NON-CUSTODIALE
+        // exclusive : graver la nature d'un actif de façon irréversible ne
+        // doit pas pouvoir se faire en confiant une clé au serveur.
+        .route(
+            "/v1/asset/transfer-policy/prepare",
+            post(crate::api_fn::acceptors::transfer_policy_prepare),
+        )
+        // Sponsor policy change (protocole 2.9) — returns the canonical message
+        // the asset CREATOR must sign (no block; non-custodial signing path).
+        .route(
+            "/v1/sponsor/policy/prepare",
+            post(crate::api_fn::sponsor::sponsor_policy_prepare),
+        )
+        .route(
+            "/v1/sponsor/withdraw/prepare",
+            post(crate::api_fn::sponsor::sponsor_withdraw_prepare),
+        )
+        .route(
+            "/v1/sponsor/allowlist/prepare",
+            post(crate::api_fn::sponsor::sponsor_allowlist_prepare),
+        )
         // Custodial mint prepare (protocole 2.8) — returns the message + nonce the
         // mint_authority must sign (no block; non-custodial signing path).
         .route(
@@ -123,7 +191,14 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route(
             "/v1/tokens/mint/prepare",
             post(crate::api_fn::custodial::custodial_mint_prepare),
-        )
+        );
+
+    // ── Surface CUSTODIALE en lecture (protocole 2.10) ──────────────────────
+    // Ces deux routes ne produisent pas de bloc, mais font transiter un secret :
+    // `create` GÉNÈRE la clé privée et la renvoie ; `canonical-address` en reçoit
+    // une. Elles restent donc dans le bucket read (pas de gating read-only, elles
+    // n'écrivent rien) mais tombent en mode restreint.
+    let custodial_read = Router::new()
         .route("/v1/wallet/create", post(wallet_create))
         // Canonical bech32m address from a private key (no secret in response).
         // Lets a client mint toward the exact form the node's spend paths derive,
@@ -135,7 +210,61 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
 
     // Write-producing wallet endpoints — gated.
     let wallet_write = Router::new()
+        // NON-custodial : la tx arrive DÉJÀ SIGNÉE (`unlocks` remplis), aucune
+        // clé ne transite. C'est le chemin nominal du SDK (`client.send()`) et
+        // il reste ouvert en mode restreint.
         .route("/wallet/tx/send", post(wallet_send_tx))
+        // Royalty change (protocole 2.7) — authorized by the CURRENT beneficiary's
+        // co-signature (no admin token). Produces a RoyaltyUpdate block.
+        .route(
+            "/v1/royalty/update",
+            post(crate::api_fn::market::royalty_update),
+        )
+        // Gravure de la politique de transfert (2.10 P4) — signature
+        // détachée du créateur uniquement, produit un bloc.
+        .route(
+            "/v1/asset/transfer-policy",
+            post(crate::api_fn::acceptors::set_transfer_policy),
+        )
+        // Sponsor policy change (protocole 2.9) — authorized by the asset
+        // CREATOR's signature (no admin token). Produces a SponsorPolicyUpdate
+        // block; the creator's signature is re-verified at consensus.
+        .route(
+            "/v1/sponsor/policy",
+            post(crate::api_fn::sponsor::sponsor_policy_update),
+        )
+        // Forge un bloc DAG ⇒ `admin_writable`, gated read-only.
+        .route(
+            "/v1/sponsor/allowlist",
+            post(crate::api_fn::sponsor::sponsor_allowlist_update),
+        )
+        // Retrait de la réserve (2.9) — autorisé par la SIGNATURE du `creator`,
+        // jamais par le token admin : c'est l'argent de celui qui a approvisionné.
+        .route(
+            "/v1/sponsor/withdraw",
+            post(crate::api_fn::sponsor::sponsor_withdraw),
+        )
+        // Mint custodial (protocole 2.8) — autorisation DUALE : clé du
+        // `mint_authority` OU signature détachée (`resolve_authorization`). La
+        // route reste ouverte en mode restreint ; c'est la branche « clé privée »
+        // qui y est refusée, pour ne pas casser la voie non-custodiale.
+        .route(
+            "/v1/sft/mint",
+            post(crate::api_fn::custodial::custodial_mint),
+        )
+        .route(
+            "/v1/tokens/mint",
+            post(crate::api_fn::custodial::custodial_mint),
+        );
+
+    // ── Surface CUSTODIALE en écriture (protocole 2.10) ─────────────────────
+    // Chacune de ces routes exige une clé privée dans le corps : le champ est un
+    // `String`, pas un `Option<String>`, donc il n'existe AUCUNE voie alternative
+    // (cf. [[trust-model]] « famille 1 »). Les fermer ne retire donc aucune
+    // fonctionnalité qui ne soit pas déjà atteignable autrement — `send-simple`
+    // se remplace par `/v1/tx/prepare` + `/wallet/tx/send`, déjà implémenté
+    // côté SDK.
+    let custodial_write = Router::new()
         .route("/v1/wallet/send-simple", post(wallet_send_simple))
         // Token burn (plan §3.1, voie B) — destroys tokens, reduces supply,
         // fires OnTokenBurn contracts.
@@ -143,23 +272,20 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/wallet/token/burn",
             post(crate::api_fn::token_burn::wallet_burn_token),
         )
-        // Marketplace settlement (protocole 2.7) — atomic sale/resale with
-        // consensus-enforced resale royalty (any token, any ledger, royalty in
-        // the payment asset). Produces one Coordinator-signed MarketSettle block.
+        // Marketplace settlement (protocole 2.7) — exige les DEUX clés privées
+        // (vendeur ET acheteur) dans la même requête.
         .route(
             "/v1/market/settle",
             post(crate::api_fn::market::market_settle),
         )
-        // Royalty change (protocole 2.7) — authorized by the CURRENT beneficiary's
-        // co-signature (no admin token). Produces a RoyaltyUpdate block.
+        // Approvisionnement de la réserve (2.9) — `depositor_private_key_b64`
+        // obligatoire.
         .route(
-            "/v1/royalty/update",
-            post(crate::api_fn::market::royalty_update),
+            "/v1/sponsor/deposit",
+            post(crate::api_fn::sponsor::sponsor_deposit),
         )
-        // Custodial provisioning (protocole 2.8) — create + mint token/SFT
-        // authorized by the CREATOR's / mint_authority's key (NO admin token).
-        // creator = mint_authority = derived address; mint bounded by max_supply,
-        // signature + cap + anti-replay re-verified at consensus.
+        // Custodial provisioning (protocole 2.8) — `creator_private_key_b64`
+        // obligatoire à la CRÉATION (le mint, lui, est dual : cf. wallet_write).
         .route(
             "/v1/sft/classes",
             post(crate::api_fn::custodial::create_sft_class_custodial),
@@ -168,12 +294,14 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             "/v1/tokens/create",
             post(crate::api_fn::custodial::create_token_custodial),
         )
-        .route("/v1/sft/mint", post(crate::api_fn::custodial::custodial_mint))
-        .route(
-            "/v1/tokens/mint",
-            post(crate::api_fn::custodial::custodial_mint),
-        );
+        // NFT burn « simple » — `private_key_b64` obligatoire. `/v1/nft/burn`
+        // (non-simple) reste ouvert.
+        .route("/v1/nft/burn-simple", post(burn_nft_simple))
+        .route("/v1/nft/burn-batch-simple", post(burn_nft_batch_simple));
 
+    // Registre brut (A5) : derniers blocs, historique global. Sous
+    // `closed_loop`, opérateur seulement — c'est ce qui garde un `MarketSettle`
+    // hors de vue des tiers.
     let blocks = Router::new().route("/blocks/stream", get(stream_blocks));
 
     let supply = Router::new()
@@ -184,16 +312,6 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
             get(crate::api_fn::reserves::get_latest_reserves),
         )
         .route("/v1/fee_pool", get(get_fee_pool_status))
-        // Gouvernance (plan §4) — PUBLIC : l'annonce des changements timelockés
-        // (droit de sortie informée) + l'historique enacted/cancelled.
-        .route(
-            "/v1/governance/pending",
-            get(crate::api_fn::governance::list_pending),
-        )
-        .route(
-            "/v1/governance/history",
-            get(crate::api_fn::governance::list_history),
-        )
         // Journal d'audit : TOUS les blocs DAG de gouvernance (proposal/enact/cancel).
         .route(
             "/v1/governance/blocks",
@@ -201,15 +319,56 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         )
         // Semi-fongibles (catalogue public) — classes + détail + par collection.
         .route("/v1/sft/classes", get(crate::api_fn::sft::list_sft_classes))
-        .route("/v1/sft/classes/{asset_id}", get(crate::api_fn::sft::get_sft_class))
+        .route(
+            "/v1/sft/classes/{asset_id}",
+            get(crate::api_fn::sft::get_sft_class),
+        )
         .route(
             "/v1/sft/collections/{collection}",
             get(crate::api_fn::sft::list_sft_collection),
         );
 
+    // TOUJOURS publiques, y compris sous `closed_loop` (A5) : le droit de
+    // sortie informée et la composition du réseau sont ce qui rend les
+    // engagements opposables.
+    let always_public = Router::new()
+        // Registre des accepteurs (2.10 P3) — la composition du réseau est ce
+        // qui rend l'engagement « réseau limité » opposable.
+        .route(
+            "/v1/acceptors",
+            get(crate::api_fn::acceptors::list_acceptors),
+        )
+        // Gouvernance (plan §4) — l'annonce des changements timelockés (droit
+        // de sortie informée) + l'historique enacted/cancelled.
+        .route(
+            "/v1/governance/pending",
+            get(crate::api_fn::governance::list_pending),
+        )
+        .route(
+            "/v1/governance/history",
+            get(crate::api_fn::governance::list_history),
+        );
+
     let token_routes = Router::new()
         .route("/v1/tokens", get(list_tokens))
-        .route("/v1/tokens/{asset_id}", get(get_token));
+        .route("/v1/tokens/{asset_id}", get(get_token))
+        // Sponsor policy (protocole 2.9) — public : un utilisateur doit pouvoir
+        // savoir AVANT de transiger s'il devra détenir du PMS, et un auditeur
+        // doit pouvoir lire les garde-fous d'un pool.
+        .route(
+            "/v1/sponsor/policy/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_policy),
+        )
+        // Réserve de sponsorisation (2.9) — public : l'invariant « somme des
+        // UTXOs de l'adresse == déposé − réglé » doit être vérifiable par tous.
+        .route(
+            "/v1/sponsor/pool/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_pool),
+        )
+        .route(
+            "/v1/sponsor/allowlist/{asset_id}",
+            get(crate::api_fn::sponsor::get_sponsor_allowlist),
+        );
 
     let history = Router::new()
         .route("/v1/history/encrypted", get(get_encrypted_history))
@@ -219,64 +378,122 @@ pub(super) fn build_ledger_scoped_routes() -> (Router<AppState>, Router<AppState
         .route("/v1/dag/tips", post(get_tips))
         .route("/v1/dag/status", get(get_dag_status))
         .route("/v1/config", get(crate::api_fn::config::get_config))
+        .route("/v1/estimate-fee", post(estimate_fee));
+    // Blocs bruts par id / plage (A5) : opérateur seulement sous `closed_loop`.
+    let raw_block_routes = Router::new()
         .route("/v1/blocks/{id}", get(get_block_by_id))
         .route("/v1/blocks/range", get(blocks_range))
-        .route("/v1/transaction/{block_id}", get(get_transaction_by_block_id))
-        .route("/v1/estimate-fee", post(estimate_fee));
+        .route(
+            "/v1/transaction/{block_id}",
+            get(get_transaction_by_block_id),
+        );
 
     // NFT read endpoints (lookup, owner list, transfer prepare, utxos)
-    let nft_read = Router::new()
-        .route("/v1/nft/{token_id}", get(get_nft))
+    // Propriétaire et bloc de mint d'un token par son id : la recherche
+    // inverse de `/v1/wallet/{a}/nfts`. Sous `closed_loop`, opérateur (A5).
+    let nft_by_id = Router::new().route("/v1/nft/{token_id}", get(get_nft));
+    // Re-chiffre les métadonnées vers la clé de l'appelant : seul le
+    // propriétaire (`from_address`, vérifié aussi par le handler) le peut.
+    let owner_nft_prepare = gate(
+        Router::new().route("/v1/nft/transfer/prepare", post(prepare_nft_transfer)),
+        state,
+        ReadClass::Owner(OwnerSubject::BodyFields(&["from_address"])),
+    );
+    // `/v1/wallet/{address}/…` : NFTs, UTXOs, activité (A5, preuve du
+    // propriétaire de `{address}` sous `closed_loop`).
+    let owner_wallet_path = Router::new()
         .route("/v1/wallet/{address}/nfts", get(get_nfts_by_owner))
-        .route("/v1/nft/transfer/prepare", post(prepare_nft_transfer))
         .route(
             "/v1/wallet/{address}/utxos",
             get(crate::api_fn::wallet::get_utxos_by_address),
+        )
+        .route("/v1/wallet/{address}/activity", get(get_wallet_activity))
+        .route(
+            "/v1/wallet/{address}/activity/stream",
+            get(stream_wallet_activity),
         );
 
     // NFT write endpoints — produce blocks, gated.
     let nft_write = Router::new()
         .route("/v1/nft/mint", post(mint_nft))
-        .route("/v1/nft/burn", post(burn_nft))
-        .route("/v1/nft/burn-simple", post(burn_nft_simple))
-        .route("/v1/nft/burn-batch-simple", post(burn_nft_batch_simple));
+        .route("/v1/nft/burn", post(burn_nft));
 
     let coordinator_routes = Router::new().route("/v1/coordinator/info", get(get_coordinator_info));
 
     let version_routes = Router::new().route("/v1/version", get(get_version));
 
-    let activity_routes = Router::new()
-        .route("/v1/wallet/{address}/activity", get(get_wallet_activity))
-        .route(
-            "/v1/wallet/{address}/activity/stream",
-            get(stream_wallet_activity),
-        )
-        .route(
-            "/v1/activity/stream",
-            get(stream_multi_address_activity),
-        );
+    let owner_query_list = Router::new()
+        .route("/v1/activity/stream", get(stream_multi_address_activity));
 
+    let custodial_read = custodial_read.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        reject_when_restricted,
+    ));
     (
-        // Public read-only routes (no API key required)
+        // Public read-only routes (no API key required — sauf sous
+        // `closed_loop`, où seul `always_public` le reste).
         Router::new()
-            .merge(supply)
-            .merge(coordinator_routes)
-            .merge(version_routes)
-            .merge(dag_routes)
-            .merge(token_routes),
-        // Authenticated read-only routes (require API key, NOT write-gated)
+            .merge(always_public)
+            .merge(gate(
+                Router::new()
+                    .merge(supply)
+                    .merge(coordinator_routes)
+                    .merge(version_routes)
+                    .merge(dag_routes)
+                    .merge(token_routes),
+                state,
+                ReadClass::ApiKey,
+            ))
+            .merge(gate(raw_block_routes, state, ReadClass::Ledger)),
+        // Authenticated read-only routes (require API key, NOT write-gated).
+        // La classe `closed_loop` passe APRÈS `require_api_key` (posé par
+        // l'appelant, plus externe), dont elle relit le principal.
         Router::new()
-            .merge(wallet_read)
-            .merge(blocks)
-            .merge(history)
-            .merge(nft_read)
-            .merge(activity_routes),
+            .merge(gate(
+                Router::new()
+                    .merge(wallet_read)
+                    .merge(custodial_read),
+                state,
+                ReadClass::ApiKey,
+            ))
+            .merge(owner_bech32_body)
+            .merge(owner_balance_body)
+            .merge(owner_prepare_body)
+            .merge(owner_nft_prepare)
+            .merge(gate(
+                Router::new().merge(blocks).merge(history).merge(nft_by_id),
+                state,
+                ReadClass::Ledger,
+            ))
+            .merge(gate(
+                owner_wallet_path,
+                state,
+                ReadClass::Owner(OwnerSubject::WalletPath),
+            ))
+            .merge(gate(
+                owner_query_list,
+                state,
+                ReadClass::Owner(OwnerSubject::QueryList("addresses")),
+            )),
         // Authenticated write routes (require API key AND writable engine)
         Router::new()
             .merge(submit)
             .merge(wallet_write)
+            .merge(custodial_write.route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                reject_when_restricted,
+            )))
             .merge(nft_write),
     )
+}
+
+/// Pose la garde des lectures `closed_loop` de classe `class` sur `router`
+/// (sans effet en profil `open`, cf. [`closed_loop_read_gate`]).
+fn gate(router: Router<AppState>, state: &AppState, class: ReadClass) -> Router<AppState> {
+    router.route_layer(middleware::from_fn_with_state(
+        (state.clone(), class),
+        closed_loop_read_gate,
+    ))
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -464,10 +681,7 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     // a Kubernetes liveness probe doesn't restart the pod when the
     // persist queue spikes. `/healthz` is the smart one and may return
     // 503 with a JSON breakdown when one of the checks trips.
-    let healthz = Router::new().route(
-        "/healthz",
-        get(crate::api_fn::healthz::enriched_healthz),
-    );
+    let healthz = Router::new().route("/healthz", get(crate::api_fn::healthz::enriched_healthz));
     // Alias legacy
     let ready = {
         let r = state._ready.clone();
@@ -546,25 +760,48 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     // router below.
     let admin_writable = Router::new()
         .route("/admin/distribute_fees", post(distribute_fees))
+        // Registre des accepteurs (2.10 P3) — forge un bloc `AcceptorUpdate`
+        // signé Coordinator, donc `admin_writable` (gated read-only).
+        .route(
+            "/admin/acceptors",
+            post(crate::api_fn::acceptors::admin_update_acceptors),
+        )
         // Admin Token API - Create and Mint custom tokens
         .route("/admin/tokens/create", post(admin_create_token))
         .route("/admin/tokens/mint", post(admin_mint_token))
         // Admin SFT API - semi-fongibles (créer une classe + mint) — produit des blocs
-        .route("/admin/sft/classes", post(crate::api_fn::sft::admin_create_sft_class))
+        .route(
+            "/admin/sft/classes",
+            post(crate::api_fn::sft::admin_create_sft_class),
+        )
         .route("/admin/sft/mint", post(crate::api_fn::sft::admin_mint_sft))
         // Admin Ledger API - block-producing operations only
         .route("/admin/ledgers/create", post(admin_create_ledger))
-        .route("/admin/ledgers/{ledger_id}/transfer-ownership", post(transfer_ledger_ownership))
+        .route(
+            "/admin/ledgers/{ledger_id}/transfer-ownership",
+            post(transfer_ledger_ownership),
+        )
         // Admin Bridge API - cross-ledger transfer (produces lock + release blocks)
         .route("/admin/bridge/transfer", post(admin_bridge_transfer))
+        // Livre le mint d'un lock dont le mint a échoué (0.35.0 A8, code 3076)
+        .route("/admin/bridge/retry", post(crate::api_fn::bridge::admin_bridge_retry))
         // Admin Faucet - Mint native PMS (dev/testnet)
         .route("/admin/faucet", post(faucet_mint))
         // On-ramp fiat→PMS (voie A, plan §3.1) — mint natif sous budget partagé
         .route("/admin/onramp", post(crate::api_fn::onramp::admin_onramp))
         // Gouvernance timelock (plan §4) — propose/enact/cancel produisent des blocs
-        .route("/admin/governance/propose", post(crate::api_fn::governance::admin_propose))
-        .route("/admin/governance/enact/{proposal_id}", post(crate::api_fn::governance::admin_enact))
-        .route("/admin/governance/cancel/{proposal_id}", post(crate::api_fn::governance::admin_cancel))
+        .route(
+            "/admin/governance/propose",
+            post(crate::api_fn::governance::admin_propose),
+        )
+        .route(
+            "/admin/governance/enact/{proposal_id}",
+            post(crate::api_fn::governance::admin_enact),
+        )
+        .route(
+            "/admin/governance/cancel/{proposal_id}",
+            post(crate::api_fn::governance::admin_cancel),
+        )
         // Hot-swap config — DÉSORMAIS via gouvernance (forge un GovernanceProposal,
         // + enact instantané si resserrage). Produit un bloc → admin_writable
         // (gated read-only). GET reste en admin_recovery (lecture). Le timelock
@@ -594,11 +831,23 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         // secret (mnemonic / private key) in the body and echo back the
         // derived address + keys; gating them behind the operator credential
         // keeps long-term user secrets off the API-key surface.
-        .route("/admin/wallet/restore/mnemonic", post(wallet_restore_mnemonic))
+        // Mode restreint (2.10) : ces deux-là aussi. Elles font transiter un
+        // secret long terme d'utilisateur (mnémonique BIP39) à travers la
+        // frontière de confiance — l'argument qui ferme le bridge « même à
+        // l'opérateur » s'applique mot pour mot : c'est justement l'opérateur
+        // que l'engagement contraint. Oubli corrigé après la revue de 2.10.
+        .route(
+            "/admin/wallet/restore/mnemonic",
+            post(wallet_restore_mnemonic),
+        )
         .route(
             "/admin/wallet/restore/private-key",
             post(wallet_restore_private_key),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_when_restricted,
+        ))
         // Admin Config API - lecture seule (GET). Le POST est passé en
         // admin_writable (rewire gouvernance P2c : il forge un bloc).
         .route("/admin/config", get(admin_get_config))
@@ -617,8 +866,14 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         )
         // Admin Maintenance - Reindex activity, UTXO consolidation
         .route("/admin/reindex-activity", post(admin_reindex_activity))
-        .route("/admin/reindex-activity-items", post(admin_reindex_activity_items))
-        .route("/admin/consolidate-utxos", post(crate::api_fn::consolidation::admin_consolidate_utxos))
+        .route(
+            "/admin/reindex-activity-items",
+            post(admin_reindex_activity_items),
+        )
+        .route(
+            "/admin/consolidate-utxos",
+            post(crate::api_fn::consolidation::admin_consolidate_utxos),
+        )
         // H3 curatif (item 6, v0.7.4): re-derive missing tips from
         // children_count when the `tips` CF has drifted (e.g. after a
         // crash between append_block_atomic and add_tip).
@@ -628,7 +883,10 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         // this endpoint) and operator-only manual purge of the
         // regulatory compliance log.
         .route("/admin/purge-activity", post(admin_purge_activity))
-        .route("/admin/purge-compliance-log", post(admin_purge_compliance_log))
+        .route(
+            "/admin/purge-compliance-log",
+            post(admin_purge_compliance_log),
+        )
         // Diagnostic: RocksDB property snapshot for write-stall analysis.
         // Used by the TPS-degradation profile test; safe to poll from
         // an ops dashboard.
@@ -644,14 +902,15 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         .route("/admin/contracts", post(register_contract))
         .route("/admin/contracts", get(list_contracts))
         .route("/admin/contracts/simulate", post(simulate_contract_handler))
-        .route("/admin/contracts/{contract_id}", get(get_contract).put(update_contract))
+        .route(
+            "/admin/contracts/{contract_id}",
+            get(get_contract).put(update_contract),
+        )
         .route(
             "/admin/contracts/{contract_id}/toggle",
             post(toggle_contract),
         )
         // Admin Gas Pool API - Per-ledger gas pool management (CF writes)
-        .route("/admin/gas-pool/deposit", post(admin_gas_pool_deposit))
-        .route("/admin/gas-pool/withdraw", post(admin_gas_pool_withdraw))
         // Preuve de réserves — verify recompute l'état disque, ne produit
         // AUCUN bloc → admin_recovery (diagnostiquable même en read-only).
         .route(
@@ -659,9 +918,18 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
             post(crate::api_fn::reserves::admin_verify_reserves),
         )
         // Read-only mode operator controls (v0.7.23)
-        .route("/admin/read-only/status", get(crate::admin::admin_read_only_status))
-        .route("/admin/read-only/arm", post(crate::admin::admin_read_only_arm))
-        .route("/admin/read-only/disarm", post(crate::admin::admin_read_only_disarm))
+        .route(
+            "/admin/read-only/status",
+            get(crate::admin::admin_read_only_status),
+        )
+        .route(
+            "/admin/read-only/arm",
+            post(crate::admin::admin_read_only_arm),
+        )
+        .route(
+            "/admin/read-only/disarm",
+            post(crate::admin::admin_read_only_disarm),
+        )
         // Memory profile endpoint (v0.7.29) — read-only cgroup snapshot
         // for forensic analysis of memory growth without docker exec.
         // Sits in admin_recovery (not gated) so it remains queryable
@@ -721,15 +989,26 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     let ledger_routes = Router::new().route("/v1/ledgers", get(list_ledgers));
 
     // Gas pool endpoints (public, read-only)
-    let gas_pool_routes = Router::new()
-        .route("/v1/gas-pool/{ledger_id}", get(get_gas_pool));
 
     // Bridge endpoints (public, read-only)
     let bridge_routes = Router::new()
         .route("/v1/bridge/links", get(list_bridge_links))
         .route("/v1/bridge/status/{lock_block_id}", get(bridge_status));
 
+    // Occupe un créneau de concurrence 5 s.
     let debug = Router::new().route("/debug/slow", get(debug_slow));
+
+    // Lectures globales (hors ledger) : UNE garde `closed_loop` pour toutes —
+    // une route ajoutée à ce groupe en hérite (A5).
+    let global_reads = gate(
+        Router::new()
+            .merge(node_read_routes)
+            .merge(ledger_routes)
+            .merge(bridge_routes)
+            .merge(debug),
+        &state,
+        ReadClass::ApiKey,
+    );
 
     // Endpoint: /dashboard (Static Files)
     let dashboard = Router::new().nest_service("/dashboard", ServeDir::new("pms-dashboard/dist"));
@@ -741,7 +1020,7 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
     //                       wallet send, NFT mint/burn). 503 with `error: read_only`
     //                       when the resource guard has armed read-only mode.
     let (public_ledger_routes, auth_ledger_read_routes, auth_ledger_write_routes) =
-        build_ledger_scoped_routes();
+        build_ledger_scoped_routes(&state);
     let auth_ledger_read_routes = auth_ledger_read_routes.route_layer(
         middleware::from_fn_with_state(state.clone(), require_api_key),
     );
@@ -796,14 +1075,10 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         .merge(public_ledger_routes)
         .merge(auth_ledger_read_routes)
         .merge(auth_ledger_write_routes)
-        .merge(node_read_routes)
+        .merge(global_reads)
         .merge(node_selfauth_routes)
         .merge(node_admin_routes)
-        .merge(ledger_routes)
-        .merge(bridge_routes)
-        .merge(gas_pool_routes)
         .merge(per_ledger_router)
-        .merge(debug)
         .merge(dashboard)
         .with_state(state)
         // GLOBAL LAYERS (Reverse Order: Bottom executed first)
@@ -842,6 +1117,10 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
                     axum::http::header::ACCEPT,
                     axum::http::HeaderName::from_static("x-api-key"),
                     axum::http::HeaderName::from_static("x-admin-token"),
+                    // Preuve de propriétaire des lectures `closed_loop` (A5).
+                    axum::http::HeaderName::from_static(super::read_gate::OWNER_PUBKEY_HEADER),
+                    axum::http::HeaderName::from_static(super::read_gate::OWNER_TS_HEADER),
+                    axum::http::HeaderName::from_static(super::read_gate::OWNER_SIG_HEADER),
                 ]),
         )
         // 1.5 API latency histogram (records after response, before tracing)
@@ -854,14 +1133,14 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
 
 #[cfg(test)]
 mod api_key_quota_tests {
-    use super::{governor_config, ApiKeyKeyExtractor};
+    use super::{ApiKeyKeyExtractor, governor_config};
+    use axum::Router;
     use axum::body::Body;
     use axum::routing::post;
-    use axum::Router;
     use http::{Request, StatusCode};
     use tower::ServiceExt; // oneshot
-    use tower_governor::key_extractor::KeyExtractor;
     use tower_governor::GovernorLayer;
+    use tower_governor::key_extractor::KeyExtractor;
 
     fn req_with_key(key: Option<&str>) -> Request<Body> {
         let mut b = Request::builder().method("POST").uri("/w");
@@ -903,17 +1182,34 @@ mod api_key_quota_tests {
         // Clé A : on dépasse le burst → au moins un 429.
         let mut a_statuses = Vec::new();
         for _ in 0..(burst + 3) {
-            let res = app.clone().oneshot(req_with_key(Some("keyA"))).await.unwrap();
+            let res = app
+                .clone()
+                .oneshot(req_with_key(Some("keyA")))
+                .await
+                .unwrap();
             a_statuses.push(res.status());
         }
-        let a_429 = a_statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count();
+        let a_429 = a_statuses
+            .iter()
+            .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+            .count();
         let a_ok = a_statuses.iter().filter(|s| **s == StatusCode::OK).count();
-        println!("keyA: {a_ok} OK, {a_429} × 429 sur {} requêtes (burst {burst})", burst + 3);
-        assert!(a_429 >= 1, "keyA doit se faire throttler (429) au-delà du burst");
+        println!(
+            "keyA: {a_ok} OK, {a_429} × 429 sur {} requêtes (burst {burst})",
+            burst + 3
+        );
+        assert!(
+            a_429 >= 1,
+            "keyA doit se faire throttler (429) au-delà du burst"
+        );
         assert!(a_ok >= 1, "keyA doit passer au moins le burst initial");
 
         // Clé B : bucket frais (isolation) → la 1ʳᵉ requête n'est PAS 429.
-        let res_b = app.clone().oneshot(req_with_key(Some("keyB"))).await.unwrap();
+        let res_b = app
+            .clone()
+            .oneshot(req_with_key(Some("keyB")))
+            .await
+            .unwrap();
         println!("keyB (bucket frais): {}", res_b.status());
         assert_ne!(
             res_b.status(),
@@ -937,8 +1233,14 @@ mod api_key_quota_tests {
             let res = app.clone().oneshot(req_with_key(Some("k"))).await.unwrap();
             statuses.push(res.status());
         }
-        let n_429 = statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count();
+        let n_429 = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+            .count();
         println!("GC-wrapped config: {statuses:?} → {n_429} × 429");
-        assert!(n_429 >= 1, "la config enveloppée par GC doit toujours throttler");
+        assert!(
+            n_429 >= 1,
+            "la config enveloppée par GC doit toujours throttler"
+        );
     }
 }

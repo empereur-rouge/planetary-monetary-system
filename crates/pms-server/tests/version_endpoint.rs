@@ -41,14 +41,20 @@ async fn get_v1_version_returns_full_version_payload() {
     // api_version : valeur réelle exposée par le handler (pas un self-compare).
     assert_eq!(
         json["api_version"].as_u64(),
-        Some(41),
-        "GET /v1/version must expose API_VERSION = 41"
+        Some(63),
+        "GET /v1/version must expose API_VERSION = 63 (0.35.0 A8, inversion nette des frais brûlés)"
     );
 
     // software_version = CARGO_PKG_VERSION (non vide, format X.Y.Z).
-    let sw = json["software_version"].as_str().expect("software_version string");
+    let sw = json["software_version"]
+        .as_str()
+        .expect("software_version string");
     assert!(!sw.is_empty(), "software_version must not be empty");
-    assert_eq!(sw.split('.').count(), 3, "software_version must be semver X.Y.Z, got {sw}");
+    assert_eq!(
+        sw.split('.').count(),
+        3,
+        "software_version must be semver X.Y.Z, got {sw}"
+    );
 
     // Les autres champs de version doivent être présents et bien typés.
     assert!(

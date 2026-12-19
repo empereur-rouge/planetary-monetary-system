@@ -104,10 +104,7 @@ pub struct KdfParams {
 /// The passphrase is zeroized before the function returns so a caller
 /// that reads it from stdin can't accidentally leave it in its stack
 /// frame.
-pub fn encrypt_key(
-    plaintext_32: &[u8; 32],
-    passphrase: &mut String,
-) -> Result<EncryptedKeyFile> {
+pub fn encrypt_key(plaintext_32: &[u8; 32], passphrase: &mut String) -> Result<EncryptedKeyFile> {
     // 1. random salt + nonce
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -185,13 +182,8 @@ pub fn decrypt_key(env: &EncryptedKeyFile, passphrase: &mut String) -> Result<[u
     }
 
     let mut aes_key = [0u8; 32];
-    derive_aes_key_with_params(
-        passphrase.as_bytes(),
-        &salt,
-        &env.kdf_params,
-        &mut aes_key,
-    )
-    .context("argon2id key derivation")?;
+    derive_aes_key_with_params(passphrase.as_bytes(), &salt, &env.kdf_params, &mut aes_key)
+        .context("argon2id key derivation")?;
 
     let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|e| anyhow!("aes init: {e}"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);

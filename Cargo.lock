@@ -345,7 +345,7 @@ checksum = "cf9ff0bbfd639f15c74af777d81383cf53efb7c93613f6cab67c6c11e05bbf8b"
 
 [[package]]
 name = "bin"
-version = "0.32.0"
+version = "0.35.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2504,6 +2504,7 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "pms-config",
+ "pms-economics",
  "pms-errors",
  "pms-event",
  "pms-interface",
@@ -2512,6 +2513,7 @@ dependencies = [
  "pms-testkit",
  "pms-types",
  "pms-types-contract",
+ "pms-types-economics",
  "pms-types-nft",
  "pms-utils",
  "pms-wallet",
@@ -2538,6 +2540,7 @@ version = "0.1.0"
 dependencies = [
  "parking_lot",
  "pms-types-economics",
+ "pms-types-payload",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -2572,7 +2575,11 @@ dependencies = [
  "dotenvy",
  "http",
  "hyper-util",
- "pms-wire",
+ "pms-config",
+ "pms-server",
+ "pms-testkit",
+ "pms-utils",
+ "pms-wallet",
  "reqwest",
  "rustls",
  "serde",
@@ -2594,6 +2601,7 @@ dependencies = [
  "pms-event",
  "pms-storage",
  "pms-types",
+ "pms-types-economics",
  "pms-wire",
  "rust_decimal",
 ]
@@ -2648,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "pms-server"
-version = "0.32.0"
+version = "0.35.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2766,6 +2774,7 @@ dependencies = [
  "pms-core",
  "pms-economics",
  "pms-interface",
+ "pms-network",
  "pms-server",
  "pms-storage",
  "pms-types",
@@ -2865,6 +2874,7 @@ dependencies = [
  "pms-types-nft",
  "pms-types-transaction",
  "rand 0.9.2",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2025-12-28
-updated: 2026-03-16
-version: v0.5.6
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # Multi-Ledger
@@ -286,6 +286,15 @@ Les ledgers créés dynamiquement (via `POST /admin/ledgers/create`) sont access
 ### Routage P2P
 
 Le serveur P2P route les blocs entrants vers le bon ledger via `adapter_for_network(network_id)`, qui consulte le `LedgerManager::get_by_network_id()`. Si aucun match, le bloc est routé vers l'adapter par défaut (ledger "main").
+
+## Profil de lancement (v0.35.0)
+
+Chaque ledger a sa propre `RuntimeConfig`, donc son propre profil de lancement.
+Quand le main est en `closed_loop`, le Coordinator fait entrer chaque ledger
+custom dans la boucle fermée (bloc de gouvernance dans le DAG de ce ledger), y
+compris un ledger créé ensuite : voir [[launch-profile]]. L'état ciblant un
+ledger (`/l/{id}/*` et actions du Coordinator) est construit par
+`AppState::for_ledger`.
 
 ## Interactions
 

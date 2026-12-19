@@ -1,8 +1,10 @@
 #!/bin/bash
 set -e
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${1:-}"
-VPS_USER="pms"
+VPS_USER="${PMS_VPS_USER:-}"
+require_vps_user "$VPS_USER"
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: ./scripts/debug_logs.sh <VPS_IP>"

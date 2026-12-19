@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, networking]
 created: 2025-12-28
-updated: 2026-03-21
-version: v0.6.0
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # P2P Network (Reseau Pair-a-Pair)
@@ -19,6 +19,42 @@ Le systeme P2P de DAG-PMS implemente un protocole de gossip pour la diffusion et
 - **Synchronisation active** : requetes periodiques `GetTips` toutes les ~10 secondes, resolution recursive d'orphelins toutes les 2 secondes.
 - **Anti-abus** : rate limiting par token bucket par pair, taille max de message (10 MiB), limite d'erreurs de parsing, idle timeout (60s), cache LRU d'inventaires deja vus.
 - **Multi-ledger** : routage automatique des blocs vers le bon ledger via le `network_id` du `WireBlock`.
+
+> **Correctif 0.35.0 (A5b).** Le serveur TLS P2P n'exige PAS de certificat
+> client (`ServerConfig::with_no_client_auth`, `tls.rs`) : il n'y a pas de mTLS
+> qui authentifie le pair. Jusqu'à 0.35.0 le `Hello` n'était pas signé non plus,
+> et un `HelloAck{ok:true}` suffisait à passer la poignée de main ; toute socket
+> recevait les blocs diffusés, même avant la poignée de main.
+
+### Authentification des pairs sous `closed_loop` (0.35.0 A5b)
+
+- Chaque `Hello` porte un défi (`nonce`) et `wants_auth: true`. La preuve
+  `NetMsg::HelloAuth { sig }` est la signature de la clé de nœud sur
+  `server::p2p_auth_message(network_id, défi reçu, son node_id, node_id du
+  vérifieur)` : liée à la connexion ET au vérifieur.
+- **Ordre** : le dialer prouve le premier ; le côté entrant ne signe qu'après
+  avoir vérifié la preuve du dialer. Un nœud autorisé n'est donc pas un oracle
+  de signature (relais du défi d'une victime) — test
+  `a_relayed_proof_is_useless`. Au plus 2 vérifications de preuve par
+  connexion. Résidu : un nœud prouve son identité à qui il compose (ses pairs
+  configurés) ; un attaquant qui détournerait l'adresse d'un `known_peers`
+  pourrait relayer cette preuve.
+- **Sous `closed_loop`** (DAG du main, ou TOML `[launch] profile =
+  "closed_loop"`, illisible ⇒ oui) : la clé annoncée doit figurer dans
+  `[p2p] allowed_node_keys` (refus `HelloAck{ok:false, "node key not
+  allowed"}`), la poignée de main ne s'achève que sur une preuve valide (un
+  `HelloAck` seul ne suffit plus), et une liste vide refuse tout pair. Un pair
+  non prouvé qui envoie autre chose que `Ping`/`Pong` est déconnecté, y compris
+  si le profil change après sa connexion.
+- **Tous profils** : aucune diffusion avant la poignée de main
+  (`PeerState::receives_broadcasts`), et le délai de handshake (1,5 s) est un
+  vrai délai de lecture — une socket muette n'attend plus 60 s.
+- Compatibilité : en profil `open`, un nœud ancien ou un client sans
+  `wants_auth` fait la poignée de main historique ; un `HelloAuth` reçu par un
+  nœud ancien n'est qu'une ligne non parsée (tolérée).
+- Tests : `crates/pms-server/tests/p2p_closed_loop.rs` (8 tests, vrai serveur
+  TCP : clé hors liste, usurpation de clé, raccourci `HelloAck`, socket muette,
+  nœud honnête avec preuve mutuelle, liste vide + profil `open` inchangé).
 
 ## Architecture
 
@@ -142,8 +178,9 @@ L'enum `NetMsg` definit tous les messages echanges sur le protocole P2P. La seri
 
 | Variante | Direction | Champs | Description |
 |----------|-----------|--------|-------------|
-| `Hello` | Bidirectionnel | `proto: u16`, `node_id: String`, `nonce: u64`, `ping_ms: u32` | Initiation du handshake. `proto` doit etre `1`. `node_id` = cle publique du noeud. `nonce` = anti-rejeu. |
-| `HelloAck` | Reponse | `ok: bool`, `reason: Option<String>` | Acceptation ou refus. Raisons de refus : `"bad proto"`, `"loopback"`. |
+| `Hello` | Bidirectionnel | `proto: u16`, `node_id: String`, `nonce: u64`, `ping_ms: u32`, `wants_auth: bool` (défaut `false`) | Initiation du handshake. `proto` doit etre `1`. `node_id` = cle publique du noeud. `nonce` = défi que le pair signe dans `HelloAuth`. |
+| `HelloAck` | Reponse | `ok: bool`, `reason: Option<String>` | Acceptation ou refus. Raisons de refus : `"bad proto"`, `"loopback"`, `"node key not allowed"` (sous `closed_loop`). |
+| `HelloAuth` | Reponse au `Hello` (si `wants_auth`) | `sig: String` | Preuve de possession de la clé `node_id` sur le défi du pair (0.35.0 A5b). |
 
 ### Sante de connexion
 

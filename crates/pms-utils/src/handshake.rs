@@ -28,6 +28,7 @@ pub async fn do_handshake(
         node_id: "test-client".into(),
         nonce: 0,
         ping_ms: 1000,
+        wants_auth: false,
     };
     let s = serde_json::to_string(&hello)? + "\n";
     w.write_all(s.as_bytes()).await?;

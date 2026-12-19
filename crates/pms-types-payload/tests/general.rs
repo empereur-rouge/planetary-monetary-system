@@ -13,7 +13,12 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
 
     // 2) Payload clair
     let mint_block = PlainPayload::Mint {
-        outputs: vec![TxOutput::new("wallet123".to_string(), "42.00000000".to_string(), None)],
+        claim: None,
+        outputs: vec![TxOutput::new(
+            "wallet123".to_string(),
+            "42.00000000".to_string(),
+            None,
+        )],
     };
     let pt = serde_json::to_vec(&mint_block).unwrap();
 
@@ -33,6 +38,8 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::Milestone { .. } => println!("Type = Milestone"),
         PlainPayload::Nft(_) => println!("Type = Nft"),
         PlainPayload::ConfigUpdate(_) => println!("Type = ConfigUpdate"),
+        PlainPayload::AcceptorUpdate { .. } => println!("Type = AcceptorUpdate"),
+        PlainPayload::AssetTransferPolicySet { .. } => println!("Type = AssetTransferPolicySet"),
         PlainPayload::GovernanceProposal { .. } => println!("Type = GovernanceProposal"),
         PlainPayload::GovernanceEnact { .. } => println!("Type = GovernanceEnact"),
         PlainPayload::GovernanceCancel { .. } => println!("Type = GovernanceCancel"),
@@ -41,6 +48,11 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::TokenCreate(_) => println!("Type = TokenCreate"),
         PlainPayload::SftClassCreate(_) => println!("Type = SftClassCreate"),
         PlainPayload::RoyaltyUpdate { .. } => println!("Type = RoyaltyUpdate"),
+        PlainPayload::SponsorPolicyUpdate { .. } => println!("Type = SponsorPolicyUpdate"),
+        PlainPayload::SponsorAllowlistUpdate { .. } => println!("Type = SponsorAllowlistUpdate"),
+        PlainPayload::SponsorDeposit { .. } => println!("Type = SponsorDeposit"),
+        PlainPayload::SponsorSettle { .. } => println!("Type = SponsorSettle"),
+        PlainPayload::SponsorWithdraw { .. } => println!("Type = SponsorWithdraw"),
         PlainPayload::CustodialMint { .. } => println!("Type = CustodialMint"),
         PlainPayload::BridgeLock { .. } => println!("Type = BridgeLock"),
         PlainPayload::BridgeMint { .. } => println!("Type = BridgeMint"),
@@ -53,6 +65,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::LedgerOwnershipTransfer { .. } => println!("Type = LedgerOwnershipTransfer"),
         PlainPayload::CoordinatorKeyRotate { .. } => println!("Type = CoordinatorKeyRotate"),
         PlainPayload::ReserveSnapshot { .. } => println!("Type = ReserveSnapshot"),
+        PlainPayload::ChainDay { .. } => println!("Type = ChainDay"),
     }
 
     // Vérif : bien du bon type
@@ -126,4 +139,15 @@ fn serde_roundtrip_reverse() {
     let json = serde_json::to_string(&envelope).unwrap();
     let back: PayloadEnvelope = serde_json::from_str(&json).unwrap();
     assert_eq!(back, envelope);
+}
+
+/// `ChainDay` (0.35.0 A6) : forme JSON stable (c'est ce que le block id hache).
+#[test]
+fn serde_roundtrip_chain_day() {
+    let payload = PlainPayload::ChainDay { day: 20_440 };
+    let json = serde_json::to_string(&payload).unwrap();
+    println!("ChainDay json = {json}");
+    assert_eq!(json, r#"{"ChainDay":{"day":20440}}"#);
+    let back: PlainPayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, payload);
 }

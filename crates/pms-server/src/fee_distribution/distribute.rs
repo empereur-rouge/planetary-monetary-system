@@ -38,11 +38,7 @@ pub async fn perform_fee_distribution(
     let node_wallet = &state.node_wallet;
 
     // Only Coordinator can distribute
-    let is_coordinator = if let Some(coord_pk) = &settings.validation.coordinator_public_key {
-        node_wallet.encoded_public_key() == *coord_pk
-    } else {
-        true // Dev mode
-    };
+    let is_coordinator = state.is_coordinator();
 
     if !is_coordinator {
         // Not authorized, but we return success=false instead of logging error essentially
@@ -143,7 +139,11 @@ pub async fn perform_fee_distribution(
         if *amount <= Decimal::ZERO {
             continue;
         }
-        all_outputs.push(TxOutput::new(wallet_address.clone(), amount.to_string(), asset_id.clone()));
+        all_outputs.push(TxOutput::new(
+            wallet_address.clone(),
+            amount.to_string(),
+            asset_id.clone(),
+        ));
         // Only count PMS-native refunds towards total_distributed (for stats)
         if asset_id.is_none() {
             total_distributed += *amount;
@@ -175,7 +175,11 @@ pub async fn perform_fee_distribution(
             };
 
             if let Some(target) = treasury_wallets.first() {
-                all_outputs.push(TxOutput::new(target.clone(), treasury_cut.to_string(), None));
+                all_outputs.push(TxOutput::new(
+                    target.clone(),
+                    treasury_cut.to_string(),
+                    None,
+                ));
                 total_distributed += treasury_cut;
                 node_pool_amount -= treasury_cut;
                 crate::metrics::FEES_DISTRIBUTED
@@ -238,8 +242,8 @@ pub async fn perform_fee_distribution(
                 .ledger_mgr
                 .as_ref()
                 .and_then(|mgr| mgr.get(&state.ledger_id))
-                .and_then(|inst| {
-                    match (&inst.def.owner_pubkey, &inst.def.owner_x25519_pubkey) {
+                .and_then(
+                    |inst| match (&inst.def.owner_pubkey, &inst.def.owner_x25519_pubkey) {
                         (Some(opk), Some(oxpk)) => {
                             match crate::api::serve::derive_address_from_keys(opk, oxpk, self_hrp) {
                                 Ok(addr) => Some((opk.clone(), addr)),
@@ -253,8 +257,8 @@ pub async fn perform_fee_distribution(
                             }
                         }
                         _ => None,
-                    }
-                })
+                    },
+                )
         } else {
             None
         };
@@ -343,6 +347,24 @@ pub async fn perform_fee_distribution(
         }
     }
 
+    // 2b. PROFIL `closed_loop` (0.35.0 A3) — le consensus n'accepte un
+    // recyclage que dans la place laissée sous le plafond de supply (les frais
+    // détruits depuis l'entrée en boucle). Des frais collectés AVANT l'entrée
+    // n'y tiennent pas : on recycle ce qui tient et le reste demeure brûlé
+    // (déflation ponctuelle), au lieu de forger un bloc refusé à chaque cycle.
+    if let Some(room) = closed_loop_recycle_room(state).await {
+        let dropped = cap_native_outputs(&mut all_outputs, room);
+        if dropped > Decimal::ZERO {
+            total_distributed -= dropped;
+            tracing::warn!(
+                target = "fee_distribution",
+                dropped = %dropped,
+                room = %room,
+                "closed_loop: pending fees exceed the recycle room — the excess stays burned"
+            );
+        }
+    }
+
     if all_outputs.is_empty() {
         return Ok(DistributeFeesResult {
             success: true,
@@ -355,7 +377,11 @@ pub async fn perform_fee_distribution(
     let num_recipients = all_outputs.len();
 
     // 3. CREATE MINT BLOCK
+    // Recyclage de frais déjà collectés : sous `closed_loop`, le consensus le
+    // borne au plafond de supply (il ne peut que rendre ce que les frais ont
+    // détruit) sans consommer de budget d'émission.
     let mint_payload = PlainPayload::Mint {
+        claim: Some(pms_types::MintClaim::FeeRecycle),
         outputs: all_outputs.clone(),
     };
 
@@ -465,5 +491,93 @@ pub async fn perform_fee_distribution(
             }
             anyhow::bail!("Storage error: {}", e)
         }
+    }
+}
+
+/// Place de recyclage sous le plafond `closed_loop` (`None` hors `closed_loop`).
+/// Fail-closed : un état illisible vaut une place nulle.
+async fn closed_loop_recycle_room(state: &AppState) -> Option<Decimal> {
+    use pms_storage::{ClosedLoopSupplyStorage, ConfigStorage};
+    let cfg = state.store.get_runtime_config().ok()?;
+    if !cfg.is_closed_loop() {
+        return None;
+    }
+    let (circulating, _) = state.srv.adapter_arc().circulating_supply().await;
+    Some(
+        state
+            .store
+            .closed_loop_supply()
+            .ok()
+            .and_then(|st| st.recycle_room(circulating))
+            .unwrap_or(Decimal::ZERO),
+    )
+}
+
+/// Réduit proportionnellement les sorties **natives** pour que leur somme ne
+/// dépasse pas `room` (arrondi à 8 décimales vers le bas, donc jamais au-delà).
+/// Les sorties d'actifs custom sont intactes ; une sortie native réduite à 0
+/// disparaît. Renvoie le montant natif retiré.
+pub(crate) fn cap_native_outputs(outputs: &mut Vec<TxOutput>, room: Decimal) -> Decimal {
+    let native_total: Decimal = outputs
+        .iter()
+        .filter(|o| o.asset_id.is_none())
+        .filter_map(|o| Decimal::from_str_exact(&o.amount).ok())
+        .sum();
+    if native_total <= room {
+        return Decimal::ZERO;
+    }
+    let mut kept = Decimal::ZERO;
+    for o in outputs.iter_mut().filter(|o| o.asset_id.is_none()) {
+        let amount = Decimal::from_str_exact(&o.amount).unwrap_or(Decimal::ZERO);
+        let scaled = (amount * room / native_total)
+            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToZero);
+        kept += scaled;
+        o.amount = scaled.normalize().to_string();
+    }
+    outputs.retain(|o| {
+        o.asset_id.is_some() || Decimal::from_str_exact(&o.amount).is_ok_and(|v| v > Decimal::ZERO)
+    });
+    native_total - kept
+}
+
+#[cfg(test)]
+mod closed_loop_cap_tests {
+    use super::*;
+
+    fn out(addr: &str, amount: &str, asset: Option<&str>) -> TxOutput {
+        TxOutput::new(addr.to_string(), amount.to_string(), asset.map(String::from))
+    }
+
+    /// 10 de frais en attente, 4 de place : 2/3 et 1/3 deviennent 2.66666666
+    /// et 1.33333333 (somme 3.99999999 ≤ 4), la sortie EDN est intacte.
+    #[test]
+    fn native_outputs_are_scaled_into_the_room() {
+        let mut outs = vec![
+            out("coord", "6.66666666", None),
+            out("treasury", "3.33333334", None),
+            out("player", "5", Some("edenite")),
+        ];
+        let dropped = cap_native_outputs(&mut outs, Decimal::from(4));
+        println!("capped outputs = {outs:?} dropped = {dropped}");
+        assert_eq!(outs[0].amount, "2.66666666");
+        assert_eq!(outs[1].amount, "1.33333333");
+        assert_eq!(outs[2].amount, "5", "custom asset untouched");
+        assert_eq!(dropped, Decimal::from_str_exact("6.00000001").unwrap());
+    }
+
+    #[test]
+    fn zero_room_removes_native_outputs_and_keeps_custom_ones() {
+        let mut outs = vec![out("coord", "1", None), out("player", "5", Some("edenite"))];
+        let dropped = cap_native_outputs(&mut outs, Decimal::ZERO);
+        assert_eq!(dropped, Decimal::ONE);
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].asset_id.as_deref(), Some("edenite"));
+    }
+
+    #[test]
+    fn enough_room_changes_nothing() {
+        let mut outs = vec![out("coord", "1", None)];
+        assert_eq!(cap_native_outputs(&mut outs, Decimal::from(2)), Decimal::ZERO);
+        assert_eq!(outs[0].amount, "1");
     }
 }

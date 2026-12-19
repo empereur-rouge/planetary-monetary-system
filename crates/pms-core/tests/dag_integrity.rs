@@ -47,7 +47,9 @@ async fn fresh(tag: &str) -> anyhow::Result<(DagRef, Arc<dyn NetDagAdapter>, Wir
     let store = make_store(tag).await?;
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
-    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
+    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
     let adapter: Arc<dyn NetDagAdapter> = CoreAdapter::new(dag.clone(), store, 0, None);
     Ok((dag, adapter, meta))
 }
@@ -61,7 +63,9 @@ async fn fresh_strict_parents(
     let store = make_store(tag).await?;
     let settings = load_config()?;
     let meta = WireMeta::from(&settings);
-    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(compute_block_id)));
+    let dag: DagRef = Arc::new(ConcurrentDag::new_with_genesis(Block::genesis(
+        compute_block_id,
+    )));
     let mut policy = ValidatePolicy::from_global_config();
     policy.enforce_parent_existence = true; // ← réglage prod
     let adapter: Arc<dyn NetDagAdapter> =
@@ -93,7 +97,9 @@ fn signed_wire(
     };
     wb.id = compute_block_id(
         &wb.parents,
-        &wb.payload_json.as_ref().and_then(|s| serde_json::from_str(s).ok()),
+        &wb.payload_json
+            .as_ref()
+            .and_then(|s| serde_json::from_str(s).ok()),
         wb.nonce,
     );
     let msg = canonical_wireblock_message(&wb);
@@ -112,7 +118,13 @@ async fn block_id_not_matching_canonical_hash_rejected() -> anyhow::Result<()> {
     let wallet = Wallet::from_seed(&[30u8; 32], None).unwrap();
     let block = dag.forge_block(None, 0, compute_block_id)?;
 
-    let mut wb = signed_wire(block.parents.clone(), block.payload.clone(), block.nonce, &meta, &wallet);
+    let mut wb = signed_wire(
+        block.parents.clone(),
+        block.payload.clone(),
+        block.nonce,
+        &meta,
+        &wallet,
+    );
     // Corrompt l'id (syntaxiquement valide, mais ≠ contenu) puis re-signe.
     wb.id = "0".repeat(64);
     wb.signature_hex = wallet.sign(&canonical_wireblock_message(&wb)).unwrap();
@@ -149,9 +161,16 @@ async fn duplicate_block_is_idempotent_no_double_apply() -> anyhow::Result<()> {
     // DAG (→ persist #1 verrait AlreadyExists). Ici persist #1 doit être Inserted.
     let genesis_id = Block::genesis(compute_block_id).id;
     let mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr.clone(), "1000", None)],
     };
-    let wb = signed_wire(vec![genesis_id], Some(PayloadEnvelope::Plain(mint)), 5, &meta, &wallet);
+    let wb = signed_wire(
+        vec![genesis_id],
+        Some(PayloadEnvelope::Plain(mint)),
+        5,
+        &meta,
+        &wallet,
+    );
     let _ = &dag; // dag gardé vivant via l'adapter
 
     let r1 = adapter.persist_block(&wb).await?;
@@ -194,6 +213,7 @@ async fn block_with_unknown_parent_not_silently_applied() -> anyhow::Result<()> 
     // Parent bidon (n'existe ni en RAM ni dans le store).
     let ghost_parent = "f".repeat(64);
     let mint = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(addr.clone(), "500", None)],
     };
     let payload = Some(PayloadEnvelope::Plain(mint));

@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, ops]
 created: 2026-03-14
-updated: 2026-03-19
-version: v0.5.16
+updated: 2026-12-16
+version: v0.35.0
 ---
 
 # Deployment & Operations
@@ -159,6 +159,23 @@ Le binaire `tools-cli` est inclus dans l'image Engine pour permettre l'initialis
 | `scripts/debug_check_health.sh` | `./debug_check_health.sh <VPS_IP>` | Diagnostic sante VPS : restart, curl interne, logs |
 | `scripts/debug_logs.sh` | `./debug_logs.sh <VPS_IP>` | Recupere les 100 premieres lignes de logs du noeud VPS |
 | `scripts/check_caddy_logs.sh` | `./check_caddy_logs.sh <VPS_IP> [USER]` | Recupere les 100 dernieres lignes de logs Caddy sur le VPS |
+
+### Réglages opérateur privés (`scripts/lib/operator-env.sh`, v0.35.0)
+
+Le repo est **public** : aucun script ne contient d'IP, de user SSH, de nom de
+clé SSH ni le chemin des backups de clés. Tous les scripts `deploy*`, `upgrade*`,
+`check_caddy_logs` et `debug_*` chargent d'abord `scripts/lib/operator-env.sh`,
+qui lit un fichier **hors git** (défaut `~/.config/pms/deploy.env`, surchargeable
+par `PMS_DEPLOY_ENV=/chemin`) :
+
+| Variable | Rôle | Si absente |
+|---|---|---|
+| `PMS_VPS_USER` | user SSH quand l'argument `USER` est omis | le script s'arrête : `No SSH user: …` |
+| `PMS_SSH_KEY` | clé SSH quand l'argument `SSH_KEY` est omis | `ssh` sans `-i` (agent / clé par défaut) |
+| `PMS_KEY_BACKUP_DIR` | dossier où `--yes` range et relit les `pms-{testnet,mainnet}-*.json` | repli sur `backups/` (git-ignoré) |
+
+L'IP reste un argument obligatoire (pas de défaut) : un déploiement ne part
+jamais vers un hôte implicite.
 
 ### Script utilitaire
 
@@ -448,7 +465,7 @@ docker compose start pms-engine
 ### Upgrade Testnet (sans perte de donnees)
 
 ```bash
-./scripts/upgrade-testnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+./scripts/upgrade-testnet.sh <VPS_IP> <USER> <SSH_KEY>
 ```
 
 ## Troubleshooting

@@ -235,7 +235,10 @@ async fn prepare_tx_fee_has_max_8_decimals() -> anyhow::Result<()> {
         "fee must be the 8-decimal rounded golden value (was the precision bug)"
     );
     let decimals = fee.find('.').map(|p| fee.len() - p - 1).unwrap_or(0);
-    assert!(decimals <= 8, "Fee '{fee}' has {decimals} decimals, expected <= 8");
+    assert!(
+        decimals <= 8,
+        "Fee '{fee}' has {decimals} decimals, expected <= 8"
+    );
 
     eprintln!("[TEST] ✅ Fee precision correct: {fee} (≤ 8 decimals)");
     Ok(())

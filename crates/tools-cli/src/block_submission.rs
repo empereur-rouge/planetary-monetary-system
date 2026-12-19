@@ -10,9 +10,7 @@ use pms_core::{ConcurrentDag, to_wire};
 use pms_interface::NetDagAdapter;
 use pms_storage::DagStorage;
 use pms_storage::rocks_store::store::RocksStore;
-use pms_types::{
-    OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock,
-};
+use pms_types::{OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput, Unlock};
 use pms_types_block::Block;
 use pms_utils::{compute_block_id, send_tx_http, submit_block_http};
 use pms_wallet::signing_wire::canonical_wireblock_message;
@@ -66,7 +64,11 @@ pub async fn reload_dag_after_submit(dag: &Arc<ConcurrentDag>, store: &Arc<Rocks
 /// (autorisation de dépense C-1/C-2), chiffre le payload pour `sender`+`dest`,
 /// puis l'emballe dans un bloc qu'IL signe. La clé privée de A ne quitte jamais
 /// ce process — voie non-custodiale, identique au flux du SDK (`client.send`).
-async fn submit_tx_via_coordinator(tx: &Transaction, sender_xpk: &str, dest_addr: &str) -> Result<()> {
+async fn submit_tx_via_coordinator(
+    tx: &Transaction,
+    sender_xpk: &str,
+    dest_addr: &str,
+) -> Result<()> {
     let (_h20, dest_xpk) = decode_address(dest_addr)
         .map_err(|e| anyhow::anyhow!("Adresse destinataire invalide: {e}"))?;
     let recipients_xpk = vec![sender_xpk.to_string(), dest_xpk];
@@ -231,6 +233,7 @@ pub async fn action_make_mint(
 
     // 4) Payload Mint → TRANSPARENT (pas de chiffrement)
     let plain = PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new(w.get_address(&hrp), amount.clone(), None)],
     };
 
@@ -397,7 +400,11 @@ pub async fn action_send_tokens_headless(
     let (picked, change) = select_utxos_dec(utxos, need)?;
 
     // 4) Build Transaction
-    let mut outputs = vec![TxOutput::new(dest_addr.to_string(), amount_str.to_string(), None)];
+    let mut outputs = vec![TxOutput::new(
+        dest_addr.to_string(),
+        amount_str.to_string(),
+        None,
+    )];
     if change > Decimal::ZERO {
         let change_addr = make_address(&hrp, &w_pub, &w_xpk);
         outputs.push(TxOutput::new(change_addr, change.to_string(), None));
@@ -459,7 +466,12 @@ pub async fn action_make_mint_headless(
     }
 
     let plain = PlainPayload::Mint {
-        outputs: vec![TxOutput::new(w.get_address(&hrp), amount_str.to_string(), None)],
+        claim: None,
+        outputs: vec![TxOutput::new(
+            w.get_address(&hrp),
+            amount_str.to_string(),
+            None,
+        )],
     };
 
     submit_block_from_cli(

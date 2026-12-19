@@ -78,7 +78,10 @@ async fn spending_nominal_value_after_decay_rejected() {
     let tx = spend(&owner, &dest, "1000");
     let result = validate_transaction_full(&utxos, &tx, &test_policy(), now, &rates()).await;
     println!("NOMINAL spend after 3d decay (1000 > 970) → {result:?}");
-    let err = format!("{:?}", result.expect_err("nominal > effective DOIT être rejeté"));
+    let err = format!(
+        "{:?}",
+        result.expect_err("nominal > effective DOIT être rejeté")
+    );
     assert!(err.contains("AssetBalanceMismatch"), "got: {err}");
     assert!(err.contains("970"), "inputs(effective)=970 attendu: {err}");
 }
@@ -106,7 +109,10 @@ async fn spending_effective_value_after_decay_accepted() {
     let tx = spend(&owner, &dest, "970");
     let result = validate_transaction_full(&utxos, &tx, &test_policy(), now, &rates()).await;
     println!("EFFECTIVE spend (970 == 970) → {result:?}");
-    assert!(result.is_ok(), "dépense de la valeur effective doit passer: {result:?}");
+    assert!(
+        result.is_ok(),
+        "dépense de la valeur effective doit passer: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -138,7 +144,10 @@ async fn same_day_spend_has_no_decay() {
     let tx = spend(&owner, &dest, "1000");
     let result = validate_transaction_full(&utxos, &tx, &test_policy(), now, &rates()).await;
     println!("SAME-DAY spend (1000 == 1000, 0 jour plein) → {result:?}");
-    assert!(result.is_ok(), "pas de décote avant 1 jour plein: {result:?}");
+    assert!(
+        result.is_ok(),
+        "pas de décote avant 1 jour plein: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -196,5 +205,9 @@ async fn created_at_survives_cache_roundtrip() {
 
     let fetched = utxos.get(&out_id("cat-rt", 0)).await.expect("utxo");
     println!("cache round-trip created_at: {:?}", fetched.created_at);
-    assert_eq!(fetched.created_at, Some(123_456_789), "created_at lost in cache!");
+    assert_eq!(
+        fetched.created_at,
+        Some(123_456_789),
+        "created_at lost in cache!"
+    );
 }

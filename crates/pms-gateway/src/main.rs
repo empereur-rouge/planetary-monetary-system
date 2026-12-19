@@ -1,5 +1,5 @@
 use anyhow::Result;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderValue, Method};
@@ -39,7 +39,16 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
         CorsLayer::new()
             .allow_origin(origins)
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+            .allow_headers(tower_http::cors::AllowHeaders::list(
+                [
+                    AUTHORIZATION,
+                    CONTENT_TYPE,
+                    http::HeaderName::from_static("x-api-key"),
+                ]
+                .into_iter()
+                // Preuve de propriétaire des lectures `closed_loop` (0.35.0 A5).
+                .chain(client::OWNER_PROOF_HEADERS.map(http::HeaderName::from_static)),
+            ))
             .allow_credentials(true)
     }
 }
@@ -191,19 +200,22 @@ pub fn build_app(state: GatewayState) -> Router {
 
     // API routes (with the full defensive layer stack).
     //
-    // Only routes that need special handling are listed explicitly:
-    //   - Handlers using /internal/* API (typed request/response)
-    //   - SSE stream endpoints (need streaming proxy, not buffered)
+    // Seuls les flux SSE sont listés (proxy en streaming, pas bufferisé).
+    // TOUT le reste passe par le fallback, proxifié tel quel (même chemin, même
+    // query, en-têtes d'auth et de preuve) vers les routes PUBLIQUES de
+    // l'engine — donc derrière ses gardes (clé API, `ledger_read`, preuve de
+    // propriétaire sous `closed_loop`).
     //
-    // Everything else is caught by the fallback and proxied as-is to Engine.
-    // New Engine endpoints are automatically available — no gateway change needed.
+    // 0.35.0 A5c : les anciens handlers typés (`/v1/tips`, `/v1/utxos/{a}`,
+    // `/v1/blocks/{id}`, `/submit/block`, `/v1/config`) appelaient
+    // `/internal/*` SANS transmettre aucun en-tête. Pointé sur le port interne
+    // (sans auth), le gateway servait ainsi à n'importe qui les UTXOs d'une
+    // adresse et les blocs bruts ; pointé sur le port public (cas des compose
+    // actuels), ces routes répondaient 502. Retirés : `/v1/blocks/{id}`,
+    // `/submit/block` et `/v1/config` existent tels quels sur l'engine ; pour
+    // les UTXOs d'une adresse, `/v1/wallet/{a}/utxos` ; pour les tips,
+    // `POST /v1/dag/tips`.
     let api_routes = Router::new()
-        // Special handlers — use Engine's /internal/* API with typed payloads
-        .route("/v1/tips", get(routes::get_tips))
-        .route("/v1/utxos/{address}", get(routes::get_utxos))
-        .route("/v1/blocks/{id}", get(routes::get_block))
-        .route("/submit/block", post(routes::submit_block))
-        .route("/v1/config", get(routes::get_config))
         // SSE stream endpoints — require streaming proxy (not buffered).
         // Safe under Timeout/Concurrency : the handler returns as soon as the
         // upstream response headers arrive, so neither layer bounds the live
@@ -439,6 +451,156 @@ mod tests {
         );
     }
 
+    /// Le VRAI routeur engine en `closed_loop`, servi sur TCP (ConnectInfo
+    /// compris). Rend (url, état, clé API `"*"`).
+    async fn spawn_closed_loop_engine() -> (String, pms_server::api::AppState, String) {
+        let (mut state, _store, _meta) = pms_testkit::make_test_state().await.unwrap();
+        state.admin_token = Some("gw-admin".into());
+        let mut settings: pms_config::Settings = (*state.settings).clone();
+        settings.network.mode = pms_config::NetworkMode::Testnet;
+        settings.launch.profile = Some(pms_config::LaunchProfile::ClosedLoop);
+        state.settings = Arc::new(settings.clone());
+        pms_server::api::launch_guard::enforce_launch_profile(&state, &settings)
+            .await
+            .unwrap();
+        let key = state
+            .api_key_store
+            .write()
+            .await
+            .create_key("gw-app".into(), vec!["*".into()])
+            .unwrap()
+            .key;
+        let app = pms_server::api::build_api_router(state.clone(), &settings);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        (format!("http://{addr}"), state, key)
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, String)],
+    ) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder()
+            .uri(uri)
+            .method(method)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4321))));
+        for (k, v) in headers {
+            b = b.header(*k, v);
+        }
+        let res = app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let v = serde_json::from_slice(&bytes)
+            .unwrap_or(serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
+        (st, v)
+    }
+
+    /// Derrière le gateway, les lectures `closed_loop` de l'engine tiennent :
+    /// plus aucune route typée ne court-circuite les gardes, et la preuve de
+    /// propriétaire traverse le proxy jusqu'à l'engine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_keeps_closed_loop_reads_gated() {
+        use pms_wallet::SignerBackend;
+        let (engine_url, state, key) = spawn_closed_loop_engine().await;
+        let app = build_app(test_state(test_settings(engine_url, 5_000)));
+        let owner = pms_wallet::Wallet::from_seed(&[7u8; 32], None).unwrap();
+        let addr = owner.get_address("8e");
+
+        let (st, body) = call(&app, "GET", "/v1/blocks/abc", &[]).await;
+        println!("gw GET /v1/blocks/abc (anonymous) → {st} code={}", body["code"]);
+        assert_eq!(body["code"], serde_json::json!(1001), "the engine's gate answers");
+        let (st, body) = call(&app, "GET", "/v1/config", &[]).await;
+        println!("gw GET /v1/config (anonymous) → {st} code={}", body["code"]);
+        assert_eq!(body["code"], serde_json::json!(1001));
+        let (st, body) = call(&app, "GET", "/v1/blocks/range?limit=1", &[("x-api-key", key.clone())]).await;
+        println!("gw GET /v1/blocks/range ('*' key) → {st} code={}", body["code"]);
+        assert_eq!(body["code"], serde_json::json!(1040));
+        let (st, body) = call(&app, "GET", &format!("/v1/utxos/{addr}"), &[("x-api-key", key.clone())]).await;
+        println!("gw GET /v1/utxos/{{a}} (removed alias) → {st} {body}");
+        assert_eq!(st, StatusCode::NOT_FOUND, "no gateway-side UTXO route anymore");
+
+        let path = format!("/v1/wallet/{addr}/utxos");
+        let (st, body) = call(&app, "GET", &path, &[("x-api-key", key.clone())]).await;
+        println!("gw GET {path} (key, no proof) → {st} code={}", body["code"]);
+        assert_eq!(body["code"], serde_json::json!(1060));
+
+        let ts = pms_utils::ts_ms() as i64;
+        let msg = pms_server::api::read_gate::owner_read_signing_message(
+            &state.settings.network.network_id,
+            "GET",
+            &path,
+            b"",
+            &owner.public_key_hex,
+            ts,
+        );
+        let proof = [
+            ("x-api-key", key.clone()),
+            ("x-pms-owner-pubkey", owner.public_key_hex.clone()),
+            ("x-pms-owner-ts", ts.to_string()),
+            ("x-pms-owner-sig", owner.sign(&msg).unwrap()),
+        ];
+        let (st, body) = call(&app, "GET", &path, &proof).await;
+        println!("gw GET {path} (owner proof through the proxy) → {st} {body}");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "utxos": [] }));
+
+        let (st, _) = call(&app, "GET", "/v1/governance/pending", &[]).await;
+        println!("gw GET /v1/governance/pending (anonymous) → {st}");
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    /// L'API interne de l'engine n'est jamais proxifiée, ni en clair ni par un
+    /// chemin qu'un client HTTP normaliserait vers `/internal/…` : l'engine
+    /// (qui compte ses requêtes) n'en reçoit aucune.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn internal_api_is_never_proxied() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        let engine = Router::new().fallback(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "engine-ok"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, engine).await.ok();
+        });
+        let app = build_app(test_state(test_settings(format!("http://{addr}"), 5_000)));
+        for uri in [
+            "/internal/utxos/8e1abc",
+            "/internal/block/abc",
+            "//internal/config",
+            "/v1/../internal/config",
+            "/v1/%2e%2e/internal/config",
+            "/INTERNAL/health",
+        ] {
+            let res = app.clone().oneshot(get(uri)).await.unwrap();
+            println!("gw GET {uri} → {}", res.status());
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        let res = app.clone().oneshot(get("/v1/supply")).await.unwrap();
+        println!("gw GET /v1/supply → {} ; engine hits = {}", res.status(), hits.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only /v1/supply reached the engine");
+    }
+
     /// Les routes health restent hors de la pile défensive : `/livez` répond
     /// sans dépendre de l'engine ni du timeout.
     #[tokio::test(flavor = "multi_thread")]
@@ -449,7 +611,10 @@ mod tests {
             250,
         )));
         let res = app.oneshot(get("/livez")).await.unwrap();
-        println!("/livez → status {} (attendu 200, sans engine)", res.status());
+        println!(
+            "/livez → status {} (attendu 200, sans engine)",
+            res.status()
+        );
         assert_eq!(res.status(), StatusCode::OK);
     }
 }

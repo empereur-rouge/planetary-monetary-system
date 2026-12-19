@@ -64,8 +64,12 @@ async fn mint_policy_enforced_on_admin_vs_non_admin() -> anyhow::Result<()> {
     let meta2 = WireMeta::from(&settings2);
 
     // 4) Prépare un payload Mint simple
-    let outputs = vec![TxOutput::new("dummy-address-for-test".to_string(), "10".to_string(), None)];
-    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let outputs = vec![TxOutput::new(
+        "dummy-address-for-test".to_string(),
+        "10".to_string(),
+        None,
+    )];
+    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim: None });
 
     // Parents = genesis
     let parents = vec![genesis.id.clone()];
@@ -195,8 +199,12 @@ async fn dev_mode_mint_signed_by_admin_is_accepted() -> anyhow::Result<()> {
     }
 
     // 4) Prépare un payload Mint simple
-    let outputs = vec![TxOutput::new("dummy-address-for-test".to_string(), "10".to_string(), None)];
-    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs });
+    let outputs = vec![TxOutput::new(
+        "dummy-address-for-test".to_string(),
+        "10".to_string(),
+        None,
+    )];
+    let mint_payload = PayloadEnvelope::Plain(PlainPayload::Mint { outputs, claim: None });
 
     // Parents = genesis
     let parents = vec![genesis.id.clone()];
@@ -303,6 +311,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
             fee_tiers: vec![],
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             // Fee distribution fields
             treasury_fee_percent: 35,
             coordinator_fee_percent: 65,
@@ -324,8 +333,6 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -339,6 +346,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
             bind_addr: None,
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,
@@ -349,6 +357,8 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     // WireBlock signé par un "non-admin"
@@ -366,7 +376,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { .. }) => { /* OK */ }
         other => panic!("Mint non-admin en Mainnet devrait être UnauthorizedMint, got: {other:?}"),
@@ -457,6 +467,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
             fee_tiers: vec![],
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             treasury_fee_percent: 35,
             coordinator_fee_percent: 65,
             fee_distribution: None,
@@ -477,8 +488,6 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -492,6 +501,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
             bind_addr: None,
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,
@@ -502,6 +512,8 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     let wb = WireBlock {
@@ -518,7 +530,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { signer_pk_hex, .. }) => {
             assert!(
@@ -526,9 +538,9 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
                 "error should mention empty signer_pubkeys, got: {signer_pk_hex}"
             );
         }
-        other => panic!(
-            "Empty signer_pubkeys in Testnet should be UnauthorizedMint, got: {other:?}"
-        ),
+        other => {
+            panic!("Empty signer_pubkeys in Testnet should be UnauthorizedMint, got: {other:?}")
+        }
     }
 }
 
@@ -616,6 +628,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
             fee_tiers: vec![],
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             treasury_fee_percent: 35,
             coordinator_fee_percent: 65,
             fee_distribution: None,
@@ -636,8 +649,6 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -651,6 +662,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
             bind_addr: None,
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,
@@ -661,6 +673,8 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     let wb = WireBlock {
@@ -677,7 +691,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
         Err(ValidationError::UnauthorizedMint { signer_pk_hex, .. }) => {
             assert!(
@@ -685,9 +699,9 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
                 "error should mention empty signer_pubkeys, got: {signer_pk_hex}"
             );
         }
-        other => panic!(
-            "Empty signer_pubkeys in Mainnet should be UnauthorizedMint, got: {other:?}"
-        ),
+        other => {
+            panic!("Empty signer_pubkeys in Mainnet should be UnauthorizedMint, got: {other:?}")
+        }
     }
 }
 
@@ -775,6 +789,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
             fee_tiers: vec![],
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             treasury_fee_percent: 35,
             coordinator_fee_percent: 65,
             fee_distribution: None,
@@ -795,8 +810,6 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -810,6 +823,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
             bind_addr: None,
             allowed_peer_ips: vec![],
             strict_whitelist: false,
+            allowed_node_keys: Vec::new(),
             max_connections: 256,
             per_peer_queue_cap: 2_000,
             max_orphans: 2_000,
@@ -820,6 +834,8 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
     };
 
     let wb = WireBlock {
@@ -836,7 +852,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
 
     let outputs = vec![TxOutput::new("any", "1", None)];
 
-    let res = validate_mint_policy(&outputs, &wb, &settings);
+    let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     assert!(
         res.is_ok(),
         "Empty signer_pubkeys in Dev should bypass and allow mint, got: {res:?}"

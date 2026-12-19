@@ -11,8 +11,8 @@
 
 mod compute;
 mod distribute;
-mod rewards;
 mod inflation;
+mod rewards;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -22,8 +22,8 @@ mod tests;
 
 pub use compute::{FeeOutput, compute_fee_outputs};
 pub use distribute::{DistributeFeesResult, perform_fee_distribution};
-pub use rewards::{BlockRewardConfig, compute_block_reward_outputs};
 pub use inflation::perform_daily_inflation_mint;
+pub use rewards::{BlockRewardConfig, compute_block_reward_outputs};
 
 /// Validate that the treasury fee configuration is internally consistent.
 ///
@@ -47,9 +47,7 @@ pub fn validate_treasury_config(
     treasury_addresses: &[String],
     signed_treasury_wallets_len: usize,
 ) -> Result<(), String> {
-    if treasury_fee_percent > 0
-        && treasury_addresses.is_empty()
-        && signed_treasury_wallets_len == 0
+    if treasury_fee_percent > 0 && treasury_addresses.is_empty() && signed_treasury_wallets_len == 0
     {
         return Err(format!(
             "treasury_fee_percent = {}% but no treasury addresses are configured. \

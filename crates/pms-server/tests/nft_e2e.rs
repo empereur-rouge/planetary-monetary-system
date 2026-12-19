@@ -77,13 +77,7 @@ async fn nft_mint_and_verify_ownership() -> Result<()> {
     let block_tips = adapter.top_tips(1).await?;
 
     // 6) Signer et créer le WireBlock
-    let wb = forge_signed_wire_block_for_test(
-        block_tips.clone(),
-        &meta,
-        &wallet,
-        0,
-        payload,
-    );
+    let wb = forge_signed_wire_block_for_test(block_tips.clone(), &meta, &wallet, 0, payload);
 
     // 7) Persister via l'adapter (valide + applique NFT)
     let res = adapter.persist_block(&wb).await?;
@@ -256,13 +250,8 @@ async fn nft_burn_removes_token() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_mint_tips = adapter.top_tips(1).await?;
-    let wb_mint = forge_signed_wire_block_for_test(
-        block_mint_tips.clone(),
-        &meta,
-        &wallet,
-        0,
-        payload_mint,
-    );
+    let wb_mint =
+        forge_signed_wire_block_for_test(block_mint_tips.clone(), &meta, &wallet, 0, payload_mint);
     adapter.persist_block(&wb_mint).await?;
 
     // Vérifier existence
@@ -278,13 +267,8 @@ async fn nft_burn_removes_token() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_burn_tips = adapter.top_tips(1).await?;
-    let wb_burn = forge_signed_wire_block_for_test(
-        block_burn_tips.clone(),
-        &meta,
-        &wallet,
-        0,
-        payload_burn,
-    );
+    let wb_burn =
+        forge_signed_wire_block_for_test(block_burn_tips.clone(), &meta, &wallet, 0, payload_burn);
     adapter.persist_block(&wb_burn).await?;
 
     // Vérifier non-existence
@@ -495,13 +479,7 @@ async fn nft_get_by_owner_updates_on_transfer() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_tips = adapter.top_tips(1).await?;
-    let wb = forge_signed_wire_block_for_test(
-        block_tips.clone(),
-        &meta,
-        &wallet_a,
-        0,
-        payload,
-    );
+    let wb = forge_signed_wire_block_for_test(block_tips.clone(), &meta, &wallet_a, 0, payload);
     adapter.persist_block(&wb).await?;
 
     // Vérifier que A a le NFT, B n'a rien
@@ -521,13 +499,7 @@ async fn nft_get_by_owner_updates_on_transfer() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_tips = adapter.top_tips(1).await?;
-    let wb = forge_signed_wire_block_for_test(
-        block_tips.clone(),
-        &meta,
-        &wallet_a,
-        0,
-        payload,
-    );
+    let wb = forge_signed_wire_block_for_test(block_tips.clone(), &meta, &wallet_a, 0, payload);
     adapter.persist_block(&wb).await?;
 
     // Vérifier que A n'a plus rien, B a le NFT
@@ -586,13 +558,7 @@ async fn nft_get_by_owner_clears_on_burn() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_tips = adapter.top_tips(1).await?;
-    let wb = forge_signed_wire_block_for_test(
-        block_tips.clone(),
-        &meta,
-        &wallet,
-        0,
-        payload,
-    );
+    let wb = forge_signed_wire_block_for_test(block_tips.clone(), &meta, &wallet, 0, payload);
     adapter.persist_block(&wb).await?;
 
     // Vérifier présence
@@ -608,13 +574,7 @@ async fn nft_get_by_owner_clears_on_burn() -> Result<()> {
     // inserts into the RAM DAG, so persist_block would return AlreadyExists
     // and skip validation + apply. persist_block is the single writer.
     let block_tips = adapter.top_tips(1).await?;
-    let wb = forge_signed_wire_block_for_test(
-        block_tips.clone(),
-        &meta,
-        &wallet,
-        0,
-        payload,
-    );
+    let wb = forge_signed_wire_block_for_test(block_tips.clone(), &meta, &wallet, 0, payload);
     adapter.persist_block(&wb).await?;
 
     // Vérifier que la liste est vide

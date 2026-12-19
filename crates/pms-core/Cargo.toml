@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 pms-types = { path = "../pms-types" }
 pms-storage = { path = "../pms-storage" }
+pms-types-economics = { path = "../pms-types-economics" }
+pms-economics = { path = "../pms-economics" }
 pms-utils = { path = "../pms-utils" }
 pms-network = { path = "../pms-network" }
 pms-interface = { path = "../pms-interface" }
@@ -40,6 +42,7 @@ parking_lot = "0.12"
 rayon = "1.11.0"
 pms-types-nft = { path = "../pms-types-nft" }
 pms-event = { path = "../pms-event" }
+pms-types-contract = { path = "../pms-types-contract" }
 
 [dev-dependencies]
 hex = "0.4.3"

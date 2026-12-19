@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-07-08
-updated: 2026-07-08
-version: v0.29.0
+updated: 2026-12-17
+version: v0.35.0
 ---
 
 # Marketplace — Règlement atomique + Royalty de revente (protocole 2.7)
@@ -168,8 +168,25 @@ restreindre les transferts des actifs royalty-bearing au seul `MarketSettle` (co
 lookup registre par transfert custom + actifs non-librement-transférables) — non
 activé par défaut.
 
+## Sous le profil `closed_loop` (v0.35.0 A4)
+
+Sous [[launch-profile|`closed_loop`]], tant que l'interrupteur `fungible_market`
+est éteint (il est **interdit** par le profil), un règlement ne vend que des
+**items** — un `asset_sold` qui est une classe SFT enregistrée. Vendre un token
+fongible contre du PMS (ou contre un autre token) ferait apparaître un prix entre
+deux monnaies ; c'est fermé à deux niveaux :
+
+| Niveau | Fichier | Comportement |
+|---|---|---|
+| HTTP | `crates/pms-server/src/api_fn/market.rs` (`market_settle`, étape 2b) | `asset_sold` hors classe SFT ⇒ `require_feature(FungibleMarket)` ⇒ `403` `3073` sous `closed_loop`, `3074` en `open` éteint |
+| Consensus | `crates/pms-core/src/net_adapter/persist.rs` (arm `MarketSettle`, étape 0) | interrupteur éteint et `asset_sold` hors classe SFT ⇒ bloc rejeté (`MarketSettle may only sell items …`), aussi pour un bloc brut ou P2P. Registre ou config illisible ⇒ rejet (fail-closed) |
+
+En profil `open`, l'interrupteur est allumé par défaut : rien ne change ; l'éteindre
+(resserrage instantané) applique la même règle aux deux niveaux. Test : sandbox
+`test_closed_loop_market_items_only_and_internal_bridge`.
+
 ## Interactions
 
-Liens : [[semi-fungibles]] (item vendable plafonné), [[smart-contracts]] (TransferFee —
+Liens : [[launch-profile]], [[semi-fungibles]] (item vendable plafonné), [[smart-contracts]] (TransferFee —
 alternative « frais sur transfert »), [[block-payloads]], [[validation-consensus]],
 [[activity-system]], [[compliance]].

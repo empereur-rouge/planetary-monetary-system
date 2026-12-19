@@ -70,6 +70,15 @@ pub fn validate_payload_authority(
     match pp {
         PlainPayload::Milestone { .. } => require_coordinator(signer_pk, policy, "Milestone"),
         PlainPayload::ConfigUpdate(_) => require_coordinator(signer_pk, policy, "ConfigUpdate"),
+        // Registre des accepteurs (2.10 P3) — coordinator-only, comme
+        // Freeze/Seize. C'est l'opérateur qui contracte avec ses accepteurs :
+        // il n'existe pas de tiers dont la signature aurait un sens ici.
+        // Contrairement à `SponsorAllowlistUpdate` (qui appartient au `creator`
+        // d'un asset), ce registre décrit LE RÉSEAU, pas la politique d'un
+        // émetteur — donc il relève de celui qui opère le réseau.
+        PlainPayload::AcceptorUpdate { .. } => {
+            require_coordinator(signer_pk, policy, "AcceptorUpdate")
+        }
         // Gouvernance (plan §4) — coordinator-only ; le timelock + l'application
         // sont validés dans le hot path persist (pas ici, qui ne gère que l'autorité).
         PlainPayload::GovernanceProposal { .. } => {
@@ -87,6 +96,19 @@ pub fn validate_payload_authority(
         }
         PlainPayload::TokenCreate(_) => require_coordinator(signer_pk, policy, "TokenCreate"),
         PlainPayload::SftClassCreate(_) => require_coordinator(signer_pk, policy, "SftClassCreate"),
+        // SponsorSettle brûle depuis une adresse dont PERSONNE ne détient la
+        // clé : aucun `unlocks` ne peut exister, donc la seule autorité possible
+        // est la signature du bloc par le Coordinator — même modèle que
+        // BridgeLock. Le montant brûlé est re-dérivé au consensus, pas déclaré.
+        PlainPayload::SponsorSettle { inputs, .. } => {
+            require_coordinator(signer_pk, policy, "SponsorSettle")?;
+            if inputs.is_empty() {
+                return Err(ValidationError::Other(
+                    "SponsorSettle: at least one reserve input required",
+                ));
+            }
+            Ok(())
+        }
         PlainPayload::BridgeLock {
             inputs,
             dest_ledger_id,
@@ -192,6 +214,19 @@ pub fn validate_payload_authority(
                     "ContractRegister: at least one action required",
                 ));
             }
+            // 0.35.0 A3 — même règle que `ContractAction::validate` côté HTTP, mais
+            // au consensus : un refund en PMS natif minterait du PMS hors de tout
+            // budget d'émission.
+            if contract.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    pms_types_contract::ContractAction::AccumulateRefund { asset_id: None, .. }
+                )
+            }) {
+                return Err(ValidationError::Other(
+                    "ContractRegister: native PMS refunds are not allowed",
+                ));
+            }
             Ok(())
         }
         PlainPayload::ContractUpdate { contract_id, .. } => {
@@ -233,6 +268,10 @@ pub fn validate_payload_authority(
             }
             Ok(())
         }
+        // Le jour du DAG (0.35.0 A6) : l'horloge des limites de transfert,
+        // tenue par celui qui opère le réseau. Monotonie et borne d'horloge
+        // vérifiées dans le hot path (elles dépendent de l'état du ledger).
+        PlainPayload::ChainDay { .. } => require_coordinator(signer_pk, policy, "ChainDay"),
         PlainPayload::CoordinatorKeyRotate { old_pk, new_pk, .. } => {
             // Le hot path applique en plus une règle plus stricte (signé par
             // la clé COURANTE + old_pk == courante) dans son handler dédié.
@@ -268,12 +307,39 @@ pub fn validate_payload_authority(
         // vérification (signature + binding `unlock_matches_address` contre le
         // `mint_authority` résolu du registre + anti-replay + cap) est faite au
         // persist (`do_persist_block_internal`), comme l'ownership d'un TxUtxo.
+        // SponsorPolicyUpdate est autorisé par la SIGNATURE du `creator` de
+        // l'asset (protocole 2.9), PAS par le coordinateur — même modèle que
+        // RoyaltyUpdate. La politique de sponsorisation engage l'argent du pool,
+        // qui appartient à celui qui l'a approvisionné : le coordinateur ne doit
+        // pas pouvoir l'ouvrir au spam ni couper le service d'un émetteur. La
+        // vérification (signature + binding `unlock_matches_address` contre le
+        // `creator` résolu du registre + version monotone) est faite au persist.
         PlainPayload::Genesis
         | PlainPayload::Mint { .. }
         | PlainPayload::TxUtxo(_)
         | PlainPayload::TokenBurn { .. }
         | PlainPayload::MarketSettle { .. }
         | PlainPayload::RoyaltyUpdate { .. }
+        // AssetTransferPolicySet (2.10 P4) : même modèle que RoyaltyUpdate —
+        // la politique appartient au `creator` de l'actif, pas au coordinateur.
+        // La signature est vérifiée au persist, qui refuse en plus tout actif
+        // déjà gravé.
+        | PlainPayload::AssetTransferPolicySet { .. }
+        | PlainPayload::SponsorPolicyUpdate { .. }
+        // SponsorAllowlistUpdate : même modèle d'autorité que SponsorPolicyUpdate
+        // — l'allowlist décide QUI dépense la réserve, donc elle appartient au
+        // `creator`, pas au coordinateur. Signature vérifiée au persist.
+        | PlainPayload::SponsorAllowlistUpdate { .. }
+        // SponsorDeposit est owner-signé : les inputs de sa `tx` sont
+        // déverrouillés par le déposant lui-même (validation complète dans le
+        // hot path), donc personne ne peut déposer l'argent d'un tiers. Pas
+        // coordinator-only — sinon seul l'admin pourrait approvisionner un pool,
+        // exactement le défaut de l'ancien gas pool per-ledger.
+        // SponsorWithdraw est autorisé par la SIGNATURE du `creator` : le
+        // Coordinator forge le bloc mais ne peut PAS retirer l'argent d'un
+        // émetteur sans elle. Vérifiée au persist, comme RoyaltyUpdate.
+        | PlainPayload::SponsorWithdraw { .. }
+        | PlainPayload::SponsorDeposit { .. }
         | PlainPayload::CustodialMint { .. }
         | PlainPayload::Nft(_) => Ok(()),
     }

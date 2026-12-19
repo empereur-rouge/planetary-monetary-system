@@ -75,6 +75,7 @@ async fn e2e_scenario_1_minting_balance() -> Result<()> {
 
         let output = TxOutput::new(wallet_addr.clone(), "50.0".to_string(), None);
         let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![output],
         }));
 
@@ -254,6 +255,7 @@ async fn e2e_scenario_2_transaction_fees() -> Result<()> {
     ) -> Result<String> {
         let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
         let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![output],
         }));
 
@@ -393,7 +395,8 @@ async fn e2e_scenario_2_transaction_fees() -> Result<()> {
 
         let msg_hex = tx.signing_message("pms-test")?;
         let sig_b64 = sender.sign(&msg_hex)?;
-        tx.unlocks.push(Unlock::new(sender.encoded_public_key(), sig_b64));
+        tx.unlocks
+            .push(Unlock::new(sender.encoded_public_key(), sig_b64));
 
         println!("DEBUG send_tx: msg_hex={}", &msg_hex[..20]);
         println!(
@@ -694,6 +697,7 @@ async fn e2e_scenario_3_history() -> Result<()> {
     ) -> Result<String> {
         let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
         let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![output],
         }));
 
@@ -918,6 +922,7 @@ async fn e2e_scenario_4_double_spend() -> Result<()> {
     ) -> Result<String> {
         let output = TxOutput::new(to_addr.to_string(), amount.to_string(), None);
         let payload = Some(PayloadEnvelope::Plain(PlainPayload::Mint {
+            claim: None,
             outputs: vec![output],
         }));
 
@@ -969,7 +974,11 @@ async fn e2e_scenario_4_double_spend() -> Result<()> {
                     index: utxo_index,
                 },
             }],
-            outputs: vec![TxOutput::new(recipient_addr.to_string(), amount.to_string(), None)],
+            outputs: vec![TxOutput::new(
+                recipient_addr.to_string(),
+                amount.to_string(),
+                None,
+            )],
             fee: "0.0".to_string(),
             unlocks: vec![],
         };

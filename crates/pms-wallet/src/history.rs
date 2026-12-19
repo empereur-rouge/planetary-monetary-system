@@ -94,14 +94,15 @@ fn try_decrypt_plain(enc: &EncryptedPayload, sk_hex: &str) -> Result<PlainPayloa
 pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
     let mut addrs = Vec::new();
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => {
+        PlainPayload::Mint { outputs, .. } | PlainPayload::CustodialMint { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         PlainPayload::TxUtxo(tx) => {
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
         }
-        PlainPayload::MarketSettle { tx, seller, buyer, .. } => {
+        PlainPayload::MarketSettle {
+            tx, seller, buyer, ..
+        } => {
             addrs.push(seller.clone());
             addrs.push(buyer.clone());
             addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
@@ -125,10 +126,46 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
             pms_types_nft::NftAction::BatchBurn { burner, .. } => addrs.push(burner.clone()),
         },
         PlainPayload::TokenCreate(meta) => addrs.push(meta.creator.clone()),
-        PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => {
+        PlainPayload::RoyaltyUpdate {
+            royalty_beneficiary,
+            ..
+        } => {
             if let Some(b) = royalty_beneficiary {
                 addrs.push(b.clone());
             }
+        }
+        // Sponsorisation (2.9) : ces trois payloads déplacent du PMS et doivent
+        // apparaître dans l'historique de l'émetteur comme du déposant.
+        PlainPayload::SponsorDeposit { tx, .. } => {
+            addrs.extend(tx.outputs.iter().map(|o| o.address.clone()));
+        }
+        // Mutations de politique (2.9) : indexées sur la réserve, dérivable de
+        // l'`asset_id` seul — cf. `pms_storage::helpers::classify` pour le
+        // pourquoi (le payload ne porte que la pubkey secp du créateur, dont on
+        // ne peut pas reconstruire son adresse bech32m).
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
+        }
+        // La réserve est dérivée de l'`asset_id`, pas lue dans les outputs :
+        // un retrait qui la VIDE n'émet pas de change, donc l'adresse qui a
+        // payé l'opération n'apparaîtrait nulle part (miroir de
+        // `pms_storage::helpers::classify`, règle dual-layer).
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
+        }
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            outputs,
+            to,
+            ..
+        } => {
+            addrs.push(pms_types_payload::sponsor_pool_address(asset_id));
+            addrs.push(to.clone());
+            addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         PlainPayload::EncryptedReward { .. } => {} // chiffré, pas d'adresses extractibles
         PlainPayload::BridgeLock { dest_address, .. } => addrs.push(dest_address.clone()),
@@ -150,7 +187,9 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         _other => {
-            tracing::trace!("extract_addresses: skipped payload variant (no extractable addresses)");
+            tracing::trace!(
+                "extract_addresses: skipped payload variant (no extractable addresses)"
+            );
         }
     }
     addrs.dedup();
@@ -159,12 +198,13 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
 
 pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => outputs.iter().any(|o| o.address == addr),
-        PlainPayload::TxUtxo(tx) => tx.outputs.iter().any(|o| o.address == addr),
-        PlainPayload::MarketSettle { tx, seller, buyer, .. } => {
-            seller == addr || buyer == addr || tx.outputs.iter().any(|o| o.address == addr)
+        PlainPayload::Mint { outputs, .. } | PlainPayload::CustodialMint { outputs, .. } => {
+            outputs.iter().any(|o| o.address == addr)
         }
+        PlainPayload::TxUtxo(tx) => tx.outputs.iter().any(|o| o.address == addr),
+        PlainPayload::MarketSettle {
+            tx, seller, buyer, ..
+        } => seller == addr || buyer == addr || tx.outputs.iter().any(|o| o.address == addr),
         PlainPayload::Reward {
             fee_outputs,
             reward_outputs,
@@ -175,9 +215,10 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
         }
         PlainPayload::Nft(action) => nft_involves_address(action, addr),
         PlainPayload::TokenCreate(meta) => meta.creator == addr,
-        PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => {
-            royalty_beneficiary.as_deref() == Some(addr)
-        }
+        PlainPayload::RoyaltyUpdate {
+            royalty_beneficiary,
+            ..
+        } => royalty_beneficiary.as_deref() == Some(addr),
         // EncryptedReward: outputs chiffrés, impossible de checker sans clé.
         // Géré séparément dans history_page_for_address / scan_decrypt_recent_for_address.
         PlainPayload::EncryptedReward { .. } => false,
@@ -192,6 +233,31 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
             ..
         } => from_address == addr || outputs.iter().any(|o| o.address == addr),
         PlainPayload::Reverse { outputs, .. } => outputs.iter().any(|o| o.address == addr),
+        // Sponsorisation (2.9) — CINQUIÈME garde de la chaîne de classification.
+        // Sans lui, l'indexeur écrit bien l'adresse ET l'item, mais le handler
+        // d'activité re-filtre à la lecture et jette tout : mouvements de
+        // réserve indexés, invisibles quand même.
+        PlainPayload::SponsorDeposit { tx, .. } => tx.outputs.iter().any(|o| o.address == addr),
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            pms_types_payload::sponsor_pool_address(asset_id) == addr
+        }
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
+            pms_types_payload::sponsor_pool_address(asset_id) == addr
+                || outputs.iter().any(|o| o.address == addr)
+        }
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            outputs,
+            to,
+            ..
+        } => {
+            pms_types_payload::sponsor_pool_address(asset_id) == addr
+                || to == addr
+                || outputs.iter().any(|o| o.address == addr)
+        }
         // Genesis, Milestone, ConfigUpdate: pas liés à une adresse wallet
         _ => false,
     }
@@ -220,16 +286,19 @@ fn nft_involves_any(action: &pms_types_nft::NftAction, candidates: &[String]) ->
 
 pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool {
     match plain {
-        PlainPayload::Mint { outputs }
-        | PlainPayload::CustodialMint { outputs, .. } => outputs
+        PlainPayload::Mint { outputs, .. } | PlainPayload::CustodialMint { outputs, .. } => outputs
             .iter()
             .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
         PlainPayload::TxUtxo(tx) => tx
             .outputs
             .iter()
             .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
-        PlainPayload::MarketSettle { tx, seller, buyer, .. } => {
-            candidates.iter().any(|c| seller.eq_ignore_ascii_case(c) || buyer.eq_ignore_ascii_case(c))
+        PlainPayload::MarketSettle {
+            tx, seller, buyer, ..
+        } => {
+            candidates
+                .iter()
+                .any(|c| seller.eq_ignore_ascii_case(c) || buyer.eq_ignore_ascii_case(c))
                 || tx
                     .outputs
                     .iter()
@@ -251,9 +320,43 @@ pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool
         PlainPayload::TokenCreate(meta) => candidates
             .iter()
             .any(|c| meta.creator.eq_ignore_ascii_case(c)),
-        PlainPayload::RoyaltyUpdate { royalty_beneficiary, .. } => royalty_beneficiary
+        PlainPayload::RoyaltyUpdate {
+            royalty_beneficiary,
+            ..
+        } => royalty_beneficiary
             .as_ref()
             .is_some_and(|b| candidates.iter().any(|c| b.eq_ignore_ascii_case(c))),
+        PlainPayload::SponsorDeposit { tx, .. } => tx
+            .outputs
+            .iter()
+            .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
+        PlainPayload::SponsorPolicyUpdate { asset_id, .. }
+        | PlainPayload::SponsorAllowlistUpdate { asset_id, .. } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            candidates.iter().any(|c| reserve.eq_ignore_ascii_case(c))
+        }
+        PlainPayload::SponsorSettle {
+            asset_id, outputs, ..
+        } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            candidates.iter().any(|c| reserve.eq_ignore_ascii_case(c))
+                || outputs
+                    .iter()
+                    .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c)))
+        }
+        PlainPayload::SponsorWithdraw {
+            asset_id,
+            outputs,
+            to,
+            ..
+        } => {
+            let reserve = pms_types_payload::sponsor_pool_address(asset_id);
+            candidates.iter().any(|c| reserve.eq_ignore_ascii_case(c))
+                || candidates.iter().any(|c| to.eq_ignore_ascii_case(c))
+                || outputs
+                    .iter()
+                    .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c)))
+        }
         PlainPayload::EncryptedReward { .. } => false,
         PlainPayload::BridgeLock { dest_address, .. } => candidates
             .iter()

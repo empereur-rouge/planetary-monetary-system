@@ -84,3 +84,11 @@ enforce_fee_recipient = false
 # Derived from private key: 52f4cb8344e318c120f87bc0efb429bdd6b379c700731af27aaf59efffc0b248
 coordinator_public_key = "04a1829d324538dee1265c879b720e42e15d19a4dbf464f0943a03b5d29aad02ffdd4f185c0f837f419ae2c70851f74a04f47baf666ff7bb328da3b3ad81dbfc33"
 coordinator_x25519_public_key = "67c953bb1b0151a66d0304fb3c0c564ef6212c71e74820703b9d2c8d9b0fd462"
+
+# ── Profil de lancement (0.35.0) ────────────────────────────────────────────
+# Obligatoire hors mode dev. "open" = comportement actuel. Passer à "closed_loop"
+# est un ENGAGEMENT : au démarrage suivant le Coordinator l'écrit au DAG
+# (instantané), et en sortir coûte 45 jours de préavis. Le faire seulement quand
+# le simulateur ne dépend plus du faucet ni de l'on-ramp.
+[launch]
+profile = "open"

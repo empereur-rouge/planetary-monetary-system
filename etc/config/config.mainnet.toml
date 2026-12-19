@@ -51,6 +51,11 @@ allow_insecure_tls = true
 known_peers = ""
 allowed_peer_ips = []
 strict_whitelist = false
+# Sous [launch] profile = "closed_loop" (0.35.0 A5b) : seuls ces nœuds, qui
+# PROUVENT détenir leur clé (HelloAuth), sont servis en P2P. Vide = aucun pair
+# (fail-closed) — normal pour un Coordinator seul. Valeur : la clé publique de
+# nœud (hex SEC1) que chaque suiveur annonce comme node_id.
+allowed_node_keys = []
 max_connections = 256
 per_peer_queue_cap = 2000
 max_orphans = 2000
@@ -184,3 +189,33 @@ coordinator_x25519_public_key = ""
 [reserves]
 enabled = false
 interval_secs = 3600
+
+# ── Profil de lancement (0.35.0) ────────────────────────────────────────────
+# Ce que le moteur ATTEND du DAG. L'état réel est gouverné (blocs DAG
+# `SetLaunchProfile` / `SetFeature`), jamais lu d'ici. Au premier démarrage, le
+# Coordinator écrit `closed_loop` au DAG (resserrage, instantané) : plus d'émission
+# contre de l'argent réel, de marché à prix, de rémunération de la détention ni de
+# vote contraignant ou pondéré. Le quitter exige une proposition Constitution
+# (45 jours de préavis) — remettre "open" ici ferait refuser le démarrage.
+# Facultatif : [features] <nom> = true|false fait aussi vérifier un interrupteur.
+[launch]
+profile = "closed_loop"
+# Allocation initiale (PMS natif) mintée UNE fois vers la trésorerie au premier
+# démarrage. Sans elle, un réseau closed_loop neuf reste à 0 PMS (le budget
+# d'émission est un pourcentage de la supply). Tous les nœuds doivent déclarer la
+# même valeur ; la clé Coordinator doit figurer dans [admin] signer_pubkeys.
+# genesis_supply = "1000000"
+
+# Limites de transfert (0.35.0 A6), PAR ADRESSE (pas par personne). Au premier
+# démarrage, le Coordinator les écrit au DAG (resserrage, instantané) et ajoute
+# ses propres adresses (trésorerie, shards, frais) aux exemptions. Ensuite le DAG
+# doit égaler ces valeurs : les baisser ici est adopté au démarrage ; les relever
+# exige une proposition Policy (15 jours de préavis) — sinon refus de démarrer.
+# Le jour compté est celui du DAG (blocs ChainDay écrits par le Coordinator).
+[launch.limits]
+max_native_per_transfer = "10000"
+max_transfers_per_day = 100
+new_address_cooldown_days = 1
+# exempt = []                     # adresses de jeu, partenaires (hors Coordinator)
+# [launch.limits.max_asset_per_transfer]
+# edenite = "1000"

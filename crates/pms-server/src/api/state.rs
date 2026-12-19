@@ -2,14 +2,11 @@
 
 use crate::api_keys::SharedApiKeyStore;
 use crate::stats::Stats;
-use pms_config::{Settings, ServerConfig, TreasuryWallets};
+use pms_config::{ServerConfig, Settings, TreasuryWallets};
 use pms_storage::ContractStorage;
 use pms_storage::rocks_store::store::RocksStore;
 use pms_wallet::Wallet;
-use std::sync::{
-    Arc,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // RefundSink implementation for pms-contracts listener
@@ -43,7 +40,9 @@ impl pms_contracts::RefundSink for FeePoolRefundSink {
                 let pool = pool.clone();
                 let address = address.to_string();
                 tokio::spawn(async move {
-                    pool.write().await.add_burn_refund(&address, amount, asset_id);
+                    pool.write()
+                        .await
+                        .add_burn_refund(&address, amount, asset_id);
                 });
             }
         }
@@ -142,6 +141,152 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Le réseau tourne-t-il en **mode restreint** (boucle fermée, protocole 2.10) ?
+    ///
+    /// Source unique de vérité pour les handlers : `get_runtime_config` est caché
+    /// (TTL 500 ms), donc l'appel coûte une lecture de cache et non un accès
+    /// RocksDB. Une config illisible retombe sur `unwrap_or_default()` ⇒ mode
+    /// **ouvert** : on ferme la boucle sur une décision de gouvernance, jamais
+    /// sur une erreur de lecture transitoire.
+    ///
+    /// Existe pour que la lecture ne soit pas recopiée dans chaque handler —
+    /// une copie manuscrite oubliée rouvrirait silencieusement une surface.
+    pub fn is_restricted(&self) -> bool {
+        use pms_storage::ConfigStorage;
+        self.store
+            .get_runtime_config()
+            .unwrap_or_default()
+            .restricted_mode
+    }
+
+    /// Copie de cet état ciblant le ledger `instance` : adapter, store, id,
+    /// pool de frais et frais effectifs de ce ledger. Le reste (wallet du nœud,
+    /// gestionnaire de ledgers, stores partagés) est commun. Source unique du
+    /// routage `/l/{id}/*` et des actions du Coordinator sur un ledger custom.
+    pub fn for_ledger(&self, instance: &pms_ledger::LedgerInstance) -> AppState {
+        let mut ledger_state = self.clone();
+        ledger_state.srv = crate::Server::api_only(
+            instance.adapter.clone(),
+            &instance.def.network_id,
+            instance.def.protocol_version,
+            self.node_wallet.clone(),
+            Some(self.srv.broadcast_sender()),
+        );
+        ledger_state.store = instance.store.clone();
+        ledger_state.ledger_id = instance.id.clone();
+        ledger_state.fee_pool = self.fee_pool_registry.get_or_create(&instance.id);
+        ledger_state.effective_fees = Arc::new(crate::api_fn::tx_helpers::resolve_effective_fees(
+            &self.settings.fees,
+            instance.def.fees.as_ref(),
+        ));
+        ledger_state
+    }
+
+    /// Config runtime du ledger **main** : le profil de lancement et les
+    /// interrupteurs sont des propriétés du réseau, pas d'un ledger custom
+    /// (sur `/l/{id}/*`, `self.store` est le store de ce ledger).
+    pub(crate) fn main_runtime_config(&self) -> anyhow::Result<pms_config::RuntimeConfig> {
+        use pms_storage::ConfigStorage;
+        if self.ledger_id == pms_config::MAIN_LEDGER_ID {
+            return self.store.get_runtime_config();
+        }
+        let main = self
+            .ledger_mgr
+            .as_ref()
+            .and_then(|m| m.get(pms_config::MAIN_LEDGER_ID))
+            .ok_or_else(|| anyhow::anyhow!("main ledger unavailable"))?;
+        main.store.get_runtime_config()
+    }
+
+    /// Profil de lancement du réseau. **Fail-closed** : une config illisible
+    /// vaut `closed_loop` (le profil le plus restrictif).
+    pub fn launch_profile(&self) -> pms_config::LaunchProfile {
+        self.main_runtime_config()
+            .map(|c| c.launch_profile)
+            .unwrap_or(pms_config::LaunchProfile::ClosedLoop)
+    }
+
+    /// Refuse (`3073` sous `closed_loop`, `3074` sinon) si l'interrupteur est
+    /// éteint. **Fail-closed** : une config illisible vaut « éteint, interdit ».
+    pub fn require_feature(
+        &self,
+        feature: pms_config::Feature,
+    ) -> Result<(), crate::api_error::ApiError> {
+        use crate::api_error::ApiError;
+        let Ok(cfg) = self.main_runtime_config() else {
+            return Err(ApiError::FeatureForbidden {
+                feature: feature.as_str(),
+            });
+        };
+        if cfg.features.get(feature) {
+            return Ok(());
+        }
+        Err(match cfg.launch_profile {
+            pms_config::LaunchProfile::ClosedLoop => ApiError::FeatureForbidden {
+                feature: feature.as_str(),
+            },
+            pms_config::LaunchProfile::Open => ApiError::FeatureDisabled {
+                feature: feature.as_str(),
+            },
+        })
+    }
+
+    /// Pré-vérification **sans écriture** de la règle d'émission `closed_loop`
+    /// du consensus pour un mint natif de `amount` en voie `claim` : la MÊME
+    /// fonction que le consensus (`pms_core::net_adapter::closed_loop_admit`),
+    /// sur une copie de l'état du ledger de ce store (le consensus de ce ledger
+    /// lit la même config). `Ok` hors `closed_loop`. À appeler avant une
+    /// opération irréversible qui précède le mint (le burn d'une conversion).
+    pub async fn closed_loop_admits(
+        &self,
+        claim: pms_types::MintClaim,
+        amount: rust_decimal::Decimal,
+    ) -> Result<(), String> {
+        use pms_storage::{ClosedLoopSupplyStorage, ConfigStorage};
+        let cfg = self
+            .store
+            .get_runtime_config()
+            .map_err(|e| format!("runtime config unavailable: {e}"))?;
+        if !cfg.is_closed_loop() {
+            return Ok(());
+        }
+        let (circulating, _) = self.srv.adapter_arc().circulating_supply().await;
+        let mut st = self
+            .store
+            .closed_loop_supply()
+            .map_err(|e| format!("closed_loop state unavailable: {e}"))?;
+        pms_core::net_adapter::closed_loop_admit(
+            &mut st,
+            Some(claim),
+            &cfg,
+            &self.settings.fees,
+            amount,
+            circulating,
+            pms_utils::ts_ms(),
+        )
+    }
+
+    /// Adresse de trésorerie : wallets signés d'abord, puis
+    /// `fees.treasury_addresses`, sinon l'adresse du nœud.
+    pub fn treasury_address(&self) -> String {
+        self.treasury_wallets
+            .list
+            .first()
+            .cloned()
+            .or_else(|| self.settings.fees.treasury_addresses.first().cloned())
+            .unwrap_or_else(|| self.node_wallet.get_address("8e"))
+    }
+
+    /// Ce nœud est-il le Coordinator (le seul qui forge les blocs de fond) ?
+    /// En dev, sans clé coordinateur configurée, tout nœud l'est.
+    pub fn is_coordinator(&self) -> bool {
+        use pms_wallet::SignerBackend;
+        match &self.settings.validation.coordinator_public_key {
+            Some(coord_pk) => self.node_wallet.encoded_public_key() == *coord_pk,
+            None => true,
+        }
+    }
+
     /// Pick the next coordinator-side address that should receive a
     /// transaction-fee output. Returns the appropriate shard address
     /// when sharding is configured, otherwise falls back to the legacy

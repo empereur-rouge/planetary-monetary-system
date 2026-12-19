@@ -78,6 +78,12 @@ pub enum ApiError {
     /// (privilege tier) — this is a per-resource ownership/authorizer check.
     /// Public message stays vague; the internal `reason` is logged.
     Forbidden { reason: String },
+    /// 1060 — Sous le profil `closed_loop`, la route sert les données d'une
+    /// adresse : il faut une preuve de son propriétaire (en-têtes
+    /// `X-PMS-Owner-{Pubkey,Ts,Sig}`) ou une clé d'opérateur `ledger_read`
+    /// (0.35.0 A5, cf. `api::read_gate`). Message public explicite : il dit au
+    /// client QUOI fournir, sans rien révéler de l'adresse.
+    OwnerProofRequired,
 
     // ── 2xxx request validation (specific public OK) ──────────────
     /// 2001 — JSON body malformed or didn't parse against the
@@ -89,10 +95,7 @@ pub enum ApiError {
     /// 2020 — Amount out of range, negative, or wrong format.
     InvalidAmount { reason: String },
     /// 2030 — A required field is missing or has an invalid value.
-    InvalidField {
-        field: &'static str,
-        reason: String,
-    },
+    InvalidField { field: &'static str, reason: String },
     /// 2040 — Body / parameter exceeded a configured size limit.
     TooLarge { kind: &'static str, limit: u64 },
 
@@ -128,6 +131,44 @@ pub enum ApiError {
     /// financial secrets (only timestamps + status names), so an operator must
     /// be able to see WHY their action was refused.
     GovernanceRejected { reason: String },
+    /// 3072 — Surface refusée parce que le **mode restreint** est actif
+    /// (protocole 2.10, `RuntimeConfig::restricted_mode`).
+    ///
+    /// Le message public est **explicite et non-sensible** : contrairement aux
+    /// autres 3xxx, il ne s'agit pas d'un état financier à ne pas divulguer mais
+    /// d'une propriété **publique et permanente** du réseau — n'importe qui peut
+    /// la lire dans `GET /v1/config` et la voir changer dans l'historique de
+    /// gouvernance. Vaguer le message ne protégerait rien et rendrait le refus
+    /// indébuggable pour un intégrateur.
+    ///
+    /// `surface` nomme la famille refusée (`"custodial"`, `"bridge"`) — pas
+    /// l'endpoint exact, pour que le message reste stable si une route bouge.
+    RestrictedMode { surface: &'static str },
+    /// 3073 — Fonctionnalité interdite par le **profil de lancement**
+    /// `closed_loop` (0.35.0, `pms_config::Feature::forbidden_by_closed_loop`).
+    ///
+    /// Message public explicite, pour la même raison que 3072 : le profil et
+    /// les interrupteurs sont une propriété publique du réseau (`GET
+    /// /v1/config`). `feature` est le nom stable de l'interrupteur
+    /// (`"fiat_onramp"`, `"market_pools"`…).
+    FeatureForbidden { feature: &'static str },
+    /// 3074 — Fonctionnalité éteinte par la gouvernance sur un réseau en profil
+    /// `open` (interrupteur à `false`). Public et explicite, comme 3073.
+    FeatureDisabled { feature: &'static str },
+    /// 3075 — Faucet indisponible : jamais en mode réseau `mainnet`, jamais sous
+    /// le profil `closed_loop` (0.35.0 A3). `reason` est une constante
+    /// (`"network mode"` / `"closed_loop"`).
+    FaucetUnavailable { reason: &'static str },
+    /// 3076 — Transfert de bridge à moitié fait (0.35.0 A8) : le `BridgeLock`
+    /// est persisté sur la source, son `BridgeMint` a été refusé. Les fonds
+    /// sont verrouillés, pas perdus : `POST /admin/bridge/retry` avec
+    /// `lock_block_id` livre le mint. Route opérateur : l'id du lock (un id de
+    /// bloc, déjà au registre) est dans le message public ; la raison du refus
+    /// reste interne.
+    BridgeMintPending {
+        lock_block_id: String,
+        reason: String,
+    },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -151,7 +192,18 @@ pub enum ApiError {
     /// 5010 — Per-ledger gas pool empty (subscription / non-main
     /// ledger). Public says "Operation unavailable", logs say which
     /// ledger.
-    GasPoolEmpty(String),
+    /// Réserve de sponsorisation épuisée (protocole 2.9). L'émetteur du token
+    /// doit la réapprovisionner ; la transaction est REFUSÉE, pas acceptée
+    /// gratuitement — c'est précisément ce que 2.9 remplace.
+    SponsorPoolEmpty { asset_id: String },
+    /// Quota de sponsorisation atteint (par adresse, ou plafond journalier du
+    /// pool). Distinct de l'épuisement : la réserve a du fonds, mais un
+    /// garde-fou de l'émetteur s'applique.
+    SponsorQuotaExceeded { asset_id: String },
+    /// La transaction ne remplit pas les conditions d'éligibilité fixées par
+    /// l'émetteur (montant sous le minimum sponsorisable, frais au-dessus de sa
+    /// borne). L'utilisateur peut toujours payer lui-même.
+    SponsorNotEligible { asset_id: String },
     /// 5020 — Ledger subscription expired or never bought.
     SubscriptionInactive(String),
     /// 5030 — The requested native-PMS mint exceeds the remaining
@@ -166,6 +218,11 @@ pub enum ApiError {
     /// until governance re-enables minting. Operational state, not a secret —
     /// the public message says so plainly.
     MintDisabled,
+    /// 5040 — A governed transfer limit refused the transfer at consensus
+    /// (0.35.0 A6: per-transfer cap, daily transfer count, new-address
+    /// cooldown). Public message stays vague — which limit tripped would
+    /// reveal an address's activity or age; `reason` carries it for logs.
+    TransferLimitExceeded { reason: String },
 
     // ── 9xxx internal (vague public always) ───────────────────────
     /// 9001 — RocksDB / persist pipeline error.
@@ -189,6 +246,7 @@ impl ApiError {
             ApiError::IpNotAllowed { .. } => 1030,
             ApiError::InsufficientScope { .. } => 1040,
             ApiError::Forbidden { .. } => 1050,
+            ApiError::OwnerProofRequired => 1060,
             ApiError::MalformedJson(_) => 2001,
             ApiError::InvalidAddress { .. } => 2010,
             ApiError::InvalidAmount { .. } => 2020,
@@ -203,15 +261,23 @@ impl ApiError {
             ApiError::AddressFrozen(_) => 3060,
             ApiError::Conflict(_) => 3070,
             ApiError::GovernanceRejected { .. } => 3071,
+            ApiError::RestrictedMode { .. } => 3072,
+            ApiError::FeatureForbidden { .. } => 3073,
+            ApiError::FeatureDisabled { .. } => 3074,
+            ApiError::FaucetUnavailable { .. } => 3075,
+            ApiError::BridgeMintPending { .. } => 3076,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
             ApiError::AuthorizationSignatureInvalid { .. } => 4020,
             ApiError::RateLimited => 5001,
-            ApiError::GasPoolEmpty(_) => 5010,
+            ApiError::SponsorPoolEmpty { .. } => 5011,
+            ApiError::SponsorQuotaExceeded { .. } => 5012,
+            ApiError::SponsorNotEligible { .. } => 5013,
             ApiError::SubscriptionInactive(_) => 5020,
             ApiError::EmissionBudgetExhausted { .. } => 5030,
             ApiError::MintDisabled => 5031,
+            ApiError::TransferLimitExceeded { .. } => 5040,
             ApiError::StorageError { .. } => 9001,
             ApiError::ConsensusError { .. } => 9002,
             ApiError::Internal { .. } => 9999,
@@ -221,13 +287,15 @@ impl ApiError {
     /// HTTP status code paired with this error.
     pub fn http_status(&self) -> StatusCode {
         match self {
-            ApiError::MissingAuth | ApiError::InvalidAuth => StatusCode::UNAUTHORIZED,
+            ApiError::MissingAuth | ApiError::InvalidAuth | ApiError::OwnerProofRequired => {
+                StatusCode::UNAUTHORIZED
+            }
             ApiError::AdminRequired
             | ApiError::IpNotAllowed { .. }
             | ApiError::InsufficientScope { .. }
             | ApiError::Forbidden { .. } => StatusCode::FORBIDDEN,
             ApiError::ReadOnly { .. }
-            | ApiError::GasPoolEmpty(_)
+            | ApiError::SponsorPoolEmpty { .. }
             | ApiError::SubscriptionInactive(_)
             | ApiError::EmissionBudgetExhausted { .. }
             | ApiError::MintDisabled => StatusCode::SERVICE_UNAVAILABLE,
@@ -240,11 +308,19 @@ impl ApiError {
             ApiError::InsufficientBalance { .. }
             | ApiError::AlreadySpent { .. }
             | ApiError::ContractDisabled(_)
+            | ApiError::SponsorNotEligible { .. }
             | ApiError::AddressFrozen(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::UnknownLedger(_) | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::AlreadyExists { .. }
             | ApiError::Conflict(_)
             | ApiError::GovernanceRejected { .. } => StatusCode::CONFLICT,
+            // 403 et pas 404 : l'endpoint EXISTE, il est refusé par une politique
+            // du réseau. Un 404 laisserait un intégrateur croire à une faute de
+            // route et chercher au mauvais endroit.
+            ApiError::RestrictedMode { .. }
+            | ApiError::FeatureForbidden { .. }
+            | ApiError::FeatureDisabled { .. }
+            | ApiError::FaucetUnavailable { .. } => StatusCode::FORBIDDEN,
             // Crypto failures map to 401 instead of 400 to make timing
             // attacks against signature verification harder — same
             // status as a missing auth header so an attacker can't tell
@@ -252,7 +328,13 @@ impl ApiError {
             ApiError::SignatureMismatch { .. }
             | ApiError::ReplayDetected { .. }
             | ApiError::AuthorizationSignatureInvalid { .. } => StatusCode::UNAUTHORIZED,
-            ApiError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::RateLimited
+            | ApiError::SponsorQuotaExceeded { .. }
+            | ApiError::TransferLimitExceeded { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            // Réessayable : le lock est fait, seul le mint reste à livrer.
+            ApiError::BridgeMintPending { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::StorageError { .. }
             | ApiError::ConsensusError { .. }
             | ApiError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -271,16 +353,18 @@ impl ApiError {
             ApiError::AdminRequired => "Insufficient privileges".into(),
             ApiError::IpNotAllowed { .. } => "Insufficient privileges".into(),
             ApiError::Forbidden { .. } => "Operation forbidden".into(),
+            ApiError::OwnerProofRequired => {
+                "This read needs the owner's signature (X-PMS-Owner-Pubkey, X-PMS-Owner-Ts, X-PMS-Owner-Sig) or an operator key".into()
+            }
             ApiError::InsufficientScope { required, .. } => {
                 // Scope is OK to expose — the SDK needs to know which
                 // scope to request, and listing required vs granted is
                 // standard practice (Stripe does this).
                 format!("Insufficient permissions (required: {})", required)
             }
-            ApiError::ReadOnly { reason } => format!(
-                "Service temporarily unavailable ({}): retry in 30s",
-                reason
-            ),
+            ApiError::ReadOnly { reason } => {
+                format!("Service temporarily unavailable ({}): retry in 30s", reason)
+            }
 
             // Validation — specific (helps legit clients, no info leak).
             ApiError::MalformedJson(reason) => format!("Malformed JSON: {}", reason),
@@ -304,6 +388,38 @@ impl ApiError {
             ApiError::Conflict(_) => "Operation conflict".into(),
             // Operator-facing, non-sensitive reason — surfaced verbatim (cf. variant doc).
             ApiError::GovernanceRejected { reason } => reason.clone(),
+            // Propriété PUBLIQUE du réseau (lisible dans /v1/config et dans
+            // l'historique de gouvernance) : vaguer ne protégerait rien et
+            // rendrait le refus indébuggable. Message actionnable, cf. doc variant.
+            ApiError::RestrictedMode { surface } => {
+                let base = format!(
+                    "{surface} surface is disabled: the network runs in restricted mode (closed loop)"
+                );
+                match *surface {
+                    // Seule la surface custodiale a un remplaçant à indiquer. Le
+                    // bridge n'en a pas : sortir de la boucle est précisément ce
+                    // que le mode interdit, pointer vers un contournement serait
+                    // faux.
+                    "custodial" => format!(
+                        "{base}. Use the non-custodial path: POST /v1/tx/prepare then POST /wallet/tx/send."
+                    ),
+                    _ => format!("{base}."),
+                }
+            }
+            // Propriété publique du réseau, comme 3072 (cf. doc variant).
+            ApiError::FeatureForbidden { feature } => format!(
+                "the {feature} feature is forbidden by the network's closed_loop launch profile"
+            ),
+            ApiError::FeatureDisabled { feature } => {
+                format!("the {feature} feature is turned off on this network")
+            }
+            ApiError::FaucetUnavailable { .. } => {
+                "the faucet is not available on mainnet or under closed_loop".into()
+            }
+            ApiError::BridgeMintPending { lock_block_id, .. } => format!(
+                "bridge lock {lock_block_id} is recorded but its mint is pending; \
+                 retry with POST /admin/bridge/retry"
+            ),
 
             // Crypto / security — always vague.
             ApiError::SignatureMismatch { .. } => "Authentication failed".into(),
@@ -313,12 +429,18 @@ impl ApiError {
 
             // Resource / quota.
             ApiError::RateLimited => "Rate limit exceeded".into(),
-            ApiError::GasPoolEmpty(_) => "Service temporarily unavailable".into(),
+            // Messages publics VAGUES : révéler « le pool de tel token est vide »
+            // ou « tu es sous le minimum sponsorisable » permettrait de sonder la
+            // politique et la trésorerie d'un émetteur sans jamais transiger.
+            ApiError::SponsorPoolEmpty { .. } => "Service temporarily unavailable".into(),
+            ApiError::SponsorQuotaExceeded { .. } => "Rate limit exceeded".into(),
+            ApiError::SponsorNotEligible { .. } => "Operation failed".into(),
             ApiError::SubscriptionInactive(_) => "Subscription required".into(),
             ApiError::EmissionBudgetExhausted { .. } => {
                 "Emission budget exhausted for this period".into()
             }
             ApiError::MintDisabled => "Native mint is disabled".into(),
+            ApiError::TransferLimitExceeded { .. } => "Transfer limit reached".into(),
 
             // Internal — never expose stack traces, RocksDB errors,
             // panics, etc. Operators see these in logs.
@@ -342,6 +464,9 @@ impl ApiError {
                 required, granted
             ),
             ApiError::Forbidden { reason } => reason.clone(),
+            ApiError::OwnerProofRequired => {
+                "closed_loop: per-address read without owner proof or ledger_read scope".into()
+            }
             ApiError::ReadOnly { reason } => format!("read-only mode armed (reason: {})", reason),
             ApiError::MalformedJson(reason) => reason.clone(),
             ApiError::InvalidAddress { addr } => format!("address={}", addr),
@@ -369,12 +494,32 @@ impl ApiError {
             ApiError::AddressFrozen(addr) => format!("address frozen: {}", addr),
             ApiError::Conflict(reason) => reason.clone(),
             ApiError::GovernanceRejected { reason } => reason.clone(),
+            ApiError::RestrictedMode { surface } => {
+                format!("{surface} surface refused: restricted_mode=true")
+            }
+            ApiError::FeatureForbidden { feature } => {
+                format!("feature {feature} refused: launch_profile=closed_loop")
+            }
+            ApiError::FeatureDisabled { feature } => format!("feature {feature} refused: off"),
+            ApiError::FaucetUnavailable { reason } => format!("faucet refused: {reason}"),
+            ApiError::BridgeMintPending {
+                lock_block_id,
+                reason,
+            } => format!("bridge mint for lock {lock_block_id} failed: {reason}"),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
             ApiError::AuthorizationSignatureInvalid { reason } => reason.clone(),
             ApiError::RateLimited => "rate limit exceeded".into(),
-            ApiError::GasPoolEmpty(id) => format!("gas pool empty for ledger: {}", id),
+            ApiError::SponsorPoolEmpty { asset_id } => {
+                format!("sponsor pool exhausted for asset: {asset_id}")
+            }
+            ApiError::SponsorQuotaExceeded { asset_id } => {
+                format!("sponsor quota exceeded for asset: {asset_id}")
+            }
+            ApiError::SponsorNotEligible { asset_id } => {
+                format!("transaction not eligible for sponsorship: {asset_id}")
+            }
             ApiError::SubscriptionInactive(id) => format!("subscription inactive: {}", id),
             // `reason` carries voie + amounts; no descriptive prefix so it
             // shares no word with the vague public message (leak test).
@@ -382,6 +527,7 @@ impl ApiError {
             ApiError::MintDisabled => {
                 "native PMS mint disabled by governance (mint_enabled=false)".into()
             }
+            ApiError::TransferLimitExceeded { reason } => reason.clone(),
             ApiError::StorageError { reason } => reason.clone(),
             ApiError::ConsensusError { reason } => reason.clone(),
             ApiError::Internal { reason } => reason.clone(),
@@ -420,8 +566,28 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl ApiError {
+    /// Maps a consensus rejection (`PutResult::Rejected(reason)`) to its
+    /// stable code when the reason belongs to a known class — today the
+    /// transfer limits (`5040`). `None` = keep the handler's generic mapping.
+    pub fn from_consensus_rejection(reason: &str) -> Option<ApiError> {
+        reason
+            .starts_with(pms_core::transfer_limits::TRANSFER_LIMIT_REJECTION)
+            .then(|| ApiError::TransferLimitExceeded {
+                reason: reason.to_string(),
+            })
+    }
+
+    /// Status + JSON body, with the same metric and log as
+    /// [`IntoResponse::into_response`] — for handlers whose arms all return a
+    /// `(StatusCode, Json<Value>)` pair. Loses only the `Retry-After` header
+    /// of `ReadOnly`, so do not use it for that variant.
+    pub fn into_json_reply(self) -> (StatusCode, Json<Value>) {
+        let (status, body) = self.reply_parts();
+        (status, Json(body))
+    }
+
+    fn reply_parts(&self) -> (StatusCode, Value) {
         let code = self.code();
         let status = self.http_status();
         let public_message = self.public_message();
@@ -465,15 +631,21 @@ impl IntoResponse for ApiError {
             }
         }
 
+        (status, body)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = self.reply_parts();
         let mut response = (status, Json(body)).into_response();
 
         // ReadOnly attaches a Retry-After header so well-behaved HTTP
         // clients back off without parsing the body.
         if matches!(self, ApiError::ReadOnly { .. }) {
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static("30"),
-            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         }
 
         response
@@ -502,6 +674,7 @@ mod tests {
             }
             .code(),
             ApiError::Forbidden { reason: "x".into() }.code(),
+            ApiError::OwnerProofRequired.code(),
             ApiError::MalformedJson("x".into()).code(),
             ApiError::InvalidAddress { addr: "x".into() }.code(),
             ApiError::InvalidAmount { reason: "x".into() }.code(),
@@ -542,15 +715,48 @@ mod tests {
             ApiError::AddressFrozen("x".into()).code(),
             ApiError::Conflict("x".into()).code(),
             ApiError::GovernanceRejected { reason: "x".into() }.code(),
+            ApiError::RestrictedMode {
+                surface: "custodial",
+            }
+            .code(),
+            ApiError::FeatureForbidden {
+                feature: "fiat_onramp",
+            }
+            .code(),
+            ApiError::FeatureDisabled {
+                feature: "fiat_onramp",
+            }
+            .code(),
+            ApiError::FaucetUnavailable {
+                reason: "closed_loop",
+            }
+            .code(),
+            ApiError::BridgeMintPending {
+                lock_block_id: "x".into(),
+                reason: "y".into(),
+            }
+            .code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
             ApiError::AuthorizationSignatureInvalid { reason: "x".into() }.code(),
             ApiError::RateLimited.code(),
-            ApiError::GasPoolEmpty("x".into()).code(),
+            ApiError::SponsorPoolEmpty {
+                asset_id: "x".into(),
+            }
+            .code(),
+            ApiError::SponsorQuotaExceeded {
+                asset_id: "x".into(),
+            }
+            .code(),
+            ApiError::SponsorNotEligible {
+                asset_id: "x".into(),
+            }
+            .code(),
             ApiError::SubscriptionInactive("x".into()).code(),
             ApiError::EmissionBudgetExhausted { reason: "x".into() }.code(),
             ApiError::MintDisabled.code(),
+            ApiError::TransferLimitExceeded { reason: "x".into() }.code(),
             ApiError::StorageError { reason: "x".into() }.code(),
             ApiError::ConsensusError { reason: "x".into() }.code(),
             ApiError::Internal { reason: "x".into() }.code(),
@@ -559,6 +765,37 @@ mod tests {
         for c in all {
             assert!(seen.insert(c), "duplicate code: {}", c);
         }
+    }
+
+    /// Seule une LIMITE atteinte devient `5040` ; un état des limites illisible
+    /// (panne) ou tout autre rejet garde le mapping générique du handler.
+    #[test]
+    fn only_transfer_limits_map_to_5040() {
+        let limit = ApiError::from_consensus_rejection(
+            "transfer limit: daily transfer count reached (3/3)",
+        );
+        let fault = ApiError::from_consensus_rejection(
+            "transfer-limit state unavailable: counter: io error",
+        );
+        let other = ApiError::from_consensus_rejection("double-spend: outpoint x:0 already spent");
+        println!("limit → {:?}\nfault → {fault:?}\nother → {other:?}", limit.as_ref().map(ApiError::code));
+        assert_eq!(limit.map(|e| e.code()), Some(5040));
+        assert!(fault.is_none(), "a storage fault is not a limit");
+        assert!(other.is_none());
+    }
+
+    #[test]
+    fn bridge_mint_pending_names_the_lock_not_the_reason() {
+        let e = ApiError::BridgeMintPending {
+            lock_block_id: "ab12cd".into(),
+            reason: "rocksdb io error at /var/lib/pms secret-path".into(),
+        };
+        let public = e.public_message();
+        println!("3076 public = {public:?} ; status = {}", e.http_status());
+        assert_eq!(e.code(), 3076);
+        assert_eq!(e.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(public.contains("ab12cd"), "the operator needs the lock id to retry");
+        assert!(!public.contains("rocksdb") && !public.contains("secret-path"));
     }
 
     #[test]
@@ -586,10 +823,17 @@ mod tests {
                 reason: "voie=onramp requested=0.99887766 remaining=0.05479452 budget=0.05479452"
                     .into(),
             },
+            // Transfer limit: which limit tripped and the address's day of
+            // first credit stay internal (activity / age of an address).
+            ApiError::TransferLimitExceeded {
+                reason: "transfer limit: new address cooldown (credited on day 20440, may send from day 20441)"
+                    .into(),
+            },
             // Forbidden: the internal reason may name the current royalty
             // beneficiary address — it MUST NOT leak into the public message.
             ApiError::Forbidden {
-                reason: "provided key is not the current royalty beneficiary 8e1benef_secret".into(),
+                reason: "provided key is not the current royalty beneficiary 8e1benef_secret"
+                    .into(),
             },
         ];
         for err in cases {

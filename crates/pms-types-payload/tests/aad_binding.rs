@@ -34,6 +34,7 @@ fn make_keypair() -> (String, String) {
 
 fn sample_plain() -> PlainPayload {
     PlainPayload::Mint {
+        claim: None,
         outputs: vec![TxOutput::new("8e1recipient", "42.00000000", None)],
     }
 }

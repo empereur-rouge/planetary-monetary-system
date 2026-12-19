@@ -254,7 +254,9 @@ impl EncryptedPayload {
             let expected =
                 compute_binding(&self.scheme, self.key_version, &first.ephem_pub, &kid_refs);
             if &expected != wire_binding {
-                return Err("envelope binding mismatch — recipients or ephem_pub tampered with".into());
+                return Err(
+                    "envelope binding mismatch — recipients or ephem_pub tampered with".into(),
+                );
             }
         }
 

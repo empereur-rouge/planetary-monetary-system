@@ -333,7 +333,10 @@ mod tests {
         let three = Amount::parse_pms("3").unwrap();
         println!("5.checked_sub(3) = {:?}", five.checked_sub(three));
         println!("3.checked_sub(5) = {:?}", three.checked_sub(five));
-        assert_eq!(five.checked_sub(three), Some(Amount::parse_pms("2").unwrap()));
+        assert_eq!(
+            five.checked_sub(three),
+            Some(Amount::parse_pms("2").unwrap())
+        );
         assert_eq!(three.checked_sub(five), None, "5 > 3 → insufficient → None");
         // Bord exact : balance == débit → Some(0), pas None.
         assert_eq!(five.checked_sub(five), Some(Amount::zero()));

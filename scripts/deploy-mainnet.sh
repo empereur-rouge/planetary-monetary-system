@@ -3,7 +3,7 @@
 # Script de deploiement PMS Mainnet (Engine + Gateway + Caddy + Observability)
 # =============================================================================
 # Usage: ./deploy-mainnet.sh <VPS_IP> [USER] [SSH_KEY]
-#        IMAGE_VERSION=v0.7.21 ./deploy-mainnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#        IMAGE_VERSION=v0.7.21 ./deploy-mainnet.sh <VPS_IP> <USER> <SSH_KEY>
 #        ./deploy-mainnet.sh --yes <VPS_IP> [USER] [SSH_KEY]
 #
 # Options:
@@ -17,9 +17,9 @@
 #                          (`IMAGE_VERSION=v0.7.20 ./scripts/upgrade-mainnet.sh`).
 #
 # SSH key auth recommandée :
-#   ssh-keygen -t ed25519 -f ~/.ssh/pms_vps
-#   ssh-copy-id -i ~/.ssh/pms_vps pms@<VPS_IP>
-#   ./deploy-mainnet.sh <VPS_IP> pms ~/.ssh/pms_vps
+#   ssh-keygen -t ed25519 -f <SSH_KEY>
+#   ssh-copy-id -i <SSH_KEY> <USER>@<VPS_IP>
+#   ./deploy-mainnet.sh <VPS_IP> <USER> <SSH_KEY>
 #
 # Architecture:
 #   Internet -> Caddy (80/443, Let's Encrypt pms-network.com)
@@ -33,7 +33,7 @@
 #   - Domaine: pms-network.com (root) au lieu de testnet.pms-network.com
 #   - Image tags: semver via IMAGE_VERSION env (vs `:testnet` mutable)
 #   - Pas de build/transfer/start du simulateur
-#   - Backup paths: backups/mainnet/ + Misc/pms-key/pms-mainnet-*.json
+#   - Backup paths: backups/mainnet/ + $PMS_KEY_BACKUP_DIR/pms-mainnet-*.json
 #   - Container suffix: -mainnet
 #   - Compose file: docker-compose.mainnet.yml
 #   - Config file: etc/config/config.mainnet.toml
@@ -55,9 +55,11 @@ for arg in "$@"; do
     esac
 done
 
+. "$(dirname "$0")/lib/operator-env.sh"
 VPS_IP="${POSITIONAL_ARGS[0]:-}"
-VPS_USER="${POSITIONAL_ARGS[1]:-pms}"
-SSH_KEY="${POSITIONAL_ARGS[2]:-}"
+VPS_USER="${POSITIONAL_ARGS[1]:-${PMS_VPS_USER:-}}"
+require_vps_user "$VPS_USER"
+SSH_KEY="${POSITIONAL_ARGS[2]:-${PMS_SSH_KEY:-}}"
 
 SSH_OPTS="-o ServerAliveInterval=30 -o ServerAliveCountMax=5 -o ConnectTimeout=10"
 if [ -n "$SSH_KEY" ]; then
@@ -82,7 +84,7 @@ NC='\033[0m'
 
 if [ -z "$VPS_IP" ]; then
     echo "Usage: $0 [--yes|-y] <VPS_IP> [USER] [SSH_KEY]"
-    echo "       IMAGE_VERSION=v0.7.21 $0 87.106.x.y pms ~/.ssh/pms_vps"
+    echo "       IMAGE_VERSION=v0.7.21 $0 <VPS_IP> <USER> <SSH_KEY>"
     echo ""
     echo "Env IMAGE_VERSION = tag semver Docker (défaut: v0.7.21)"
     exit 1
@@ -145,7 +147,10 @@ echo -e "${YELLOW}[1/7] Admin Token${NC}"
 
 if [ "$AUTO_YES" = "true" ]; then
     ADMIN_TOKEN=""
-    LATEST_BACKUP=$(ls -t "/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key/pms-mainnet-"*.json 2>/dev/null | head -1)
+    LATEST_BACKUP=""
+    if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+        LATEST_BACKUP=$(ls -t "$PMS_KEY_BACKUP_DIR/pms-mainnet-"*.json 2>/dev/null | head -1)
+    fi
     if [ -z "$LATEST_BACKUP" ]; then
         LATEST_BACKUP=$(ls -t backups/mainnet/pms-mainnet-*.json 2>/dev/null | head -1)
     fi
@@ -185,6 +190,38 @@ fi
 DO_INIT_COORD=false
 if ask_yes_no "   Initialize Coordinator (required on first deploy)?" "N"; then
     DO_INIT_COORD=true
+fi
+
+# Mode restreint « boucle fermée » (protocole 2.10).
+#
+# Ce n'est PAS un champ de config : c'est un paramètre gouverné, appliqué plus
+# bas via `propose` + `enact` une fois le moteur en ligne. L'activer est un
+# RESSERRAGE, donc son timelock est nul et l'enact est immédiat.
+#
+# Défaut N, délibérément : fermer la boucle est un engagement que l'opérateur
+# PREND. Un `--yes` ne doit jamais le prendre à sa place — et le lever coûtera
+# 45 jours de préavis public.
+DO_RESTRICTED=false
+if ask_yes_no "   Enable RESTRICTED MODE (closed loop: no custody, no P2P, no bridge)?" "N"; then
+    DO_RESTRICTED=true
+fi
+
+# Profil de lancement (0.35.0) : il n'est PAS demandé ici, il est DÉCLARÉ dans
+# le fichier de config déployé. Le rappeler pour que l'engagement soit visible
+# avant de continuer : au premier démarrage, le moteur l'écrit au DAG.
+LAUNCH_PROFILE=$(sed -n '/^\[launch\]/,/^\[/{s/^profile *= *"\(.*\)".*/\1/p;}' "$CONFIG_FILE" | head -1)
+echo -e "   Launch profile declared in ${BOLD}$CONFIG_FILE${NC}: ${BOLD}${LAUNCH_PROFILE:-<missing>}${NC}"
+if [ "$LAUNCH_PROFILE" = "closed_loop" ]; then
+    echo -e "   ${YELLOW}closed_loop: no fiat in/out, no market price, no holder rewards, no binding votes.${NC}"
+    echo -e "   ${YELLOW}The engine writes it to the DAG at first boot; leaving it takes 45 days of notice.${NC}"
+    GENESIS_SUPPLY=$(sed -n '/^\[launch\]/,/^\[/{s/^genesis_supply *= *"\(.*\)".*/\1/p;}' "$CONFIG_FILE" | head -1)
+    if [ -n "$GENESIS_SUPPLY" ]; then
+        echo -e "   Genesis allocation: ${BOLD}$GENESIS_SUPPLY PMS${NC} minted once to the treasury at first boot."
+    else
+        echo -e "   ${YELLOW}No [launch] genesis_supply: a fresh closed_loop network starts and stays at 0 PMS.${NC}"
+    fi
+elif [ -z "$LAUNCH_PROFILE" ]; then
+    echo -e "   ${RED}[launch] profile is missing: the engine will refuse to start in mainnet mode.${NC}"
 fi
 
 # -----------------------------------------------------------------------------
@@ -698,9 +735,12 @@ if ask_yes_no "   Download Secure Backup (coordinator keys) locally?" "Y"; then
     BACKUP_FILE=""
 
     if [ "$AUTO_YES" = "true" ]; then
-        BACKUP_DIR="/Volumes/Crutial X9 - Macbook Erwan/Misc/pms-key"
-        mkdir -p "$BACKUP_DIR"
-        BACKUP_FILE="$BACKUP_DIR/$DEFAULT_FILENAME"
+        # Non-interactive: save to the operator backup folder (PMS_KEY_BACKUP_DIR,
+        # see scripts/lib/operator-env.sh); when unset, fall back to backups/mainnet/ below.
+        if [ -n "${PMS_KEY_BACKUP_DIR:-}" ]; then
+            mkdir -p "$PMS_KEY_BACKUP_DIR"
+            BACKUP_FILE="$PMS_KEY_BACKUP_DIR/$DEFAULT_FILENAME"
+        fi
     elif command -v osascript &>/dev/null; then
         BACKUP_FILE=$(osascript -e "set fileName to choose file name with prompt \"Save PMS Mainnet Backup:\" default name \"$DEFAULT_FILENAME\" default location (path to desktop folder)" -e "POSIX path of fileName" 2>/dev/null)
     fi
@@ -786,6 +826,58 @@ if HTTP_STATUS=$(curl -sk -o /dev/null -w "%{http_code}" "https://$DOMAIN_NAME/l
     fi
 else
     echo -e "   ${RED}Connection failed (DNS propagating or firewall).${NC}"
+fi
+
+
+# -----------------------------------------------------------------------------
+# Mode restreint (protocole 2.10) — appliqué par la GOUVERNANCE, pas par config
+# -----------------------------------------------------------------------------
+# Activer = resserrage ⇒ timelock nul ⇒ propose puis enact immédiat. Le protocole
+# refuserait un enact anticipé sur un desserrage ; ici il n'y en a pas.
+if [ "$DO_RESTRICTED" = "true" ]; then
+    echo ""
+    echo -e "${YELLOW}Enabling RESTRICTED MODE (closed loop)...${NC}"
+
+    GOV_URL="https://$DOMAIN_NAME/admin/governance"
+    PROPOSE=$(curl -sk -X POST "$GOV_URL/propose" \
+        -H "Authorization: Bearer $ADMIN_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"update":{"SetRestrictedMode":{"enabled":true}},"tier":"Constitution","reason":"closed-loop commitment (deploy)"}' \
+        2>/dev/null || echo "{}")
+    PROPOSAL_ID=$(echo "$PROPOSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('proposal_id',''))" 2>/dev/null || echo "")
+
+    if [ -z "$PROPOSAL_ID" ]; then
+        echo -e "   ${RED}Proposal failed — restricted mode NOT enabled.${NC}"
+        echo -e "   Response: $PROPOSE"
+    else
+        ENACT=$(curl -sk -X POST "$GOV_URL/enact/$PROPOSAL_ID" \
+            -H "Authorization: Bearer $ADMIN_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"reason":"tighten now"}' 2>/dev/null || echo "{}")
+        # On ne fait pas confiance au code retour : on RELIT l'état public.
+        sleep 2
+        ACTIVE=$(curl -sk "https://$DOMAIN_NAME/v1/acceptors" 2>/dev/null \
+            | python3 -c "import json,sys; print(json.load(sys.stdin).get('restricted_mode'))" 2>/dev/null || echo "unknown")
+        if [ "$ACTIVE" = "True" ]; then
+            echo -e "   ${GREEN}Restricted mode ACTIVE (verified via GET /v1/acceptors).${NC}"
+            echo ""
+            echo -e "   ${YELLOW}Two things to know now:${NC}"
+            echo -e "   1. The acceptor registry is EMPTY: no third-party payment is possible"
+            echo -e "      until you register acceptors."
+            echo -e "        curl -X POST https://$DOMAIN_NAME/admin/acceptors \\"
+            echo -e "          -H 'Authorization: Bearer <admin>' -d '{\"add\":[\"8e1...\"]}'"
+            echo -e "   2. Lifting this mode costs ${BOLD}45 days${NC} of public notice"
+            echo -e "      (Constitution tier). The protocol refuses any earlier enact."
+        else
+            echo -e "   ${RED}Enact did not take effect (restricted_mode=$ACTIVE).${NC}"
+            echo -e "   Response: $ENACT"
+        fi
+    fi
+else
+    echo ""
+    echo -e "   Restricted mode: ${BOLD}OFF${NC} (open network). Enable later with:"
+    echo -e "     POST /admin/governance/propose {\"update\":{\"SetRestrictedMode\":{\"enabled\":true}},\"tier\":\"Constitution\"}"
+    echo -e "     POST /admin/governance/enact/<id>   # immediate: enabling is a tightening"
 fi
 
 # -----------------------------------------------------------------------------

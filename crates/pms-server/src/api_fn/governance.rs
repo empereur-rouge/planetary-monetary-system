@@ -108,7 +108,17 @@ pub async fn do_propose(
     let current_cfg = state
         .store
         .get_runtime_config()
-        .map_err(|e| ApiError::Internal { reason: format!("runtime config: {e}") })?;
+        .map_err(|e| ApiError::Internal {
+            reason: format!("runtime config: {e}"),
+        })?;
+    // Profil de lancement (0.35.0 A2) : sous `closed_loop`, une proposition
+    // qui allumerait un interrupteur interdit n'est même pas annoncée (3073).
+    // Le persist applique la même règle ; ceci évite de forger un bloc voué au rejet.
+    if let Some(feature) = current_cfg.feature_forbidden_by(&update) {
+        return Err(ApiError::FeatureForbidden {
+            feature: feature.as_str(),
+        });
+    }
     let timelock_ms = pms_config::required_timelock_ms(&update, &current_cfg, tier);
     let enact_after_ms = announced_at_ms.saturating_add(timelock_ms);
 

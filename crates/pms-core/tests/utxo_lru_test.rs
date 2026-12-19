@@ -121,11 +121,13 @@ async fn lru_get_fallback_to_store() {
     );
     assert!(got_fallback.is_some(), "should find via fallback");
     assert_eq!(
-        got_fallback.as_ref().unwrap().amount, "42.5",
+        got_fallback.as_ref().unwrap().amount,
+        "42.5",
         "fallback should return correct amount"
     );
     assert_eq!(
-        got_fallback.as_ref().unwrap().address, "addr_B",
+        got_fallback.as_ref().unwrap().address,
+        "addr_B",
         "fallback should return correct address"
     );
     println!("  PASS: get() falls back to store on cache miss");
@@ -157,7 +159,10 @@ async fn lru_remove_fallback_updates_caches() {
     let balance_before = utxos.balance_by_address("addr_C").await;
     let (supply_before, count_before) = utxos.circulating_supply().await;
     println!("  balance before:    {}", balance_before);
-    println!("  supply before:     {} ({} UTXOs)", supply_before, count_before);
+    println!(
+        "  supply before:     {} ({} UTXOs)",
+        supply_before, count_before
+    );
 
     assert_eq!(balance_before, Decimal::from(150));
     assert_eq!(supply_before, Decimal::from(150));
@@ -319,7 +324,11 @@ async fn lru_utxos_by_address_and_get_fallback() {
         for (oid, txo) in &found {
             println!("    {} #{} = {} PMS", txo.address, oid.index, txo.amount);
         }
-        assert_eq!(found.len(), 2, "both same-address UTXOs must be indexed/returned");
+        assert_eq!(
+            found.len(),
+            2,
+            "both same-address UTXOs must be indexed/returned"
+        );
         let total: Decimal = found
             .iter()
             .map(|(_, t)| Decimal::from_str(&t.amount).unwrap())
@@ -341,20 +350,32 @@ async fn lru_utxos_by_address_and_get_fallback() {
         // VRAI fallback : get() ne consulte pas l'index — sur cache miss il va au
         // store. oid1 évincé est donc TOUJOURS récupérable via get().
         let got1 = utxos.get(&oid1).await;
-        println!("  [B bounded] get(oid1 evicted) → {:?}", got1.as_ref().map(|t| &t.amount));
-        assert!(got1.is_some(), "get() must fall back to the store for an evicted UTXO");
+        println!(
+            "  [B bounded] get(oid1 evicted) → {:?}",
+            got1.as_ref().map(|t| &t.amount)
+        );
+        assert!(
+            got1.is_some(),
+            "get() must fall back to the store for an evicted UTXO"
+        );
         assert_eq!(got1.unwrap().amount, "10.0");
 
         // En revanche utxos_by_address itère l'index, d'où oid1 a été retiré à
         // l'éviction (design v0.6.3 mémoire bornée) → ne voit plus que oid2.
         let by_addr = utxos.utxos_by_address("addr_G").await;
-        println!("  [B bounded] utxos_by_address(addr_G) after eviction: {}", by_addr.len());
+        println!(
+            "  [B bounded] utxos_by_address(addr_G) after eviction: {}",
+            by_addr.len()
+        );
         assert_eq!(
             by_addr.len(),
             1,
             "evicted entries are removed from address_index by design (bounded memory)"
         );
-        assert_eq!(by_addr[0].0.index, 1, "only the non-evicted oid2 remains indexed");
+        assert_eq!(
+            by_addr[0].0.index, 1,
+            "only the non-evicted oid2 remains indexed"
+        );
     }
     println!("  PASS: utxos_by_address (index) + get() store-fallback behave per v0.6.3 design");
 }

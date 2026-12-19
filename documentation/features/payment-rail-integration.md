@@ -18,7 +18,7 @@ Quatre endpoints REST conçus pour qu'un SaaS streaming white-label intègre PMS
 | `/v1/transaction/{block_id}` | GET | Lookup unifié (parsé, pas de raw block JSON) |
 | `/v1/blocks/range` | GET | Scan paginé time-ordered, idempotent |
 
-Tous **read-only**, **pas d'auth** (publics). Pour les routes admin / write voir [[server-engine]] et [[api-key-authentication]].
+Tous **read-only**, **pas d'auth** (publics) **en profil `open`**. Sous `closed_loop` (0.35.0 A5), `/v1/dag/status` et `/v1/estimate-fee` exigent une clé API, `/v1/transaction/{id}` et `/v1/blocks/range` le scope `ledger_read` — voir [[launch-profile]] « Qui lit quoi ». Pour les routes admin / write voir [[server-engine]] et [[api-key-authentication]].
 
 ## `GET /v1/dag/status`
 

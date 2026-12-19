@@ -115,15 +115,15 @@ Change it to `'pager'` so any unmatched alert (rare, mostly safety net) also goe
 
 ```bash
 # From the repo root, push the changed files to the VPS:
-scp -i ~/.ssh/pms_vps secrets/telegram_bot_token \
-    pms@87.106.50.82:/opt/pms/secrets/telegram_bot_token
-scp -i ~/.ssh/pms_vps etc/alertmanager/alertmanager.yml \
-    pms@87.106.50.82:/opt/pms/etc/alertmanager/alertmanager.yml
+scp -i <SSH_KEY> secrets/telegram_bot_token \
+    <USER>@<VPS_IP>:/opt/pms/secrets/telegram_bot_token
+scp -i <SSH_KEY> etc/alertmanager/alertmanager.yml \
+    <USER>@<VPS_IP>:/opt/pms/etc/alertmanager/alertmanager.yml
 
 # Restart alertmanager so it re-reads the bot_token_file and reloads the config.
 # (Hot reload via /-/reload doesn't pick up new bind-mount file content
 # in some Docker setups; a full restart is the bulletproof option.)
-ssh -i ~/.ssh/pms_vps pms@87.106.50.82 \
+ssh -i <SSH_KEY> <USER>@<VPS_IP> \
     'docker restart pms-alertmanager-testnet'
 ```
 
@@ -136,7 +136,7 @@ If the YAML is malformed, Alertmanager fails to start and the previous config is
 ### Option A — Synthetic alert (cleanest, no real outage needed)
 
 ```bash
-ssh -i ~/.ssh/pms_vps pms@87.106.50.82 'docker exec pms-alertmanager-testnet \
+ssh -i <SSH_KEY> <USER>@<VPS_IP> 'docker exec pms-alertmanager-testnet \
   amtool alert add \
     --alertmanager.url=http://localhost:9093 \
     alertname=TestPaging severity=critical component=test \
@@ -149,7 +149,7 @@ Within ~30 s your phone should buzz with a Telegram notification. The alert auto
 To clear it manually:
 
 ```bash
-ssh pms@87.106.50.82 'docker exec pms-alertmanager-testnet \
+ssh -i <SSH_KEY> <USER>@<VPS_IP> 'docker exec pms-alertmanager-testnet \
   amtool silence add alertname=TestPaging --duration=10m \
     --alertmanager.url=http://localhost:9093'
 ```
@@ -159,9 +159,9 @@ ssh pms@87.106.50.82 'docker exec pms-alertmanager-testnet \
 Trigger an actual rule by stopping the engine briefly:
 
 ```bash
-ssh pms@87.106.50.82 'docker stop pms-engine-testnet'
+ssh -i <SSH_KEY> <USER>@<VPS_IP> 'docker stop pms-engine-testnet'
 # Wait ~2 min — the EngineDown rule has `for: 2m` to avoid pinging on flaps.
-ssh pms@87.106.50.82 'docker start pms-engine-testnet'
+ssh -i <SSH_KEY> <USER>@<VPS_IP> 'docker start pms-engine-testnet'
 # Within another minute you should get a RESOLVED message.
 ```
 
@@ -242,6 +242,6 @@ The single point of failure pattern that bit us in v0.7.6 ("Prometheus disparu s
 | Push config + restart | `scp etc/alertmanager/alertmanager.yml ... && ssh ... docker restart pms-alertmanager-testnet` |
 | Hot reload (after first activation) | `ssh ... 'curl -X POST http://127.0.0.1:9093/-/reload'` |
 | Test alert | `docker exec pms-alertmanager-testnet amtool alert add alertname=Test severity=critical ...` |
-| Inspect alerts UI | `ssh -L 9093:127.0.0.1:9093 pms@87.106.50.82` then `http://localhost:9093` |
+| Inspect alerts UI | `ssh -L 9093:127.0.0.1:9093 <USER>@<VPS_IP>` then `http://localhost:9093` |
 | Silence an alert | `docker exec pms-alertmanager-testnet amtool silence add alertname=X --duration=1h` |
 | Tail Alertmanager logs | `ssh ... docker logs -f pms-alertmanager-testnet` |

@@ -179,11 +179,174 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emission_epoch_duration_sec: Option<u64>,
 
+    /// Couloir gouverné du `gas_rate` déclaré par un émetteur de token
+    /// (protocole 2.9) : prix minimum d'une unité d'asset custom, en PMS.
+    /// `None` = pas de plancher.
+    ///
+    /// Pourquoi un couloir et pas juste un plancher : l'émetteur a intérêt à
+    /// SOUS-déclarer (son pool se vide moins vite), et c'est le plancher de
+    /// frais réseau qui couvre ce cas. Mais en mode `Disabled`/`Preferred`
+    /// c'est l'UTILISATEUR qui paie — un émetteur malveillant pourrait
+    /// sur-déclarer pour faire brûler le PMS de ses propres utilisateurs. Le
+    /// couloir ferme les deux côtés.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate_min: Option<String>,
+    /// Borne haute du couloir. `None` = pas de plafond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_rate_max: Option<String>,
+    /// Franchise d'amorçage créditée à la réserve d'un asset à sa création
+    /// (protocole 2.9 §7), en PMS. `None`/`0` = désactivée.
+    ///
+    /// Résout le problème de l'œuf et la poule : un token neuf dont la réserve
+    /// est vide est bloqué en écriture dès la première seconde. La franchise est
+    /// du crédit OFFERT — donc **non retirable**, sinon créer un token puis
+    /// retirer la franchise serait un faucet.
+    ///
+    /// Invariant impératif : elle doit rester **strictement inférieure** au
+    /// `token_creation_fee` effectif, sans quoi créer des tokens en série
+    /// devient un moyen rentable de farmer de la capacité DAG gratuite. Vérifié
+    /// à l'octroi, sur les frais RÉSOLUS (les deux valeurs sont surchargeables
+    /// par ledger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_franchise_pms: Option<String>,
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Mode restreint — « boucle fermée » (protocole 2.10)
+    // ═══════════════════════════════════════════════════════════════════════
+    /// Mode restreint : le réseau se comporte comme une **boucle fermée**.
+    ///
+    /// Trois effets, chacun ajouté par une phase du protocole 2.10 :
+    /// 1. la surface API **custodiale** est fermée (aucun endpoint n'accepte de
+    ///    clé privée dans un corps de requête) ;
+    /// 2. un transfert ne peut aller que vers une **adresse d'accepteur
+    ///    enregistrée** — pas de pair-à-pair ;
+    /// 3. le **bridge** est désactivé (sortir vers une chaîne tierce ferait
+    ///    quitter la boucle).
+    ///
+    /// # Pourquoi ce paramètre est gouverné en palier `Constitution`
+    ///
+    /// Ce drapeau n'est pas un réglage opérationnel : il décrit ce que les
+    /// **porteurs** ont le droit de faire de leurs avoirs. Un opérateur qui
+    /// pourrait le lever à volonté n'aurait jamais réellement restreint quoi que
+    /// ce soit — il aurait accordé une permission révocable. C'est exactement ce
+    /// que les régimes d'exclusion regardent (réseau limité, actif en boucle
+    /// fermée) : le **droit du porteur**, pas l'état d'un serveur à un instant t.
+    ///
+    /// D'où l'asymétrie, câblée dans `governance_policy` :
+    /// - **activer** le mode restreint = resserrage ⇒ **instantané** ;
+    /// - **le lever** = desserrage ⇒ palier `Constitution`, soit **45 jours**
+    ///   de préavis public, ancré dans le DAG, que le protocole refuse
+    ///   d'abréger (`persist_block` rejette tout `enact` anticipé).
+    ///
+    /// Limite connue, à ne pas surestimer : 45 jours d'engagement public ne
+    /// valent pas de l'immuabilité. Pour qu'un actif soit *définitivement* en
+    /// boucle fermée, la restriction doit être portée par l'actif lui-même et
+    /// gravée à son enregistrement — c'est la `TransferPolicy` par actif de la
+    /// phase 4, sur le modèle de `royalty_bps` (immuable, ré-dérivée du
+    /// registre par le validateur, jamais lue depuis le bloc).
+    #[serde(default)]
+    pub restricted_mode: bool,
+
+    /// Nombre MAXIMUM d'accepteurs inscrits, quand le mode restreint est actif
+    /// (protocole 2.10 P5). `None` = illimité (défaut, rétrocompatible).
+    ///
+    /// # Le trou que ce plafond referme
+    ///
+    /// Toute la feature repose sur une asymétrie de coût : fermer la boucle est
+    /// instantané, l'ouvrir coûte 45 jours de préavis public. Mais
+    /// `AcceptorUpdate` est un acte d'exploitation, hors gouvernance — donc sans
+    /// plafond, un opérateur pouvait **annuler l'effet de la boucle fermée
+    /// instantanément** en inscrivant tous les porteurs comme accepteurs,
+    /// pendant que `restricted_mode` continuait d'afficher `true`. L'engagement
+    /// s'affichait comme tenu alors que sa substance avait disparu.
+    ///
+    /// Le plafond ne prouve pas qu'un réseau est « limité » — 200 accepteurs
+    /// peuvent être 200 porteurs déguisés. Mais il **borne** l'abus, et le
+    /// relever passe par la gouvernance : la nullification silencieuse devient
+    /// impossible, elle exige un préavis public.
+    ///
+    /// Asymétrie, comme partout : **poser ou baisser** le plafond est instantané
+    /// (resserrage), le **hausser ou le retirer** coûte le timelock plein.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_acceptors: Option<u32>,
+
+    /// Profil de lancement (0.35.0 A2, cf. [`crate::LaunchProfile`]).
+    ///
+    /// Défaut `Open` : comme le mode restreint, `closed_loop` est un engagement
+    /// que l'opérateur PREND (entrée instantanée), jamais un état subi au
+    /// redémarrage. Le quitter coûte 45 jours (palier `Constitution`).
+    #[serde(default)]
+    pub launch_profile: crate::LaunchProfile,
+
+    /// Interrupteurs de fonctionnalités gouvernés (cf. [`crate::FeatureSet`]).
+    ///
+    /// Invariant vérifié par [`RuntimeConfig::apply_update`] : sous
+    /// `closed_loop`, aucun interrupteur de
+    /// [`crate::Feature::forbidden_by_closed_loop`] n'est allumé.
+    #[serde(default)]
+    pub features: crate::FeatureSet,
+
+    /// Allocation initiale (PMS natif, chaîne décimale) autorisée par l'entrée
+    /// en `closed_loop` (0.35.0 A3) — enregistrée dans le DAG par
+    /// `ConfigUpdate::SetLaunchProfile`, donc identique sur tous les nœuds. Le
+    /// consensus n'accepte qu'UN mint `MintClaim::Genesis`, de ce montant exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_supply: Option<String>,
+
+    /// Limites de transfert gouvernées (0.35.0 A6, cf. [`crate::TransferLimits`]).
+    ///
+    /// Défaut : aucune limite (comportement historique, et lecture d'une config
+    /// persistée avant 0.35.0). Changées uniquement par
+    /// `ConfigUpdate::SetTransferLimits` ; appliquées au consensus
+    /// (`persist_block`), donc aussi aux blocs bruts et reçus en P2P.
+    #[serde(default, skip_serializing_if = "crate::TransferLimits::is_unset")]
+    pub transfer_limits: crate::TransferLimits,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
     /// Timestamp Unix (ms) de la dernière mise à jour
     pub updated_at_timestamp: i64,
+}
+
+impl RuntimeConfig {
+    /// Vérifie qu'un `gas_rate` déclaré tient dans le couloir gouverné.
+    ///
+    /// **Source unique** partagée par le handler HTTP ET l'arm consensus — le
+    /// consensus ne fait jamais confiance à la couche HTTP, mais les deux
+    /// doivent appliquer EXACTEMENT la même règle. Deux copies manuscrites
+    /// avaient déjà divergé sur le cas non-parseable.
+    ///
+    /// Prend le taux **déjà parsé** (cf. `validate_sponsor_fields`, qui le
+    /// renvoie) : pas de re-parsing, donc pas de branche de repli silencieuse.
+    /// Une borne stockée non-parseable est ignorée — une config corrompue ne
+    /// doit pas bloquer un émetteur légitime, le format des bornes étant validé
+    /// à l'écriture de la config.
+    pub fn check_gas_rate_corridor(&self, gas_rate: Option<Decimal>) -> Result<(), String> {
+        let Some(rate) = gas_rate else {
+            return Ok(());
+        };
+        let bound = |raw: &Option<String>| {
+            raw.as_deref()
+                .map(str::trim)
+                .and_then(|s| Decimal::from_str_exact(s).ok())
+        };
+        if let Some(min) = bound(&self.gas_rate_min)
+            && rate < min
+        {
+            return Err(format!(
+                "gas_rate below the governed corridor minimum ({min})"
+            ));
+        }
+        if let Some(max) = bound(&self.gas_rate_max)
+            && rate > max
+        {
+            return Err(format!(
+                "gas_rate above the governed corridor maximum ({max})"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -213,6 +376,19 @@ impl Default for RuntimeConfig {
             emission_floor_bps: None,
             emission_target_bps: None,
             emission_epoch_duration_sec: None,
+            gas_rate_min: None,
+            gas_rate_max: None,
+            gas_franchise_pms: None,
+            // Défaut ouvert : le mode restreint est un engagement que l'opérateur
+            // PREND (activation instantanée), jamais un état dans lequel il se
+            // retrouve sans l'avoir décidé. Un défaut à `true` ferait basculer en
+            // boucle fermée tout déploiement existant au premier redémarrage.
+            restricted_mode: false,
+            max_acceptors: None,
+            launch_profile: crate::LaunchProfile::Open,
+            features: crate::FeatureSet::default(),
+            genesis_supply: None,
+            transfer_limits: crate::TransferLimits::default(),
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -236,7 +412,51 @@ impl RuntimeConfig {
     ) -> Result<Self, String> {
         let result = self.apply_update_inner(update, block_id, timestamp)?;
         result.validate_fee_config()?;
+        if let Some(feature) = result.closed_loop_violation() {
+            return Err(format!(
+                "feature '{}' is forbidden by the closed_loop launch profile",
+                feature.as_str()
+            ));
+        }
         Ok(result)
+    }
+
+    /// Le réseau est-il en profil `closed_loop` ?
+    pub fn is_closed_loop(&self) -> bool {
+        self.launch_profile == crate::LaunchProfile::ClosedLoop
+    }
+
+    /// Allocation initiale enregistrée, en décimal (`None` si aucune ou illisible).
+    pub fn genesis_supply_amount(&self) -> Option<Decimal> {
+        self.genesis_supply
+            .as_deref()
+            .and_then(|s| Decimal::from_str_exact(s.trim()).ok())
+    }
+
+    /// Premier interrupteur allumé que le profil courant interdit, s'il y en a
+    /// un. `None` hors `closed_loop`.
+    ///
+    /// C'est l'invariant du profil : [`RuntimeConfig::apply_update`] le vérifie
+    /// sur la config RÉSULTANTE, donc tout chemin qui applique une mise à jour
+    /// (bloc brut, enact, batch) y passe — y compris un `BatchUpdate` qui
+    /// allumerait un interrupteur interdit sans quitter le profil.
+    pub fn closed_loop_violation(&self) -> Option<crate::Feature> {
+        if !self.is_closed_loop() {
+            return None;
+        }
+        crate::Feature::ALL
+            .into_iter()
+            .find(|f| f.forbidden_by_closed_loop() && self.features.get(*f))
+    }
+
+    /// L'interrupteur que `update` allumerait en violation du profil, évalué
+    /// sur la config résultante — pour refuser une proposition dès son annonce,
+    /// sans attendre l'enact. Une mise à jour invalide pour une autre raison
+    /// renvoie `None` (son refus vient d'ailleurs).
+    pub fn feature_forbidden_by(&self, update: &ConfigUpdate) -> Option<crate::Feature> {
+        self.apply_update_inner(update, "", 0)
+            .ok()?
+            .closed_loop_violation()
     }
 
     /// Applique les mutations sans validation globale (utilisé en interne par BatchUpdate).
@@ -267,11 +487,24 @@ impl RuntimeConfig {
             ConfigUpdate::SetMinPow { bits } => {
                 new_config.min_pow_bits = *bits;
             }
+            ConfigUpdate::SetGasRateCorridor { min, max } => {
+                new_config.gas_rate_min = min.clone();
+                new_config.gas_rate_max = max.clone();
+            }
+            ConfigUpdate::SetGasFranchise { amount } => {
+                new_config.gas_franchise_pms = amount.clone();
+            }
             ConfigUpdate::SetMaxMint { amount } => {
                 new_config.max_mint_per_block = *amount;
             }
             ConfigUpdate::SetMintEnabled { enabled } => {
                 new_config.mint_enabled = *enabled;
+            }
+            ConfigUpdate::SetRestrictedMode { enabled } => {
+                new_config.restricted_mode = *enabled;
+            }
+            ConfigUpdate::SetMaxAcceptors { max } => {
+                new_config.max_acceptors = *max;
             }
             ConfigUpdate::SetEmissionCorridor {
                 ceiling_bps,
@@ -287,7 +520,9 @@ impl RuntimeConfig {
                     ));
                 }
                 if *epoch_duration_sec == 0 {
-                    return Err("invalid emission corridor: epoch_duration_sec must be > 0".to_string());
+                    return Err(
+                        "invalid emission corridor: epoch_duration_sec must be > 0".to_string()
+                    );
                 }
                 new_config.emission_ceiling_bps = Some(*ceiling_bps);
                 new_config.emission_floor_bps = Some(*floor_bps);
@@ -348,6 +583,40 @@ impl RuntimeConfig {
                         .map_err(|_| format!("invalid max_multiplier: {}", mult_str))?;
                     new_config.max_fee_multiplier = mult;
                 }
+            }
+            ConfigUpdate::SetLaunchProfile {
+                profile,
+                genesis_supply,
+            } => {
+                new_config.launch_profile = *profile;
+                if let Some(raw) = genesis_supply {
+                    if *profile != crate::LaunchProfile::ClosedLoop {
+                        return Err("genesis_supply is only valid when entering closed_loop".into());
+                    }
+                    match Decimal::from_str_exact(raw.trim()) {
+                        Ok(v) if v > Decimal::ZERO => {
+                            new_config.genesis_supply = Some(v.normalize().to_string());
+                        }
+                        _ => return Err(format!("invalid genesis_supply: {raw:?}")),
+                    }
+                }
+                // Entrer en boucle fermée éteint d'office tout ce qu'elle
+                // interdit : un seul bloc de resserrage suffit, et l'invariant
+                // de `apply_update` tient dès cet instant.
+                if *profile == crate::LaunchProfile::ClosedLoop {
+                    for f in crate::Feature::ALL {
+                        if f.forbidden_by_closed_loop() {
+                            new_config.features.set(f, false);
+                        }
+                    }
+                }
+            }
+            ConfigUpdate::SetFeature { feature, enabled } => {
+                new_config.features.set(*feature, *enabled);
+            }
+            ConfigUpdate::SetTransferLimits { limits } => {
+                limits.validate()?;
+                new_config.transfer_limits = limits.clone();
             }
             ConfigUpdate::BatchUpdate(updates) => {
                 for u in updates {
@@ -415,6 +684,20 @@ pub enum ConfigUpdate {
     /// Activer/désactiver le minting
     SetMintEnabled { enabled: bool },
 
+    /// Activer/lever le **mode restreint** (boucle fermée, protocole 2.10).
+    ///
+    /// Palier `Constitution`. Asymétrique par construction :
+    /// - `enabled: true` (activer) = resserrage ⇒ **instantané** ;
+    /// - `enabled: false` (lever) = desserrage ⇒ **45 jours** de préavis public.
+    ///
+    /// Voir [`RuntimeConfig::restricted_mode`] pour le raisonnement complet.
+    SetRestrictedMode { enabled: bool },
+
+    /// Plafonner le nombre d'accepteurs inscrits (protocole 2.10 P5).
+    /// `None` = illimité. Palier `Constitution` : hausser ce plafond, c'est
+    /// élargir la boucle — matériellement le même acte que lever le mode.
+    SetMaxAcceptors { max: Option<u32> },
+
     /// Définir un barème de fees par paliers (remplace fee_rate_bps si non vide)
     SetFeeTiers { tiers: Vec<FeeTier> },
 
@@ -468,6 +751,49 @@ pub enum ConfigUpdate {
         epoch_duration_sec: u64,
     },
 
+    /// Définir le couloir gouverné du `gas_rate` de sponsorisation (protocole
+    /// 2.9). Montants decimal string (`None` = borne absente). Resserrer le
+    /// couloir n'invalide PAS les registres existants : le couloir est vérifié
+    /// à l'écriture d'une politique, pas à la lecture.
+    SetGasRateCorridor {
+        min: Option<String>,
+        max: Option<String>,
+    },
+
+    /// Définir la franchise d'amorçage des réserves de sponsorisation
+    /// (protocole 2.9 §7). `None` = désactivée.
+    SetGasFranchise { amount: Option<String> },
+
+    /// Changer le **profil de lancement** (0.35.0 A2).
+    ///
+    /// Palier `Constitution`. Entrer en `closed_loop` = resserrage ⇒
+    /// instantané, et éteint d'office les interrupteurs qu'il interdit ; le
+    /// quitter = desserrage ⇒ 45 jours de préavis public.
+    SetLaunchProfile {
+        profile: crate::LaunchProfile,
+        /// Allocation initiale autorisée à l'entrée en `closed_loop` (cf.
+        /// `RuntimeConfig::genesis_supply`). Absente des blocs antérieurs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        genesis_supply: Option<String>,
+    },
+
+    /// Allumer ou éteindre un **interrupteur de fonctionnalité** (0.35.0 A2).
+    ///
+    /// Palier [`crate::Feature::governance_tier`]. Éteindre = resserrage
+    /// (instantané) ; allumer = desserrage (timelock plein). Sous
+    /// `closed_loop`, allumer un interrupteur interdit est refusé quel que soit
+    /// le palier (invariant de [`RuntimeConfig::apply_update`]).
+    SetFeature {
+        feature: crate::Feature,
+        enabled: bool,
+    },
+
+    /// Remplacer les **limites de transfert** (0.35.0 A6, cf.
+    /// [`crate::TransferLimits`]). Palier `Policy`. Baisser ou poser une
+    /// limite, retirer une exemption = resserrage (instantané) ; relever ou
+    /// retirer une limite, ajouter une exemption = desserrage (15 jours).
+    SetTransferLimits { limits: crate::TransferLimits },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -478,11 +804,24 @@ impl ConfigUpdate {
         match self {
             Self::SetFeeRate { bps } => format!("SetFeeRate({}bps)", bps),
             Self::SetBaseFee { fee } => format!("SetBaseFee({})", fee),
+            Self::SetGasFranchise { amount } => {
+                format!("SetGasFranchise({})", amount.as_deref().unwrap_or("none"))
+            }
+            Self::SetGasRateCorridor { min, max } => format!(
+                "SetGasRateCorridor(min={}, max={})",
+                min.as_deref().unwrap_or("none"),
+                max.as_deref().unwrap_or("none")
+            ),
             Self::SetCoordinatorFee { bps } => format!("SetCoordinatorFee({}bps)", bps),
             Self::SetTreasuryFee { bps } => format!("SetTreasuryFee({}bps)", bps),
             Self::SetMinPow { bits } => format!("SetMinPow({}bits)", bits),
             Self::SetMaxMint { amount } => format!("SetMaxMint({})", amount),
             Self::SetMintEnabled { enabled } => format!("SetMintEnabled({})", enabled),
+            Self::SetRestrictedMode { enabled } => format!("SetRestrictedMode({})", enabled),
+            Self::SetMaxAcceptors { max } => match max {
+                Some(n) => format!("SetMaxAcceptors({n})"),
+                None => "SetMaxAcceptors(unlimited)".to_string(),
+            },
             Self::SetFeeTiers { tiers } => format!("SetFeeTiers({} tiers)", tiers.len()),
             Self::ClearFeeTiers => "ClearFeeTiers".to_string(),
             Self::SetFeeDistribution { beneficiaries } => {
@@ -519,6 +858,19 @@ impl ConfigUpdate {
             } => format!(
                 "SetEmissionCorridor(ceiling={ceiling_bps}bps, floor={floor_bps}bps, target={target_bps}bps, epoch={epoch_duration_sec}s)"
             ),
+            Self::SetLaunchProfile {
+                profile,
+                genesis_supply,
+            } => match genesis_supply {
+                Some(g) => format!("SetLaunchProfile({}, genesis_supply={g})", profile.as_str()),
+                None => format!("SetLaunchProfile({})", profile.as_str()),
+            },
+            Self::SetFeature { feature, enabled } => {
+                format!("SetFeature({}={})", feature.as_str(), enabled)
+            }
+            Self::SetTransferLimits { limits } => {
+                format!("SetTransferLimits({})", limits.summary())
+            }
             Self::BatchUpdate(updates) => {
                 format!("BatchUpdate({} items)", updates.len())
             }
@@ -545,6 +897,196 @@ pub struct ConfigHistoryEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le mode restreint part **ouvert** et se ferme par un update explicite.
+    ///
+    /// Le défaut compte : un défaut à `true` basculerait en boucle fermée tout
+    /// déploiement existant au premier redémarrage, sans décision de l'opérateur.
+    #[test]
+    fn restricted_mode_defaults_open_and_round_trips() {
+        let base = RuntimeConfig::default();
+        println!("défaut restricted_mode = {}", base.restricted_mode);
+        assert!(!base.restricted_mode, "le défaut doit être ouvert");
+
+        let closed = base
+            .apply_update(
+                &ConfigUpdate::SetRestrictedMode { enabled: true },
+                "block-restricted-on",
+                1_700_000_000_000,
+            )
+            .unwrap();
+        println!(
+            "après SetRestrictedMode(true) → restricted_mode={} updated_at_block={}",
+            closed.restricted_mode, closed.updated_at_block
+        );
+        assert!(closed.restricted_mode);
+        assert_eq!(closed.updated_at_block, "block-restricted-on");
+
+        let reopened = closed
+            .apply_update(
+                &ConfigUpdate::SetRestrictedMode { enabled: false },
+                "block-restricted-off",
+                1_700_000_001_000,
+            )
+            .unwrap();
+        println!(
+            "après SetRestrictedMode(false) → restricted_mode={}",
+            reopened.restricted_mode
+        );
+        assert!(!reopened.restricted_mode);
+
+        // Le reste de la config n'est pas touché par le drapeau.
+        assert_eq!(reopened.fee_rate_bps, base.fee_rate_bps);
+        assert_eq!(reopened.mint_enabled, base.mint_enabled);
+    }
+
+    /// La description alimente l'historique de config et les blocs de
+    /// gouvernance publics : elle doit nommer le paramètre ET son sens.
+    #[test]
+    fn restricted_mode_description_is_explicit() {
+        let on = ConfigUpdate::SetRestrictedMode { enabled: true }.description();
+        let off = ConfigUpdate::SetRestrictedMode { enabled: false }.description();
+        println!("description(on)  = {on}");
+        println!("description(off) = {off}");
+        assert_eq!(on, "SetRestrictedMode(true)");
+        assert_eq!(off, "SetRestrictedMode(false)");
+    }
+
+    /// Un `restricted_mode` absent du JSON persisté (config écrite avant 2.10)
+    /// se relit en mode **ouvert** — pas d'échec de désérialisation, pas de
+    /// bascule silencieuse en boucle fermée.
+    #[test]
+    fn legacy_config_without_the_field_deserializes_open() {
+        let legacy = serde_json::json!({
+            "fee_rate_bps": 300,
+            "base_fee": "0.0000001",
+            "coordinator_fee_bps": 6700,
+            "treasury_fee_bps": 3300,
+            "min_pow_bits": 8,
+            "max_mint_per_block": 1_000_000,
+            "mint_enabled": true,
+            "burn_rate_bps": 0,
+            "dynamic_fee_enabled": false,
+            "target_tps": 100,
+            "max_fee_multiplier": 5.0,
+            "updated_at_block": "",
+            "updated_at_timestamp": 0
+        });
+        let parsed: RuntimeConfig = serde_json::from_value(legacy).expect("config legacy lisible");
+        println!(
+            "config pré-2.10 relue → restricted_mode={}",
+            parsed.restricted_mode
+        );
+        assert!(!parsed.restricted_mode);
+        assert_eq!(parsed.fee_rate_bps, 300);
+    }
+
+    /// 0.35.0 A2 — une config persistée avant le profil se relit en `open`, avec
+    /// les interrupteurs par défaut : `fiat_onramp` et `fungible_market` restent
+    /// allumés (ils existaient), le reste est éteint. Justifie de ne pas bumper
+    /// `CURRENT_VER`.
+    #[test]
+    fn legacy_config_reads_open_profile_with_default_features() {
+        let legacy = serde_json::json!({
+            "fee_rate_bps": 300, "base_fee": "0.0000001", "coordinator_fee_bps": 6700,
+            "treasury_fee_bps": 3300, "min_pow_bits": 8, "max_mint_per_block": 1_000_000,
+            "mint_enabled": true, "burn_rate_bps": 0, "dynamic_fee_enabled": false,
+            "target_tps": 100, "max_fee_multiplier": 5.0,
+            "updated_at_block": "", "updated_at_timestamp": 0
+        });
+        let parsed: RuntimeConfig = serde_json::from_value(legacy).unwrap();
+        println!(
+            "legacy → profile={} features={:?}",
+            parsed.launch_profile.as_str(),
+            parsed.features
+        );
+        assert_eq!(parsed.launch_profile, crate::LaunchProfile::Open);
+        assert!(parsed.features.fiat_onramp && parsed.features.fungible_market);
+        assert!(!parsed.features.market_pools && !parsed.features.game_settlement);
+    }
+
+    /// 0.35.0 A2 — entrer en `closed_loop` éteint d'office ce qu'il interdit,
+    /// sans toucher aux interrupteurs permis.
+    #[test]
+    fn entering_closed_loop_turns_forbidden_features_off() {
+        let mut start = RuntimeConfig::default();
+        start.features.game_settlement = true;
+        let out = start
+            .apply_update(
+                &ConfigUpdate::SetLaunchProfile {
+                    profile: crate::LaunchProfile::ClosedLoop,
+                    genesis_supply: None,
+                },
+                "b1",
+                1,
+            )
+            .unwrap();
+        println!("after entering closed_loop: {:?}", out.features);
+        assert_eq!(out.launch_profile, crate::LaunchProfile::ClosedLoop);
+        assert!(!out.features.fiat_onramp, "on-ramp forced off");
+        assert!(!out.features.fungible_market, "fungible market forced off");
+        assert!(out.features.game_settlement, "a permitted switch is left alone");
+        assert_eq!(out.closed_loop_violation(), None);
+    }
+
+    /// 0.35.0 A2 — sous `closed_loop`, aucun chemin d'application ne peut
+    /// allumer un interrupteur interdit : ni directement, ni caché dans un batch.
+    /// Le quitter d'abord, dans le même batch, est la seule façon — et ce batch
+    /// est un desserrage Constitution (45 j), cf. `governance_policy`.
+    #[test]
+    fn closed_loop_refuses_forbidden_features_on_every_path() {
+        let closed = RuntimeConfig::default()
+            .apply_update(
+                &ConfigUpdate::SetLaunchProfile {
+                    profile: crate::LaunchProfile::ClosedLoop,
+                    genesis_supply: None,
+                },
+                "b1",
+                1,
+            )
+            .unwrap();
+        let onramp_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::FiatOnramp,
+            enabled: true,
+        };
+        let direct = closed.apply_update(&onramp_on, "b2", 2);
+        println!("direct SetFeature(fiat_onramp=true) → {direct:?}");
+        assert_eq!(
+            direct.unwrap_err(),
+            "feature 'fiat_onramp' is forbidden by the closed_loop launch profile"
+        );
+
+        let hidden = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetMintEnabled { enabled: false },
+            ConfigUpdate::SetFeature {
+                feature: crate::Feature::WeightedVotes,
+                enabled: true,
+            },
+        ]);
+        assert!(closed.apply_update(&hidden, "b3", 3).is_err(), "hidden in a batch");
+        assert_eq!(
+            closed.feature_forbidden_by(&hidden),
+            Some(crate::Feature::WeightedVotes),
+            "detectable at proposal time"
+        );
+
+        let game_on = ConfigUpdate::SetFeature {
+            feature: crate::Feature::GameSettlement,
+            enabled: true,
+        };
+        assert!(closed.apply_update(&game_on, "b4", 4).unwrap().features.game_settlement);
+
+        let leave_then_on = ConfigUpdate::BatchUpdate(vec![
+            ConfigUpdate::SetLaunchProfile {
+                profile: crate::LaunchProfile::Open,
+                genesis_supply: None,
+            },
+            onramp_on.clone(),
+        ]);
+        let reopened = closed.apply_update(&leave_then_on, "b5", 5).unwrap();
+        assert_eq!(reopened.launch_profile, crate::LaunchProfile::Open);
+        assert!(reopened.features.fiat_onramp);
+    }
 
     #[test]
     fn test_apply_single_update() {

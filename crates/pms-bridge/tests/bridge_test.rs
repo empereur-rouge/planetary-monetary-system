@@ -105,6 +105,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             burn_percent: 0,
             treasury_addresses: vec![],
             distribution_interval_sec: 600,
+            sponsor_settle_interval_sec: 0,
             daily_inflation_enabled: false,
             daily_inflation_interval_sec: 86400,
             annual_ceiling_percent: 10.0,
@@ -112,8 +113,6 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             emission_epoch_duration_sec: 86400,
             coord_shard_count: 0,
             burn_rate_bps: 0,
-            gas_per_tx: None,
-            gas_pool_min_balance: None,
             contract_deployment_fee: None,
             storage_fee_per_kb: None,
             dynamic_fee_enabled: false,
@@ -133,9 +132,12 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             max_inflight_requests: 10_000,
             max_parent_deps: 5_000,
             max_peer_retries: 20,
+            ..pms_config::P2pConfig::default()
         },
         health: pms_config::HealthSettings::default(),
         reserves: Default::default(),
+        launch: Default::default(),
+        features: Default::default(),
         ledgers: vec![
             LedgerDef {
                 id: "main".into(),
@@ -592,6 +594,7 @@ fn bridge_lock_payload_serialization() {
         asset_id: None,
         dest_ledger_id: "nft".into(),
         dest_address: "8e1dest_addr".into(),
+        change: vec![],
     });
 
     let json = serde_json::to_string(&payload).unwrap();

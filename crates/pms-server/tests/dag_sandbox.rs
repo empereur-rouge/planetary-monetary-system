@@ -1,7 +1,9 @@
-//! Production-like DAG Sandbox — reusable lab for integration tests.
+//! Production-like DAG Sandbox tests — the integration lab.
 //!
-//! Boots a full PMS engine in-process with LedgerManager, EventBus,
-//! ContractListener, and fee distribution. Replicates deploy-testnet.sh.
+//! The engine itself (`Sandbox`, `boot_sandbox`, `boot_sandbox_with`, the HTTP
+//! and raw-block helpers) lives in the shared module `tests/sandbox/mod.rs`,
+//! also used by `closed_loop_profile.rs`. This file keeps the scenarios and the
+//! multi-engine cluster mode (`boot_sandbox_cluster`).
 //!
 //! ## Usage
 //! ```bash
@@ -23,9 +25,15 @@
 
 #![allow(dead_code)]
 
+mod sandbox;
+use sandbox::*;
+
 use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
-use pms_server::api::{AppState, FeePoolRefundSink, build_api_router, spawn_fee_distributor_task};
+use pms_server::api::{
+    AppState, FeePoolRefundSink, build_api_router, spawn_chain_day_task,
+    spawn_fee_distributor_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
+};
 use pms_server::stats::Stats;
 use pms_server::{Server, resolve_admin_token};
 // RocksMemoryConfig not needed — LedgerManager::bootstrap handles DB config
@@ -36,704 +44,11 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
-
-// ============================================================================
-// SANDBOX STRUCT
-// ============================================================================
-
-/// Production-like PMS engine running in-process.
-///
-/// Holds the server handle, HTTP client, admin wallet, and helper methods
-/// for creating ledgers, minting, sending transactions, and querying balances.
-/// Drop-safe: the tempdir is kept alive for the lifetime of the sandbox.
-struct Sandbox {
-    base_url: String,
-    client: Client,
-    admin_wallet: Wallet,
-    admin_addr: String,
-    admin_token: String,
-    #[allow(dead_code)]
-    network_id: String,
-    /// Wire metadata (network_id + protocol_version) for hand-forging blocks
-    /// submitted via `/submit/block` in adversarial tests. Populated at boot
-    /// from the running config so forged blocks match the engine's expectations.
-    #[allow(dead_code)]
-    wire_meta: WireMeta,
-    /// Kept alive so RocksDB data directory persists for the test duration.
-    _tmp: tempfile::TempDir,
-    /// Server task handle — aborted on drop.
-    _server_handle: tokio::task::JoinHandle<()>,
-    /// P2P server handle (multi-engine cluster mode only). `None` when the
-    /// sandbox was booted via `boot_sandbox()` (single engine, no P2P).
-    _p2p_handle: Option<tokio::task::JoinHandle<()>>,
-    /// Reference to the underlying `Server` so multi-engine tests can
-    /// invoke `connect_to_peer` and `get_p2p_peers`. `None` for the
-    /// single-engine path.
-    server_arc: Option<Arc<Server>>,
-    /// P2P bind address (`127.0.0.1:<port>`). `None` for single-engine.
-    p2p_addr: Option<String>,
-    /// Cluster index (0 = coordinator, ≥1 = follower). `None` for single-engine.
-    cluster_idx: Option<usize>,
-}
-
-impl Sandbox {
-    // ── HTTP helpers ──────────────────────────────────────────────────
-
-    /// POST with admin Bearer token to a global endpoint.
-    async fn admin_post(&self, path: &str, body: Value) -> (reqwest::StatusCode, Value) {
-        let resp = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .bearer_auth(&self.admin_token)
-            .json(&body)
-            .send()
-            .await
-            .expect("HTTP POST failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    /// POST with admin Bearer token to a per-ledger endpoint.
-    async fn admin_post_ledger(
-        &self,
-        ledger_id: &str,
-        path: &str,
-        body: Value,
-    ) -> (reqwest::StatusCode, Value) {
-        let url = format!("{}/l/{}{}", self.base_url, ledger_id, path);
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.admin_token)
-            .json(&body)
-            .send()
-            .await
-            .expect("HTTP POST (ledger) failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    /// POST without auth (public endpoint), optionally on a ledger.
-    async fn post(
-        &self,
-        ledger_id: Option<&str>,
-        path: &str,
-        body: Value,
-    ) -> (reqwest::StatusCode, Value) {
-        let url = match ledger_id {
-            Some(lid) => format!("{}/l/{}{}", self.base_url, lid, path),
-            None => format!("{}{}", self.base_url, path),
-        };
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .expect("HTTP POST failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    /// POST (public, on a specific ledger path).
-    async fn post_ledger(
-        &self,
-        ledger_id: &str,
-        path: &str,
-        body: Value,
-    ) -> (reqwest::StatusCode, Value) {
-        self.post(Some(ledger_id), path, body).await
-    }
-
-    /// GET with admin Bearer token.
-    #[allow(dead_code)]
-    async fn admin_get(&self, path: &str) -> (reqwest::StatusCode, Value) {
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
-            .bearer_auth(&self.admin_token)
-            .send()
-            .await
-            .expect("HTTP GET failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    /// DELETE with admin Bearer token.
-    #[allow(dead_code)]
-    async fn admin_delete(&self, path: &str) -> (reqwest::StatusCode, Value) {
-        let resp = self
-            .client
-            .delete(format!("{}{}", self.base_url, path))
-            .bearer_auth(&self.admin_token)
-            .send()
-            .await
-            .expect("HTTP DELETE failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    /// GET on a public (unauthenticated) endpoint.
-    #[allow(dead_code)]
-    async fn public_get(&self, path: &str) -> (reqwest::StatusCode, Value) {
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
-            .send()
-            .await
-            .expect("HTTP GET failed");
-        let status = resp.status();
-        let json = resp.json::<Value>().await.unwrap_or(json!({}));
-        (status, json)
-    }
-
-    // ── High-level operations ────────────────────────────────────────
-
-    /// Create a custom ledger (eden) via the admin API.
-    async fn create_ledger(
-        &self,
-        id: &str,
-        network_id: &str,
-        prefix: &str,
-        symbol: &str,
-    ) -> Result<()> {
-        let (status, body) = self
-            .admin_post(
-                "/admin/ledgers/create",
-                json!({
-                    "id": id,
-                    "network_id": network_id,
-                    "prefix": prefix,
-                    "symbol": symbol,
-                }),
-            )
-            .await;
-        println!("   Create ledger '{}': {} — {:?}", id, status, body);
-        anyhow::ensure!(
-            status.is_success(),
-            "Failed to create ledger '{}': {} — {}",
-            id,
-            status,
-            body
-        );
-        Ok(())
-    }
-
-    /// Deposit PMS into a ledger's gas pool.
-    async fn deposit_gas_pool(&self, ledger_id: &str, amount: &str) -> Result<()> {
-        let (status, body) = self
-            .admin_post(
-                "/admin/gas-pool/deposit",
-                json!({
-                    "ledger_id": ledger_id,
-                    "amount": amount,
-                }),
-            )
-            .await;
-        println!(
-            "   Gas pool deposit '{}' +{}: {} — {:?}",
-            ledger_id, amount, status, body
-        );
-        anyhow::ensure!(
-            status.is_success(),
-            "Gas pool deposit failed: {} — {}",
-            status,
-            body
-        );
-        Ok(())
-    }
-
-    /// Faucet mint PMS on a specific ledger (or main if None).
-    async fn faucet_mint(
-        &self,
-        ledger_id: Option<&str>,
-        to: &str,
-        amount: &str,
-    ) -> Result<String> {
-        let body = json!({ "to": to, "amount": amount });
-        let (status, resp) = match ledger_id {
-            Some(lid) => self.admin_post_ledger(lid, "/admin/faucet", body).await,
-            None => self.admin_post("/admin/faucet", body).await,
-        };
-        let label = ledger_id.unwrap_or("main");
-        println!(
-            "   Faucet mint {} PMS on '{}' to {}...: {} — {:?}",
-            amount,
-            label,
-            &to[..20.min(to.len())],
-            status,
-            resp
-        );
-        anyhow::ensure!(
-            status.is_success(),
-            "Faucet mint failed on '{}': {} — {}",
-            label,
-            status,
-            resp
-        );
-        Ok(resp["block_id"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string())
-    }
-
-    /// Send PMS via wallet/send-simple on a specific ledger.
-    async fn send_simple(
-        &self,
-        ledger_id: Option<&str>,
-        private_key_b64: &str,
-        to: &str,
-        amount: &str,
-    ) -> Result<Value> {
-        let body = json!({
-            "private_key_b64": private_key_b64,
-            "to": to,
-            "amount": amount,
-        });
-        let (status, resp) = self
-            .post(ledger_id, "/v1/wallet/send-simple", body)
-            .await;
-        anyhow::ensure!(
-            status.is_success(),
-            "send-simple failed: {} — {}",
-            status,
-            resp
-        );
-        Ok(resp)
-    }
-
-    /// Trigger manual fee distribution.
-    async fn distribute_fees(&self) -> Result<Value> {
-        let (status, body) = self
-            .admin_post("/admin/distribute_fees", json!({}))
-            .await;
-        println!("   Distribute fees: {} — {:?}", status, body);
-        anyhow::ensure!(
-            status.is_success(),
-            "Fee distribution failed: {} — {}",
-            status,
-            body
-        );
-        Ok(body)
-    }
-
-    /// Query PMS balance for an address on a given ledger.
-    async fn get_balance(&self, ledger_id: &str, address: &str) -> Result<Decimal> {
-        let body = json!({
-            "address": address,
-            "ledger_id": ledger_id,
-        });
-        let (status, resp) = self.post(None, "/v1/balance", body).await;
-        anyhow::ensure!(
-            status.is_success(),
-            "Balance query failed: {} — {}",
-            status,
-            resp
-        );
-        let balance_str = resp["balance"].as_str().unwrap_or("0");
-        Ok(Decimal::from_str(balance_str).unwrap_or(Decimal::ZERO))
-    }
-}
-
-// ============================================================================
-// WORKSPACE ROOT HELPER
-// ============================================================================
-
-/// Find workspace root via CARGO_MANIFEST_DIR (two levels up from crate dir).
-fn get_workspace_root() -> PathBuf {
-    let manifest_dir =
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-    let crate_dir = std::path::Path::new(&manifest_dir);
-    crate_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("Failed to find workspace root")
-        .to_path_buf()
-}
-
-/// Upsert a `[fees]` key in a generated TOML config string: strip any existing
-/// line for `key`, then re-insert `key = value_toml` right after the `[fees]`
-/// header. `value_toml` is the already-formatted RHS (e.g. `8` or `"1"`).
-fn upsert_fees_key(config: String, key: &str, value_toml: &str) -> String {
-    let mut out = String::new();
-    for line in config.lines() {
-        if line.trim_start().starts_with(key) {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.replace("[fees]", &format!("[fees]\n{key} = {value_toml}"))
-}
-
-// ============================================================================
-// BOOT SANDBOX
-// ============================================================================
-
-/// Boots a production-like PMS engine in-process.
-///
-/// - Multi-prefix RocksDB in a temp directory
-/// - LedgerManager with "main" ledger
-/// - Full AppState with fee pool registry, contract event bus
-/// - Fee distribution task (2s interval for fast testing)
-/// - Contract listener wired via FeePoolRefundSink
-/// - Axum server on a random port (HTTP, no TLS)
-async fn boot_sandbox() -> Result<Sandbox> {
-    let root = get_workspace_root();
-
-    // ── 1. Set CWD to workspace root (relative config paths) ─────────
-    std::env::set_current_dir(&root).expect("Failed to set CWD to workspace root");
-
-    // ── 2. Load admin wallet FIRST (needed for coordinator key in config) ──
-    let admin_wallet_path = root.join("etc/pms/admin-wallet.json");
-    anyhow::ensure!(
-        admin_wallet_path.exists(),
-        "Admin wallet not found: {:?}",
-        admin_wallet_path
-    );
-    let admin_wallet =
-        Wallet::load_from_file(admin_wallet_path.to_string_lossy().as_ref())
-            .map_err(|e| anyhow::anyhow!("Failed to load admin wallet: {}", e))?;
-    let admin_addr = admin_wallet.get_address("8e");
-    let admin_pk = admin_wallet.encoded_public_key();
-
-    // ── 3. Generate sandbox config (Dev mode, fast fee distribution) ──
-    // IMPORTANT: CoreAdapter::new() calls load_config() internally, so the
-    // config file must contain the correct coordinator_public_key BEFORE
-    // LedgerManager::bootstrap creates the CoreAdapter.
-    let config_src = std::fs::read_to_string(root.join("etc/config/config.local.toml"))
-        .context("Failed to read config.local.toml")?;
-
-    let config_bench: String = config_src
-        .lines()
-        .map(|l| {
-            let trimmed = l.trim_start();
-            // Replace coordinator keys with admin wallet's key
-            if trimmed.starts_with("coordinator_public_key") && !trimmed.starts_with("coordinator_public_key_") {
-                return format!("coordinator_public_key = \"{}\"", admin_pk);
-            }
-            if trimmed.starts_with("coordinator_x25519_public_key") {
-                return format!(
-                    "coordinator_x25519_public_key = \"{}\"",
-                    admin_wallet.x25519_pub_hex()
-                );
-            }
-            // Switch network mode from testnet to dev
-            if trimmed.starts_with("mode") && trimmed.contains("testnet") {
-                return l.replace("testnet", "dev");
-            }
-            // Fix prefix: dev mode requires "pms:dev"
-            if trimmed.starts_with("prefix") && trimmed.contains("pms:test") {
-                return l.replace("pms:test", "pms:dev");
-            }
-            // Disable single-writer enforcement
-            if trimmed.starts_with("enforce_single_writer") {
-                return l.replace("true", "false");
-            }
-            l.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Ensure enforce_single_writer is set even if not in the original config
-    let config_bench = if !config_bench.contains("enforce_single_writer") {
-        config_bench.replace(
-            "[validation]",
-            "[validation]\nenforce_single_writer = false",
-        )
-    } else {
-        config_bench
-    };
-
-    // Ensure coordinator key is in the config even if not in original file
-    let config_bench = if !config_bench.contains("coordinator_public_key") {
-        config_bench.replace(
-            "[validation]",
-            &format!(
-                "[validation]\ncoordinator_public_key = \"{}\"",
-                admin_pk
-            ),
-        )
-    } else {
-        config_bench
-    };
-
-    // Add fast fee distribution interval (2s instead of 600s default)
-    let config_bench = if config_bench.contains("distribution_interval_sec") {
-        // Replace existing value
-        let mut result = String::new();
-        for line in config_bench.lines() {
-            if line.trim_start().starts_with("distribution_interval_sec") {
-                result.push_str("distribution_interval_sec = 2\n");
-            } else {
-                result.push_str(line);
-                result.push('\n');
-            }
-        }
-        result
-    } else {
-        // Append after [fees] section
-        config_bench.replace("[fees]", "[fees]\ndistribution_interval_sec = 2")
-    };
-
-    // Inject `[fees]` tunables that individual tests request via env vars,
-    // without polluting the other sandbox tests. `upsert_fees_key` strips any
-    // existing line for the key and re-inserts it under the `[fees]` header.
-    // - PMS_TEST_COORD_SHARD_COUNT: enables coordinator sub-address sharding.
-    // - PMS_TEST_MINT_FEE_BASE: charges a flat token-mint fee — exercises the
-    //   one live coord-shard consumer (`admin_mint_token` → `fee_recipient_address()`),
-    //   used by `test_coord_shard_routing_distributes_fees`.
-    let config_bench = match std::env::var("PMS_TEST_COORD_SHARD_COUNT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
-        Some(n) if n > 0 => upsert_fees_key(config_bench, "coord_shard_count", &n.to_string()),
-        _ => config_bench,
-    };
-    let config_bench = match std::env::var("PMS_TEST_MINT_FEE_BASE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(v) => upsert_fees_key(config_bench, "mint_fee_base", &format!("\"{v}\"")),
-        None => config_bench,
-    };
-
-    let bench_config_path = root.join("etc/config/config.bench.toml");
-    std::fs::write(&bench_config_path, &config_bench)
-        .context("Failed to write bench config")?;
-
-    unsafe {
-        std::env::set_var("PMS_CONFIG", bench_config_path.to_string_lossy().as_ref());
-    }
-    if std::env::var("PMS_ADMIN_TOKEN").is_err() {
-        unsafe { std::env::set_var("PMS_ADMIN_TOKEN", "sandbox_test") };
-    }
-
-    // ── 4. Load config ───────────────────────────────────────────────
-    let mut settings = load_config()?;
-    let network_id = settings.network.network_id.clone();
-
-    // Register admin as authorized minter/signer + coordinator
-    settings.admin.signer_pubkeys = vec![admin_pk.clone()];
-    settings.admin.wallet_addresses = vec![admin_addr.clone()];
-    settings.validation.coordinator_public_key = Some(admin_pk.clone());
-
-    // ── 4. Create RocksDB in tempdir ─────────────────────────────────
-    let tmp = tempfile::tempdir()?;
-    let db_path = tmp.path().join("sandbox-rocks");
-
-    // Override rocks.path BEFORE LedgerManager::bootstrap reads it
-    settings.rocks.path = db_path.to_string_lossy().into();
-
-    // ── 5. Bootstrap LedgerManager (multi-prefix, creates "main") ────
-    let mgr = pms_ledger::LedgerManager::bootstrap(&settings)
-        .await
-        .context("LedgerManager::bootstrap failed")?;
-
-    let main_instance = mgr
-        .default_ledger()
-        .context("No default (main) ledger after bootstrap")?;
-
-    let store = main_instance.store.clone();
-    let adapter = main_instance.adapter.clone();
-
-    // ── 6. Node wallet (signs blocks, receives coordinator fees) ─────
-    let node_wallet = Arc::new(admin_wallet.clone());
-
-    // ── 7. Server (with LedgerManager for /l/{id} routes) ────────────
-    let mgr = Arc::new(mgr);
-    let srv = Server::new(
-        adapter,
-        &settings.network.network_id,
-        settings.network.protocol_version,
-        node_wallet.clone(),
-        &settings.p2p,
-        Some(mgr.clone()),
-    );
-
-    // ── 8. Resolve admin token ───────────────────────────────────────
-    let admin_token = settings
-        .auth
-        .admin_api_token
-        .as_deref()
-        .and_then(resolve_admin_token)
-        .unwrap_or_else(|| "sandbox_test".to_string());
-
-    // ── 9. Fee pool registry + EventBus ──────────────────────────────
-    let fee_pool_registry = Arc::new(pms_server::fee_pool::FeePoolRegistry::new());
-    let main_fee_pool = fee_pool_registry.get_or_create("main");
-    let main_store_for_contracts: Arc<dyn pms_storage::ContractStorage> = store.clone();
-    let main_event_bus = srv.adapter_arc().event_bus();
-
-    // Coordinator shard wallets — same logic as api/serve.rs but in
-    // the in-process sandbox boot path. When [fees].coord_shard_count
-    // = 0 (default), the vec stays empty and fee handlers fall back
-    // to admin.wallet_addresses[0].
-    let coord_shard_wallets: Vec<pms_wallet::Wallet> = if settings.fees.coord_shard_count > 0 {
-        pms_wallet::shard_derivation::derive_coord_shard_set(
-            &node_wallet,
-            settings.fees.coord_shard_count,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "derive {} coord shards in sandbox: {e}",
-                settings.fees.coord_shard_count
-            )
-        })?
-    } else {
-        Vec::new()
-    };
-
-    let cfg = Arc::new(ServerConfig {
-        bind_addr: "127.0.0.1:0".into(),
-        api_addr: "127.0.0.1:0".into(),
-        tls: settings.tls.clone(),
-        api_tls_enabled: false,
-        network: settings.network.clone(),
-        auth: settings.auth.clone(),
-    });
-
-    // ── 10. Build AppState (mirrors api.rs production construction) ───
-    let state = AppState {
-        srv,
-        _cfg: cfg,
-        _ready: Arc::new(AtomicBool::new(true)),
-        stats: Arc::new(Stats::new()),
-        store: store.clone(),
-        admin_token: Some(admin_token.clone()),
-        node_wallet: node_wallet.clone(),
-        settings: Arc::new(settings.clone()),
-        allowed_networks: vec![],
-        treasury_wallets: TreasuryWallets::empty(),
-        node_registry: pms_server::node_registry::create_registry(),
-        fee_pool: main_fee_pool,
-        fee_pool_registry: fee_pool_registry.clone(),
-        api_key_store: pms_server::api_keys::create_api_key_store(None)
-            .expect("empty api key store must work"),
-        ledger_mgr: Some(mgr),
-        ledger_id: "main".into(),
-        effective_fees: Arc::new(pms_server::api_fn::tx_helpers::resolve_effective_fees(
-            &settings.fees,
-            None,
-        )),
-        activity_cache: Arc::new(pms_server::api_fn::activity::ActivityCache::new(1_000, 30)),
-        tps_tracker: Arc::new(pms_economics::dynamic_fee::TpsTracker::new(60)),
-        contract_event_bus: main_event_bus.clone(),
-        contract_store: main_store_for_contracts.clone(),
-        compliance_lock: Arc::new(tokio::sync::Mutex::new(())),
-        coord_shard_wallets: std::sync::Arc::new(coord_shard_wallets),
-        coord_shard_round_robin: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
-        webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
-        emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
-    };
-
-    // ── 11. Spawn fee distributor task (2s interval) ─────────────────
-    spawn_fee_distributor_task(state.clone());
-
-    // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
-    if let Some(bus) = main_event_bus {
-        let sink = Arc::new(FeePoolRefundSink {
-            registry: fee_pool_registry.clone(),
-        });
-        pms_contracts::spawn_contract_listener(bus, main_store_for_contracts, sink);
-        println!("   ContractListener spawned on EventBus");
-    }
-
-    // ── 13. Build router + bind to random port ───────────────────────
-    let app = build_api_router(state, &settings);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let base_url = format!("http://{}", addr);
-
-    let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            eprintln!("   SANDBOX SERVER ERROR: {}", e);
-        }
-    });
-
-    // Give the server a moment to start
-    sleep(Duration::from_millis(200)).await;
-
-    if server_handle.is_finished() {
-        anyhow::bail!("Sandbox server exited immediately — check for panics");
-    }
-
-    // ── 14. Wait for API readiness ───────────────────────────────────
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(20)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build()?;
-
-    println!("   Waiting for API readiness...");
-    let mut ready = false;
-    for i in 0..60 {
-        match client.get(format!("{}/livez", base_url)).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                ready = true;
-                break;
-            }
-            Ok(resp) => {
-                if i % 10 == 0 {
-                    println!("   /livez returned {} (attempt {}/60)", resp.status(), i);
-                }
-            }
-            Err(e) => {
-                if i % 10 == 0 {
-                    println!("   Waiting... ({}/60): {}", i, e);
-                }
-            }
-        }
-        if server_handle.is_finished() {
-            anyhow::bail!("Sandbox server crashed while waiting for readiness");
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    anyhow::ensure!(ready, "Sandbox server not ready after 12s");
-
-    println!("╔═══════════════════════════════════════════════════════════╗");
-    println!("║  PMS DAG Sandbox — Production Simulation                 ║");
-    println!("╚═══════════════════════════════════════════════════════════╝");
-    println!("   Server:     {}", base_url);
-    println!("   Network:    {} (dev mode)", network_id);
-    println!("   Admin:      {}...{}", &admin_addr[..12], &admin_addr[admin_addr.len() - 8..]);
-    println!("   Fee dist:   every 2s");
-    println!();
-
-    Ok(Sandbox {
-        base_url,
-        client,
-        admin_wallet,
-        admin_addr,
-        admin_token,
-        wire_meta: WireMeta::from(&settings),
-        network_id,
-        _tmp: tmp,
-        _server_handle: server_handle,
-        _p2p_handle: None,
-        server_arc: None,
-        p2p_addr: None,
-        cluster_idx: None,
-    })
-}
 
 // ============================================================================
 // TEST: Coordinator receives eden fees
@@ -796,9 +111,7 @@ async fn test_coordinator_receives_eden_fees() -> Result<()> {
 
     // ── 4. Check coordinator balance on eden BEFORE transactions ──────
     // Coordinator starts with 0 on eden (no PMS minted to them on eden)
-    let coord_eden_before = sandbox
-        .get_balance("eden", &sandbox.admin_addr)
-        .await?;
+    let coord_eden_before = sandbox.get_balance("eden", &sandbox.admin_addr).await?;
     println!(
         "   [4/6] Coordinator balance (eden, BEFORE tx): {}",
         coord_eden_before
@@ -904,10 +217,7 @@ async fn test_coordinator_receives_eden_fees() -> Result<()> {
         "   ║  User (eden) after:           {:>20}    ║",
         user_balance_after
     );
-    println!(
-        "   ║  Transactions sent:           {:>20}    ║",
-        tx_count
-    );
+    println!("   ║  Transactions sent:           {:>20}    ║", tx_count);
     println!("   ╚══════════════════════════════════════════════════════╝");
 
     // ── ASSERTIONS ───────────────────────────────────────────────────
@@ -960,8 +270,10 @@ async fn test_coordinator_receives_eden_fees() -> Result<()> {
         tx_count
     );
 
-    println!("\n   TEST PASSED: Coordinator received {} PMS in fee revenue from {} eden transactions!",
-        fee_revenue, tx_count);
+    println!(
+        "\n   TEST PASSED: Coordinator received {} PMS in fee revenue from {} eden transactions!",
+        fee_revenue, tx_count
+    );
     Ok(())
 }
 
@@ -1022,7 +334,10 @@ async fn test_coordinator_fee_share_not_hijackable_via_register() -> Result<()> 
             }),
         )
         .await;
-    println!("   /v1/register (planted via admin) → {} {:?}", reg_status, reg_body);
+    println!(
+        "   /v1/register (planted via admin) → {} {:?}",
+        reg_status, reg_body
+    );
     assert!(
         reg_status.is_success(),
         "admin-authorized register should be accepted so we can plant the malicious entry"
@@ -1031,9 +346,7 @@ async fn test_coordinator_fee_share_not_hijackable_via_register() -> Result<()> 
     // ── Drive fee-bearing transactions on main ──
     let mut total_fees = Decimal::ZERO;
     for i in 0..10 {
-        let resp = sandbox
-            .send_simple(None, &user_sk, &dest, "10.0")
-            .await?;
+        let resp = sandbox.send_simple(None, &user_sk, &dest, "10.0").await?;
         let fee = Decimal::from_str(resp["fee"].as_str().unwrap_or("0")).unwrap_or_default();
         total_fees += fee;
         println!("   tx {i}: fee={fee}");
@@ -1061,8 +374,14 @@ async fn test_coordinator_fee_share_not_hijackable_via_register() -> Result<()> 
     println!("   ║  HIJACK GUARD RESULTS                                 ║");
     println!("   ╠══════════════════════════════════════════════════════╣");
     println!("   ║  Coordinator gain:            {:>20}    ║", coord_gain);
-    println!("   ║  Expected (65% of fees):      {:>20}    ║", expected_coord);
-    println!("   ║  Attacker balance:            {:>20}    ║", attacker_after);
+    println!(
+        "   ║  Expected (65% of fees):      {:>20}    ║",
+        expected_coord
+    );
+    println!(
+        "   ║  Attacker balance:            {:>20}    ║",
+        attacker_after
+    );
     println!("   ╚══════════════════════════════════════════════════════╝");
 
     // The coordinator earns its 65% producer share...
@@ -1154,7 +473,12 @@ async fn test_custom_ledger_owner_fee_share_not_hijackable_via_register() -> Res
             }),
         )
         .await;
-    assert!(st.is_success(), "create owned ledger failed: {} — {:?}", st, body);
+    assert!(
+        st.is_success(),
+        "create owned ledger failed: {} — {:?}",
+        st,
+        body
+    );
     sandbox.deposit_gas_pool("owned", "50000").await?;
 
     // ── Plant a malicious registry entry for the OWNER's pk (via admin) ──
@@ -1173,18 +497,27 @@ async fn test_custom_ledger_owner_fee_share_not_hijackable_via_register() -> Res
             }),
         )
         .await;
-    assert!(reg_status.is_success(), "admin-authorized register should be accepted (planting the entry)");
+    assert!(
+        reg_status.is_success(),
+        "admin-authorized register should be accepted (planting the entry)"
+    );
 
     // ── Fund a user with PMS on the owned ledger + drive fees ────────
     let user = Wallet::generate();
     let user_addr = user.get_address("8e");
     let user_sk = user.private_key_b64.clone();
     let dest = Wallet::generate().get_address("8e");
-    sandbox.faucet_mint(Some("owned"), &user_addr, "1000").await?;
+    sandbox
+        .faucet_mint(Some("owned"), &user_addr, "1000")
+        .await?;
     sleep(Duration::from_millis(400)).await;
 
     let owner_before = sandbox.get_balance("owned", &owner_addr).await?;
-    println!("   owner before: {} (addr {})", owner_before, &owner_addr[..16]);
+    println!(
+        "   owner before: {} (addr {})",
+        owner_before,
+        &owner_addr[..16]
+    );
 
     let mut total_fees = Decimal::ZERO;
     for i in 0..10 {
@@ -1215,8 +548,14 @@ async fn test_custom_ledger_owner_fee_share_not_hijackable_via_register() -> Res
     println!("   ║  OWNER HIJACK GUARD RESULTS                           ║");
     println!("   ╠══════════════════════════════════════════════════════╣");
     println!("   ║  Owner gain:                  {:>20}    ║", owner_gain);
-    println!("   ║  Expected (65% of fees):      {:>20}    ║", expected_owner);
-    println!("   ║  Attacker balance:            {:>20}    ║", attacker_after);
+    println!(
+        "   ║  Expected (65% of fees):      {:>20}    ║",
+        expected_owner
+    );
+    println!(
+        "   ║  Attacker balance:            {:>20}    ║",
+        attacker_after
+    );
     println!("   ╚══════════════════════════════════════════════════════╝");
 
     // The ledger owner earns its 65% producer share, resolved authoritatively...
@@ -1317,7 +656,11 @@ async fn test_nft_mint_authorization_and_create_only() -> Result<()> {
     println!("   [1] coordinator-signed mint of token_a to user1: {}", st);
 
     let (_s, nft) = sandbox.public_get(&format!("/v1/nft/{token_a}")).await;
-    assert_eq!(nft["owner"].as_str(), Some(u1.as_str()), "token_a owner must be user1");
+    assert_eq!(
+        nft["owner"].as_str(),
+        Some(u1.as_str()),
+        "token_a owner must be user1"
+    );
 
     // 2. CREATE-ONLY: attacker re-mints token_a via /v1/nft/mint → 409.
     let (st2, b2) = sandbox
@@ -1397,7 +740,10 @@ async fn test_nft_mint_authorization_and_create_only() -> Result<()> {
             }),
         )
         .await;
-    println!("   [4] API-key mint w/ coordinator signature → {} {:?}", st4, b4);
+    println!(
+        "   [4] API-key mint w/ coordinator signature → {} {:?}",
+        st4, b4
+    );
     assert!(
         st4.is_success(),
         "API-key mint with a valid coordinator signature must succeed: {} — {:?}",
@@ -1405,7 +751,11 @@ async fn test_nft_mint_authorization_and_create_only() -> Result<()> {
         b4
     );
     let (_s, nftc) = sandbox.public_get(&format!("/v1/nft/{token_c}")).await;
-    assert_eq!(nftc["owner"].as_str(), Some(u1.as_str()), "token_c owner must be user1");
+    assert_eq!(
+        nftc["owner"].as_str(),
+        Some(u1.as_str()),
+        "token_c owner must be user1"
+    );
 
     // 5. NON-AUTHORITY: attacker's own valid signature → still 403.
     let token_d = "d".repeat(64);
@@ -1445,7 +795,9 @@ async fn test_nft_mint_authorization_and_create_only() -> Result<()> {
         "mint signed by a non-authorized issuer must be 403"
     );
 
-    println!("\n   TEST PASSED: NFT mint is create-only + issuer-authorized (theft + farming blocked).");
+    println!(
+        "\n   TEST PASSED: NFT mint is create-only + issuer-authorized (theft + farming blocked)."
+    );
     Ok(())
 }
 
@@ -1490,7 +842,10 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [1] self-signed register → {} {:?}", st1, b1);
-    assert!(st1.is_success(), "valid self-signed register must be 200, got {st1}");
+    assert!(
+        st1.is_success(),
+        "valid self-signed register must be 200, got {st1}"
+    );
 
     // Node now appears in the (public) discovery list.
     let (_s, nodes) = sandbox.public_get("/v1/nodes").await;
@@ -1509,7 +864,11 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [2] no admin, no signature → {}", st2);
-    assert_eq!(st2, reqwest::StatusCode::UNAUTHORIZED, "unauthenticated register must be 401");
+    assert_eq!(
+        st2,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "unauthenticated register must be 401"
+    );
 
     // 3) Bad signature → 401 (an attacker cannot claim node_pk without its key).
     let (st3, _) = sandbox
@@ -1523,12 +882,20 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [3] bad signature → {}", st3);
-    assert_eq!(st3, reqwest::StatusCode::UNAUTHORIZED, "invalid signature must be 401");
+    assert_eq!(
+        st3,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "invalid signature must be 401"
+    );
 
     // 4) Stale timestamp (1h old) → 401 (freshness window).
     let stale = now - 3_600_000;
     let msg_stale = pms_server::api_fn::nodes::node_register_signing_message(
-        &net, &node_pk, &api_url, Some(&wallet_addr), stale,
+        &net,
+        &node_pk,
+        &api_url,
+        Some(&wallet_addr),
+        stale,
     );
     let sig_stale = peer.sign(&msg_stale).expect("peer sign stale");
     let (st4, _) = sandbox
@@ -1542,7 +909,11 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [4] stale ts → {}", st4);
-    assert_eq!(st4, reqwest::StatusCode::UNAUTHORIZED, "stale timestamp must be 401");
+    assert_eq!(
+        st4,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "stale timestamp must be 401"
+    );
 
     // 5) REPLAY: re-submit the exact (now, sig) from step 1 → 401 (monotonic:
     //    ts must be strictly > the last authenticated ts).
@@ -1557,7 +928,11 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [5] replay same ts → {}", st5);
-    assert_eq!(st5, reqwest::StatusCode::UNAUTHORIZED, "replay of the same ts must be 401 (monotonic)");
+    assert_eq!(
+        st5,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "replay of the same ts must be 401 (monotonic)"
+    );
 
     // 6) Operator (admin token) path still works without any signature.
     let (st6, _) = sandbox
@@ -1584,9 +959,15 @@ async fn test_node_register_crypto_auth() -> Result<()> {
         )
         .await;
     println!("   [7] malformed api_url → {}", st7);
-    assert_eq!(st7, reqwest::StatusCode::BAD_REQUEST, "non-http(s) api_url must be 400");
+    assert_eq!(
+        st7,
+        reqwest::StatusCode::BAD_REQUEST,
+        "non-http(s) api_url must be 400"
+    );
 
-    println!("\n   TEST PASSED: /v1/register accepts a valid node_pk signature; forgeries/replays/stale/malformed rejected; admin path intact.");
+    println!(
+        "\n   TEST PASSED: /v1/register accepts a valid node_pk signature; forgeries/replays/stale/malformed rejected; admin path intact."
+    );
     Ok(())
 }
 
@@ -1594,195 +975,6 @@ async fn test_node_register_crypto_auth() -> Result<()> {
 // HELPER: Query UTXOs for an address on a ledger
 // ============================================================================
 
-impl Sandbox {
-    /// Query all UTXOs for an address on a given ledger.
-    /// Returns (asset_id, amount) pairs for inspection.
-    async fn get_utxos(
-        &self,
-        ledger_id: &str,
-        address: &str,
-    ) -> Result<Vec<(Option<String>, Decimal)>> {
-        let url = match ledger_id {
-            "main" => format!("{}/v1/wallet/{}/utxos", self.base_url, address),
-            lid => format!("{}/l/{}/v1/wallet/{}/utxos", self.base_url, lid, address),
-        };
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("GET utxos failed")?;
-        let status = resp.status();
-        let json: Value = resp.json().await.unwrap_or(json!({}));
-        anyhow::ensure!(status.is_success(), "UTXOs query failed: {} — {}", status, json);
-
-        let utxos = json["utxos"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|u| {
-                        let asset_id = u["asset_id"].as_str().map(|s| s.to_string());
-                        let amount = u["amount"]
-                            .as_str()
-                            .and_then(|s| Decimal::from_str(s).ok())
-                            .unwrap_or(Decimal::ZERO);
-                        (asset_id, amount)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(utxos)
-    }
-
-    /// Sum UTXOs for a specific asset_id on a ledger.
-    async fn get_asset_balance(
-        &self,
-        ledger_id: &str,
-        address: &str,
-        asset_id: Option<&str>,
-    ) -> Result<Decimal> {
-        let utxos = self.get_utxos(ledger_id, address).await?;
-        let total: Decimal = utxos
-            .iter()
-            .filter(|(aid, _)| aid.as_deref() == asset_id)
-            .map(|(_, amount)| *amount)
-            .sum();
-        Ok(total)
-    }
-
-    /// Register a smart contract via POST /admin/contracts.
-    async fn register_contract(&self, body: Value) -> Result<String> {
-        let (status, resp) = self.admin_post("/admin/contracts", body).await;
-        println!("   Register contract: {} — {:?}", status, resp);
-        anyhow::ensure!(
-            status.is_success(),
-            "Contract registration failed: {} — {}",
-            status,
-            resp
-        );
-        Ok(resp["contract_id"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string())
-    }
-
-    /// Mint an NFT on a ledger via POST /l/{id}/admin/nft/mint.
-    async fn mint_nft(
-        &self,
-        ledger_id: &str,
-        token_id: &str,
-        owner_address: &str,
-        owner_x25519_pubkey: &str,
-        metadata: Value,
-    ) -> Result<String> {
-        let body = json!({
-            "token_id": token_id,
-            "owner_address": owner_address,
-            "owner_x25519_pubkey": owner_x25519_pubkey,
-            "metadata": metadata,
-        });
-        let (status, resp) = self
-            .admin_post_ledger(ledger_id, "/admin/nft/mint", body)
-            .await;
-        anyhow::ensure!(
-            status.is_success(),
-            "NFT mint failed: {} — {}",
-            status,
-            resp
-        );
-        Ok(resp["block_id"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string())
-    }
-
-    /// Burn an NFT on a ledger via POST /l/{id}/v1/nft/burn-simple.
-    async fn burn_nft_simple(
-        &self,
-        ledger_id: &str,
-        private_key_b64: &str,
-        token_id: &str,
-    ) -> Result<String> {
-        let body = json!({
-            "private_key_b64": private_key_b64,
-            "token_id": token_id,
-        });
-        let (status, resp) = self
-            .post_ledger(ledger_id, "/v1/nft/burn-simple", body)
-            .await;
-        anyhow::ensure!(
-            status.is_success(),
-            "NFT burn failed: {} — {}",
-            status,
-            resp
-        );
-        Ok(resp["block_id"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string())
-    }
-
-    /// Query the supply endpoint for a ledger, optionally for a specific asset.
-    async fn get_supply(
-        &self,
-        ledger_id: &str,
-        asset_id: Option<&str>,
-    ) -> Result<Value> {
-        let url = match ledger_id {
-            "main" => match asset_id {
-                Some(a) => format!("{}/v1/supply?asset_id={}", self.base_url, a),
-                None => format!("{}/v1/supply", self.base_url),
-            },
-            lid => match asset_id {
-                Some(a) => format!("{}/l/{}/v1/supply?asset_id={}", self.base_url, lid, a),
-                None => format!("{}/l/{}/v1/supply", self.base_url, lid),
-            },
-        };
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("GET supply failed")?;
-        let status = resp.status();
-        let json: Value = resp.json().await.unwrap_or(json!({}));
-        anyhow::ensure!(
-            status.is_success(),
-            "Supply query failed: {} — {}",
-            status,
-            json
-        );
-        Ok(json)
-    }
-
-    /// Send a token (with asset_id) via wallet/send-simple on a ledger.
-    async fn send_asset(
-        &self,
-        ledger_id: &str,
-        private_key_b64: &str,
-        to: &str,
-        amount: &str,
-        asset_id: &str,
-    ) -> Result<Value> {
-        let body = json!({
-            "private_key_b64": private_key_b64,
-            "to": to,
-            "amount": amount,
-            "asset_id": asset_id,
-        });
-        let (status, resp) = self
-            .post_ledger(ledger_id, "/v1/wallet/send-simple", body)
-            .await;
-        anyhow::ensure!(
-            status.is_success(),
-            "send_asset failed: {} — {}",
-            status,
-            resp
-        );
-        Ok(resp)
-    }
-}
 
 // ============================================================================
 // TEST: Full EDN lifecycle — cube burn → EDN refund → EDN transfer → fee
@@ -1916,7 +1108,10 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     sleep(Duration::from_millis(300)).await;
 
     // ── 6. Burn cubes → EDN refund accumulated in FeePool ────────────
-    println!("   [6/9] Burning {} cubes (expecting 0.1 EDN each)...", num_cubes);
+    println!(
+        "   [6/9] Burning {} cubes (expecting 0.1 EDN each)...",
+        num_cubes
+    );
     for (i, token_id) in cube_token_ids.iter().enumerate() {
         let block_id = sandbox
             .burn_nft_simple("eden", &user_sk_b64, token_id)
@@ -1929,16 +1124,16 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         );
     }
     let expected_edn = Decimal::from_str("0.5")?; // 5 cubes * 0.1 EDN
-    println!(
-        "      Expected EDN refund: {} (5 * 0.1)",
-        expected_edn
-    );
+    println!("      Expected EDN refund: {} (5 * 0.1)", expected_edn);
 
     // Check user EDN balance BEFORE distribution (should be 0)
     let user_edn_before_distrib = sandbox
         .get_asset_balance("eden", &user_addr, Some("edenite"))
         .await?;
-    println!("      User EDN before distribution: {}", user_edn_before_distrib);
+    println!(
+        "      User EDN before distribution: {}",
+        user_edn_before_distrib
+    );
 
     // ── 7. Trigger fee distribution → EDN UTXOs appear ───────────────
     println!("   [7/9] Triggering manual fee distribution...");
@@ -1954,7 +1149,10 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     let user_edn_after_distrib = sandbox
         .get_asset_balance("eden", &user_addr, Some("edenite"))
         .await?;
-    println!("      User EDN after distribution: {}", user_edn_after_distrib);
+    println!(
+        "      User EDN after distribution: {}",
+        user_edn_after_distrib
+    );
 
     // List all user UTXOs on eden for debugging
     let user_utxos = sandbox.get_utxos("eden", &user_addr).await?;
@@ -1988,10 +1186,19 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     let coord_edn_before = sandbox
         .get_asset_balance("eden", &sandbox.admin_addr, Some("edenite"))
         .await?;
-    println!("      Coordinator EDN before transfer: {}", coord_edn_before);
+    println!(
+        "      Coordinator EDN before transfer: {}",
+        coord_edn_before
+    );
 
     let send_resp = sandbox
-        .send_asset("eden", &user_sk_b64, &recipient_addr, &send_amount_str, "edenite")
+        .send_asset(
+            "eden",
+            &user_sk_b64,
+            &recipient_addr,
+            &send_amount_str,
+            "edenite",
+        )
         .await?;
 
     let resp_fee = send_resp["fee"].as_str().unwrap_or("?");
@@ -2024,10 +1231,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  EDN LIFECYCLE RESULTS                                   ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!(
-        "   ║  Cubes burned:               {:>24}    ║",
-        num_cubes
-    );
+    println!("   ║  Cubes burned:               {:>24}    ║", num_cubes);
     println!(
         "   ║  Expected EDN refund:        {:>24}    ║",
         expected_edn
@@ -2036,9 +1240,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         "   ║  Actual EDN refund:          {:>24}    ║",
         user_edn_after_distrib
     );
-    println!(
-        "   ║  ─────────────────────────────────────────────────────    ║"
-    );
+    println!("   ║  ─────────────────────────────────────────────────────    ║");
     println!(
         "   ║  EDN sent:                   {:>24}    ║",
         send_amount_str
@@ -2047,9 +1249,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         "   ║  Transfer fee (5%):          {:>24}    ║",
         resp_transfer_fee
     );
-    println!(
-        "   ║  ─────────────────────────────────────────────────────    ║"
-    );
+    println!("   ║  ─────────────────────────────────────────────────────    ║");
     println!(
         "   ║  Coordinator EDN before:     {:>24}    ║",
         coord_edn_before
@@ -2082,8 +1282,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     );
 
     // 2. Transfer fee should be non-zero in the response
-    let transfer_fee_dec =
-        Decimal::from_str(resp_transfer_fee).unwrap_or(Decimal::ZERO);
+    let transfer_fee_dec = Decimal::from_str(resp_transfer_fee).unwrap_or(Decimal::ZERO);
     assert!(
         transfer_fee_dec > Decimal::ZERO,
         "Transfer fee should be > 0 (5% contract active). Got: '{}'",
@@ -2140,9 +1339,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         user_edn_after_distrib,
     );
 
-    println!(
-        "\n   TEST PASSED: Full EDN lifecycle validated!"
-    );
+    println!("\n   TEST PASSED: Full EDN lifecycle validated!");
     println!(
         "   - {} cubes burned → {} EDN refunded",
         num_cubes, user_edn_after_distrib
@@ -2309,79 +1506,32 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
     let supply_edn = sandbox.get_supply("eden", Some("edenite")).await?;
 
     // ── Auto-resolve results (PMS native, since faucet minted PMS on eden) ──
-    let auto_circ = supply_auto["circulating_supply"]
-        .as_str()
-        .unwrap_or("0");
-    let auto_admin = supply_auto["admin_balance"]
-        .as_str()
-        .unwrap_or("0");
-    let auto_asset = supply_auto["asset_id"]
-        .as_str()
-        .unwrap_or("none");
+    let auto_circ = supply_auto["circulating_supply"].as_str().unwrap_or("0");
+    let auto_admin = supply_auto["admin_balance"].as_str().unwrap_or("0");
+    let auto_asset = supply_auto["asset_id"].as_str().unwrap_or("none");
     let symbol = supply_auto["symbol"].as_str().unwrap_or("?");
 
     // ── Explicit edenite results (THE FIX — these must show real EDN balances) ──
-    let edn_circ = supply_edn["circulating_supply"]
-        .as_str()
-        .unwrap_or("0");
-    let edn_admin = supply_edn["admin_balance"]
-        .as_str()
-        .unwrap_or("0");
-    let edn_node = supply_edn["node_balance"]
-        .as_str()
-        .unwrap_or("0");
-    let edn_treasury = supply_edn["treasury_balance"]
-        .as_str()
-        .unwrap_or("0");
-    let edn_asset = supply_edn["asset_id"]
-        .as_str()
-        .unwrap_or("none");
+    let edn_circ = supply_edn["circulating_supply"].as_str().unwrap_or("0");
+    let edn_admin = supply_edn["admin_balance"].as_str().unwrap_or("0");
+    let edn_node = supply_edn["node_balance"].as_str().unwrap_or("0");
+    let edn_treasury = supply_edn["treasury_balance"].as_str().unwrap_or("0");
+    let edn_asset = supply_edn["asset_id"].as_str().unwrap_or("none");
 
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  SUPPLY ENDPOINT RESULTS                                 ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!(
-        "   ║  Symbol:                 {:>28}    ║",
-        symbol
-    );
-    println!(
-        "   ║  ── Auto-resolve (no asset_id) ─────────────────────    ║"
-    );
-    println!(
-        "   ║  Auto asset_id:          {:>28}    ║",
-        auto_asset
-    );
-    println!(
-        "   ║  Auto circ. supply:      {:>28}    ║",
-        auto_circ
-    );
-    println!(
-        "   ║  Auto admin balance:     {:>28}    ║",
-        auto_admin
-    );
-    println!(
-        "   ║  ── Explicit ?asset_id=edenite ─────────────────────    ║"
-    );
-    println!(
-        "   ║  EDN asset_id:           {:>28}    ║",
-        edn_asset
-    );
-    println!(
-        "   ║  EDN circ. supply:       {:>28}    ║",
-        edn_circ
-    );
-    println!(
-        "   ║  EDN admin balance:      {:>28}    ║",
-        edn_admin
-    );
-    println!(
-        "   ║  EDN node balance:       {:>28}    ║",
-        edn_node
-    );
-    println!(
-        "   ║  EDN treasury balance:   {:>28}    ║",
-        edn_treasury
-    );
+    println!("   ║  Symbol:                 {:>28}    ║", symbol);
+    println!("   ║  ── Auto-resolve (no asset_id) ─────────────────────    ║");
+    println!("   ║  Auto asset_id:          {:>28}    ║", auto_asset);
+    println!("   ║  Auto circ. supply:      {:>28}    ║", auto_circ);
+    println!("   ║  Auto admin balance:     {:>28}    ║", auto_admin);
+    println!("   ║  ── Explicit ?asset_id=edenite ─────────────────────    ║");
+    println!("   ║  EDN asset_id:           {:>28}    ║", edn_asset);
+    println!("   ║  EDN circ. supply:       {:>28}    ║", edn_circ);
+    println!("   ║  EDN admin balance:      {:>28}    ║", edn_admin);
+    println!("   ║  EDN node balance:       {:>28}    ║", edn_node);
+    println!("   ║  EDN treasury balance:   {:>28}    ║", edn_treasury);
     println!("   ╚══════════════════════════════════════════════════════════╝");
 
     // ── ASSERTIONS ────────────────────────────────────────────────────
@@ -2413,10 +1563,11 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
              balance_by_address() instead of balance_by_address_and_asset().",
             edn_admin
         );
+        println!("\n   TEST PASSED: Supply endpoint correctly returns EDN wallet balances!");
         println!(
-            "\n   TEST PASSED: Supply endpoint correctly returns EDN wallet balances!"
+            "   Admin (coordinator) EDN balance: {} (from 5% transfer fee)",
+            edn_admin
         );
-        println!("   Admin (coordinator) EDN balance: {} (from 5% transfer fee)", edn_admin);
     } else {
         panic!(
             "User EDN balance was 0 — cube burns did not produce EDN. \
@@ -2476,20 +1627,31 @@ async fn test_contract_simulate_endpoint() -> Result<()> {
         }
     });
 
-    let (status, resp) = sandbox.admin_post("/admin/contracts/simulate", sim_body).await;
+    let (status, resp) = sandbox
+        .admin_post("/admin/contracts/simulate", sim_body)
+        .await;
     println!("      Simulate status: {}", status);
-    println!("      Simulate response: {}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    println!(
+        "      Simulate response: {}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
 
     assert_eq!(status, 200, "Simulate should return 200");
     assert_eq!(resp["matched"], true, "Contract should match the event");
-    assert!(resp["match_reason"].is_null(), "No mismatch reason expected");
+    assert!(
+        resp["match_reason"].is_null(),
+        "No mismatch reason expected"
+    );
 
-    let fee_results = resp["transfer_fee_results"].as_array().expect("transfer_fee_results");
+    let fee_results = resp["transfer_fee_results"]
+        .as_array()
+        .expect("transfer_fee_results");
     assert_eq!(fee_results.len(), 1, "Should have 1 transfer fee result");
     println!("      Fee amount: {}", fee_results[0]["fee_amount"]);
     // Accept both string "5" and number 5 — Decimal serializes as string in serde_json
-    let fee_dec: rust_decimal::Decimal = serde_json::from_value(fee_results[0]["fee_amount"].clone())
-        .unwrap_or(rust_decimal::Decimal::ZERO);
+    let fee_dec: rust_decimal::Decimal =
+        serde_json::from_value(fee_results[0]["fee_amount"].clone())
+            .unwrap_or(rust_decimal::Decimal::ZERO);
     assert_eq!(fee_dec, rust_decimal::Decimal::from(5), "5% of 100 = 5");
     println!("      5% of 100 EDN = {} fee: OK", fee_dec);
 
@@ -2498,7 +1660,11 @@ async fn test_contract_simulate_endpoint() -> Result<()> {
     let (status, resp) = sandbox.admin_get("/admin/contracts").await;
     assert_eq!(status, 200);
     let contracts = resp["contracts"].as_array().expect("contracts array");
-    assert_eq!(contracts.len(), 0, "No contracts should exist after simulation");
+    assert_eq!(
+        contracts.len(),
+        0,
+        "No contracts should exist after simulation"
+    );
     println!("      Contract list is empty: OK");
 
     // ── 4. Register the contract (sandbox mode: enabled=false) ───────
@@ -2517,11 +1683,20 @@ async fn test_contract_simulate_endpoint() -> Result<()> {
 
     let (status, resp) = sandbox.admin_post("/admin/contracts", register_body).await;
     println!("      Register status: {}", status);
-    println!("      Register response: {}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    println!(
+        "      Register response: {}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
     assert_eq!(status, 201, "Registration should return 201");
-    assert_eq!(resp["enabled"], false, "Contract should be disabled by default (sandbox mode)");
+    assert_eq!(
+        resp["enabled"], false,
+        "Contract should be disabled by default (sandbox mode)"
+    );
     let contract_id = resp["contract_id"].as_str().unwrap().to_string();
-    println!("      Contract registered as disabled: OK (id={}...)", &contract_id[..16]);
+    println!(
+        "      Contract registered as disabled: OK (id={}...)",
+        &contract_id[..16]
+    );
 
     // ── 5. Toggle to enabled ─────────────────────────────────────────
     println!("   [5/6] Toggling contract to enabled...");
@@ -2537,7 +1712,10 @@ async fn test_contract_simulate_endpoint() -> Result<()> {
         .await;
     println!("      Toggle status: {}", status);
     assert_eq!(status, 200);
-    assert_eq!(resp["enabled"], true, "Contract should be enabled after toggle");
+    assert_eq!(
+        resp["enabled"], true,
+        "Contract should be enabled after toggle"
+    );
     println!("      Contract toggled to enabled: OK");
 
     // ── 6. Verify contract is now enabled ────────────────────────────
@@ -2635,28 +1813,42 @@ async fn test_contract_registration_concurrent() -> Result<()> {
                 .expect("HTTP request failed");
 
             let status = resp.status().as_u16();
-            println!("      List task {} → status {} (concurrent read)", j, status);
+            println!(
+                "      List task {} → status {} (concurrent read)",
+                j, status
+            );
             (100 + j, status, json!({}))
         });
         handles.push(h);
     }
 
-    let results: Vec<(usize, u16, serde_json::Value)> =
-        futures::future::join_all(handles)
-            .await
-            .into_iter()
-            .map(|r| r.expect("Task panicked"))
-            .collect();
+    let results: Vec<(usize, u16, serde_json::Value)> = futures::future::join_all(handles)
+        .await
+        .into_iter()
+        .map(|r| r.expect("Task panicked"))
+        .collect();
 
     // ── 2. Verify results ────────────────────────────────────────────
     println!("\n   [2/2] Verifying results...");
 
     // All 10 registrations should succeed (201)
     let register_results: Vec<_> = results.iter().filter(|(i, _, _)| *i < 100).collect();
-    assert_eq!(register_results.len(), 10, "Should have 10 registration results");
+    assert_eq!(
+        register_results.len(),
+        10,
+        "Should have 10 registration results"
+    );
     for (i, status, resp) in &register_results {
-        assert_eq!(*status, 201, "Registration {} should return 201, got {}: {:?}", i, status, resp);
-        assert_eq!(resp["enabled"], false, "Contract {} should be disabled by default", i);
+        assert_eq!(
+            *status, 201,
+            "Registration {} should return 201, got {}: {:?}",
+            i, status, resp
+        );
+        assert_eq!(
+            resp["enabled"], false,
+            "Contract {} should be disabled by default",
+            i
+        );
     }
     println!("      All 10 registrations returned 201 with enabled=false: OK");
 
@@ -2673,11 +1865,17 @@ async fn test_contract_registration_concurrent() -> Result<()> {
     assert_eq!(status, 200);
     let contracts = resp["contracts"].as_array().expect("contracts array");
     assert_eq!(contracts.len(), 10, "Should have exactly 10 contracts");
-    println!("      Final contract list: {} contracts: OK", contracts.len());
+    println!(
+        "      Final contract list: {} contracts: OK",
+        contracts.len()
+    );
 
     // All should be disabled
     let all_disabled = contracts.iter().all(|c| c["enabled"] == false);
-    assert!(all_disabled, "All contracts should be disabled (sandbox mode)");
+    assert!(
+        all_disabled,
+        "All contracts should be disabled (sandbox mode)"
+    );
     println!("      All contracts disabled (sandbox mode): OK");
 
     println!("\n   TEST PASSED: Concurrent contract registration is safe!");
@@ -2714,15 +1912,22 @@ async fn test_pms_throughput_benchmark() -> Result<()> {
     const TX_AMOUNT: &str = "1.0";
 
     // ── 1. Create wallets and fund them ────────────────────────────────
-    println!("   [1/3] Creating {} worker wallets and funding with {} PMS each...",
-             WORKERS, INITIAL_MINT);
+    println!(
+        "   [1/3] Creating {} worker wallets and funding with {} PMS each...",
+        WORKERS, INITIAL_MINT
+    );
 
     let mut worker_wallets: Vec<(Wallet, String)> = Vec::new();
     for i in 0..WORKERS {
         let w = Wallet::generate();
         let addr = w.get_address("8e");
         sandbox.faucet_mint(None, &addr, INITIAL_MINT).await?;
-        println!("      Worker {}: {}...{}", i, &addr[..12], &addr[addr.len() - 8..]);
+        println!(
+            "      Worker {}: {}...{}",
+            i,
+            &addr[..12],
+            &addr[addr.len() - 8..]
+        );
         worker_wallets.push((w, addr));
     }
 
@@ -2730,8 +1935,12 @@ async fn test_pms_throughput_benchmark() -> Result<()> {
     sleep(Duration::from_millis(500)).await;
 
     // ── 2. Concurrent PMS sends ────────────────────────────────────────
-    println!("   [2/3] Sending {} PMS transactions ({} workers × {} tx each)...",
-             WORKERS * TX_PER_WORKER, WORKERS, TX_PER_WORKER);
+    println!(
+        "   [2/3] Sending {} PMS transactions ({} workers × {} tx each)...",
+        WORKERS * TX_PER_WORKER,
+        WORKERS,
+        TX_PER_WORKER
+    );
 
     let success_count = Arc::new(AtomicUsize::new(0));
     let fail_count = Arc::new(AtomicUsize::new(0));
@@ -2772,7 +1981,10 @@ async fn test_pms_throughput_benchmark() -> Result<()> {
                             let body = resp.text().await.unwrap_or_default();
                             eprintln!(
                                 "      Worker {} TX {} FAILED: {} — {}",
-                                i, tx_idx, status, &body[..100.min(body.len())]
+                                i,
+                                tx_idx,
+                                status,
+                                &body[..100.min(body.len())]
                             );
                         }
                         fail.fetch_add(1, Ordering::Relaxed);
@@ -2809,45 +2021,25 @@ async fn test_pms_throughput_benchmark() -> Result<()> {
     println!("   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  PMS THROUGHPUT RESULTS                                  ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!(
-        "   ║  Workers:                {:>28}    ║",
-        WORKERS
-    );
-    println!(
-        "   ║  TX per worker:          {:>28}    ║",
-        TX_PER_WORKER
-    );
+    println!("   ║  Workers:                {:>28}    ║", WORKERS);
+    println!("   ║  TX per worker:          {:>28}    ║", TX_PER_WORKER);
     println!(
         "   ║  Total attempted:        {:>28}    ║",
         WORKERS * TX_PER_WORKER
     );
-    println!(
-        "   ║  Successful:             {:>28}    ║",
-        total_ok
-    );
-    println!(
-        "   ║  Failed:                 {:>28}    ║",
-        total_fail
-    );
+    println!("   ║  Successful:             {:>28}    ║", total_ok);
+    println!("   ║  Failed:                 {:>28}    ║", total_fail);
     println!(
         "   ║  Elapsed:                {:>24.2} s    ║",
         elapsed.as_secs_f64()
     );
-    println!(
-        "   ║  TPS (successful):       {:>24.1} tx/s  ║",
-        tps
-    );
-    println!(
-        "   ║  ─────────────────────────────────────────────────────    ║"
-    );
+    println!("   ║  TPS (successful):       {:>24.1} tx/s  ║", tps);
+    println!("   ║  ─────────────────────────────────────────────────────    ║");
     println!(
         "   ║  Simulator PMS agents:   {:>24} tx/s  ║",
         "~200 (1 tx/tick)"
     );
-    println!(
-        "   ║  Engine capacity:        {:>24.0} tx/s  ║",
-        tps
-    );
+    println!("   ║  Engine capacity:        {:>24.0} tx/s  ║", tps);
     println!(
         "   ║  Headroom factor:        {:>24.1}x      ║",
         tps / 200.0
@@ -2879,8 +2071,11 @@ async fn test_pms_throughput_benchmark() -> Result<()> {
         tps
     );
 
-    println!("\n   TEST PASSED: Engine supports {:.0} TPS — {:.1}x more than simulator's 200 TPS",
-             tps, tps / 200.0);
+    println!(
+        "\n   TEST PASSED: Engine supports {:.0} TPS — {:.1}x more than simulator's 200 TPS",
+        tps,
+        tps / 200.0
+    );
     println!("   Solution: Use `sends_per_tick` in agent config to multiply PMS throughput.");
 
     Ok(())
@@ -2925,7 +2120,11 @@ fn stress_percentile(sorted: &[f64], pct: u32) -> f64 {
 
 /// Query approximate block count from the internal health endpoint (O(1)).
 async fn stress_block_count(client: &Client, base_url: &str) -> u64 {
-    match client.get(format!("{}/internal/health", base_url)).send().await {
+    match client
+        .get(format!("{}/internal/health", base_url))
+        .send()
+        .await
+    {
         Ok(resp) => {
             let json: Value = resp.json().await.unwrap_or(json!({}));
             json["block_count"].as_u64().unwrap_or(0)
@@ -2968,8 +2167,10 @@ async fn test_sustained_tps_stress() -> Result<()> {
 
     println!("\n╔═══════════════════════════════════════════════════════════╗");
     println!("║  SUSTAINED TPS STRESS TEST — 20M+ BLOCKS TARGET         ║");
-    println!("║  Duration: {}s | Workers: {} | Interval: {}s            ║",
-             DURATION_SECS, WORKERS, INTERVAL_SECS);
+    println!(
+        "║  Duration: {}s | Workers: {} | Interval: {}s            ║",
+        DURATION_SECS, WORKERS, INTERVAL_SECS
+    );
     println!("╚═══════════════════════════════════════════════════════════╝\n");
 
     println!(
@@ -3191,9 +2392,15 @@ async fn test_sustained_tps_stress() -> Result<()> {
     println!("\n   [4/4] Generating report...\n");
 
     // Time-series table
-    println!("   ╔═══════╦════════╦═════════╦══════════╦══════════╦══════════╦══════════╦══════════╦═══════╗");
-    println!("   ║ Time  ║ TX/int ║   TPS   ║  Cum.TX  ║  Blocks  ║  P50 ms  ║  P95 ms  ║  P99 ms  ║ Fails ║");
-    println!("   ╠═══════╬════════╬═════════╬══════════╬══════════╬══════════╬══════════╬══════════╬═══════╣");
+    println!(
+        "   ╔═══════╦════════╦═════════╦══════════╦══════════╦══════════╦══════════╦══════════╦═══════╗"
+    );
+    println!(
+        "   ║ Time  ║ TX/int ║   TPS   ║  Cum.TX  ║  Blocks  ║  P50 ms  ║  P95 ms  ║  P99 ms  ║ Fails ║"
+    );
+    println!(
+        "   ╠═══════╬════════╬═════════╬══════════╬══════════╬══════════╬══════════╬══════════╬═══════╣"
+    );
     for m in &intervals {
         let blk_m = m.cumulative_blocks as f64 / 1_000_000.0;
         println!(
@@ -3209,7 +2416,9 @@ async fn test_sustained_tps_stress() -> Result<()> {
             m.interval_failures,
         );
     }
-    println!("   ╚═══════╩════════╩═════════╩══════════╩══════════╩══════════╩══════════╩══════════╩═══════╝");
+    println!(
+        "   ╚═══════╩════════╩═════════╩══════════╩══════════╩══════════╩══════════╩══════════╩═══════╝"
+    );
 
     // Summary statistics
     let tps_values: Vec<f64> = intervals.iter().map(|m| m.interval_tps).collect();
@@ -3278,25 +2487,11 @@ async fn test_sustained_tps_stress() -> Result<()> {
         total_elapsed.as_secs_f64()
     );
     println!("   ║  Workers:                {:>29}    ║", WORKERS);
-    println!(
-        "   ║  Total successful TX:    {:>29}    ║",
-        total_ok
-    );
-    println!(
-        "   ║  Total failed TX:        {:>29}    ║",
-        total_fail
-    );
-    println!(
-        "   ║  Overall TPS:            {:>29.1}    ║",
-        overall_tps
-    );
-    println!(
-        "   ║  ────────────────────────────────────────────────────────    ║"
-    );
-    println!(
-        "   ║  TOTAL BLOCKS (TX+Reward): {:>22.2}M    ║",
-        blocks_m
-    );
+    println!("   ║  Total successful TX:    {:>29}    ║", total_ok);
+    println!("   ║  Total failed TX:        {:>29}    ║", total_fail);
+    println!("   ║  Overall TPS:            {:>29.1}    ║", overall_tps);
+    println!("   ║  ────────────────────────────────────────────────────────    ║");
+    println!("   ║  TOTAL BLOCKS (TX+Reward): {:>22.2}M    ║", blocks_m);
     println!(
         "   ║  Blocks/sec:               {:>26.0}    ║",
         blocks_per_sec
@@ -3305,43 +2500,16 @@ async fn test_sustained_tps_stress() -> Result<()> {
         "   ║  RocksDB estimate:         {:>26}    ║",
         rocksdb_estimate
     );
-    println!(
-        "   ║  ────────────────────────────────────────────────────────    ║"
-    );
-    println!(
-        "   ║  Min interval TPS:       {:>29.1}    ║",
-        min_tps
-    );
-    println!(
-        "   ║  Max interval TPS:       {:>29.1}    ║",
-        max_tps
-    );
-    println!(
-        "   ║  Avg interval TPS:       {:>29.1}    ║",
-        avg_tps
-    );
-    println!(
-        "   ║  ────────────────────────────────────────────────────────    ║"
-    );
-    println!(
-        "   ║  Avg P50 latency:        {:>26.1} ms    ║",
-        avg_p50
-    );
-    println!(
-        "   ║  Avg P99 latency:        {:>26.1} ms    ║",
-        avg_p99
-    );
-    println!(
-        "   ║  ────────────────────────────────────────────────────────    ║"
-    );
-    println!(
-        "   ║  First minute avg TPS:   {:>29.1}    ║",
-        first_avg
-    );
-    println!(
-        "   ║  Last minute avg TPS:    {:>29.1}    ║",
-        last_avg
-    );
+    println!("   ║  ────────────────────────────────────────────────────────    ║");
+    println!("   ║  Min interval TPS:       {:>29.1}    ║", min_tps);
+    println!("   ║  Max interval TPS:       {:>29.1}    ║", max_tps);
+    println!("   ║  Avg interval TPS:       {:>29.1}    ║", avg_tps);
+    println!("   ║  ────────────────────────────────────────────────────────    ║");
+    println!("   ║  Avg P50 latency:        {:>26.1} ms    ║", avg_p50);
+    println!("   ║  Avg P99 latency:        {:>26.1} ms    ║", avg_p99);
+    println!("   ║  ────────────────────────────────────────────────────────    ║");
+    println!("   ║  First minute avg TPS:   {:>29.1}    ║", first_avg);
+    println!("   ║  Last minute avg TPS:    {:>29.1}    ║", last_avg);
     println!(
         "   ║  Degradation:            {:>28.1}%    ║",
         degradation_pct
@@ -3407,9 +2575,7 @@ async fn test_sustained_tps_stress() -> Result<()> {
         "DEGRADED"
     };
 
-    println!(
-        "\n   ═══════════════════════════════════════════════════════════════"
-    );
+    println!("\n   ═══════════════════════════════════════════════════════════════");
     println!(
         "   VERDICT: {} — {:.1} avg TPS, {:.1}% degradation over {}s",
         verdict, avg_tps, degradation_pct, DURATION_SECS
@@ -3418,9 +2584,7 @@ async fn test_sustained_tps_stress() -> Result<()> {
         "   DAG accumulated {:.2}M blocks ({:.0} blk/s) without catastrophic slowdown.",
         blocks_m, blocks_per_sec
     );
-    println!(
-        "   ═══════════════════════════════════════════════════════════════\n"
-    );
+    println!("   ═══════════════════════════════════════════════════════════════\n");
 
     Ok(())
 }
@@ -3459,8 +2623,14 @@ async fn test_coord_shard_routing_distributes_fees() -> Result<()> {
 
     // 1) Hit /v1/coordinator/info → assert we have 8 shards.
     let (info_status, info) = sandbox.public_get("/v1/coordinator/info").await;
-    assert!(info_status.is_success(), "coordinator/info failed: {info_status}");
-    println!("coordinator/info:\n{}", serde_json::to_string_pretty(&info)?);
+    assert!(
+        info_status.is_success(),
+        "coordinator/info failed: {info_status}"
+    );
+    println!(
+        "coordinator/info:\n{}",
+        serde_json::to_string_pretty(&info)?
+    );
 
     let count = info
         .get("coord_shard_count")
@@ -3596,7 +2766,9 @@ async fn test_coord_shard_routing_distributes_fees() -> Result<()> {
         "master must NOT receive mint fees when sharding is on; gained {master_gain}"
     );
 
-    println!("\n   ✅ coord sharding routed {expected_total_fees} PMS of mint fees across {nonzero}/8 shards");
+    println!(
+        "\n   ✅ coord sharding routed {expected_total_fees} PMS of mint fees across {nonzero}/8 shards"
+    );
     Ok(())
 }
 
@@ -3801,7 +2973,10 @@ async fn boot_sandbox_cluster(n: usize) -> Result<Vec<Sandbox>> {
     }
 
     println!("╔═══════════════════════════════════════════════════════════╗");
-    println!("║  PMS Multi-Engine Cluster Sandbox (n={})                   ║", n);
+    println!(
+        "║  PMS Multi-Engine Cluster Sandbox (n={})                   ║",
+        n
+    );
     println!("╚═══════════════════════════════════════════════════════════╝");
     for (idx, s) in sandboxes.iter().enumerate() {
         let role = if idx == 0 { "coordinator" } else { "follower" };
@@ -3967,7 +3142,18 @@ async fn boot_one_engine(
     // the coordinator.
     if idx == 0 {
         spawn_fee_distributor_task(state.clone());
+        spawn_sponsor_settlement_task(state.clone());
+        spawn_ledger_profile_sync_task(state.clone());
+        spawn_chain_day_task(state.clone());
         if let Some(bus) = main_event_bus {
+            // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
+            // Sans elle, la 2e requête d'activité sur une adresse renvoie la
+            // réponse figée de la 1re pendant 30 s — un bloc correctement
+            // indexé reste invisible.
+            tokio::spawn(pms_server::api_fn::activity::run_cache_invalidation_loop(
+                state.activity_cache.clone(),
+                bus.subscribe(),
+            ));
             let sink = Arc::new(FeePoolRefundSink {
                 registry: fee_pool_registry.clone(),
             });
@@ -3975,7 +3161,7 @@ async fn boot_one_engine(
         }
     }
 
-    let app = build_api_router(state, &settings);
+    let app = build_api_router(state.clone(), &settings);
     let api_listener = tokio::net::TcpListener::bind(&format!("127.0.0.1:{api_port}")).await?;
     let bound = api_listener.local_addr()?;
     let base_url = format!("http://{}", bound);
@@ -4022,6 +3208,7 @@ async fn boot_one_engine(
     );
 
     Ok(Sandbox {
+        state,
         base_url,
         client,
         admin_wallet: admin_wallet.clone(),
@@ -4116,8 +3303,7 @@ async fn test_multi_engine_cluster_propagation() -> Result<()> {
                 .and_then(|cs| cs.as_array())
                 .and_then(|cs| {
                     cs.iter().find(|c| {
-                        c.get("name").and_then(|v| v.as_str())
-                            == Some("rocksdb_writable")
+                        c.get("name").and_then(|v| v.as_str()) == Some("rocksdb_writable")
                     })
                 })
                 .and_then(|c| c.get("detail"))
@@ -4395,7 +3581,16 @@ async fn test_tps_degradation_profile() -> Result<()> {
     // with the engine state.
     println!(
         "{:>5} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7}",
-        "t(s)", "blks", "par_us", "uxV_us", "dgV_us", "uxR_us", "dgI_us", "snd_us", "tot_us", "≈tps"
+        "t(s)",
+        "blks",
+        "par_us",
+        "uxV_us",
+        "dgV_us",
+        "uxR_us",
+        "dgI_us",
+        "snd_us",
+        "tot_us",
+        "≈tps"
     );
     println!("{:->100}", "");
     // Third header: background-persist consumer side. `c_us/blk` =
@@ -4432,9 +3627,7 @@ async fn test_tps_degradation_profile() -> Result<()> {
             .await
         {
             if let Ok(j) = resp.json::<Value>().await {
-                let getu = |k: &str| -> Option<u64> {
-                    j.get(k).and_then(|v| v.as_u64())
-                };
+                let getu = |k: &str| -> Option<u64> { j.get(k).and_then(|v| v.as_u64()) };
                 s.rocks_l0_default = getu("num_files_at_level0");
                 s.rocks_l0_idx = getu("num_files_at_level0_idx_blocks");
                 s.rocks_compaction_pending = getu("compaction_pending");
@@ -4458,41 +3651,49 @@ async fn test_tps_degradation_profile() -> Result<()> {
             .await
         {
             if let Ok(text) = resp.text().await {
-                s.persist_queue_depth =
-                    extract_metric(&text, "pms_persist_queue_depth");
-                s.persist_queue_capacity =
-                    extract_metric(&text, "pms_persist_queue_capacity");
+                s.persist_queue_depth = extract_metric(&text, "pms_persist_queue_depth");
+                s.persist_queue_capacity = extract_metric(&text, "pms_persist_queue_capacity");
                 s.persist_retries = extract_metric(&text, "pms_persist_retries_total");
                 s.persist_failures = extract_metric(&text, "pms_persist_failures_total");
-                s.persist_stall_seconds =
-                    extract_metric(&text, "pms_persist_stall_seconds_total");
+                s.persist_stall_seconds = extract_metric(&text, "pms_persist_stall_seconds_total");
                 s.rocksdb_write_stalled_seconds =
                     extract_metric(&text, "pms_rocksdb_write_stalled_seconds_total");
-                s.persist_blocks_total =
-                    extract_metric(&text, "pms_persist_blocks_total");
+                s.persist_blocks_total = extract_metric(&text, "pms_persist_blocks_total");
                 s.stage_us_parents = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "parents",
+                    &text,
+                    "pms_persist_stage_us_total",
+                    "stage",
+                    "parents",
                 );
                 s.stage_us_utxo_val = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "utxo_val",
+                    &text,
+                    "pms_persist_stage_us_total",
+                    "stage",
+                    "utxo_val",
                 );
                 s.stage_us_dag_val = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "dag_val",
+                    &text,
+                    "pms_persist_stage_us_total",
+                    "stage",
+                    "dag_val",
                 );
                 s.stage_us_utxo_ram = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "utxo_ram",
+                    &text,
+                    "pms_persist_stage_us_total",
+                    "stage",
+                    "utxo_ram",
                 );
                 s.stage_us_dag_insert = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "dag_insert",
+                    &text,
+                    "pms_persist_stage_us_total",
+                    "stage",
+                    "dag_insert",
                 );
-                s.stage_us_send = extract_metric_with_label(
-                    &text, "pms_persist_stage_us_total", "stage", "send",
-                );
+                s.stage_us_send =
+                    extract_metric_with_label(&text, "pms_persist_stage_us_total", "stage", "send");
                 s.consumer_us = extract_metric(&text, "pms_persist_consumer_us_total");
-                s.consumer_batches =
-                    extract_metric(&text, "pms_persist_consumer_batches_total");
-                s.consumer_blocks =
-                    extract_metric(&text, "pms_persist_consumer_blocks_total");
+                s.consumer_batches = extract_metric(&text, "pms_persist_consumer_batches_total");
+                s.consumer_blocks = extract_metric(&text, "pms_persist_consumer_blocks_total");
             }
         }
 
@@ -4514,18 +3715,42 @@ async fn test_tps_degradation_profile() -> Result<()> {
             s.elapsed_s,
             s.interval_tps,
             s.interval_failures,
-            s.rocks_l0_default.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.rocks_l0_idx.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.rocks_is_write_stopped.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.rocks_compaction_pending.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.rocks_running_compactions.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.rocks_running_flushes.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.persist_queue_depth.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.persist_queue_capacity.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.persist_retries.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.persist_failures.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.persist_stall_seconds.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-            s.utxo_count.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+            s.rocks_l0_default
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.rocks_l0_idx
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.rocks_is_write_stopped
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.rocks_compaction_pending
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.rocks_running_compactions
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.rocks_running_flushes
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.persist_queue_depth
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.persist_queue_capacity
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.persist_retries
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.persist_failures
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.persist_stall_seconds
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+            s.utxo_count
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
         );
 
         // Second row: per-stage avg µs/block over this interval.
@@ -4650,9 +3875,7 @@ async fn test_tps_degradation_profile() -> Result<()> {
     }
 
     // Did any sample show is-write-stopped?
-    let stalled = samples
-        .iter()
-        .any(|s| s.rocks_is_write_stopped == Some(1));
+    let stalled = samples.iter().any(|s| s.rocks_is_write_stopped == Some(1));
     println!("   RocksDB write-stop fired during run: {}", stalled);
 
     // Did the queue ever saturate?
@@ -4678,8 +3901,14 @@ async fn test_tps_degradation_profile() -> Result<()> {
     );
 
     // Did we ever back-pressure (stall counter increased)?
-    let stalls_first = samples.first().and_then(|s| s.persist_stall_seconds).unwrap_or(0);
-    let stalls_last = samples.last().and_then(|s| s.persist_stall_seconds).unwrap_or(0);
+    let stalls_first = samples
+        .first()
+        .and_then(|s| s.persist_stall_seconds)
+        .unwrap_or(0);
+    let stalls_last = samples
+        .last()
+        .and_then(|s| s.persist_stall_seconds)
+        .unwrap_or(0);
     println!(
         "   Persist stall seconds: {} (start) → {} (end), Δ = {}",
         stalls_first,
@@ -4840,8 +4069,14 @@ async fn test_sse_activity_stream_real_time() -> Result<()> {
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  SSE STREAM RESULTS                                      ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!("   ║  User addr matched in frames:     {:>20}    ║", frame_count);
-    println!("   ║  Total bytes received:            {:>20}    ║", raw.len());
+    println!(
+        "   ║  User addr matched in frames:     {:>20}    ║",
+        frame_count
+    );
+    println!(
+        "   ║  Total bytes received:            {:>20}    ║",
+        raw.len()
+    );
     println!("   ╚══════════════════════════════════════════════════════════╝");
 
     assert!(
@@ -4851,7 +4086,10 @@ async fn test_sse_activity_stream_real_time() -> Result<()> {
         frame_count,
         preview
     );
-    println!("\n   TEST PASSED: SSE stream delivered {} activity event(s) for the user.", frame_count);
+    println!(
+        "\n   TEST PASSED: SSE stream delivered {} activity event(s) for the user.",
+        frame_count
+    );
     Ok(())
 }
 
@@ -4896,7 +4134,12 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
         )
         .await;
     println!("      Create: {} — {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "Token create failed: {} {:?}", status, body);
+    anyhow::ensure!(
+        status.is_success(),
+        "Token create failed: {} {:?}",
+        status,
+        body
+    );
 
     // ── 2. Verify token visible in list/get ──────────────────────────
     println!("   [2/8] Verifying token registry...");
@@ -4936,21 +4179,38 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
         )
         .await;
     println!("      Mint: {} — {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "Token mint failed: {} {:?}", status, body);
+    anyhow::ensure!(
+        status.is_success(),
+        "Token mint failed: {} {:?}",
+        status,
+        body
+    );
     sleep(Duration::from_millis(300)).await;
 
     // ── 4. Verify balance + supply ────────────────────────────────────
     println!("   [4/8] Verifying user1 USDX balance + circulating supply...");
-    let user1_usdx = sandbox.get_asset_balance("main", &user1_addr, Some("usdx")).await?;
+    let user1_usdx = sandbox
+        .get_asset_balance("main", &user1_addr, Some("usdx"))
+        .await?;
     let supply_before_xfer = sandbox.get_supply("main", Some("usdx")).await?;
     let circ_before = Decimal::from_str(
-        supply_before_xfer["circulating_supply"].as_str().unwrap_or("0"),
+        supply_before_xfer["circulating_supply"]
+            .as_str()
+            .unwrap_or("0"),
     )
     .unwrap_or_default();
     println!("      user1 USDX:           {}", user1_usdx);
     println!("      circulating (USDX):   {}", circ_before);
-    assert_eq!(user1_usdx, Decimal::from(1000), "user1 should hold 1000 USDX");
-    assert_eq!(circ_before, Decimal::from(1000), "USDX circulating supply should be 1000");
+    assert_eq!(
+        user1_usdx,
+        Decimal::from(1000),
+        "user1 should hold 1000 USDX"
+    );
+    assert_eq!(
+        circ_before,
+        Decimal::from(1000),
+        "USDX circulating supply should be 1000"
+    );
 
     // ── 5. Reject mint exceeding max_supply ──────────────────────────
     println!("   [5/8] Verifying max_supply enforcement (mint 1_000_000 → expect 422)...");
@@ -4979,27 +4239,55 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
     println!("      Transfer: {:?}", resp);
     sleep(Duration::from_millis(400)).await;
 
-    let user1_after = sandbox.get_asset_balance("main", &user1_addr, Some("usdx")).await?;
-    let user2_after = sandbox.get_asset_balance("main", &user2_addr, Some("usdx")).await?;
+    let user1_after = sandbox
+        .get_asset_balance("main", &user1_addr, Some("usdx"))
+        .await?;
+    let user2_after = sandbox
+        .get_asset_balance("main", &user2_addr, Some("usdx"))
+        .await?;
     let supply_after = sandbox.get_supply("main", Some("usdx")).await?;
-    let circ_after = Decimal::from_str(
-        supply_after["circulating_supply"].as_str().unwrap_or("0"),
-    )
-    .unwrap_or_default();
+    let circ_after = Decimal::from_str(supply_after["circulating_supply"].as_str().unwrap_or("0"))
+        .unwrap_or_default();
 
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  TOKEN LIFECYCLE RESULTS                                 ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!("   ║  user1 USDX before xfer:        {:>22}    ║", user1_usdx);
-    println!("   ║  user1 USDX after xfer:         {:>22}    ║", user1_after);
-    println!("   ║  user2 USDX after xfer:         {:>22}    ║", user2_after);
-    println!("   ║  circulating before xfer:       {:>22}    ║", circ_before);
-    println!("   ║  circulating after xfer:        {:>22}    ║", circ_after);
+    println!(
+        "   ║  user1 USDX before xfer:        {:>22}    ║",
+        user1_usdx
+    );
+    println!(
+        "   ║  user1 USDX after xfer:         {:>22}    ║",
+        user1_after
+    );
+    println!(
+        "   ║  user2 USDX after xfer:         {:>22}    ║",
+        user2_after
+    );
+    println!(
+        "   ║  circulating before xfer:       {:>22}    ║",
+        circ_before
+    );
+    println!(
+        "   ║  circulating after xfer:        {:>22}    ║",
+        circ_after
+    );
     println!("   ╚══════════════════════════════════════════════════════════╝");
 
-    assert_eq!(user1_after, Decimal::from(750), "user1 should hold 750 USDX");
-    assert_eq!(user2_after, Decimal::from(250), "user2 should hold 250 USDX");
-    assert_eq!(circ_after, circ_before, "Transfer must NOT change circulating supply");
+    assert_eq!(
+        user1_after,
+        Decimal::from(750),
+        "user1 should hold 750 USDX"
+    );
+    assert_eq!(
+        user2_after,
+        Decimal::from(250),
+        "user2 should hold 250 USDX"
+    );
+    assert_eq!(
+        circ_after, circ_before,
+        "Transfer must NOT change circulating supply"
+    );
 
     // ── 7. OnTokenBurn simulate — voie B (MintNative) ─────────────────
     // OnTokenBurn is now implemented: a `MintNative` action mints native
@@ -5034,15 +4322,19 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
             }),
         )
         .await;
-    println!("      Simulate: {} — {}", sim_status, serde_json::to_string_pretty(&sim_resp).unwrap_or_default());
+    println!(
+        "      Simulate: {} — {}",
+        sim_status,
+        serde_json::to_string_pretty(&sim_resp).unwrap_or_default()
+    );
     assert_eq!(sim_status, reqwest::StatusCode::OK);
-    assert_eq!(sim_resp["matched"], true, "OnTokenBurn trigger should match TokenBurn event");
+    assert_eq!(
+        sim_resp["matched"], true,
+        "OnTokenBurn trigger should match TokenBurn event"
+    );
 
     // No "not yet implemented" warning must be emitted anymore (voie B is live).
-    let warnings = sim_resp["warnings"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let warnings = sim_resp["warnings"].as_array().cloned().unwrap_or_default();
     let stale_warning = warnings.iter().any(|w| {
         w.as_str()
             .map(|s| s.contains("OnTokenBurn") && s.contains("not yet implemented"))
@@ -5069,7 +4361,10 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
     );
     let minted_str = burn_results[0]["refund_amount"].as_str().unwrap_or("0");
     let minted = Decimal::from_str(minted_str).unwrap_or_default();
-    println!("      OnTokenBurn → MintNative: 100 USDX burned → {} PMS (R=3/2)", minted);
+    println!(
+        "      OnTokenBurn → MintNative: 100 USDX burned → {} PMS (R=3/2)",
+        minted
+    );
     assert_eq!(
         minted,
         Decimal::from(150),
@@ -5087,11 +4382,19 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
     println!("   [8/8] Verifying simulate did not persist a contract...");
     let (status, contracts) = sandbox.admin_get("/admin/contracts").await;
     assert_eq!(status, reqwest::StatusCode::OK);
-    let contract_count = contracts["contracts"].as_array().map(|a| a.len()).unwrap_or(0);
+    let contract_count = contracts["contracts"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
     assert_eq!(contract_count, 0, "Simulate must NOT persist contracts");
-    println!("      Persisted contract count: {} (expected 0)", contract_count);
+    println!(
+        "      Persisted contract count: {} (expected 0)",
+        contract_count
+    );
 
-    println!("\n   TEST PASSED: Token lifecycle (create+mint+transfer+supply) + OnTokenBurn warning guard validated.");
+    println!(
+        "\n   TEST PASSED: Token lifecycle (create+mint+transfer+supply) + OnTokenBurn warning guard validated."
+    );
     Ok(())
 }
 
@@ -5099,164 +4402,6 @@ async fn test_token_lifecycle_and_token_burn_warning() -> Result<()> {
 // TEST 3: Gas pool deposit / withdraw / consumption
 // ----------------------------------------------------------------------------
 
-/// Exercises the per-ledger gas pool custody flow:
-///   1. Create eden ledger + deposit 1000 PMS into gas pool.
-///   2. GET /v1/gas-pool/eden — balance/total_deposited reported correctly.
-///   3. Partial withdraw 200 — balance updates.
-///   4. Over-withdraw — returns 402 PaymentRequired.
-///   5. user sends a tx on eden — gas is consumed → total_consumed > 0.
-///
-/// Why: the audit flagged gas pool endpoints as untested. They are the
-/// economic backbone of custom-ledger operations.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
-async fn test_gas_pool_deposit_withdraw_consumption() -> Result<()> {
-    let sandbox = boot_sandbox().await?;
-
-    println!("\n╔═══════════════════════════════════════════════════════════╗");
-    println!("║  TEST: Gas Pool — Deposit / Withdraw / Consumption        ║");
-    println!("╚═══════════════════════════════════════════════════════════╝\n");
-
-    // ── 1. Create eden + initial deposit ─────────────────────────────
-    println!("   [1/6] Creating eden ledger + depositing 1000 PMS into gas pool...");
-    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
-    sandbox.deposit_gas_pool("eden", "1000").await?;
-
-    // Helper to GET /v1/gas-pool/eden
-    async fn get_pool(sb: &Sandbox) -> Result<(Decimal, Decimal, Decimal)> {
-        let resp = sb
-            .client
-            .get(format!("{}/v1/gas-pool/eden", sb.base_url))
-            .send()
-            .await?;
-        let body: Value = resp.json().await?;
-        let bal = Decimal::from_str(body["balance"].as_str().unwrap_or("0")).unwrap_or_default();
-        let dep = Decimal::from_str(body["total_deposited"].as_str().unwrap_or("0")).unwrap_or_default();
-        let cons = Decimal::from_str(body["total_consumed"].as_str().unwrap_or("0")).unwrap_or_default();
-        Ok((bal, dep, cons))
-    }
-
-    let (bal0, dep0, cons0) = get_pool(&sandbox).await?;
-    println!("      Pool: bal={} dep={} cons={}", bal0, dep0, cons0);
-    assert_eq!(bal0, Decimal::from(1000));
-    assert_eq!(dep0, Decimal::from(1000));
-    assert_eq!(cons0, Decimal::ZERO);
-
-    // ── 2. Partial withdraw ──────────────────────────────────────────
-    println!("   [2/6] Withdrawing 200 PMS...");
-    let (status, body) = sandbox
-        .admin_post(
-            "/admin/gas-pool/withdraw",
-            json!({"ledger_id": "eden", "amount": "200"}),
-        )
-        .await;
-    println!("      Withdraw: {} — {:?}", status, body);
-    assert!(status.is_success(), "withdraw must succeed");
-
-    let (bal1, dep1, _) = get_pool(&sandbox).await?;
-    assert_eq!(bal1, Decimal::from(800), "balance should be 800 after withdraw");
-    assert_eq!(dep1, Decimal::from(1000), "total_deposited untouched by withdraw");
-
-    // ── 3. Over-withdraw → 402 ───────────────────────────────────────
-    println!("   [3/6] Over-withdrawing 99999 PMS — expecting 402...");
-    let (status, body) = sandbox
-        .admin_post(
-            "/admin/gas-pool/withdraw",
-            json!({"ledger_id": "eden", "amount": "99999"}),
-        )
-        .await;
-    println!("      Over-withdraw: {} — {:?}", status, body);
-    assert_eq!(
-        status,
-        reqwest::StatusCode::PAYMENT_REQUIRED,
-        "Over-withdraw must return 402, got {}",
-        status
-    );
-    let (bal_after_overdraw, _, _) = get_pool(&sandbox).await?;
-    assert_eq!(bal_after_overdraw, Decimal::from(800), "balance unchanged after failed withdraw");
-
-    // ── 4. Trigger gas consumption via a real tx on eden ─────────────
-    println!("   [4/6] Triggering gas consumption — user tx on eden...");
-    let user = Wallet::generate();
-    let user_addr = user.get_address("8e");
-    let user_sk = user.private_key_b64.clone();
-    sandbox.faucet_mint(Some("eden"), &user_addr, "500").await?;
-    sleep(Duration::from_millis(300)).await;
-
-    let recipient = Wallet::generate().get_address("8e");
-    let _send = sandbox
-        .send_simple(Some("eden"), &user_sk, &recipient, "10")
-        .await?;
-    sleep(Duration::from_millis(400)).await;
-
-    // ── 5. Inspect gas pool after the tx ─────────────────────────────
-    // Note: actual gas consumption depends on fee policy being active in the
-    // runtime config. The sandbox boots with default config where fee policies
-    // are not enabled, so `total_consumed` may legitimately be 0 here. The
-    // economic enforcement is exercised in `fee_consistency_test.rs`. What
-    // this test guarantees is the deposit/withdraw custody surface — the
-    // surface that operators interact with directly.
-    println!("   [5/6] Inspecting gas pool after the user tx...");
-    let (bal2, dep2, cons2) = get_pool(&sandbox).await?;
-    println!("      Pool after tx: bal={} dep={} cons={}", bal2, dep2, cons2);
-
-    println!("\n   ╔══════════════════════════════════════════════════════════╗");
-    println!("   ║  GAS POOL LIFECYCLE                                      ║");
-    println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!("   ║  Initial deposit:               {:>22}    ║", dep0);
-    println!("   ║  After withdraw (200):          {:>22}    ║", bal1);
-    println!("   ║  After failed over-withdraw:    {:>22}    ║", bal_after_overdraw);
-    println!("   ║  After 1 user tx:               {:>22}    ║", bal2);
-    println!("   ║  Total consumed:                {:>22}    ║", cons2);
-    println!("   ╚══════════════════════════════════════════════════════════╝");
-
-    assert_eq!(
-        dep2,
-        Decimal::from(1000),
-        "total_deposited must stay stable across consumption — only deposits move it"
-    );
-    assert!(
-        bal2 <= bal1,
-        "Pool balance must never exceed pre-tx balance ({} > {})",
-        bal2,
-        bal1
-    );
-    assert!(
-        cons2 >= Decimal::ZERO,
-        "total_consumed must never be negative. Got: {}",
-        cons2
-    );
-    if cons2 > Decimal::ZERO {
-        println!("      Gas consumption observed: {} PMS — fee policy active.", cons2);
-    } else {
-        println!("      No gas consumption (fee policy not active in dev sandbox) — surface validated, economics tested separately.");
-    }
-
-    // ── 6. Idempotency: GET endpoint structure ───────────────────────
-    println!("   [6/6] GET /v1/gas-pool/{{nonexistent}} → expect 404...");
-    let resp = sandbox
-        .client
-        .get(format!("{}/v1/gas-pool/no-such-ledger", sandbox.base_url))
-        .send()
-        .await?;
-    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-    println!("      404 returned for unknown ledger: OK");
-
-    println!("\n   TEST PASSED: Gas pool deposit/withdraw/consumption fully validated.");
-    Ok(())
-}
-
-// ----------------------------------------------------------------------------
-// TEST 4: Contract toggle behavior — disabling a live contract stops fees
-// ----------------------------------------------------------------------------
-
-/// Registers an enabled 5% transfer-fee contract on eden, observes that fees
-/// are charged, then toggles it to `enabled=false` and verifies fees STOP
-/// being charged on subsequent transfers.
-///
-/// Why: the existing `test_contract_simulate_endpoint` only toggles
-/// `false → true` once and never observes runtime behavior change. This test
-/// closes that gap — operators rely on the toggle as a kill switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore]
 async fn test_contract_toggle_kill_switch() -> Result<()> {
@@ -5268,7 +4413,9 @@ async fn test_contract_toggle_kill_switch() -> Result<()> {
 
     // ── 1. Create eden ledger + gas + active 5% transfer-fee contract ──
     println!("   [1/6] Creating eden + active 5% transfer-fee contract...");
-    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    sandbox
+        .create_ledger("eden", "eden-net", "eden", "EDN")
+        .await?;
     sandbox.deposit_gas_pool("eden", "50000").await?;
     let coord = sandbox.admin_addr.clone();
     let contract_id = sandbox
@@ -5293,14 +4440,16 @@ async fn test_contract_toggle_kill_switch() -> Result<()> {
     let user_addr = user.get_address("8e");
     let user_sk = user.private_key_b64.clone();
     let recipient = Wallet::generate().get_address("8e");
-    sandbox.faucet_mint(Some("eden"), &user_addr, "10000").await?;
+    sandbox
+        .faucet_mint(Some("eden"), &user_addr, "10000")
+        .await?;
     sleep(Duration::from_millis(300)).await;
 
     let resp_active = sandbox
         .send_simple(Some("eden"), &user_sk, &recipient, "100")
         .await?;
-    let fee_active = Decimal::from_str(resp_active["transfer_fee"].as_str().unwrap_or("0"))
-        .unwrap_or_default();
+    let fee_active =
+        Decimal::from_str(resp_active["transfer_fee"].as_str().unwrap_or("0")).unwrap_or_default();
     println!(
         "      Active contract — transfer_fee response: '{}' → {}",
         resp_active["transfer_fee"].as_str().unwrap_or("?"),
@@ -5343,8 +4492,14 @@ async fn test_contract_toggle_kill_switch() -> Result<()> {
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  CONTRACT TOGGLE RESULTS                                 ║");
     println!("   ╠══════════════════════════════════════════════════════════╣");
-    println!("   ║  Fee while enabled  (5% of 100):  {:>20}    ║", fee_active);
-    println!("   ║  Fee after disable:               {:>20}    ║", fee_disabled);
+    println!(
+        "   ║  Fee while enabled  (5% of 100):  {:>20}    ║",
+        fee_active
+    );
+    println!(
+        "   ║  Fee after disable:               {:>20}    ║",
+        fee_disabled
+    );
     println!("   ╚══════════════════════════════════════════════════════════╝");
 
     assert_eq!(
@@ -5369,8 +4524,8 @@ async fn test_contract_toggle_kill_switch() -> Result<()> {
     let resp_re = sandbox
         .send_simple(Some("eden"), &user_sk, &recipient, "100")
         .await?;
-    let fee_re = Decimal::from_str(resp_re["transfer_fee"].as_str().unwrap_or("0"))
-        .unwrap_or_default();
+    let fee_re =
+        Decimal::from_str(resp_re["transfer_fee"].as_str().unwrap_or("0")).unwrap_or_default();
     println!("      Fee after re-enable:           {}", fee_re);
     assert!(
         fee_re > Decimal::ZERO,
@@ -5441,9 +4596,7 @@ async fn test_read_only_mode_gates_writes() -> Result<()> {
 
     // ── 2. Arm read-only mode manually ────────────────────────────────
     println!("   [2/6] Arming read-only mode (reason=manual)...");
-    let (status, body) = sandbox
-        .admin_post("/admin/read-only/arm", json!({}))
-        .await;
+    let (status, body) = sandbox.admin_post("/admin/read-only/arm", json!({})).await;
     println!("      Arm: {} — {:?}", status, body);
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(body["armed"], json!(true));
@@ -5620,7 +4773,9 @@ async fn test_api_error_codes_on_auth_failure() -> Result<()> {
     // 127.0.0.1; the sandbox runs on loopback so it'll be 200 OK.
     // We need a route gated by `require_admin_token` (per-ledger),
     // which has no loopback bypass. Create a custom ledger first.
-    sandbox.create_ledger("eden-auth", "eden-auth-net", "edna", "EDA").await?;
+    sandbox
+        .create_ledger("eden-auth", "eden-auth-net", "edna", "EDA")
+        .await?;
 
     let resp = sandbox
         .client
@@ -5693,7 +4848,11 @@ async fn test_dag_status_endpoint() -> Result<()> {
 
     // Boot snapshot — empty (only genesis).
     let (status, body0) = sandbox.public_get("/v1/dag/status").await;
-    assert_eq!(status, reqwest::StatusCode::OK, "expected 200, got {status}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "expected 200, got {status}"
+    );
     println!("   [1/3] Boot dag/status: {body0}");
 
     // Required fields present.
@@ -5743,7 +4902,11 @@ async fn test_estimate_fee_endpoint() -> Result<()> {
     let (status, body) = sandbox
         .post(None, "/v1/estimate-fee", json!({ "amount": "100" }))
         .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "expected 200, got {status} body={body}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "expected 200, got {status} body={body}"
+    );
     println!("   [1/3] estimate-fee for 100 PMS: {body}");
 
     let fee = body["fee"]
@@ -5759,7 +4922,10 @@ async fn test_estimate_fee_endpoint() -> Result<()> {
         .and_then(|s| Decimal::from_str(s).ok())
         .unwrap_or(Decimal::ZERO);
     assert!(fee >= Decimal::ZERO, "fee must be non-negative");
-    assert!(transfer_fee >= Decimal::ZERO, "transfer_fee must be non-negative");
+    assert!(
+        transfer_fee >= Decimal::ZERO,
+        "transfer_fee must be non-negative"
+    );
     assert_eq!(
         total,
         Decimal::from(100) + fee + transfer_fee,
@@ -5779,7 +4945,11 @@ async fn test_estimate_fee_endpoint() -> Result<()> {
 
     // Malformed amount must be rejected.
     let (status_bad, body_bad) = sandbox
-        .post(None, "/v1/estimate-fee", json!({ "amount": "not-a-number" }))
+        .post(
+            None,
+            "/v1/estimate-fee",
+            json!({ "amount": "not-a-number" }),
+        )
         .await;
     assert_eq!(
         status_bad,
@@ -5817,7 +4987,8 @@ async fn test_transaction_lookup_endpoint() -> Result<()> {
 
     assert_eq!(body["block_id"].as_str(), Some(mint_block_id.as_str()));
     assert_eq!(
-        body["from"], json!(null),
+        body["from"],
+        json!(null),
         "Mint blocks have no inputs → `from` must be null"
     );
     assert_eq!(
@@ -5831,8 +5002,7 @@ async fn test_transaction_lookup_endpoint() -> Result<()> {
     assert_eq!(body["outputs"].as_array().map(|a| a.len()), Some(1));
     assert!(body["timestamp_ms"].as_i64().is_some());
     assert!(
-        ["pending", "confirmed", "finalized"]
-            .contains(&body["status"].as_str().unwrap_or("?"))
+        ["pending", "confirmed", "finalized"].contains(&body["status"].as_str().unwrap_or("?"))
     );
     println!(
         "      Mint resolved → status={} depth={} is_finalized={}",
@@ -5862,7 +5032,9 @@ async fn test_transaction_lookup_endpoint() -> Result<()> {
 
     // ── (C) Unknown block id → 404 code=3040 ────────────────────────────
     let (status_404, body_404) = sandbox
-        .public_get("/v1/transaction/0000000000000000000000000000000000000000000000000000000000000000")
+        .public_get(
+            "/v1/transaction/0000000000000000000000000000000000000000000000000000000000000000",
+        )
         .await;
     assert_eq!(status_404, reqwest::StatusCode::NOT_FOUND);
     assert_eq!(body_404["code"], json!(3040));
@@ -5916,7 +5088,10 @@ async fn test_blocks_range_endpoint() -> Result<()> {
         .filter_map(|b| b["id"].as_str())
         .collect();
     let first_ids: Vec<&str> = blocks.iter().filter_map(|b| b["id"].as_str()).collect();
-    assert_eq!(first_ids, replay_ids, "page must be idempotent across calls");
+    assert_eq!(
+        first_ids, replay_ids,
+        "page must be idempotent across calls"
+    );
     println!("   [2/3] Page 1 idempotent across two calls ✓");
 
     // Second page using the cursor — must return strictly older blocks
@@ -5959,13 +5134,12 @@ async fn test_multi_address_sse_filters_correctly() -> Result<()> {
         "{}/v1/activity/stream?addresses={},{}",
         sandbox.base_url, watched_a, watched_b
     );
-    let resp = sandbox
-        .client
-        .get(&url)
-        .send()
-        .await
-        .expect("connect SSE");
-    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+    let resp = sandbox.client.get(&url).send().await.expect("connect SSE");
+    assert!(
+        resp.status().is_success(),
+        "expected 200, got {}",
+        resp.status()
+    );
 
     let mut stream = resp;
     println!("   [1/3] Connected to multi-address SSE for 2 addresses");
@@ -6027,7 +5201,11 @@ async fn test_multi_address_sse_filters_correctly() -> Result<()> {
 
     // Reject too-many-addresses: 1001 addresses → 400.
     let many: Vec<String> = (0..1001).map(|i| format!("8e1addr{i:04}")).collect();
-    let url_many = format!("{}/v1/activity/stream?addresses={}", sandbox.base_url, many.join(","));
+    let url_many = format!(
+        "{}/v1/activity/stream?addresses={}",
+        sandbox.base_url,
+        many.join(",")
+    );
     let resp = sandbox.client.get(&url_many).send().await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
     println!("   [BONUS] >1000 addresses → 400 ✓");
@@ -6048,7 +5226,11 @@ async fn test_webhook_subscribe_list_unsubscribe_roundtrip() -> Result<()> {
         "secret": "test_secret",
     });
     let (status, resp) = sandbox.admin_post("/admin/webhooks", body).await;
-    assert_eq!(status, reqwest::StatusCode::CREATED, "expected 201, got {status} {resp}");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "expected 201, got {status} {resp}"
+    );
     let sub_id = resp["subscription_id"]
         .as_str()
         .expect("subscription_id present")
@@ -6071,20 +5253,26 @@ async fn test_webhook_subscribe_list_unsubscribe_roundtrip() -> Result<()> {
 
     // Subscribe rejects empty addresses + invalid callback URL.
     let (status_bad1, body_bad1) = sandbox
-        .admin_post("/admin/webhooks", json!({
-            "addresses": [],
-            "callback_url": "http://127.0.0.1:1/x",
-        }))
+        .admin_post(
+            "/admin/webhooks",
+            json!({
+                "addresses": [],
+                "callback_url": "http://127.0.0.1:1/x",
+            }),
+        )
         .await;
     assert_eq!(status_bad1, reqwest::StatusCode::BAD_REQUEST);
     assert_eq!(body_bad1["code"], json!(2030));
     println!("   [3/4] Empty addresses → 400 code=2030: {body_bad1}");
 
     let (status_bad2, body_bad2) = sandbox
-        .admin_post("/admin/webhooks", json!({
-            "addresses": ["addr1"],
-            "callback_url": "ftp://invalid",
-        }))
+        .admin_post(
+            "/admin/webhooks",
+            json!({
+                "addresses": ["addr1"],
+                "callback_url": "ftp://invalid",
+            }),
+        )
         .await;
     assert_eq!(status_bad2, reqwest::StatusCode::BAD_REQUEST);
     println!("       Invalid callback_url → 400: {body_bad2}");
@@ -6128,8 +5316,12 @@ async fn test_reserve_snapshot_anchor_and_verify() -> Result<()> {
     println!("   [1/5] Minting state (2 faucet UTXOs)...");
     let w1 = pms_wallet::Wallet::from_seed(&[91u8; 32], None).expect("w1");
     let w2 = pms_wallet::Wallet::from_seed(&[92u8; 32], None).expect("w2");
-    sandbox.faucet_mint(None, &w1.get_address("8e"), "150").await?;
-    sandbox.faucet_mint(None, &w2.get_address("8e"), "250").await?;
+    sandbox
+        .faucet_mint(None, &w1.get_address("8e"), "150")
+        .await?;
+    sandbox
+        .faucet_mint(None, &w2.get_address("8e"), "250")
+        .await?;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     // ── 2. Avant tout snapshot : latest → 404 ──
@@ -6138,13 +5330,22 @@ async fn test_reserve_snapshot_anchor_and_verify() -> Result<()> {
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
 
     // ── 3. Snapshot manuel (admin, produit un bloc) ──
-    let (status, snap) = sandbox.admin_post("/admin/reserves/snapshot", json!({})).await;
-    println!("   [3/5] snapshot: {} {}", status, serde_json::to_string_pretty(&snap)?);
+    let (status, snap) = sandbox
+        .admin_post("/admin/reserves/snapshot", json!({}))
+        .await;
+    println!(
+        "   [3/5] snapshot: {} {}",
+        status,
+        serde_json::to_string_pretty(&snap)?
+    );
     assert_eq!(status, reqwest::StatusCode::OK, "snapshot failed: {snap}");
     let root = snap["state_root"].as_str().expect("state_root");
     assert_eq!(root.len(), 64, "state_root must be 64 hex chars");
     assert!(hex::decode(root).is_ok());
-    assert!(snap["utxo_count"].as_u64().unwrap() >= 2, "must cover the faucet UTXOs");
+    assert!(
+        snap["utxo_count"].as_u64().unwrap() >= 2,
+        "must cover the faucet UTXOs"
+    );
     assert!(snap["block_id"].as_str().is_some(), "anchored block id");
     // supply native (asset null) = 150 + 250 = 400
     let native_total = snap["total_supply"]
@@ -6159,16 +5360,28 @@ async fn test_reserve_snapshot_anchor_and_verify() -> Result<()> {
 
     // ── 4. GET /v1/reserves/latest == snapshot ──
     let (status, latest) = sandbox.public_get("/v1/reserves/latest").await;
-    println!("   [4/5] latest AFTER snapshot: {} state_root={}", status, latest["state_root"]);
+    println!(
+        "   [4/5] latest AFTER snapshot: {} state_root={}",
+        status, latest["state_root"]
+    );
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(latest["state_root"], snap["state_root"]);
     assert_eq!(latest["block_id"], snap["block_id"]);
 
     // ── 5. Verify : recompute == ancré (état inchangé) ──
-    let (status, verify) = sandbox.admin_post("/admin/reserves/verify", json!({})).await;
-    println!("   [5/5] verify: {} match={} note={}", status, verify["match"], verify["note"]);
+    let (status, verify) = sandbox
+        .admin_post("/admin/reserves/verify", json!({}))
+        .await;
+    println!(
+        "   [5/5] verify: {} match={} note={}",
+        status, verify["match"], verify["note"]
+    );
     assert_eq!(status, reqwest::StatusCode::OK);
-    assert_eq!(verify["match"], json!(true), "recompute must match anchor: {verify}");
+    assert_eq!(
+        verify["match"],
+        json!(true),
+        "recompute must match anchor: {verify}"
+    );
 
     println!("\n   TEST PASSED: ReserveSnapshot anchored, exposed and verified.");
     Ok(())
@@ -6197,7 +5410,10 @@ async fn test_collateralized_mint_lifecycle() -> Result<()> {
     let now_ms = pms_core::utxo::current_time_ms();
 
     // ── 1. Constitue la réserve : 1000 PMS time-lockés 24h via le faucet ──
-    println!("   [1/6] Locking 1000 PMS reserve (24h) at {}...", &reserve_addr[..16]);
+    println!(
+        "   [1/6] Locking 1000 PMS reserve (24h) at {}...",
+        &reserve_addr[..16]
+    );
     let (status, resp) = sandbox
         .admin_post(
             "/admin/faucet",
@@ -6241,7 +5457,9 @@ async fn test_collateralized_mint_lifecycle() -> Result<()> {
     anyhow::ensure!(status.is_success(), "covered mint must pass: {resp}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let bal = sandbox.get_asset_balance("main", &user_addr, Some("goldback")).await?;
+    let bal = sandbox
+        .get_asset_balance("main", &user_addr, Some("goldback"))
+        .await?;
     println!("       user GBK balance: {bal}");
     anyhow::ensure!(bal.to_string() == "800", "expected 800 GBK, got {bal}");
 
@@ -6254,7 +5472,10 @@ async fn test_collateralized_mint_lifecycle() -> Result<()> {
         )
         .await;
     println!("       over-mint: {} {:?}", status, resp);
-    anyhow::ensure!(!status.is_success(), "over-collateral mint MUST be rejected");
+    anyhow::ensure!(
+        !status.is_success(),
+        "over-collateral mint MUST be rejected"
+    );
     let err_str = resp.to_string();
     anyhow::ensure!(
         err_str.contains("collateral") || err_str.contains("Collateral"),
@@ -6273,7 +5494,9 @@ async fn test_collateralized_mint_lifecycle() -> Result<()> {
     anyhow::ensure!(status.is_success(), "exact coverage mint must pass: {resp}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let bal = sandbox.get_asset_balance("main", &user_addr, Some("goldback")).await?;
+    let bal = sandbox
+        .get_asset_balance("main", &user_addr, Some("goldback"))
+        .await?;
     println!("       user GBK balance: {bal}");
     anyhow::ensure!(bal.to_string() == "1000", "expected 1000 GBK, got {bal}");
 
@@ -6286,7 +5509,10 @@ async fn test_collateralized_mint_lifecycle() -> Result<()> {
         )
         .await;
     println!("       dust over-mint: {} {:?}", status, resp);
-    anyhow::ensure!(!status.is_success(), "any mint past coverage MUST be rejected");
+    anyhow::ensure!(
+        !status.is_success(),
+        "any mint past coverage MUST be rejected"
+    );
 
     println!("\n   ╔══════════════════════════════════════════════════════════╗");
     println!("   ║  COLLATERALIZED MINT RESULTS                             ║");
@@ -6321,7 +5547,9 @@ async fn test_onramp_voie_a_emission_budget() -> Result<()> {
     //    → budget ≈ 1M × 0.03 / 365 ≈ 82.19 PMS for this epoch.
     let bootstrap = Wallet::generate();
     let bootstrap_addr = bootstrap.get_address("8e");
-    sandbox.faucet_mint(None, &bootstrap_addr, "1000000").await?;
+    sandbox
+        .faucet_mint(None, &bootstrap_addr, "1000000")
+        .await?;
 
     // 2. On-ramp a moderate amount — comfortably within the period budget.
     let recipient = Wallet::generate();
@@ -6439,8 +5667,17 @@ async fn test_token_burn_reduces_supply() -> Result<()> {
         )
         .await;
     println!("   Burn 100 PMS → {} — {:?}", status, body);
-    assert!(status.is_success(), "burn must succeed: {} {:?}", status, body);
-    assert_eq!(body["burned"].as_str(), Some("100"), "reports burned amount");
+    assert!(
+        status.is_success(),
+        "burn must succeed: {} {:?}",
+        status,
+        body
+    );
+    assert_eq!(
+        body["burned"].as_str(),
+        Some("100"),
+        "reports burned amount"
+    );
 
     // 3. Balance dropped by 100 (change returned); supply dropped by 100.
     let bal1 = sandbox.get_balance("main", &user_addr).await?;
@@ -6469,7 +5706,11 @@ async fn test_token_burn_reduces_supply() -> Result<()> {
     println!("   Over-burn 100000 → {} — {:?}", status2, body2);
     assert!(!status2.is_success(), "over-burn must be rejected");
     let bal2 = sandbox.get_balance("main", &user_addr).await?;
-    assert_eq!(bal2, Decimal::from(900), "rejected burn leaves balance unchanged");
+    assert_eq!(
+        bal2,
+        Decimal::from(900),
+        "rejected burn leaves balance unchanged"
+    );
 
     println!("\n   TEST PASSED: token burn destroys supply, returns change, rejects over-burn.");
     Ok(())
@@ -6498,11 +5739,21 @@ async fn test_token_burn_recovers_hex_minted_funds() -> Result<()> {
     let bal_hex = sandbox.get_balance("main", &user_hex).await?;
     let bal_bech32 = sandbox.get_balance("main", &user_bech32).await?;
     println!("  PIÈGE: solde(hex)={bal_hex}  solde(bech32m)={bal_bech32}");
-    assert_eq!(bal_hex, Decimal::from(1000), "PMS indexé sous la pubkey hex");
-    assert_eq!(bal_bech32, Decimal::ZERO, "invisible à la forme bech32m (le piège)");
+    assert_eq!(
+        bal_hex,
+        Decimal::from(1000),
+        "PMS indexé sous la pubkey hex"
+    );
+    assert_eq!(
+        bal_bech32,
+        Decimal::ZERO,
+        "invisible à la forme bech32m (le piège)"
+    );
 
     let supply0 = Decimal::from_str(
-        sandbox.get_supply("main", None).await?["circulating_supply"].as_str().unwrap_or("0"),
+        sandbox.get_supply("main", None).await?["circulating_supply"]
+            .as_str()
+            .unwrap_or("0"),
     )
     .unwrap_or(Decimal::ZERO);
 
@@ -6515,20 +5766,43 @@ async fn test_token_burn_recovers_hex_minted_funds() -> Result<()> {
         )
         .await;
     println!("  BURN → {status} — {body:?}");
-    anyhow::ensure!(status.is_success(), "burn d'un PMS hex-minté DOIT réussir après le fix: {status} {body:?}");
-    assert_eq!(body["burned"].as_str(), Some("100"), "montant brûlé rapporté");
+    anyhow::ensure!(
+        status.is_success(),
+        "burn d'un PMS hex-minté DOIT réussir après le fix: {status} {body:?}"
+    );
+    assert_eq!(
+        body["burned"].as_str(),
+        Some("100"),
+        "montant brûlé rapporté"
+    );
     sleep(Duration::from_millis(200)).await;
 
     let supply1 = Decimal::from_str(
-        sandbox.get_supply("main", None).await?["circulating_supply"].as_str().unwrap_or("0"),
+        sandbox.get_supply("main", None).await?["circulating_supply"]
+            .as_str()
+            .unwrap_or("0"),
     )
     .unwrap_or(Decimal::ZERO);
     let bal_hex_after = sandbox.get_balance("main", &user_hex).await?;
     let bal_bech32_after = sandbox.get_balance("main", &user_bech32).await?;
-    println!("  APRÈS: supply {supply0}→{supply1}, hex={bal_hex_after}, bech32(change)={bal_bech32_after}");
-    assert_eq!(supply0 - supply1, Decimal::from(100), "la supply circulante baisse de 100");
-    assert_eq!(bal_hex_after, Decimal::ZERO, "l'UTXO hex a été consommé en input");
-    assert_eq!(bal_bech32_after, Decimal::from(900), "le change (900) revient au burner en bech32m");
+    println!(
+        "  APRÈS: supply {supply0}→{supply1}, hex={bal_hex_after}, bech32(change)={bal_bech32_after}"
+    );
+    assert_eq!(
+        supply0 - supply1,
+        Decimal::from(100),
+        "la supply circulante baisse de 100"
+    );
+    assert_eq!(
+        bal_hex_after,
+        Decimal::ZERO,
+        "l'UTXO hex a été consommé en input"
+    );
+    assert_eq!(
+        bal_bech32_after,
+        Decimal::from(900),
+        "le change (900) revient au burner en bech32m"
+    );
 
     println!("  ✅ burn d'un PMS minté en pubkey-hex réussi (parité dual-layer settlement↔burn)");
     Ok(())
@@ -6550,7 +5824,9 @@ async fn test_voie_b_token_conversion() -> Result<()> {
     // 1. Bootstrap PMS supply (faucet, ungated) so the emission budget is > 0.
     //    Budget ≈ 1M × 3%/365 ≈ 82 PMS/epoch — comfortably covers our 15 PMS mint.
     let boot = Wallet::generate();
-    sandbox.faucet_mint(None, &boot.get_address("8e"), "1000000").await?;
+    sandbox
+        .faucet_mint(None, &boot.get_address("8e"), "1000000")
+        .await?;
 
     // 2. Create token "gold" on main + mint 1000 to the user.
     let (s, b) = sandbox
@@ -6588,12 +5864,20 @@ async fn test_voie_b_token_conversion() -> Result<()> {
         .await;
     anyhow::ensure!(s.is_success(), "contract toggle failed: {}", s);
 
-    let gold0 = sandbox.get_asset_balance("main", &user_addr, Some("gold")).await?;
+    let gold0 = sandbox
+        .get_asset_balance("main", &user_addr, Some("gold"))
+        .await?;
     let pms0 = sandbox.get_balance("main", &user_addr).await?;
     let gold_supply0 = Decimal::from_str(
-        sandbox.get_supply("main", Some("gold")).await?["circulating_supply"].as_str().unwrap_or("0"),
-    ).unwrap_or(Decimal::ZERO);
-    println!("   Before: user gold={}, user PMS={}, gold supply={}", gold0, pms0, gold_supply0);
+        sandbox.get_supply("main", Some("gold")).await?["circulating_supply"]
+            .as_str()
+            .unwrap_or("0"),
+    )
+    .unwrap_or(Decimal::ZERO);
+    println!(
+        "   Before: user gold={}, user PMS={}, gold supply={}",
+        gold0, pms0, gold_supply0
+    );
     assert_eq!(gold0, Decimal::from(1000));
     assert_eq!(pms0, Decimal::ZERO, "user starts with no PMS");
 
@@ -6606,22 +5890,56 @@ async fn test_voie_b_token_conversion() -> Result<()> {
         )
         .await;
     println!("   Burn 10 gold → {} — {:?}", s, body);
-    assert!(s.is_success(), "burn+convert must succeed: {} {:?}", s, body);
-    assert_eq!(body["converted_pms"].as_str(), Some("15"), "10 gold × 3/2 = 15 PMS");
-    assert!(body["mint_block_id"].as_str().is_some(), "conversion produced a mint block");
+    assert!(
+        s.is_success(),
+        "burn+convert must succeed: {} {:?}",
+        s,
+        body
+    );
+    assert_eq!(
+        body["converted_pms"].as_str(),
+        Some("15"),
+        "10 gold × 3/2 = 15 PMS"
+    );
+    assert!(
+        body["mint_block_id"].as_str().is_some(),
+        "conversion produced a mint block"
+    );
 
     // 5. Assert: gold burned (−10), PMS minted (+15), gold supply dropped (−10).
-    let gold1 = sandbox.get_asset_balance("main", &user_addr, Some("gold")).await?;
+    let gold1 = sandbox
+        .get_asset_balance("main", &user_addr, Some("gold"))
+        .await?;
     let pms1 = sandbox.get_balance("main", &user_addr).await?;
     let gold_supply1 = Decimal::from_str(
-        sandbox.get_supply("main", Some("gold")).await?["circulating_supply"].as_str().unwrap_or("0"),
-    ).unwrap_or(Decimal::ZERO);
-    println!("   After:  user gold={}, user PMS={}, gold supply={}", gold1, pms1, gold_supply1);
-    assert_eq!(gold1, Decimal::from(990), "user keeps 990 gold change (burned 10)");
-    assert_eq!(pms1, Decimal::from(15), "user received 15 PMS from the conversion");
-    assert_eq!(gold_supply0 - gold_supply1, Decimal::from(10), "gold supply dropped by the burned 10");
+        sandbox.get_supply("main", Some("gold")).await?["circulating_supply"]
+            .as_str()
+            .unwrap_or("0"),
+    )
+    .unwrap_or(Decimal::ZERO);
+    println!(
+        "   After:  user gold={}, user PMS={}, gold supply={}",
+        gold1, pms1, gold_supply1
+    );
+    assert_eq!(
+        gold1,
+        Decimal::from(990),
+        "user keeps 990 gold change (burned 10)"
+    );
+    assert_eq!(
+        pms1,
+        Decimal::from(15),
+        "user received 15 PMS from the conversion"
+    );
+    assert_eq!(
+        gold_supply0 - gold_supply1,
+        Decimal::from(10),
+        "gold supply dropped by the burned 10"
+    );
 
-    println!("\n   TEST PASSED: voie B — burn 10 gold → OnTokenBurn contract → 15 PMS minted under budget.");
+    println!(
+        "\n   TEST PASSED: voie B — burn 10 gold → OnTokenBurn contract → 15 PMS minted under budget."
+    );
     Ok(())
 }
 
@@ -6652,7 +5970,10 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
         .await;
     println!("   Propose → {} — {:?}", s, body);
     assert!(s.is_success(), "propose must succeed: {} {:?}", s, body);
-    let proposal_id = body["proposal_id"].as_str().expect("proposal_id").to_string();
+    let proposal_id = body["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .to_string();
     assert!(body["enact_after_ms"].as_u64().unwrap() > body["announced_at_ms"].as_u64().unwrap());
 
     // 2. /v1/governance/pending (PUBLIC) liste la proposition annoncée (G8).
@@ -6660,7 +5981,10 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
     println!("   /pending → {} — {:?}", s, pending);
     let listed = pending["pending"]
         .as_array()
-        .map(|a| a.iter().any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending"))
+        .map(|a| {
+            a.iter()
+                .any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending")
+        })
         .unwrap_or(false);
     assert!(listed, "proposal must be publicly announced as pending");
 
@@ -6679,9 +6003,17 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
     );
     // La raison DOIT être remontée à l'opérateur (code 3071 GovernanceRejected) —
     // il faut savoir POURQUOI (timelock), pas un « Operation conflict » opaque.
-    assert_eq!(enact_body["code"].as_u64(), Some(3071), "early enact → code 3071");
+    assert_eq!(
+        enact_body["code"].as_u64(),
+        Some(3071),
+        "early enact → code 3071"
+    );
     assert!(
-        enact_body["message"].as_str().unwrap_or_default().to_lowercase().contains("timelock"),
+        enact_body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("timelock"),
         "the rejection message must surface the timelock reason, got: {:?}",
         enact_body["message"]
     );
@@ -6690,9 +6022,15 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
     let (_, pending2) = sandbox.public_get("/v1/governance/pending").await;
     let still_pending = pending2["pending"]
         .as_array()
-        .map(|a| a.iter().any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending"))
+        .map(|a| {
+            a.iter()
+                .any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending")
+        })
         .unwrap_or(false);
-    assert!(still_pending, "rejected enact leaves the proposal pending (no apply)");
+    assert!(
+        still_pending,
+        "rejected enact leaves the proposal pending (no apply)"
+    );
 
     // 5. Cancel → annulée (G7).
     let (s, _) = sandbox
@@ -6701,7 +6039,11 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
             json!({ "reason": "abort" }),
         )
         .await;
-    assert!(s.is_success(), "cancel of a pending proposal must succeed: {}", s);
+    assert!(
+        s.is_success(),
+        "cancel of a pending proposal must succeed: {}",
+        s
+    );
 
     // 6. Plus dans /pending ; présente dans /history (status cancelled).
     let (_, pending3) = sandbox.public_get("/v1/governance/pending").await;
@@ -6714,11 +6056,16 @@ async fn test_governance_timelock_endpoints() -> Result<()> {
     println!("   /history → {:?}", history);
     let in_history = history["history"]
         .as_array()
-        .map(|a| a.iter().any(|p| p["proposal_id"] == proposal_id && p["status"] == "cancelled"))
+        .map(|a| {
+            a.iter()
+                .any(|p| p["proposal_id"] == proposal_id && p["status"] == "cancelled")
+        })
         .unwrap_or(false);
     assert!(in_history, "cancelled proposal must appear in /history");
 
-    println!("\n   TEST PASSED: governance — propose announces, early enact REJECTED (timelock), cancel works.");
+    println!(
+        "\n   TEST PASSED: governance — propose announces, early enact REJECTED (timelock), cancel works."
+    );
     Ok(())
 }
 
@@ -6751,8 +6098,16 @@ async fn test_governance_tighten_instant_endpoints() -> Result<()> {
         )
         .await;
     println!("   Propose (tighten) → {} — {:?}", s, body);
-    assert!(s.is_success(), "tighten propose must succeed: {} {:?}", s, body);
-    let proposal_id = body["proposal_id"].as_str().expect("proposal_id").to_string();
+    assert!(
+        s.is_success(),
+        "tighten propose must succeed: {} {:?}",
+        s,
+        body
+    );
+    let proposal_id = body["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .to_string();
     assert_eq!(
         body["enact_after_ms"].as_u64(),
         body["announced_at_ms"].as_u64(),
@@ -6769,17 +6124,31 @@ async fn test_governance_tighten_instant_endpoints() -> Result<()> {
         )
         .await;
     println!("   Enact (instant) → {} — {:?}", s, enact_body);
-    assert!(s.is_success(), "instant tighten enact MUST succeed, got {} {:?}", s, enact_body);
+    assert!(
+        s.is_success(),
+        "instant tighten enact MUST succeed, got {} {:?}",
+        s,
+        enact_body
+    );
 
     // La proposition est maintenant Enacted (dans /history, plus dans /pending).
     let (_, history) = sandbox.public_get("/v1/governance/history").await;
     let enacted = history["history"]
         .as_array()
-        .map(|a| a.iter().any(|p| p["proposal_id"] == proposal_id && p["status"] == "enacted"))
+        .map(|a| {
+            a.iter()
+                .any(|p| p["proposal_id"] == proposal_id && p["status"] == "enacted")
+        })
         .unwrap_or(false);
-    assert!(enacted, "tighten proposal must be Enacted in /history: {:?}", history);
+    assert!(
+        enacted,
+        "tighten proposal must be Enacted in /history: {:?}",
+        history
+    );
 
-    println!("\n   TEST PASSED: governance tighten-now — enact_after==announced_at, enact instantané appliqué (Enacted).");
+    println!(
+        "\n   TEST PASSED: governance tighten-now — enact_after==announced_at, enact instantané appliqué (Enacted)."
+    );
     Ok(())
 }
 
@@ -6800,7 +6169,9 @@ async fn test_admin_config_governance_rewire() -> Result<()> {
 
     // Baseline.
     let (_, cfg0) = sandbox.admin_get("/admin/config").await;
-    let base_maxmint = cfg0["max_mint_per_block"].as_u64().expect("max_mint_per_block");
+    let base_maxmint = cfg0["max_mint_per_block"]
+        .as_u64()
+        .expect("max_mint_per_block");
     let base_fee = cfg0["fee_rate_bps"].as_u64().expect("fee_rate_bps");
     println!("   baseline: max_mint_per_block={base_maxmint}, fee_rate_bps={base_fee}");
     assert_eq!(base_maxmint, 1_000_000);
@@ -6809,41 +6180,88 @@ async fn test_admin_config_governance_rewire() -> Result<()> {
     let (s, body) = sandbox
         .admin_post("/admin/config", json!({ "SetMaxMint": { "amount": 1 } }))
         .await;
-    println!("   POST /admin/config (tighten SetMaxMint=1) → {} — {:?}", s, body);
-    assert!(s.is_success(), "tighten config change must succeed: {} {:?}", s, body);
+    println!(
+        "   POST /admin/config (tighten SetMaxMint=1) → {} — {:?}",
+        s, body
+    );
+    assert!(
+        s.is_success(),
+        "tighten config change must succeed: {} {:?}",
+        s,
+        body
+    );
     assert_eq!(body["status"], "applied", "tighten ⇒ applied instantly");
     assert!(
-        body["mode"].as_str().unwrap_or_default().contains("instant"),
-        "tighten mode must be instant, got {:?}", body["mode"]
+        body["mode"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instant"),
+        "tighten mode must be instant, got {:?}",
+        body["mode"]
     );
     // Vérifie l'application réelle.
     let (_, cfg1) = sandbox.admin_get("/admin/config").await;
-    println!("   after tighten: max_mint_per_block={}", cfg1["max_mint_per_block"]);
-    assert_eq!(cfg1["max_mint_per_block"].as_u64(), Some(1), "tighten MUST apply (max_mint→1)");
+    println!(
+        "   after tighten: max_mint_per_block={}",
+        cfg1["max_mint_per_block"]
+    );
+    assert_eq!(
+        cfg1["max_mint_per_block"].as_u64(),
+        Some(1),
+        "tighten MUST apply (max_mint→1)"
+    );
 
     // ── LOOSEN via /admin/config : proposition TIMELOCKÉE, PAS appliquée ──
     let (s, body) = sandbox
         .admin_post("/admin/config", json!({ "SetFeeRate": { "bps": 777 } }))
         .await;
-    println!("   POST /admin/config (loosen SetFeeRate=777) → {} — {:?}", s, body);
-    assert!(s.is_success(), "loosen propose must be accepted: {} {:?}", s, body);
-    assert_eq!(body["status"], "proposed", "loosen ⇒ timelocked proposal, not applied");
-    let proposal_id = body["proposal_id"].as_str().expect("proposal_id").to_string();
+    println!(
+        "   POST /admin/config (loosen SetFeeRate=777) → {} — {:?}",
+        s, body
+    );
+    assert!(
+        s.is_success(),
+        "loosen propose must be accepted: {} {:?}",
+        s,
+        body
+    );
+    assert_eq!(
+        body["status"], "proposed",
+        "loosen ⇒ timelocked proposal, not applied"
+    );
+    let proposal_id = body["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .to_string();
     // La config n'a PAS changé — le bypass instantané est fermé.
     let (_, cfg2) = sandbox.admin_get("/admin/config").await;
-    println!("   after loosen-propose: fee_rate_bps={} (must be unchanged {base_fee})", cfg2["fee_rate_bps"]);
+    println!(
+        "   after loosen-propose: fee_rate_bps={} (must be unchanged {base_fee})",
+        cfg2["fee_rate_bps"]
+    );
     assert_eq!(
-        cfg2["fee_rate_bps"].as_u64(), Some(base_fee),
+        cfg2["fee_rate_bps"].as_u64(),
+        Some(base_fee),
         "BYPASS CLOSED: a loosen via /admin/config MUST NOT apply instantly"
     );
     // La proposition est visible publiquement, Pending.
     let (_, pending) = sandbox.public_get("/v1/governance/pending").await;
-    let listed = pending["pending"].as_array()
-        .map(|a| a.iter().any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending"))
+    let listed = pending["pending"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .any(|p| p["proposal_id"] == proposal_id && p["status"] == "pending")
+        })
         .unwrap_or(false);
-    assert!(listed, "the loosen proposal must be announced as pending: {:?}", pending);
+    assert!(
+        listed,
+        "the loosen proposal must be announced as pending: {:?}",
+        pending
+    );
 
-    println!("\n   TEST PASSED: /admin/config rewire — tighten instant, loosen timelocké (bypass fermé).");
+    println!(
+        "\n   TEST PASSED: /admin/config rewire — tighten instant, loosen timelocké (bypass fermé)."
+    );
     Ok(())
 }
 
@@ -6872,7 +6290,10 @@ async fn test_governance_blocks_audit_trail() -> Result<()> {
     let pid1 = p1["proposal_id"].as_str().unwrap().to_string();
     let proposal_block_1 = p1["block_id"].as_str().unwrap().to_string();
     let (s, e1) = sandbox
-        .admin_post(&format!("/admin/governance/enact/{pid1}"), json!({ "reason": "now" }))
+        .admin_post(
+            &format!("/admin/governance/enact/{pid1}"),
+            json!({ "reason": "now" }),
+        )
         .await;
     assert!(s.is_success(), "enact tighten: {s} {e1:?}");
     let enact_block_1 = e1["block_id"].as_str().unwrap().to_string();
@@ -6887,42 +6308,78 @@ async fn test_governance_blocks_audit_trail() -> Result<()> {
     assert!(s.is_success(), "propose loosen: {s} {p2:?}");
     let pid2 = p2["proposal_id"].as_str().unwrap().to_string();
     let (s, c2) = sandbox
-        .admin_post(&format!("/admin/governance/cancel/{pid2}"), json!({ "reason": "abort" }))
+        .admin_post(
+            &format!("/admin/governance/cancel/{pid2}"),
+            json!({ "reason": "abort" }),
+        )
         .await;
     assert!(s.is_success(), "cancel: {s} {c2:?}");
     let cancel_block_2 = c2["block_id"].as_str().unwrap().to_string();
 
     // (C) GET /v1/governance/blocks → journal complet.
     let (s, body) = sandbox.public_get("/v1/governance/blocks").await;
-    println!("   /v1/governance/blocks → {} — {}", s, serde_json::to_string_pretty(&body).unwrap());
+    println!(
+        "   /v1/governance/blocks → {} — {}",
+        s,
+        serde_json::to_string_pretty(&body).unwrap()
+    );
     assert!(s.is_success());
     let blocks = body["blocks"].as_array().expect("blocks array");
 
     // Helper : trouve une entrée par (proposal_id, kind).
     let find = |pid: &str, kind: &str| -> Option<serde_json::Value> {
-        blocks.iter().find(|b| b["proposal_id"] == pid && b["kind"] == kind).cloned()
+        blocks
+            .iter()
+            .find(|b| b["proposal_id"] == pid && b["kind"] == kind)
+            .cloned()
     };
 
     // Cycle A : proposal + enact, block_ids cohérents avec les réponses des actions.
     let a_prop = find(&pid1, "proposal").expect("cycle A proposal block listed");
     let a_enact = find(&pid1, "enact").expect("cycle A enact block listed");
-    assert_eq!(a_prop["block_id"].as_str(), Some(proposal_block_1.as_str()), "proposal block_id match");
-    assert_eq!(a_enact["block_id"].as_str(), Some(enact_block_1.as_str()), "enact block_id match");
+    assert_eq!(
+        a_prop["block_id"].as_str(),
+        Some(proposal_block_1.as_str()),
+        "proposal block_id match"
+    );
+    assert_eq!(
+        a_enact["block_id"].as_str(),
+        Some(enact_block_1.as_str()),
+        "enact block_id match"
+    );
     assert_eq!(a_enact["status"], "enacted");
-    assert!(find(&pid1, "cancel").is_none(), "no cancel block for an enacted proposal");
+    assert!(
+        find(&pid1, "cancel").is_none(),
+        "no cancel block for an enacted proposal"
+    );
 
     // Cycle B : proposal + cancel.
-    assert!(find(&pid2, "proposal").is_some(), "cycle B proposal block listed");
+    assert!(
+        find(&pid2, "proposal").is_some(),
+        "cycle B proposal block listed"
+    );
     let b_cancel = find(&pid2, "cancel").expect("cycle B cancel block listed");
-    assert_eq!(b_cancel["block_id"].as_str(), Some(cancel_block_2.as_str()), "cancel block_id match");
+    assert_eq!(
+        b_cancel["block_id"].as_str(),
+        Some(cancel_block_2.as_str()),
+        "cancel block_id match"
+    );
     assert_eq!(b_cancel["status"], "cancelled");
-    assert!(find(&pid2, "enact").is_none(), "no enact block for a cancelled proposal");
+    assert!(
+        find(&pid2, "enact").is_none(),
+        "no enact block for a cancelled proposal"
+    );
 
     // count == nombre d'entrées (4 ici minimum : 2 cycles × 2 blocs).
     assert_eq!(body["count"].as_u64(), Some(blocks.len() as u64));
-    assert!(blocks.len() >= 4, "at least 4 governance blocks (2 cycles × 2)");
+    assert!(
+        blocks.len() >= 4,
+        "at least 4 governance blocks (2 cycles × 2)"
+    );
 
-    println!("\n   TEST PASSED: /v1/governance/blocks expose le journal d'audit (proposal+enact, proposal+cancel).");
+    println!(
+        "\n   TEST PASSED: /v1/governance/blocks expose le journal d'audit (proposal+enact, proposal+cancel)."
+    );
     Ok(())
 }
 
@@ -6962,58 +6419,124 @@ async fn test_sft_lifecycle() -> Result<()> {
     // 2) Catalogue PUBLIC : la classe est listée + récupérable + groupée par collection.
     let (_, list) = sandbox.public_get("/v1/sft/classes").await;
     assert!(
-        list["classes"].as_array().unwrap().iter().any(|c| c["asset_id"] == asset_id),
+        list["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["asset_id"] == asset_id),
         "class must be listed: {list:?}"
     );
-    let (s, one) = sandbox.public_get(&format!("/v1/sft/classes/{asset_id}")).await;
-    assert!(s.is_success() && one["name"] == "Épée de fer", "get class: {s} {one:?}");
+    let (s, one) = sandbox
+        .public_get(&format!("/v1/sft/classes/{asset_id}"))
+        .await;
+    assert!(
+        s.is_success() && one["name"] == "Épée de fer",
+        "get class: {s} {one:?}"
+    );
     let (_, coll) = sandbox.public_get("/v1/sft/collections/edenite-game").await;
-    assert_eq!(coll["count"].as_u64(), Some(1), "collection lists its class");
+    assert_eq!(
+        coll["count"].as_u64(),
+        Some(1),
+        "collection lists its class"
+    );
 
     let owner = &sandbox.admin_addr.clone();
 
     // 3) Mint 60 → balance 60.
     let (s, _) = sandbox
-        .admin_post("/admin/sft/mint", json!({ "asset_id": asset_id, "to": owner, "amount": "60" }))
+        .admin_post(
+            "/admin/sft/mint",
+            json!({ "asset_id": asset_id, "to": owner, "amount": "60" }),
+        )
         .await;
     assert!(s.is_success(), "first mint must succeed: {s}");
-    let bal = sandbox.get_asset_balance("main", owner, Some(asset_id)).await?;
+    let bal = sandbox
+        .get_asset_balance("main", owner, Some(asset_id))
+        .await?;
     println!("   after mint 60: balance = {bal}");
     assert_eq!(bal, dec_sft("60"), "balance after mint = 60");
 
     // 4) S3 — mint 60 de plus (total 120 > cap 100) → REJETÉ ; balance inchangée.
     let (s, body) = sandbox
-        .admin_post("/admin/sft/mint", json!({ "asset_id": asset_id, "to": owner, "amount": "60" }))
+        .admin_post(
+            "/admin/sft/mint",
+            json!({ "asset_id": asset_id, "to": owner, "amount": "60" }),
+        )
         .await;
     println!("   over-cap mint → {} — {:?}", s, body);
-    assert!(!s.is_success(), "mint exceeding max_supply MUST be rejected (got {s})");
     assert!(
-        body["message"].as_str().unwrap_or_default().contains("max_supply"),
+        !s.is_success(),
+        "mint exceeding max_supply MUST be rejected (got {s})"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_supply"),
         "operator must see WHY (max_supply), got: {:?}",
         body["message"]
     );
-    let bal = sandbox.get_asset_balance("main", owner, Some(asset_id)).await?;
+    let bal = sandbox
+        .get_asset_balance("main", owner, Some(asset_id))
+        .await?;
     assert_eq!(bal, dec_sft("60"), "rejected mint leaves balance at 60");
 
     // 5) Mint 40 → balance 100 (cap atteint pile).
     let (s, _) = sandbox
-        .admin_post("/admin/sft/mint", json!({ "asset_id": asset_id, "to": owner, "amount": "40" }))
+        .admin_post(
+            "/admin/sft/mint",
+            json!({ "asset_id": asset_id, "to": owner, "amount": "40" }),
+        )
         .await;
     assert!(s.is_success(), "mint up to the cap must succeed: {s}");
-    assert_eq!(sandbox.get_asset_balance("main", owner, Some(asset_id)).await?, dec_sft("100"));
+    assert_eq!(
+        sandbox
+            .get_asset_balance("main", owner, Some(asset_id))
+            .await?,
+        dec_sft("100")
+    );
 
     // 6) S5 — FONGIBILITÉ : l'owner transfère 30 à B via le chemin UTXO générique.
-    let bob = Wallet::from_seed(&[209u8; 32], None).unwrap().get_address("8e");
+    //
+    // Depuis le protocole 2.9, le waiver silencieux a disparu : transférer un
+    // actif custom NON sponsorisé exige que l'expéditeur détienne du PMS pour le
+    // frais, comme n'importe quel utilisateur réel. Cette classe SFT n'a pas de
+    // politique de sponsorisation (mode `Disabled` par défaut), donc c'est bien
+    // à l'expéditeur de payer. On l'approvisionne.
+    let (s, _) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": owner, "amount": "10" }))
+        .await;
+    assert!(
+        s.is_success(),
+        "faucet for the transfer fee must succeed: {s}"
+    );
+    sleep(Duration::from_millis(200)).await;
+
+    let bob = Wallet::from_seed(&[209u8; 32], None)
+        .unwrap()
+        .get_address("8e");
     sandbox
-        .send_asset("main", &sandbox.admin_wallet.private_key_b64, &bob, "30", asset_id)
+        .send_asset(
+            "main",
+            &sandbox.admin_wallet.private_key_b64,
+            &bob,
+            "30",
+            asset_id,
+        )
         .await?;
-    let bal_owner = sandbox.get_asset_balance("main", owner, Some(asset_id)).await?;
-    let bal_bob = sandbox.get_asset_balance("main", &bob, Some(asset_id)).await?;
+    let bal_owner = sandbox
+        .get_asset_balance("main", owner, Some(asset_id))
+        .await?;
+    let bal_bob = sandbox
+        .get_asset_balance("main", &bob, Some(asset_id))
+        .await?;
     println!("   after transfer 30: owner = {bal_owner}, bob = {bal_bob}");
     assert_eq!(bal_owner, dec_sft("70"), "owner = 100 - 30");
     assert_eq!(bal_bob, dec_sft("30"), "bob = 30 (fongible within class)");
 
-    println!("\n   TEST PASSED: SFT — création/catalogue, mint contraint par cap (S3), fongibilité e2e (S5).");
+    println!(
+        "\n   TEST PASSED: SFT — création/catalogue, mint contraint par cap (S3), fongibilité e2e (S5)."
+    );
     Ok(())
 }
 
@@ -7033,63 +6556,6 @@ fn dec_sft(s: &str) -> rust_decimal::Decimal {
 //   3. un settlement TAMPERED (créateur sous-payé) est REJETÉ par persist.
 // ============================================================================
 
-impl Sandbox {
-    /// Fetch UTXO refs `(OutputId, asset_id, amount)` for hand-building txs in
-    /// adversarial settlement tests. Parses `txId`/`outIdx` from the utxos endpoint.
-    async fn get_utxo_refs(
-        &self,
-        ledger_id: &str,
-        address: &str,
-    ) -> Result<Vec<(pms_types::OutputId, Option<String>, Decimal)>> {
-        let url = match ledger_id {
-            "main" => format!("{}/v1/wallet/{}/utxos", self.base_url, address),
-            lid => format!("{}/l/{}/v1/wallet/{}/utxos", self.base_url, lid, address),
-        };
-        let resp = self.client.get(&url).send().await.context("GET utxos failed")?;
-        let json: Value = resp.json().await.unwrap_or(json!({}));
-        let refs = json["utxos"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|u| {
-                        let txid = u["txId"].as_str()?.to_string();
-                        let index = u["outIdx"].as_u64()? as u32;
-                        let asset_id = u["asset_id"].as_str().map(|s| s.to_string());
-                        let amount = u["amount"].as_str().and_then(|s| Decimal::from_str(s).ok())?;
-                        Some((pms_types::OutputId { txid, index }, asset_id, amount))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(refs)
-    }
-
-    /// Activity-feed `activity_type` labels for an address (proves the RocksDB
-    /// activity index recorded a block — GAP1 audit-trail check).
-    async fn activity_types(&self, address: &str) -> Result<Vec<String>> {
-        let url = format!("{}/v1/wallet/{}/activity", self.base_url, address);
-        let resp = self.client.get(&url).send().await.context("GET activity failed")?;
-        let json: Value = resp.json().await.unwrap_or(json!({}));
-        Ok(json["items"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|it| it["activity_type"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default())
-    }
-
-    /// Current DAG tips (parents for a hand-forged block).
-    async fn tips(&self) -> Result<Vec<String>> {
-        let (st, body) = self.post(None, "/v1/dag/tips", json!({ "limit": 1 })).await;
-        anyhow::ensure!(st.is_success(), "tips failed: {st} {body}");
-        Ok(body
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default())
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore]
@@ -7106,7 +6572,9 @@ async fn test_market_settle_royalty_pms_price() -> Result<()> {
     println!("\n=== [MARKET SETTLE / PMS PRICE] SFT édition /10, royalty 20% ===");
     println!(
         "  seller={}… buyer={}… creator={}…",
-        &seller_addr[..14], &buyer_addr[..14], &creator_addr[..14]
+        &seller_addr[..14],
+        &buyer_addr[..14],
+        &creator_addr[..14]
     );
 
     // 1) Classe SFT "studio:ticket" plafonnée à 10, royalty 20% → creator.
@@ -7137,7 +6605,9 @@ async fn test_market_settle_royalty_pms_price() -> Result<()> {
     sandbox.faucet_mint(None, &buyer_addr, "1000").await?;
     sleep(Duration::from_millis(200)).await;
 
-    let seller_item_before = sandbox.get_asset_balance("main", &seller_addr, Some("studio:ticket")).await?;
+    let seller_item_before = sandbox
+        .get_asset_balance("main", &seller_addr, Some("studio:ticket"))
+        .await?;
     let buyer_pms_before = sandbox.get_balance("main", &buyer_addr).await?;
     println!("  BEFORE: seller_item={seller_item_before}, buyer_pms={buyer_pms_before}");
     assert_eq!(seller_item_before, Decimal::from(1), "seller owns 1 ticket");
@@ -7158,22 +6628,42 @@ async fn test_market_settle_royalty_pms_price() -> Result<()> {
     anyhow::ensure!(st.is_success(), "settle failed: {st} {body}");
     assert_eq!(body["royalty"], "20", "royalty = 20% × 100 = 20");
     assert_eq!(body["net_to_seller"], "80", "seller net = 80");
-    assert_eq!(body["royalty_beneficiary"].as_str(), Some(creator_addr.as_str()));
+    assert_eq!(
+        body["royalty_beneficiary"].as_str(),
+        Some(creator_addr.as_str())
+    );
     sleep(Duration::from_millis(200)).await;
 
-    let buyer_item = sandbox.get_asset_balance("main", &buyer_addr, Some("studio:ticket")).await?;
-    let seller_item = sandbox.get_asset_balance("main", &seller_addr, Some("studio:ticket")).await?;
+    let buyer_item = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("studio:ticket"))
+        .await?;
+    let seller_item = sandbox
+        .get_asset_balance("main", &seller_addr, Some("studio:ticket"))
+        .await?;
     let creator_pms = sandbox.get_balance("main", &creator_addr).await?;
     let seller_pms = sandbox.get_balance("main", &seller_addr).await?;
     let buyer_pms = sandbox.get_balance("main", &buyer_addr).await?;
     println!("  AFTER: buyer_item={buyer_item}, seller_item={seller_item}");
-    println!("         creator_pms(royalty)={creator_pms}, seller_pms(net)={seller_pms}, buyer_pms={buyer_pms}");
+    println!(
+        "         creator_pms(royalty)={creator_pms}, seller_pms(net)={seller_pms}, buyer_pms={buyer_pms}"
+    );
 
     assert_eq!(buyer_item, Decimal::from(1), "buyer now owns the ticket");
     assert_eq!(seller_item, Decimal::ZERO, "seller relinquished the ticket");
-    assert_eq!(creator_pms, Decimal::from(20), "creator received 20% royalty in PMS");
-    assert_eq!(seller_pms, Decimal::from(80), "seller received 80 net in PMS");
-    assert!(buyer_pms < Decimal::from(900), "buyer paid price+gas, remaining={buyer_pms}");
+    assert_eq!(
+        creator_pms,
+        Decimal::from(20),
+        "creator received 20% royalty in PMS"
+    );
+    assert_eq!(
+        seller_pms,
+        Decimal::from(80),
+        "seller received 80 net in PMS"
+    );
+    assert!(
+        buyer_pms < Decimal::from(900),
+        "buyer paid price+gas, remaining={buyer_pms}"
+    );
 
     // GAP1 audit-trail: the sale MUST surface in each party's activity feed
     // (previously MarketSettle fell through a wildcard → invisible everywhere).
@@ -7181,11 +6671,22 @@ async fn test_market_settle_royalty_pms_price() -> Result<()> {
     let seller_acts = sandbox.activity_types(&seller_addr).await?;
     let creator_acts = sandbox.activity_types(&creator_addr).await?;
     println!("  ACTIVITY buyer={buyer_acts:?} seller={seller_acts:?} creator={creator_acts:?}");
-    assert!(buyer_acts.iter().any(|t| t == "market_buy"), "buyer sees market_buy");
-    assert!(seller_acts.iter().any(|t| t == "market_sell"), "seller sees market_sell");
-    assert!(creator_acts.iter().any(|t| t == "royalty_received"), "creator sees royalty_received");
+    assert!(
+        buyer_acts.iter().any(|t| t == "market_buy"),
+        "buyer sees market_buy"
+    );
+    assert!(
+        seller_acts.iter().any(|t| t == "market_sell"),
+        "seller sees market_sell"
+    );
+    assert!(
+        creator_acts.iter().any(|t| t == "royalty_received"),
+        "creator sees royalty_received"
+    );
 
-    println!("  ✅ atomic resale + 20% royalty enforced by consensus (PMS price) + visible in activity");
+    println!(
+        "  ✅ atomic resale + 20% royalty enforced by consensus (PMS price) + visible in activity"
+    );
     Ok(())
 }
 
@@ -7225,9 +6726,19 @@ async fn test_market_settle_royalty_custom_token_price() -> Result<()> {
     anyhow::ensure!(st.is_success(), "class failed: {st} {body}");
 
     // Mint the item to seller; mint 1000 usdx to buyer; faucet buyer PMS for gas.
-    let (st, _b) = sandbox.admin_post("/admin/sft/mint", json!({ "asset_id": "art:print", "to": seller_addr, "amount": "1" })).await;
+    let (st, _b) = sandbox
+        .admin_post(
+            "/admin/sft/mint",
+            json!({ "asset_id": "art:print", "to": seller_addr, "amount": "1" }),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "sft mint failed");
-    let (st, _b) = sandbox.admin_post("/admin/tokens/mint", json!({ "asset_id": "usdx", "to": buyer_addr, "amount": "1000" })).await;
+    let (st, _b) = sandbox
+        .admin_post(
+            "/admin/tokens/mint",
+            json!({ "asset_id": "usdx", "to": buyer_addr, "amount": "1000" }),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "usdx mint failed");
     sandbox.faucet_mint(None, &buyer_addr, "100").await?; // PMS for gas
     sleep(Duration::from_millis(200)).await;
@@ -7251,15 +6762,33 @@ async fn test_market_settle_royalty_custom_token_price() -> Result<()> {
     assert_eq!(body["net_to_seller"], "170");
     sleep(Duration::from_millis(200)).await;
 
-    let buyer_item = sandbox.get_asset_balance("main", &buyer_addr, Some("art:print")).await?;
-    let creator_usdx = sandbox.get_asset_balance("main", &creator_addr, Some("usdx")).await?;
-    let seller_usdx = sandbox.get_asset_balance("main", &seller_addr, Some("usdx")).await?;
-    let buyer_usdx = sandbox.get_asset_balance("main", &buyer_addr, Some("usdx")).await?;
-    println!("  AFTER: buyer_item={buyer_item}, creator_usdx(royalty)={creator_usdx}, seller_usdx(net)={seller_usdx}, buyer_usdx={buyer_usdx}");
+    let buyer_item = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("art:print"))
+        .await?;
+    let creator_usdx = sandbox
+        .get_asset_balance("main", &creator_addr, Some("usdx"))
+        .await?;
+    let seller_usdx = sandbox
+        .get_asset_balance("main", &seller_addr, Some("usdx"))
+        .await?;
+    let buyer_usdx = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("usdx"))
+        .await?;
+    println!(
+        "  AFTER: buyer_item={buyer_item}, creator_usdx(royalty)={creator_usdx}, seller_usdx(net)={seller_usdx}, buyer_usdx={buyer_usdx}"
+    );
     assert_eq!(buyer_item, Decimal::from(1), "buyer owns the print");
-    assert_eq!(creator_usdx, Decimal::from(30), "creator got 30 usdx royalty (NOT PMS)");
+    assert_eq!(
+        creator_usdx,
+        Decimal::from(30),
+        "creator got 30 usdx royalty (NOT PMS)"
+    );
     assert_eq!(seller_usdx, Decimal::from(170), "seller got 170 usdx net");
-    assert_eq!(buyer_usdx, Decimal::from(800), "buyer paid 200 usdx (1000-200)");
+    assert_eq!(
+        buyer_usdx,
+        Decimal::from(800),
+        "buyer paid 200 usdx (1000-200)"
+    );
     println!("  ✅ royalty prélevée dans le token de PAIEMENT custom (usdx), consensus-enforced");
     Ok(())
 }
@@ -7282,13 +6811,21 @@ async fn test_market_settle_rejects_tampered_royalty() -> Result<()> {
 
     // Class with 20% royalty; mint item to seller; faucet buyer PMS.
     let (st, _b) = sandbox
-        .admin_post("/admin/sft/classes", json!({
-            "collection_id": "studio", "class_id": "ticket", "name": "Ticket", "decimals": 0,
-            "max_supply": "10", "royalty_bps": 2000, "royalty_beneficiary": creator_addr,
-        }))
+        .admin_post(
+            "/admin/sft/classes",
+            json!({
+                "collection_id": "studio", "class_id": "ticket", "name": "Ticket", "decimals": 0,
+                "max_supply": "10", "royalty_bps": 2000, "royalty_beneficiary": creator_addr,
+            }),
+        )
         .await;
     anyhow::ensure!(st.is_success(), "class failed");
-    let (st, _b) = sandbox.admin_post("/admin/sft/mint", json!({ "asset_id": "studio:ticket", "to": seller_addr, "amount": "1" })).await;
+    let (st, _b) = sandbox
+        .admin_post(
+            "/admin/sft/mint",
+            json!({ "asset_id": "studio:ticket", "to": seller_addr, "amount": "1" }),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "mint failed");
     sandbox.faucet_mint(None, &buyer_addr, "1000").await?;
     sleep(Duration::from_millis(200)).await;
@@ -7317,7 +6854,11 @@ async fn test_market_settle_rejects_tampered_royalty() -> Result<()> {
         TxOutput::new(seller_addr.clone(), "90", None),  // TAMPERED net (should be 80)
     ];
     if buyer_change > Decimal::ZERO {
-        outputs.push(TxOutput::new(buyer_addr.clone(), buyer_change.to_string(), None));
+        outputs.push(TxOutput::new(
+            buyer_addr.clone(),
+            buyer_change.to_string(),
+            None,
+        ));
     }
     let unsigned = Transaction {
         inputs: vec![TxInput { out: item_oid }, TxInput { out: pms_oid }],
@@ -7325,7 +6866,9 @@ async fn test_market_settle_rejects_tampered_royalty() -> Result<()> {
         fee: "0".to_string(),
         unlocks: vec![],
     };
-    let msg = unsigned.signing_message(&sandbox.network_id).expect("signing_message");
+    let msg = unsigned
+        .signing_message(&sandbox.network_id)
+        .expect("signing_message");
     let seller_sig = seller.sign(&msg).expect("seller sign");
     let buyer_sig = buyer.sign(&msg).expect("buyer sign");
     let signed = Transaction {
@@ -7369,7 +6912,10 @@ async fn test_market_settle_rejects_tampered_royalty() -> Result<()> {
     println!("  SUBMIT tampered settlement → {st} — reason: {reason:?}");
 
     // Must be rejected, and for the RIGHT reason (settlement/royalty shape).
-    assert!(!st.is_success(), "tampered settlement must NOT be accepted (got {st})");
+    assert!(
+        !st.is_success(),
+        "tampered settlement must NOT be accepted (got {st})"
+    );
     let low = reason.to_lowercase();
     assert!(
         low.contains("settlement"),
@@ -7396,13 +6942,31 @@ async fn test_market_settle_rejects_tampered_royalty() -> Result<()> {
 
     // And the state must be unchanged: buyer got no ticket, creator got nothing.
     sleep(Duration::from_millis(150)).await;
-    let buyer_item = sandbox.get_asset_balance("main", &buyer_addr, Some("studio:ticket")).await?;
+    let buyer_item = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("studio:ticket"))
+        .await?;
     let creator_pms = sandbox.get_balance("main", &creator_addr).await?;
-    let seller_item = sandbox.get_asset_balance("main", &seller_addr, Some("studio:ticket")).await?;
-    println!("  STATE UNCHANGED: buyer_item={buyer_item}, creator_pms={creator_pms}, seller_item={seller_item}");
-    assert_eq!(buyer_item, Decimal::ZERO, "buyer must NOT have received the item");
-    assert_eq!(creator_pms, Decimal::ZERO, "creator must NOT have been paid");
-    assert_eq!(seller_item, Decimal::from(1), "seller must still own the item");
+    let seller_item = sandbox
+        .get_asset_balance("main", &seller_addr, Some("studio:ticket"))
+        .await?;
+    println!(
+        "  STATE UNCHANGED: buyer_item={buyer_item}, creator_pms={creator_pms}, seller_item={seller_item}"
+    );
+    assert_eq!(
+        buyer_item,
+        Decimal::ZERO,
+        "buyer must NOT have received the item"
+    );
+    assert_eq!(
+        creator_pms,
+        Decimal::ZERO,
+        "creator must NOT have been paid"
+    );
+    assert_eq!(
+        seller_item,
+        Decimal::from(1),
+        "seller must still own the item"
+    );
     println!("  ✅ tampered royalty settlement REJECTED by consensus; state intact");
     Ok(())
 }
@@ -7424,13 +6988,21 @@ async fn test_royalty_beneficiary_change_after_mint() -> Result<()> {
 
     // Classe royalty 20% → créateur A ; 2 exemplaires au vendeur.
     let (st, _b) = sandbox
-        .admin_post("/admin/sft/classes", json!({
-            "collection_id":"studio","class_id":"pass","name":"Season Pass","decimals":0,
-            "max_supply":"10","royalty_bps":2000,"royalty_beneficiary":creator_a_addr,
-        }))
+        .admin_post(
+            "/admin/sft/classes",
+            json!({
+                "collection_id":"studio","class_id":"pass","name":"Season Pass","decimals":0,
+                "max_supply":"10","royalty_bps":2000,"royalty_beneficiary":creator_a_addr,
+            }),
+        )
         .await;
     anyhow::ensure!(st.is_success(), "class create failed");
-    let (st, _b) = sandbox.admin_post("/admin/sft/mint", json!({"asset_id":"studio:pass","to":seller_addr,"amount":"2"})).await;
+    let (st, _b) = sandbox
+        .admin_post(
+            "/admin/sft/mint",
+            json!({"asset_id":"studio:pass","to":seller_addr,"amount":"2"}),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "mint failed");
     sandbox.faucet_mint(None, &buyer_addr, "1000").await?;
     sleep(Duration::from_millis(200)).await;
@@ -7442,35 +7014,52 @@ async fn test_royalty_beneficiary_change_after_mint() -> Result<()> {
             "asset_sold":"studio:pass","quantity":"1","price":"100",
         }))
         .await;
-    println!("  settle #1 → {st} — beneficiary={:?}", b1["royalty_beneficiary"]);
+    println!(
+        "  settle #1 → {st} — beneficiary={:?}",
+        b1["royalty_beneficiary"]
+    );
     anyhow::ensure!(st.is_success(), "settle 1 failed: {b1}");
-    assert_eq!(b1["royalty_beneficiary"].as_str(), Some(creator_a_addr.as_str()));
+    assert_eq!(
+        b1["royalty_beneficiary"].as_str(),
+        Some(creator_a_addr.as_str())
+    );
     sleep(Duration::from_millis(200)).await;
 
     // Redirection du bénéficiaire vers le créateur B — AUTORISÉE PAR LA
     // CO-SIGNATURE du bénéficiaire courant (créateur A). Custodial : on passe la
     // clé de A ; le serveur vérifie que A EST le bénéficiaire courant, signe.
     let (st, upd) = sandbox
-        .post(None, "/v1/royalty/update", json!({
-            "asset_id":"studio:pass",
-            "royalty_beneficiary":creator_b_addr,
-            "authorizer_private_key_b64": creator_a.private_key_b64,
-        }))
+        .post(
+            None,
+            "/v1/royalty/update",
+            json!({
+                "asset_id":"studio:pass",
+                "royalty_beneficiary":creator_b_addr,
+                "authorizer_private_key_b64": creator_a.private_key_b64,
+            }),
+        )
         .await;
     println!("  ROYALTY UPDATE (signé par A) → {st} — {upd:?}");
     anyhow::ensure!(st.is_success(), "royalty update failed: {upd}");
-    assert_eq!(upd["royalty_beneficiary"].as_str(), Some(creator_b_addr.as_str()));
+    assert_eq!(
+        upd["royalty_beneficiary"].as_str(),
+        Some(creator_b_addr.as_str())
+    );
     assert_eq!(upd["royalty_bps"].as_u64(), Some(2000), "taux inchangé");
     sleep(Duration::from_millis(200)).await;
 
     // Après le handoff A→B, le créateur A n'est PLUS le bénéficiaire courant :
     // sa clé ne peut plus autoriser un changement (403 au pré-check endpoint).
     let (st_a, _r) = sandbox
-        .post(None, "/v1/royalty/update", json!({
-            "asset_id":"studio:pass",
-            "royalty_beneficiary":creator_a_addr,
-            "authorizer_private_key_b64": creator_a.private_key_b64,
-        }))
+        .post(
+            None,
+            "/v1/royalty/update",
+            json!({
+                "asset_id":"studio:pass",
+                "royalty_beneficiary":creator_a_addr,
+                "authorizer_private_key_b64": creator_a.private_key_b64,
+            }),
+        )
         .await;
     println!("  A tente de reprendre la royalty → {st_a} (attendu 403)");
     assert_eq!(st_a.as_u16(), 403, "A n'est plus le bénéficiaire courant");
@@ -7483,27 +7072,56 @@ async fn test_royalty_beneficiary_change_after_mint() -> Result<()> {
             "asset_sold":"studio:pass","quantity":"1","price":"100",
         }))
         .await;
-    println!("  settle #2 → {st} — beneficiary={:?}", b2["royalty_beneficiary"]);
+    println!(
+        "  settle #2 → {st} — beneficiary={:?}",
+        b2["royalty_beneficiary"]
+    );
     anyhow::ensure!(st.is_success(), "settle 2 failed: {b2}");
-    assert_eq!(b2["royalty_beneficiary"].as_str(), Some(creator_b_addr.as_str()), "settle #2 paie le créateur B");
+    assert_eq!(
+        b2["royalty_beneficiary"].as_str(),
+        Some(creator_b_addr.as_str()),
+        "settle #2 paie le créateur B"
+    );
     sleep(Duration::from_millis(200)).await;
 
     let a = sandbox.get_balance("main", &creator_a_addr).await?;
     let b = sandbox.get_balance("main", &creator_b_addr).await?;
     let s = sandbox.get_balance("main", &seller_addr).await?;
-    let buyer_tickets = sandbox.get_asset_balance("main", &buyer_addr, Some("studio:pass")).await?;
+    let buyer_tickets = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("studio:pass"))
+        .await?;
     println!("  creatorA(old)={a} creatorB(new)={b} seller={s} buyer_passes={buyer_tickets}");
-    assert_eq!(a, Decimal::from(20), "créateur A : royalty de la vente #1 seulement");
-    assert_eq!(b, Decimal::from(20), "créateur B : royalty de la vente #2 (post-changement)");
+    assert_eq!(
+        a,
+        Decimal::from(20),
+        "créateur A : royalty de la vente #1 seulement"
+    );
+    assert_eq!(
+        b,
+        Decimal::from(20),
+        "créateur B : royalty de la vente #2 (post-changement)"
+    );
     assert_eq!(s, Decimal::from(160), "vendeur : 80 + 80");
-    assert_eq!(buyer_tickets, Decimal::from(2), "acheteur possède les 2 pass");
+    assert_eq!(
+        buyer_tickets,
+        Decimal::from(2),
+        "acheteur possède les 2 pass"
+    );
 
     let b_acts = sandbox.activity_types(&creator_b_addr).await?;
     println!("  creatorB activity = {b_acts:?}");
-    assert!(b_acts.iter().any(|t| t == "royalty_updated"), "créateur B voit royalty_updated");
-    assert!(b_acts.iter().any(|t| t == "royalty_received"), "créateur B voit royalty_received");
+    assert!(
+        b_acts.iter().any(|t| t == "royalty_updated"),
+        "créateur B voit royalty_updated"
+    );
+    assert!(
+        b_acts.iter().any(|t| t == "royalty_received"),
+        "créateur B voit royalty_received"
+    );
 
-    println!("  ✅ bénéficiaire redirigé APRÈS mint ; les ventes futures paient le nouveau bénéficiaire");
+    println!(
+        "  ✅ bénéficiaire redirigé APRÈS mint ; les ventes futures paient le nouveau bénéficiaire"
+    );
     Ok(())
 }
 
@@ -7522,10 +7140,13 @@ async fn test_royalty_change_rejected_without_beneficiary_signature() -> Result<
 
     // Classe royalty 20% → créateur (bénéficiaire courant).
     let (st, _b) = sandbox
-        .admin_post("/admin/sft/classes", json!({
-            "collection_id":"secure","class_id":"art","name":"Art","decimals":0,
-            "max_supply":"5","royalty_bps":2000,"royalty_beneficiary":creator_addr,
-        }))
+        .admin_post(
+            "/admin/sft/classes",
+            json!({
+                "collection_id":"secure","class_id":"art","name":"Art","decimals":0,
+                "max_supply":"5","royalty_bps":2000,"royalty_beneficiary":creator_addr,
+            }),
+        )
         .await;
     anyhow::ensure!(st.is_success(), "class create failed");
     sleep(Duration::from_millis(150)).await;
@@ -7535,7 +7156,11 @@ async fn test_royalty_change_rejected_without_beneficiary_signature() -> Result<
     //     forgé par le COORDINATEUR (admin_wallet). Le consensus doit rejeter car
     //     l'attaquant n'est pas le bénéficiaire courant.
     let msg = pms_types::royalty_update_signing_message(
-        &sandbox.network_id, "secure:art", Some(2000), Some(&attacker_addr), 0,
+        &sandbox.network_id,
+        "secure:art",
+        Some(2000),
+        Some(&attacker_addr),
+        0,
     );
     let sig = attacker.sign(&msg).expect("attacker sign");
     let payload = PlainPayload::RoyaltyUpdate {
@@ -7547,20 +7172,41 @@ async fn test_royalty_change_rejected_without_beneficiary_signature() -> Result<
     };
     let parents = sandbox.tips().await?;
     let wb = forge_signed_wire_block_for_test(
-        parents, &sandbox.wire_meta, &sandbox.admin_wallet, 0,
+        parents,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet,
+        0,
         Some(PayloadEnvelope::Plain(payload)),
     );
-    let resp = sandbox.client.post(format!("{}/submit/block", sandbox.base_url)).json(&wb).send().await.expect("submit");
+    let resp = sandbox
+        .client
+        .post(format!("{}/submit/block", sandbox.base_url))
+        .json(&wb)
+        .send()
+        .await
+        .expect("submit");
     let code = resp.status();
     let reason = resp.text().await.unwrap_or_default();
     println!("  attaquant signe pour lui-même → {code} — {reason:?}");
-    assert!(!code.is_success(), "un tiers ne peut pas rediriger la royalty (got {code})");
-    assert!(reason.to_lowercase().contains("current royalty beneficiary"), "raison: {reason:?}");
+    assert!(
+        !code.is_success(),
+        "un tiers ne peut pas rediriger la royalty (got {code})"
+    );
+    assert!(
+        reason
+            .to_lowercase()
+            .contains("current royalty beneficiary"),
+        "raison: {reason:?}"
+    );
 
     // (2) TAMPER : le VRAI bénéficiaire signe pour X, mais le payload déclare Y.
     //     La signature ne colle pas à la politique déclarée → rejet.
     let msg_x = pms_types::royalty_update_signing_message(
-        &sandbox.network_id, "secure:art", Some(2000), Some(&attacker_addr), 0,
+        &sandbox.network_id,
+        "secure:art",
+        Some(2000),
+        Some(&attacker_addr),
+        0,
     );
     let sig_creator_over_x = creator.sign(&msg_x).expect("creator sign");
     let other = Wallet::generate().get_address("8e");
@@ -7573,21 +7219,51 @@ async fn test_royalty_change_rejected_without_beneficiary_signature() -> Result<
     };
     let parents = sandbox.tips().await?;
     let wb2 = forge_signed_wire_block_for_test(
-        parents, &sandbox.wire_meta, &sandbox.admin_wallet, 0,
+        parents,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet,
+        0,
         Some(PayloadEnvelope::Plain(tampered)),
     );
-    let resp2 = sandbox.client.post(format!("{}/submit/block", sandbox.base_url)).json(&wb2).send().await.expect("submit");
+    let resp2 = sandbox
+        .client
+        .post(format!("{}/submit/block", sandbox.base_url))
+        .json(&wb2)
+        .send()
+        .await
+        .expect("submit");
     let code2 = resp2.status();
     let reason2 = resp2.text().await.unwrap_or_default();
     println!("  sig du créateur sur une AUTRE politique → {code2} — {reason2:?}");
-    assert!(!code2.is_success(), "signature/policy mismatch doit être rejeté");
-    assert!(reason2.to_lowercase().contains("invalid authorization signature"), "raison: {reason2:?}");
+    assert!(
+        !code2.is_success(),
+        "signature/policy mismatch doit être rejeté"
+    );
+    assert!(
+        reason2
+            .to_lowercase()
+            .contains("invalid authorization signature"),
+        "raison: {reason2:?}"
+    );
 
     // (3) State intact : la royalty pointe toujours vers le créateur.
-    let (st, cls) = sandbox.post(None, "/v1/royalty/prepare", json!({"asset_id":"secure:art"})).await;
+    let (st, cls) = sandbox
+        .post(
+            None,
+            "/v1/royalty/prepare",
+            json!({"asset_id":"secure:art"}),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "prepare failed");
-    println!("  bénéficiaire courant inchangé = {:?}", cls["current_beneficiary"]);
-    assert_eq!(cls["current_beneficiary"].as_str(), Some(creator_addr.as_str()), "royalty intacte");
+    println!(
+        "  bénéficiaire courant inchangé = {:?}",
+        cls["current_beneficiary"]
+    );
+    assert_eq!(
+        cls["current_beneficiary"].as_str(),
+        Some(creator_addr.as_str()),
+        "royalty intacte"
+    );
 
     println!("  ✅ aucun changement de royalty sans la signature du bénéficiaire courant");
     Ok(())
@@ -7607,24 +7283,37 @@ async fn test_royalty_change_signature_not_replayable() -> Result<()> {
 
     // Classe royalty 20% → A (version 0).
     let (st, _x) = sandbox
-        .admin_post("/admin/sft/classes", json!({
-            "collection_id":"replay","class_id":"pass","name":"Pass","decimals":0,
-            "max_supply":"3","royalty_bps":2000,"royalty_beneficiary":a_addr,
-        }))
+        .admin_post(
+            "/admin/sft/classes",
+            json!({
+                "collection_id":"replay","class_id":"pass","name":"Pass","decimals":0,
+                "max_supply":"3","royalty_bps":2000,"royalty_beneficiary":a_addr,
+            }),
+        )
         .await;
     anyhow::ensure!(st.is_success(), "class create failed");
     sleep(Duration::from_millis(150)).await;
 
     // A signe pour rediriger vers B, sur la VERSION 0. On CAPTURE cette signature.
-    let msg_v0 = pms_types::royalty_update_signing_message(&net, "replay:pass", Some(2000), Some(&b_addr), 0);
+    let msg_v0 = pms_types::royalty_update_signing_message(
+        &net,
+        "replay:pass",
+        Some(2000),
+        Some(&b_addr),
+        0,
+    );
     let a_sig_v0 = a.sign(&msg_v0).expect("A sign v0");
 
     // Appliquée (voie pré-signée) → bénéficiaire = B, version 1.
     let (st, r1) = sandbox
-        .post(None, "/v1/royalty/update", json!({
-            "asset_id":"replay:pass","royalty_beneficiary":b_addr,
-            "auth_pubkey_hex": a.public_key_hex, "auth_signature_b64": a_sig_v0,
-        }))
+        .post(
+            None,
+            "/v1/royalty/update",
+            json!({
+                "asset_id":"replay:pass","royalty_beneficiary":b_addr,
+                "auth_pubkey_hex": a.public_key_hex, "auth_signature_b64": a_sig_v0,
+            }),
+        )
         .await;
     println!("  A→B (sig v0) → {st} {r1:?}");
     anyhow::ensure!(st.is_success(), "A→B failed: {r1}");
@@ -7632,10 +7321,14 @@ async fn test_royalty_change_signature_not_replayable() -> Result<()> {
 
     // B redonne à A (custodial, version 1) → bénéficiaire = A, version 2.
     let (st, _r2) = sandbox
-        .post(None, "/v1/royalty/update", json!({
-            "asset_id":"replay:pass","royalty_beneficiary":a_addr,
-            "authorizer_private_key_b64": b.private_key_b64,
-        }))
+        .post(
+            None,
+            "/v1/royalty/update",
+            json!({
+                "asset_id":"replay:pass","royalty_beneficiary":a_addr,
+                "authorizer_private_key_b64": b.private_key_b64,
+            }),
+        )
         .await;
     anyhow::ensure!(st.is_success(), "B→A failed");
     sleep(Duration::from_millis(150)).await;
@@ -7644,10 +7337,14 @@ async fn test_royalty_change_signature_not_replayable() -> Result<()> {
     // Sans version : ça repasserait (A est courant, sig valide) = hijack. AVEC la
     // version monotone (courante = 2), le message diffère → signature invalide.
     let (st, rr) = sandbox
-        .post(None, "/v1/royalty/update", json!({
-            "asset_id":"replay:pass","royalty_beneficiary":b_addr,
-            "auth_pubkey_hex": a.public_key_hex, "auth_signature_b64": a_sig_v0,
-        }))
+        .post(
+            None,
+            "/v1/royalty/update",
+            json!({
+                "asset_id":"replay:pass","royalty_beneficiary":b_addr,
+                "auth_pubkey_hex": a.public_key_hex, "auth_signature_b64": a_sig_v0,
+            }),
+        )
         .await;
     println!("  REJEU de la sig v0 (A courant, version=2) → {st} {rr:?}");
     // Le consensus refuse la signature rejouée (la version a avancé → message
@@ -7655,7 +7352,11 @@ async fn test_royalty_change_signature_not_replayable() -> Result<()> {
     // ApiError::Conflict (code stable 3070, status 409) — les clients SDK
     // branchent sur le CODE, pas sur le message. Le fait que l'état soit
     // inchangé (asserté plus bas) prouve que le rejeu n'a eu AUCUN effet.
-    assert_eq!(st.as_u16(), 409, "rejet consensus = 409 Conflict (got {st})");
+    assert_eq!(
+        st.as_u16(),
+        409,
+        "rejet consensus = 409 Conflict (got {st})"
+    );
     assert_eq!(
         rr["code"].as_u64(),
         Some(3070),
@@ -7663,11 +7364,28 @@ async fn test_royalty_change_signature_not_replayable() -> Result<()> {
     );
 
     // Bénéficiaire courant toujours A (le rejeu n'a rien changé).
-    let (st, cls) = sandbox.post(None, "/v1/royalty/prepare", json!({"asset_id":"replay:pass"})).await;
+    let (st, cls) = sandbox
+        .post(
+            None,
+            "/v1/royalty/prepare",
+            json!({"asset_id":"replay:pass"}),
+        )
+        .await;
     anyhow::ensure!(st.is_success(), "prepare failed");
-    println!("  bénéficiaire courant = {:?}, version = {:?}", cls["current_beneficiary"], cls["current_royalty_version"]);
-    assert_eq!(cls["current_beneficiary"].as_str(), Some(a_addr.as_str()), "toujours A");
-    assert_eq!(cls["current_royalty_version"].as_u64(), Some(2), "version = 2 (2 changements)");
+    println!(
+        "  bénéficiaire courant = {:?}, version = {:?}",
+        cls["current_beneficiary"], cls["current_royalty_version"]
+    );
+    assert_eq!(
+        cls["current_beneficiary"].as_str(),
+        Some(a_addr.as_str()),
+        "toujours A"
+    );
+    assert_eq!(
+        cls["current_royalty_version"].as_u64(),
+        Some(2),
+        "version = 2 (2 changements)"
+    );
 
     println!("  ✅ signature d'autorisation à usage unique (version monotone) — pas de replay");
     Ok(())
@@ -7720,8 +7438,16 @@ async fn test_custodial_provisioning_end_to_end() -> Result<()> {
             }),
         )
         .await;
-    println!("   [1] create SFT class (custodial, no admin) → {} {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "custodial create failed: {} — {}", status, body);
+    println!(
+        "   [1] create SFT class (custodial, no admin) → {} {:?}",
+        status, body
+    );
+    anyhow::ensure!(
+        status.is_success(),
+        "custodial create failed: {} — {}",
+        status,
+        body
+    );
     // mint_authority == adresse dérivée de la clé créateur (jamais fournie en clair).
     assert_eq!(
         body["mint_authority"].as_str(),
@@ -7743,13 +7469,22 @@ async fn test_custodial_provisioning_end_to_end() -> Result<()> {
         )
         .await;
     println!("   [2] custodial mint 5 → seller → {} {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "custodial mint failed: {} — {}", status, body);
+    anyhow::ensure!(
+        status.is_success(),
+        "custodial mint failed: {} — {}",
+        status,
+        body
+    );
     sleep(Duration::from_millis(400)).await;
     let seller_tickets = sandbox
         .get_asset_balance("main", &seller_addr, Some("studio:ticket"))
         .await?;
     println!("   seller tickets after mint = {}", seller_tickets);
-    assert_eq!(seller_tickets, Decimal::from(5), "seller must hold 5 minted tickets");
+    assert_eq!(
+        seller_tickets,
+        Decimal::from(5),
+        "seller must hold 5 minted tickets"
+    );
 
     // ── 2b. AUTORITÉ : une MAUVAISE clé (acheteur) ne peut PAS minter → 403 ──
     let (status, body) = sandbox
@@ -7785,8 +7520,16 @@ async fn test_custodial_provisioning_end_to_end() -> Result<()> {
             }),
         )
         .await;
-    println!("   [3] transfer 2 tickets seller→buyer → {} {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "SFT transfer failed: {} — {}", status, body);
+    println!(
+        "   [3] transfer 2 tickets seller→buyer → {} {:?}",
+        status, body
+    );
+    anyhow::ensure!(
+        status.is_success(),
+        "SFT transfer failed: {} — {}",
+        status,
+        body
+    );
     sleep(Duration::from_millis(400)).await;
 
     // ── 4. MARKETSETTLE : vendeur vend 1 ticket à l'acheteur pour 100 PMS ──
@@ -7804,8 +7547,16 @@ async fn test_custodial_provisioning_end_to_end() -> Result<()> {
             }),
         )
         .await;
-    println!("   [4] marketSettle 1 ticket @100 PMS → {} {:?}", status, body);
-    anyhow::ensure!(status.is_success(), "marketSettle failed: {} — {}", status, body);
+    println!(
+        "   [4] marketSettle 1 ticket @100 PMS → {} {:?}",
+        status, body
+    );
+    anyhow::ensure!(
+        status.is_success(),
+        "marketSettle failed: {} — {}",
+        status,
+        body
+    );
     assert_eq!(body["royalty"].as_str(), Some("10"), "royalty = 10% of 100");
     assert_eq!(
         body["royalty_beneficiary"].as_str(),
@@ -7823,13 +7574,23 @@ async fn test_custodial_provisioning_end_to_end() -> Result<()> {
         "   buyer tickets = {} (2 transferred + 1 bought), creator PMS (royalty) = {}",
         buyer_tickets, creator_pms
     );
-    assert_eq!(buyer_tickets, Decimal::from(3), "buyer holds 2 (transfer) + 1 (settle) = 3 tickets");
+    assert_eq!(
+        buyer_tickets,
+        Decimal::from(3),
+        "buyer holds 2 (transfer) + 1 (settle) = 3 tickets"
+    );
     // Le créateur n'a JAMAIS été fauceté en PMS → son solde PMS == exactement la
     // royalty encaissée au settlement (10). Prouve l'enforcement consensus de la
     // royalty sur un asset créé+minté PAR SA SEULE CLÉ, sans admin.
-    assert_eq!(creator_pms, Decimal::from(10), "creator received exactly the 10 PMS royalty");
+    assert_eq!(
+        creator_pms,
+        Decimal::from(10),
+        "creator received exactly the 10 PMS royalty"
+    );
 
-    println!("  ✅ provisionnement custodial e2e : create+mint (clé créateur) → transfert → settle royalty, ZÉRO token admin");
+    println!(
+        "  ✅ provisionnement custodial e2e : create+mint (clé créateur) → transfert → settle royalty, ZÉRO token admin"
+    );
     Ok(())
 }
 
@@ -7855,7 +7616,9 @@ async fn test_send_simple_recovers_hex_minted_funds() -> Result<()> {
     let seller_bech32 = seller.get_address("8e"); // forme canonique nœud
     let recipient_bech32 = recipient.get_address("8e");
 
-    println!("\n=== [REGRESSION #1a / SEND-SIMPLE] fonds mintés en pubkey-hex, dépensés via bech32m ===");
+    println!(
+        "\n=== [REGRESSION #1a / SEND-SIMPLE] fonds mintés en pubkey-hex, dépensés via bech32m ==="
+    );
     println!(
         "  seller_hex={}… seller_bech32={}…",
         &seller_hex[..14],
@@ -7871,8 +7634,16 @@ async fn test_send_simple_recovers_hex_minted_funds() -> Result<()> {
     let bal_hex = sandbox.get_balance("main", &seller_hex).await?;
     let bal_bech32 = sandbox.get_balance("main", &seller_bech32).await?;
     println!("  PIÈGE: solde(hex)={bal_hex}  solde(bech32m)={bal_bech32}");
-    assert_eq!(bal_hex, Decimal::from(1000), "les fonds sont indexés sous la pubkey hex");
-    assert_eq!(bal_bech32, Decimal::ZERO, "invisibles à la forme bech32m canonique (le piège)");
+    assert_eq!(
+        bal_hex,
+        Decimal::from(1000),
+        "les fonds sont indexés sous la pubkey hex"
+    );
+    assert_eq!(
+        bal_bech32,
+        Decimal::ZERO,
+        "invisibles à la forme bech32m canonique (le piège)"
+    );
 
     // 3) Récupération : send-simple dérive le bech32m du seller mais DOIT
     //    désormais trouver les UTXOs hex via select_utxos_multi.
@@ -7891,15 +7662,25 @@ async fn test_send_simple_recovers_hex_minted_funds() -> Result<()> {
         "  APRÈS: recipient={recipient_bal}, seller_hex={seller_hex_after}, seller_bech32(change)={seller_bech32_after}"
     );
 
-    assert_eq!(recipient_bal, Decimal::from(100), "le destinataire a reçu exactement 100 PMS");
-    assert_eq!(seller_hex_after, Decimal::ZERO, "l'UTXO hex de 1000 a été consommé en input");
+    assert_eq!(
+        recipient_bal,
+        Decimal::from(100),
+        "le destinataire a reçu exactement 100 PMS"
+    );
+    assert_eq!(
+        seller_hex_after,
+        Decimal::ZERO,
+        "l'UTXO hex de 1000 a été consommé en input"
+    );
     assert_eq!(
         seller_bech32_after,
         Decimal::from(1000) - Decimal::from(100) - fee,
         "le change (1000 - 100 - fee) revient au seller sous sa forme canonique"
     );
 
-    println!("  ✅ fonds mintés en pubkey-hex récupérés et dépensés via un chemin qui dérive le bech32m");
+    println!(
+        "  ✅ fonds mintés en pubkey-hex récupérés et dépensés via un chemin qui dérive le bech32m"
+    );
     Ok(())
 }
 
@@ -7922,7 +7703,11 @@ async fn test_market_settle_recovers_hex_minted_item() -> Result<()> {
     let buyer_bech32 = buyer.get_address("8e");
 
     println!("\n=== [REGRESSION #1a / MARKET SETTLE] item minté en pubkey-hex ===");
-    println!("  seller_hex={}… buyer_bech32={}…", &seller_hex[..14], &buyer_bech32[..14]);
+    println!(
+        "  seller_hex={}… buyer_bech32={}…",
+        &seller_hex[..14],
+        &buyer_bech32[..14]
+    );
 
     // Classe SFT sans royalty, plafond 5.
     let (st, body) = sandbox
@@ -7948,11 +7733,23 @@ async fn test_market_settle_recovers_hex_minted_item() -> Result<()> {
     sleep(Duration::from_millis(200)).await;
 
     // Précondition du piège : item sous hex = 1, sous bech32m = 0.
-    let item_hex = sandbox.get_asset_balance("main", &seller_hex, Some("studio:pass")).await?;
-    let item_bech32 = sandbox.get_asset_balance("main", &seller_bech32, Some("studio:pass")).await?;
+    let item_hex = sandbox
+        .get_asset_balance("main", &seller_hex, Some("studio:pass"))
+        .await?;
+    let item_bech32 = sandbox
+        .get_asset_balance("main", &seller_bech32, Some("studio:pass"))
+        .await?;
     println!("  PIÈGE: item(hex)={item_hex}  item(bech32m)={item_bech32}");
-    assert_eq!(item_hex, Decimal::from(1), "l'item est indexé sous la pubkey hex");
-    assert_eq!(item_bech32, Decimal::ZERO, "invisible à la forme bech32m (le piège → 3001)");
+    assert_eq!(
+        item_hex,
+        Decimal::from(1),
+        "l'item est indexé sous la pubkey hex"
+    );
+    assert_eq!(
+        item_bech32,
+        Decimal::ZERO,
+        "invisible à la forme bech32m (le piège → 3001)"
+    );
 
     // Settle : revente atomique 100 PMS, aucune royalty.
     let (st, body) = sandbox
@@ -7967,23 +7764,47 @@ async fn test_market_settle_recovers_hex_minted_item() -> Result<()> {
         )
         .await;
     println!("  SETTLE → {st} — {body:?}");
-    anyhow::ensure!(st.is_success(), "settle DOIT réussir après le fix (avant: 3001): {st} {body}");
+    anyhow::ensure!(
+        st.is_success(),
+        "settle DOIT réussir après le fix (avant: 3001): {st} {body}"
+    );
     assert_eq!(body["royalty"], "0", "aucune royalty configurée");
-    assert_eq!(body["net_to_seller"], "100", "vendeur net = prix (pas de royalty)");
+    assert_eq!(
+        body["net_to_seller"], "100",
+        "vendeur net = prix (pas de royalty)"
+    );
     sleep(Duration::from_millis(200)).await;
 
     // Comptabilité : l'acheteur détient l'item, le vendeur l'a cédé et a reçu 100 PMS.
-    let buyer_item = sandbox.get_asset_balance("main", &buyer_bech32, Some("studio:pass")).await?;
-    let seller_item_hex = sandbox.get_asset_balance("main", &seller_hex, Some("studio:pass")).await?;
-    let seller_item_bech32 = sandbox.get_asset_balance("main", &seller_bech32, Some("studio:pass")).await?;
+    let buyer_item = sandbox
+        .get_asset_balance("main", &buyer_bech32, Some("studio:pass"))
+        .await?;
+    let seller_item_hex = sandbox
+        .get_asset_balance("main", &seller_hex, Some("studio:pass"))
+        .await?;
+    let seller_item_bech32 = sandbox
+        .get_asset_balance("main", &seller_bech32, Some("studio:pass"))
+        .await?;
     let seller_pms = sandbox.get_balance("main", &seller_bech32).await?;
     println!(
         "  APRÈS: buyer_item={buyer_item}, seller_item(hex)={seller_item_hex}, seller_item(bech32)={seller_item_bech32}, seller_pms={seller_pms}"
     );
     assert_eq!(buyer_item, Decimal::from(1), "l'acheteur détient l'item");
-    assert_eq!(seller_item_hex, Decimal::ZERO, "l'item hex a été dépensé en input");
-    assert_eq!(seller_item_bech32, Decimal::ZERO, "aucun item résiduel côté vendeur");
-    assert_eq!(seller_pms, Decimal::from(100), "le vendeur a encaissé 100 PMS (net) sous sa forme canonique");
+    assert_eq!(
+        seller_item_hex,
+        Decimal::ZERO,
+        "l'item hex a été dépensé en input"
+    );
+    assert_eq!(
+        seller_item_bech32,
+        Decimal::ZERO,
+        "aucun item résiduel côté vendeur"
+    );
+    assert_eq!(
+        seller_pms,
+        Decimal::from(100),
+        "le vendeur a encaissé 100 PMS (net) sous sa forme canonique"
+    );
 
     println!("  ✅ item minté en pubkey-hex vendu via market/settle (piège #1 levé)");
     Ok(())
@@ -8008,7 +7829,11 @@ async fn test_mint_rejects_garbage_recipient() -> Result<()> {
             .admin_post("/admin/faucet", json!({ "to": bad, "amount": "10" }))
             .await;
         println!("  faucet to {bad:?} → {st} — {body:?}");
-        assert_eq!(st.as_u16(), 400, "garbage recipient {bad:?} doit être rejeté (400)");
+        assert_eq!(
+            st.as_u16(),
+            400,
+            "garbage recipient {bad:?} doit être rejeté (400)"
+        );
     }
 
     // 2) Bech32m corrompu (typo de checksum) → 400.
@@ -8020,14 +7845,24 @@ async fn test_mint_rejects_garbage_recipient() -> Result<()> {
         .admin_post("/admin/faucet", json!({ "to": typo, "amount": "10" }))
         .await;
     println!("  faucet to bech32m-typo {typo}… → {st} — {body:?}");
-    assert_eq!(st.as_u16(), 400, "bech32m à mauvais checksum doit être rejeté");
+    assert_eq!(
+        st.as_u16(),
+        400,
+        "bech32m à mauvais checksum doit être rejeté"
+    );
 
     // 3) Contrôle positif : la forme canonique bech32m passe.
     let (st, body) = sandbox
-        .admin_post("/admin/faucet", json!({ "to": good.get_address("8e"), "amount": "10" }))
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": good.get_address("8e"), "amount": "10" }),
+        )
         .await;
     println!("  faucet to canonical bech32m → {st} — {body:?}");
-    assert!(st.is_success(), "l'adresse canonique DOIT être acceptée: {st} {body}");
+    assert!(
+        st.is_success(),
+        "l'adresse canonique DOIT être acceptée: {st} {body}"
+    );
 
     println!("  ✅ garde-fou de rejet actif sur le chemin HTTP réel (mint/faucet)");
     Ok(())
@@ -8053,28 +7888,68 @@ async fn test_canonical_address_endpoint() -> Result<()> {
 
     // Voie b64.
     let (st, body) = sandbox
-        .post(None, "/v1/wallet/canonical-address", json!({ "private_key_b64": w.private_key_b64 }))
+        .post(
+            None,
+            "/v1/wallet/canonical-address",
+            json!({ "private_key_b64": w.private_key_b64 }),
+        )
         .await;
     println!("  b64 → {st} — {body:?}");
-    assert!(st.is_success(), "canonical-address (b64) failed: {st} {body}");
-    assert_eq!(body["address"].as_str(), Some(expected.as_str()), "adresse == get_address");
-    assert_eq!(body["public_key_hex"].as_str(), Some(w.public_key_hex.as_str()), "pubkey secp");
-    assert_eq!(body["x25519_pub_hex"].as_str(), Some(w.x25519_pub_hex.as_str()), "x25519 nœud");
+    assert!(
+        st.is_success(),
+        "canonical-address (b64) failed: {st} {body}"
+    );
+    assert_eq!(
+        body["address"].as_str(),
+        Some(expected.as_str()),
+        "adresse == get_address"
+    );
+    assert_eq!(
+        body["public_key_hex"].as_str(),
+        Some(w.public_key_hex.as_str()),
+        "pubkey secp"
+    );
+    assert_eq!(
+        body["x25519_pub_hex"].as_str(),
+        Some(w.x25519_pub_hex.as_str()),
+        "x25519 nœud"
+    );
     // AUCUN secret dans la réponse.
-    for secret in ["private_key_b64", "private_key_hex", "x25519_sk_hex", "mnemonic_words"] {
-        assert!(body.get(secret).is_none(), "la réponse ne doit PAS contenir {secret}: {body}");
+    for secret in [
+        "private_key_b64",
+        "private_key_hex",
+        "x25519_sk_hex",
+        "mnemonic_words",
+    ] {
+        assert!(
+            body.get(secret).is_none(),
+            "la réponse ne doit PAS contenir {secret}: {body}"
+        );
     }
 
     // Voie hex → même adresse.
     let (st, body_hex) = sandbox
-        .post(None, "/v1/wallet/canonical-address", json!({ "private_key_hex": priv_hex }))
+        .post(
+            None,
+            "/v1/wallet/canonical-address",
+            json!({ "private_key_hex": priv_hex }),
+        )
         .await;
     println!("  hex → {st} — {body_hex:?}");
-    assert!(st.is_success(), "canonical-address (hex) failed: {st} {body_hex}");
-    assert_eq!(body_hex["address"].as_str(), Some(expected.as_str()), "hex path → même adresse canonique");
+    assert!(
+        st.is_success(),
+        "canonical-address (hex) failed: {st} {body_hex}"
+    );
+    assert_eq!(
+        body_hex["address"].as_str(),
+        Some(expected.as_str()),
+        "hex path → même adresse canonique"
+    );
 
     // Sans clé → erreur (pas 2xx).
-    let (st, _b) = sandbox.post(None, "/v1/wallet/canonical-address", json!({})).await;
+    let (st, _b) = sandbox
+        .post(None, "/v1/wallet/canonical-address", json!({}))
+        .await;
     println!("  no-key → {st}");
     assert!(!st.is_success(), "l'absence de clé doit échouer");
 
@@ -8083,7 +7958,11 @@ async fn test_canonical_address_endpoint() -> Result<()> {
     sleep(Duration::from_millis(200)).await;
     let bal = sandbox.get_balance("main", &expected).await?;
     println!("  balance après faucet vers l'adresse canonique = {bal}");
-    assert_eq!(bal, Decimal::from(500), "les fonds mintés vers la forme canonique sont visibles/dépensables");
+    assert_eq!(
+        bal,
+        Decimal::from(500),
+        "les fonds mintés vers la forme canonique sont visibles/dépensables"
+    );
 
     println!("  ✅ endpoint canonical-address : adresse autoritaire, sans secret, dépensable");
     Ok(())
@@ -8110,29 +7989,3722 @@ async fn test_balance_unifies_address_forms() -> Result<()> {
     sleep(Duration::from_millis(200)).await;
 
     // Sans public_key_hex : chaque forme ne voit que sa part (l'asymétrie).
-    let (st, b_bech) = sandbox.post(None, "/v1/balance", json!({ "address": bech32 })).await;
-    let (st2, b_hex) = sandbox.post(None, "/v1/balance", json!({ "address": hex })).await;
-    println!("  sans pubkey: bech32m={:?} hex={:?}", b_bech["balance"], b_hex["balance"]);
+    let (st, b_bech) = sandbox
+        .post(None, "/v1/balance", json!({ "address": bech32 }))
+        .await;
+    let (st2, b_hex) = sandbox
+        .post(None, "/v1/balance", json!({ "address": hex }))
+        .await;
+    println!(
+        "  sans pubkey: bech32m={:?} hex={:?}",
+        b_bech["balance"], b_hex["balance"]
+    );
     anyhow::ensure!(st.is_success() && st2.is_success(), "balance query failed");
-    assert_eq!(b_bech["balance"].as_str(), Some("300"), "bech32m seul voit 300");
+    assert_eq!(
+        b_bech["balance"].as_str(),
+        Some("300"),
+        "bech32m seul voit 300"
+    );
     assert_eq!(b_hex["balance"].as_str(), Some("700"), "hex seul voit 700");
 
     // Avec public_key_hex, interrogé sur le bech32m canonique : union = 1000.
     let (st3, b_union) = sandbox
-        .post(None, "/v1/balance", json!({ "address": bech32, "public_key_hex": hex }))
+        .post(
+            None,
+            "/v1/balance",
+            json!({ "address": bech32, "public_key_hex": hex }),
+        )
         .await;
-    println!("  avec pubkey (interrogé bech32m): {:?}", b_union["balance"]);
+    println!(
+        "  avec pubkey (interrogé bech32m): {:?}",
+        b_union["balance"]
+    );
     anyhow::ensure!(st3.is_success(), "union query failed: {st3} {b_union:?}");
-    assert_eq!(b_union["balance"].as_str(), Some("1000"), "union bech32m + hex = 1000");
+    assert_eq!(
+        b_union["balance"].as_str(),
+        Some("1000"),
+        "union bech32m + hex = 1000"
+    );
 
     // Pubkey d'un AUTRE wallet (identité ≠ adresse) → 400.
     let other = Wallet::generate();
     let (st4, b_bad) = sandbox
-        .post(None, "/v1/balance", json!({ "address": bech32, "public_key_hex": other.public_key_hex }))
+        .post(
+            None,
+            "/v1/balance",
+            json!({ "address": bech32, "public_key_hex": other.public_key_hex }),
+        )
         .await;
     println!("  pubkey mismatch → {st4} — {b_bad:?}");
-    assert_eq!(st4.as_u16(), 400, "une pubkey ne correspondant pas à l'adresse doit être rejetée");
+    assert_eq!(
+        st4.as_u16(),
+        400,
+        "une pubkey ne correspondant pas à l'adresse doit être rejetée"
+    );
 
     println!("  ✅ solde unifié sur les formes — dépensable == visible avec public_key_hex");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 1) — POLITIQUE DE SPONSORISATION DU GAZ sur le chemin
+/// réel `/v1`, SANS token admin. Prouve que : (1) la politique est posée à la
+/// création par la seule clé du créateur et relue publiquement, (2) elle est
+/// modifiable par la signature du créateur, (3) une signature capturée n'est PAS
+/// rejouable après un changement (compteur `sponsor_version` monotone), (4) une
+/// clé qui n'est pas le créateur est refusée, (5) le format des montants est
+/// validé. Aucun PMS ne bouge en phase 1 : le pool arrive en phase 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_policy_end_to_end() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let creator_addr = creator.get_address("8e");
+    let intruder = Wallet::generate();
+    let net = sandbox.network_id.clone();
+
+    println!("\n=== [SPONSOR 2.9 — politique de gaz, autorisée par le CRÉATEUR] ===");
+    println!("  créateur = {creator_addr}");
+
+    // ── (1) Création custodiale AVEC politique de sponsorisation ────────────
+    let (st, created) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"sponsotok","symbol":"SPO","name":"Sponsored Token","decimals":8,
+                "max_supply":"1000000",
+                "creator_private_key_b64": creator.private_key_b64,
+                // Champs 2.9 (aplatis dans la requête).
+                "gas_sponsor_mode":"Required",
+                "gas_rate":"0.0004",
+                "sponsor_limits": {
+                    "daily_cap_pms":"50",
+                    "per_address_daily_tx":20,
+                    "min_transfer_amount":"0.5",
+                    "max_fee_per_tx_pms":"0.01",
+                    "allowlist_only": false
+                }
+            }),
+        )
+        .await;
+    println!("  [1] create avec politique → {st} {created:?}");
+    anyhow::ensure!(st.is_success(), "token create failed: {created}");
+    sleep(Duration::from_millis(150)).await;
+
+    let (st, pol) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    println!("  [1] GET politique → {st} {pol:?}");
+    anyhow::ensure!(st.is_success(), "policy read failed");
+    assert_eq!(
+        pol["gas_sponsor_mode"].as_str(),
+        Some("Required"),
+        "mode posé à la création"
+    );
+    assert_eq!(
+        pol["gas_rate"].as_str(),
+        Some("0.0004"),
+        "gas_rate posé à la création"
+    );
+    assert_eq!(
+        pol["sponsor_limits"]["per_address_daily_tx"].as_u64(),
+        Some(20),
+        "garde-fous posés"
+    );
+    assert_eq!(
+        pol["sponsor_version"].as_u64(),
+        Some(0),
+        "version initiale = 0"
+    );
+    assert_eq!(
+        pol["creator"].as_str(),
+        Some(creator_addr.as_str()),
+        "creator = clé fournie"
+    );
+
+    // ── (2) Le créateur bascule en Preferred et resserre le quota ───────────
+    // On CAPTURE la signature v0 pour le test de rejeu (3).
+    let msg_v0 = pms_types::sponsor_policy_update_signing_message(
+        &net,
+        "sponsotok",
+        Some(pms_types::GasSponsorMode::Preferred),
+        Some("0.0004"),
+        None,
+        0,
+    );
+    let sig_v0 = creator.sign(&msg_v0).expect("creator sign v0");
+
+    let (st, upd) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Preferred",
+                "clear_limits": true,
+                "authorizer_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [2] update (custodial, v0) → {st} {upd:?}");
+    anyhow::ensure!(st.is_success(), "policy update failed: {upd}");
+    sleep(Duration::from_millis(150)).await;
+
+    let (_, pol2) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    println!("  [2] politique après update → {pol2:?}");
+    assert_eq!(
+        pol2["gas_sponsor_mode"].as_str(),
+        Some("Preferred"),
+        "mode changé"
+    );
+    assert_eq!(
+        pol2["gas_rate"].as_str(),
+        Some("0.0004"),
+        "gas_rate CONSERVÉ (delta, pas absolu)"
+    );
+    assert!(
+        pol2["sponsor_limits"].is_null(),
+        "clear_limits a bien effacé les garde-fous"
+    );
+    assert_eq!(
+        pol2["sponsor_version"].as_u64(),
+        Some(1),
+        "version incrémentée"
+    );
+
+    // ── (3) Rejeu de la signature v0 : la version a avancé → refus ──────────
+    let (st, replay) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Preferred",
+                "clear_limits": true,
+                "auth_pubkey_hex": creator.public_key_hex,
+                "auth_signature_b64": sig_v0,
+            }),
+        )
+        .await;
+    println!("  [3] REJEU de la sig v0 (version courante = 1) → {st} {replay:?}");
+    assert_eq!(
+        st.as_u16(),
+        409,
+        "rejet consensus = 409 Conflict (got {st})"
+    );
+    assert_eq!(
+        replay["code"].as_u64(),
+        Some(3070),
+        "code stable 3070: {replay:?}"
+    );
+    let (_, pol3) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(
+        pol3["sponsor_version"].as_u64(),
+        Some(1),
+        "le rejeu n'a RIEN changé"
+    );
+
+    // ── (4) Une clé qui n'est pas le créateur est refusée ───────────────────
+    let (st, forbidden) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/policy",
+            json!({
+                "asset_id":"sponsotok",
+                "gas_sponsor_mode":"Disabled",
+                "authorizer_private_key_b64": intruder.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [4] update par un tiers → {st} {forbidden:?}");
+    assert_eq!(
+        st.as_u16(),
+        403,
+        "une clé non-créateur doit être refusée (got {st})"
+    );
+    let (_, pol4) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(
+        pol4["gas_sponsor_mode"].as_str(),
+        Some("Preferred"),
+        "état inchangé après refus"
+    );
+
+    // ── (5) Montants invalides refusés AVANT de forger quoi que ce soit ─────
+    for (label, body) in [
+        (
+            "gas_rate négatif",
+            json!({"asset_id":"sponsotok","gas_rate":"-1","authorizer_private_key_b64":creator.private_key_b64}),
+        ),
+        (
+            "gas_rate 9 décimales",
+            json!({"asset_id":"sponsotok","gas_rate":"0.000000001","authorizer_private_key_b64":creator.private_key_b64}),
+        ),
+        (
+            "quota à 0",
+            json!({"asset_id":"sponsotok","sponsor_limits":{"per_address_daily_tx":0},"authorizer_private_key_b64":creator.private_key_b64}),
+        ),
+    ] {
+        let (st, err) = sandbox.post(None, "/v1/sponsor/policy", body).await;
+        println!("  [5] {label:<22} → {st} {err:?}");
+        assert_eq!(
+            st.as_u16(),
+            400,
+            "« {label} » doit être rejeté en 400 (got {st})"
+        );
+    }
+    let (_, pol5) = sandbox.admin_get("/v1/sponsor/policy/sponsotok").await;
+    assert_eq!(
+        pol5["sponsor_version"].as_u64(),
+        Some(1),
+        "aucun bloc forgé par les rejets de format"
+    );
+
+    // ── (6) Un asset SANS politique reste Disabled (défaut sûr) ─────────────
+    let plain = Wallet::generate();
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"plaintok","symbol":"PLN","name":"Plain","decimals":8,
+                "creator_private_key_b64": plain.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "plain token create failed");
+    sleep(Duration::from_millis(150)).await;
+    let (_, pol6) = sandbox.admin_get("/v1/sponsor/policy/plaintok").await;
+    println!("  [6] token sans politique → {pol6:?}");
+    assert_eq!(
+        pol6["gas_sponsor_mode"].as_str(),
+        Some("Disabled"),
+        "défaut = personne ne sponsorise"
+    );
+    assert!(pol6["gas_rate"].is_null(), "pas de gas_rate par défaut");
+
+    println!(
+        "  ✅ politique de sponsorisation : posée, modifiable par le créateur seul, non rejouable"
+    );
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 2) — RÉSERVE DE GAZ ADOSSÉE. Prouve que : (1) le
+/// dépôt verrouille de vrais PMS sur l'adresse de réserve dérivée, (2) la
+/// comptabilité du pool correspond EXACTEMENT au solde on-chain de cette adresse
+/// (invariant I1), (3) la franchise n'est pas retirable, (4) un dépôt qui
+/// dissimulerait un transfert vers un tiers est refusé, (5) la réserve est
+/// indépensable par une transaction ordinaire — personne ne détient sa clé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_pool_is_really_backed() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let creator_addr = creator.get_address("8e");
+    let thief = Wallet::generate();
+    let thief_addr = thief.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — la réserve est réellement adossée] ===");
+
+    // Token sponsorisé + créateur financé en PMS.
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"backedtok","symbol":"BKD","name":"Backed","decimals":8,
+                "creator_private_key_b64": creator.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.0004",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": creator_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    // ── (1) Adresse de réserve, avant tout dépôt ────────────────────────────
+    let (st, pool0) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    anyhow::ensure!(st.is_success(), "pool read failed: {pool0}");
+    let reserve = pool0["reserve_address"]
+        .as_str()
+        .expect("reserve_address")
+        .to_string();
+    println!("  [1] réserve = {reserve}");
+    println!("      pool initial : {pool0:?}");
+    assert!(reserve.starts_with("spool1"), "préfixe de réserve attendu");
+    assert_eq!(pool0["deposited"].as_str(), Some("0"));
+
+    // ── (2) Dépôt de 120 PMS ────────────────────────────────────────────────
+    let (st, dep) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"backedtok","amount":"120",
+                "depositor_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [2] dépôt → {st} {dep:?}");
+    anyhow::ensure!(st.is_success(), "deposit failed: {dep}");
+    sleep(Duration::from_millis(250)).await;
+
+    // ── (3) INVARIANT I1 : comptabilité == solde on-chain de la réserve ─────
+    let (_, pool1) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    let deposited: Decimal = pool1["deposited"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool1["settled"].as_str().unwrap().parse()?;
+    println!("  [3] comptabilité : déposé={deposited} réglé={settled}");
+    println!("      solde on-chain de la réserve : {onchain} PMS");
+    assert_eq!(
+        deposited,
+        Decimal::from(120),
+        "le pool est crédité du montant déposé"
+    );
+    assert_eq!(
+        onchain,
+        deposited - settled,
+        "INVARIANT I1 : Σ UTXOs(réserve) == déposé − réglé"
+    );
+    assert_eq!(pool1["available"].as_str(), Some("120"));
+    assert_eq!(
+        pool1["withdrawable"].as_str(),
+        Some("120"),
+        "sans franchise, tout est retirable"
+    );
+
+    // ── (4) Un second dépôt s'additionne (pas d'écrasement) ─────────────────
+    let (st, _d2) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"backedtok","amount":"30",
+                "depositor_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "second deposit failed");
+    sleep(Duration::from_millis(250)).await;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/backedtok").await;
+    let onchain2 = sandbox.get_balance("main", &reserve).await?;
+    println!(
+        "  [4] après 2e dépôt : déposé={} on-chain={onchain2}",
+        pool2["deposited"].as_str().unwrap()
+    );
+    assert_eq!(
+        pool2["deposited"].as_str(),
+        Some("150"),
+        "les dépôts s'additionnent"
+    );
+    assert_eq!(onchain2, Decimal::from(150), "et la réserve on-chain suit");
+
+    // ── (5) La réserve est INDÉPENSABLE par une transaction ordinaire ───────
+    // Personne ne détient la clé de `spool1…`. On monte l'attaque RÉELLE : on
+    // récupère un vrai UTXO de la réserve et on soumet une transaction qui le
+    // dépense, signée par le voleur, via le chemin client-signé.
+    //
+    // (Passer par `send-simple` ne prouverait RIEN : il dérive les adresses à
+    // dépenser depuis la clé fournie et ignore le champ `from`, donc il
+    // échouerait sur « aucun UTXO » sans jamais regarder la réserve — un rejet
+    // obtenu pour une raison sans rapport avec l'invariant testé.)
+    let reserve_utxos: Value = sandbox
+        .client
+        .get(format!("{}/v1/wallet/{}/utxos", sandbox.base_url, reserve))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let u = reserve_utxos["utxos"]
+        .as_array()
+        .and_then(|a| a.first())
+        .expect("la réserve doit porter au moins un UTXO");
+    println!("  [5] UTXO de la réserve visé : {u:?}");
+
+    let stolen_tx = json!({
+        "tx": {
+            // Le JSON des UTXOs expose `txId`/`outIdx` (camelCase), pas
+            // `txid`/`index` : s'y tromper produit une requête malformée, donc
+            // un rejet 422 de DÉSÉRIALISATION qui ne prouverait rien.
+            "inputs": [{ "out": { "txid": u["txId"], "index": u["outIdx"] } }],
+            "outputs": [{ "address": thief_addr, "amount": "1" }],
+            "fee": "0",
+            "unlocks": [{
+                "pubkey_hex": thief.public_key_hex,
+                // Signature du voleur : cryptographiquement valide en soi, mais
+                // sa pubkey ne dérive PAS l'adresse `spool1…` — aucune clé ne le
+                // peut, c'est tout l'intérêt de la dérivation par hash.
+                "signature_b64": thief.sign("peu importe").unwrap_or_default(),
+            }],
+        },
+        "recipients_xpk": [],
+    });
+    let (st, steal) = sandbox.post(None, "/wallet/tx/send", stolen_tx).await;
+    println!("      tentative de vol (tx client-signée sur l'UTXO de la réserve) → {st} {steal:?}");
+    assert_eq!(
+        st.as_u16(),
+        400,
+        "dépenser la réserve doit être rejeté à la validation (got {st})"
+    );
+    let onchain3 = sandbox.get_balance("main", &reserve).await?;
+    assert_eq!(
+        onchain3,
+        Decimal::from(150),
+        "la réserve est intacte après la tentative"
+    );
+
+    // ── (6) Un dépôt vers un asset inconnu est refusé ───────────────────────
+    let (st, unknown) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"doesnotexist","amount":"1",
+                "depositor_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [6] dépôt vers un asset inconnu → {st} {unknown:?}");
+    assert_eq!(st.as_u16(), 404, "asset inconnu = 404 (got {st})");
+
+    println!("  ✅ réserve adossée : comptabilité == on-chain, et indépensable hors consensus");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 2) — **UN UTILISATEUR À ZÉRO PMS TRANSIGE**. C'est
+/// la feature entière : (1) un porteur qui n'a jamais touché de PMS transfère un
+/// token sponsorisé, (2) son solde PMS reste à zéro et c'est la réserve de
+/// l'émetteur qui est débitée, (3) quand la réserve ne couvre pas, la
+/// transaction est REFUSÉE — pas acceptée gratuitement comme avant 2.9.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_zero_pms_user_transacts_on_sponsored_token() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — un utilisateur sans PMS transige] ===");
+
+    // ── Émetteur : token sponsorisé + réserve approvisionnée ────────────────
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"paytok","symbol":"PAY","name":"Payroll","decimals":8,
+                "max_supply":"1000000",
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required",
+                "gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, dep) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"paytok","amount":"50",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {dep}");
+    sleep(Duration::from_millis(250)).await;
+
+    // ── L'utilisateur reçoit des tokens, et RIEN d'autre ────────────────────
+    let (st, m) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"paytok","to": user_addr, "amount":"1000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed: {m}");
+    sleep(Duration::from_millis(300)).await;
+
+    let user_pms_before = sandbox.get_balance("main", &user_addr).await?;
+    let user_tok_before = sandbox
+        .get_asset_balance("main", &user_addr, Some("paytok"))
+        .await?;
+    let (_, pool_before) = sandbox.admin_get("/v1/sponsor/pool/paytok").await;
+    println!("  utilisateur : {user_tok_before} PAY, {user_pms_before} PMS");
+    println!(
+        "  réserve     : disponible={}",
+        pool_before["available"].as_str().unwrap()
+    );
+    assert_eq!(
+        user_pms_before,
+        Decimal::ZERO,
+        "l'utilisateur n'a JAMAIS touché de PMS"
+    );
+    assert_eq!(user_tok_before, Decimal::from(1000));
+
+    // ── Il transfère. Sans 2.9 : refusé (ou gratuit via le waiver). ─────────
+    let (st, sent) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user.private_key_b64,
+                "to": payee, "amount": "200", "asset_id": "paytok",
+            }),
+        )
+        .await;
+    println!("  transfert de 200 PAY par un utilisateur à 0 PMS → {st} {sent:?}");
+    anyhow::ensure!(
+        st.is_success(),
+        "le transfert sponsorisé DOIT passer: {sent}"
+    );
+    sleep(Duration::from_millis(350)).await;
+
+    let user_pms_after = sandbox.get_balance("main", &user_addr).await?;
+    let payee_tok = sandbox
+        .get_asset_balance("main", &payee, Some("paytok"))
+        .await?;
+    let (_, pool_after) = sandbox.admin_get("/v1/sponsor/pool/paytok").await;
+    let consumed: Decimal = pool_after["consumed"].as_str().unwrap().parse()?;
+    println!("  après : utilisateur {user_pms_after} PMS | destinataire {payee_tok} PAY");
+    println!(
+        "  réserve : consommé={consumed} disponible={} à_régler={}",
+        pool_after["available"].as_str().unwrap(),
+        pool_after["settleable"].as_str().unwrap()
+    );
+
+    assert_eq!(payee_tok, Decimal::from(200), "le transfert a bien eu lieu");
+    assert_eq!(
+        user_pms_after,
+        Decimal::ZERO,
+        "l'utilisateur n'a toujours pas de PMS"
+    );
+    // 200 PAY × 0.001 PMS/unité × 3 % = 0.006 PMS, à la charge de la réserve.
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.006")?,
+        "la réserve a payé le frais exact"
+    );
+    // Comparaison en Decimal, pas en String : `Decimal` conserve l'échelle, donc
+    // le JSON porte "0.00600" et non "0.006" — comparer les chaînes testerait le
+    // formatage, pas le montant.
+    let settleable: Decimal = pool_after["settleable"].as_str().unwrap().parse()?;
+    assert_eq!(
+        settleable,
+        Decimal::from_str("0.006")?,
+        "cette consommation est adossée à des dépôts, donc à brûler au règlement"
+    );
+
+    // ── Réserve insuffisante → REFUS net, pas de gratuité ──────────────────
+    // Second token sponsorisé, sans le moindre dépôt.
+    let issuer2 = Wallet::generate();
+    let user2 = Wallet::generate();
+    let user2_addr = user2.get_address("8e");
+    let (st, _c2) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"drytok","symbol":"DRY","name":"Dry","decimals":8,
+                "creator_private_key_b64": issuer2.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "drytok create failed");
+    let (st, _m2) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"drytok","to": user2_addr, "amount":"1000",
+                "mint_authority_private_key_b64": issuer2.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "drytok mint failed");
+    sleep(Duration::from_millis(300)).await;
+
+    let (st, refused) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user2.private_key_b64,
+                "to": payee, "amount": "200", "asset_id": "drytok",
+            }),
+        )
+        .await;
+    println!("  transfert sur une réserve VIDE → {st} {refused:?}");
+    assert_eq!(st.as_u16(), 503, "réserve vide = 503 (got {st})");
+    assert_eq!(
+        refused["code"].as_u64(),
+        Some(5011),
+        "code stable 5011: {refused:?}"
+    );
+    let payee_dry = sandbox
+        .get_asset_balance("main", &payee, Some("drytok"))
+        .await?;
+    assert_eq!(
+        payee_dry,
+        Decimal::ZERO,
+        "AUCUN transfert gratuit : le waiver a bien disparu"
+    );
+
+    println!(
+        "  ✅ zéro PMS chez l'utilisateur, la réserve paie — et refus net quand elle est vide"
+    );
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 3) — RÈGLEMENT DE LA RÉSERVE. La consommation n'est
+/// qu'un compteur ; sans règlement, `déposé − réglé` s'éloignerait du solde
+/// on-chain de la réserve. Ce test prouve que le burn différé referme l'écart
+/// **exactement**, et qu'il ne brûle ni plus ni moins que la dette.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_reserve_settlement_closes_invariant_i1() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — règlement de la réserve] ===");
+
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"settletok","symbol":"STL","name":"Settle","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, _d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"settletok","amount":"40",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    let (st, _m) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"settletok","to": user_addr, "amount":"5000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    let reserve = pms_types::sponsor_pool_address("settletok");
+    println!("  réserve = {reserve}");
+
+    // ── Trois transferts sponsorisés : la dette s'accumule ──────────────────
+    for i in 0..3 {
+        let (st, _s) = sandbox
+            .post(
+                None,
+                "/v1/wallet/send-simple",
+                json!({
+                    "private_key_b64": user.private_key_b64,
+                    "to": payee, "amount": "100", "asset_id": "settletok",
+                }),
+            )
+            .await;
+        anyhow::ensure!(st.is_success(), "transfert {i} refusé");
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let deposited: Decimal = pool["deposited"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool["settled"].as_str().unwrap().parse()?;
+    let debt: Decimal = pool["settleable"].as_str().unwrap().parse()?;
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    println!("  avant règlement : déposé={deposited} réglé={settled} dette={debt}");
+    println!("                    réserve on-chain = {onchain}");
+    assert!(
+        debt > Decimal::ZERO,
+        "trois transferts ont creusé une dette"
+    );
+    assert_eq!(settled, Decimal::ZERO, "rien n'a encore été brûlé");
+    assert_eq!(onchain, deposited - settled, "I1 tient AVANT règlement");
+    // 3 × 100 STL × 0.001 PMS/unité × 3 % = 0.009 PMS
+    assert_eq!(
+        debt,
+        Decimal::from_str("0.009")?,
+        "dette = somme exacte des frais"
+    );
+
+    // ── La tâche de fond solde la dette (intervalle 2s en sandbox) ─────────
+    let observed = sandbox.await_settlement("settletok", debt).await?;
+    println!("  règlement observé : réglé={observed}");
+
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let settled2: Decimal = pool2["settled"].as_str().unwrap().parse()?;
+    let debt2: Decimal = pool2["settleable"].as_str().unwrap().parse()?;
+    let onchain2 = sandbox.get_balance("main", &reserve).await?;
+    println!("  après règlement : réglé={settled2} dette={debt2}");
+    println!("                    réserve on-chain = {onchain2}");
+
+    assert_eq!(
+        settled2, debt,
+        "le burn est EXACTEMENT la dette, ni plus ni moins"
+    );
+    assert_eq!(debt2, Decimal::ZERO, "la dette est soldée");
+    assert_eq!(
+        onchain2,
+        deposited - settled2,
+        "INVARIANT I1 après règlement : Σ UTXOs(réserve) == déposé − réglé"
+    );
+    assert_eq!(
+        onchain2,
+        onchain - debt,
+        "le solde on-chain a baissé du montant brûlé"
+    );
+
+    // ── Les tours suivants, sans dette, ne brûlent RIEN ────────────────────
+    // On laisse passer plusieurs intervalles : si un tour à vide forgeait un
+    // bloc, `settled` continuerait de grimper et la réserve fondrait.
+    sleep(Duration::from_millis(2500)).await;
+    let (_, pool3) = sandbox.admin_get("/v1/sponsor/pool/settletok").await;
+    let onchain3 = sandbox.get_balance("main", &reserve).await?;
+    println!(
+        "  après 2 tours à vide : réglé={} on-chain={onchain3}",
+        pool3["settled"].as_str().unwrap()
+    );
+    assert_eq!(
+        pool3["settled"].as_str().unwrap().parse::<Decimal>()?,
+        settled2,
+        "un tour à vide ne brûle rien"
+    );
+    assert_eq!(onchain3, onchain2, "la réserve on-chain ne bouge plus");
+
+    println!("  ✅ le burn différé referme l'invariant I1 exactement");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 4) — **PLAFOND JOURNALIER**. C'est le garde qui rend
+/// la sponsorisation déployable sur un réseau ouvert : sans lui, un attaquant
+/// détenant une seule unité d'un token sponsorisé enchaîne les transferts
+/// jusqu'à vider la réserve de son émetteur. Le plafond ne l'empêche pas de
+/// nuire — il **borne la perte** à une journée de budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_daily_cap_bounds_an_attackers_damage() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let attacker = Wallet::generate();
+    let attacker_addr = attacker.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — le plafond journalier borne l'attaque] ===");
+
+    // Réserve GÉNÉREUSE (100 PMS) mais plafond serré (0.05 PMS/jour).
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"captok","symbol":"CAP","name":"Capped","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+                "sponsor_limits": { "daily_cap_pms": "0.05" },
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"captok","amount":"100",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+
+    // L'attaquant détient des tokens et ZÉRO PMS.
+    let (st, _m) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"captok","to": attacker_addr, "amount":"100000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    // Chaque transfert de 500 CAP coûte 500 × 0.001 × 3 % = 0.015 PMS.
+    // Le plafond de 0.05 en laisse donc passer 3, puis bloque.
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    let mut last_code = 0u64;
+    for i in 0..10 {
+        let (st, body) = sandbox
+            .post(
+                None,
+                "/v1/wallet/send-simple",
+                json!({
+                    "private_key_b64": attacker.private_key_b64,
+                    "to": sink, "amount": "500", "asset_id": "captok",
+                }),
+            )
+            .await;
+        if st.is_success() {
+            accepted += 1;
+        } else {
+            refused += 1;
+            last_code = body["code"].as_u64().unwrap_or(0);
+            if refused == 1 {
+                println!("  1er refus au transfert #{} → {st} {body:?}", i + 1);
+            }
+        }
+        sleep(Duration::from_millis(220)).await;
+    }
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/captok").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    let available: Decimal = pool["available"].as_str().unwrap().parse()?;
+    let window_spent: Decimal = pool["window_spent"].as_str().unwrap().parse()?;
+    println!("  10 tentatives : {accepted} acceptées, {refused} refusées (code {last_code})");
+    println!(
+        "  réserve : consommé={consumed} dépensé_fenêtre={window_spent} disponible={available}"
+    );
+
+    assert!(refused > 0, "le plafond DOIT finir par bloquer l'attaquant");
+    assert_eq!(
+        last_code, 5012,
+        "le refus doit porter le code STABLE 5012 (quota), pas un 400 générique — \
+         un client doit pouvoir distinguer « réessaie demain » de « réserve vide »"
+    );
+    assert!(
+        consumed <= Decimal::from_str("0.05")?,
+        "la perte est bornée par le plafond, pas par la réserve (consommé={consumed})"
+    );
+    assert!(
+        available > Decimal::from_str("99")?,
+        "la réserve de 100 PMS est quasi intacte malgré 10 tentatives (dispo={available})"
+    );
+    assert_eq!(
+        window_spent, consumed,
+        "la fenêtre reflète la dépense du jour"
+    );
+
+    // Sans plafond, les 10 seraient passées : on le vérifie sur un token jumeau.
+    let issuer2 = Wallet::generate();
+    let attacker2 = Wallet::generate();
+    let attacker2_addr = attacker2.get_address("8e");
+    let (st, _c2) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"uncaptok","symbol":"UNC","name":"Uncapped","decimals":8,
+                "creator_private_key_b64": issuer2.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "uncapped create failed");
+    let (st, _f2) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer2.get_address("8e"), "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet2 failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d2) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"uncaptok","amount":"100",
+                "depositor_private_key_b64": issuer2.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit2 failed");
+    let (st, _m2) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"uncaptok","to": attacker2_addr, "amount":"100000",
+                "mint_authority_private_key_b64": issuer2.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint2 failed");
+    sleep(Duration::from_millis(350)).await;
+
+    let mut accepted2 = 0usize;
+    for _ in 0..10 {
+        let (st, _b) = sandbox
+            .post(
+                None,
+                "/v1/wallet/send-simple",
+                json!({
+                    "private_key_b64": attacker2.private_key_b64,
+                    "to": sink, "amount": "500", "asset_id": "uncaptok",
+                }),
+            )
+            .await;
+        if st.is_success() {
+            accepted2 += 1;
+        }
+        sleep(Duration::from_millis(220)).await;
+    }
+    println!("  token SANS plafond : {accepted2}/10 acceptées (témoin)");
+    assert_eq!(accepted2, 10, "sans plafond, rien n'arrête l'attaquant");
+    assert!(accepted2 > accepted, "le plafond a bien changé l'issue");
+
+    println!("  ✅ le plafond borne la perte à une journée de budget");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 phase 3b) — RETRAIT SIGNÉ PAR LE CRÉATEUR. Prouve que :
+/// (1) le créateur récupère ses dépôts, (2) **il ne peut PAS retirer ce que ses
+/// utilisateurs ont déjà consommé**, même avant que ce soit brûlé — l'invariant
+/// I3, celui qui empêche le vol du service rendu par le réseau, (3) un tiers ne
+/// peut pas retirer, (4) une signature de retrait n'est pas rejouable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_withdraw_cannot_take_back_consumed_gas() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let thief = Wallet::generate();
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let payee = Wallet::generate().get_address("8e");
+    let net = sandbox.network_id.clone();
+
+    println!("\n=== [SPONSOR 2.9 — retrait signé par le créateur] ===");
+
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"wdrtok","symbol":"WDR","name":"Withdraw","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, _d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"wdrtok","amount":"20",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    let (st, _m) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"wdrtok","to": user_addr, "amount":"100000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed");
+    sleep(Duration::from_millis(350)).await;
+
+    // ── Un utilisateur consomme du gaz sponsorisé ───────────────────────────
+    let (st, _s) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user.private_key_b64,
+                "to": payee, "amount": "50000", "asset_id": "wdrtok",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "transfert sponsorisé refusé");
+    sleep(Duration::from_millis(300)).await;
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    let deposited: Decimal = pool["deposited"].as_str().unwrap().parse()?;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    let settled: Decimal = pool["settled"].as_str().unwrap().parse()?;
+    let withdrawable: Decimal = pool["withdrawable"].as_str().unwrap().parse()?;
+    println!("  déposé={deposited} consommé={consumed} réglé={settled} retirable={withdrawable}");
+    assert!(
+        consumed > Decimal::ZERO,
+        "l'utilisateur a bien consommé du gaz"
+    );
+    assert_eq!(settled, Decimal::ZERO, "rien n'a encore été brûlé");
+    assert_eq!(
+        withdrawable,
+        deposited - consumed,
+        "INVARIANT I3 : retirable = déposé − CONSOMMÉ"
+    );
+
+    // ── (2) LE test : retirer `deposited − settled` doit être REFUSÉ ────────
+    // C'est le calcul naïf. Il laisserait le créateur reprendre, dans la fenêtre
+    // entre deux règlements, du PMS que ses utilisateurs ont déjà dépensé — le
+    // réseau aurait rendu le service sans être payé.
+    let naive = deposited - settled;
+    println!("  tentative de retrait naïf (déposé − réglé = {naive}) …");
+    let (st, refused) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"wdrtok","amount": naive.to_string(),
+                "authorizer_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    println!("    → {st} {refused:?}");
+    assert_eq!(
+        st.as_u16(),
+        422,
+        "le retrait naïf DOIT être refusé (got {st})"
+    );
+    assert_eq!(refused["code"].as_u64(), Some(3001), "code stable 3001");
+
+    // ── (3) Un tiers ne peut pas retirer ────────────────────────────────────
+    let (st, forbidden) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"wdrtok","amount":"1",
+                "authorizer_private_key_b64": thief.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  retrait par un tiers → {st} {forbidden:?}");
+    assert_eq!(st.as_u16(), 403, "seul le créateur retire (got {st})");
+
+    // ── (4) Le retrait LÉGITIME passe ───────────────────────────────────────
+    // On retire par MOITIÉS, et on capture une signature pour la 1re moitié à la
+    // version 0. Elle servira au test de rejeu (5) : il restera alors de quoi
+    // couvrir ce montant, donc un refus ne pourra venir QUE de la version.
+    let half = (withdrawable / Decimal::from(2)).round_dp(8);
+    let issuer_before = sandbox.get_balance("main", &issuer_addr).await?;
+    let (_, prep) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw/prepare",
+            json!({
+                "asset_id":"wdrtok","amount": half.to_string(),
+            }),
+        )
+        .await;
+    let msg_v0 = prep["message_hex"]
+        .as_str()
+        .expect("message_hex")
+        .to_string();
+    let sig_v0 = issuer.sign(&msg_v0).expect("sign");
+    println!(
+        "  version courante du pool = {:?}, retrait par moitiés de {half}",
+        prep["current_version"]
+    );
+
+    let (st, ok) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"wdrtok","amount": half.to_string(),
+                "auth_pubkey_hex": issuer.public_key_hex, "auth_signature_b64": sig_v0.clone(),
+            }),
+        )
+        .await;
+    println!("  1re moitié ({half}) → {st} {ok:?}");
+    anyhow::ensure!(st.is_success(), "le retrait légitime doit passer: {ok}");
+    sleep(Duration::from_millis(350)).await;
+
+    let issuer_after = sandbox.get_balance("main", &issuer_addr).await?;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    let reserve = pms_types::sponsor_pool_address("wdrtok");
+    let onchain = sandbox.get_balance("main", &reserve).await?;
+    let deposited2: Decimal = pool2["deposited"].as_str().unwrap().parse()?;
+    println!("  émetteur : {issuer_before} → {issuer_after} PMS");
+    println!(
+        "  pool : déposé={deposited2} retirable={} version={:?}",
+        pool2["withdrawable"].as_str().unwrap(),
+        pool2["version"]
+    );
+    println!("  réserve on-chain = {onchain}");
+    let remaining: Decimal = pool2["withdrawable"].as_str().unwrap().parse()?;
+    assert_eq!(
+        issuer_after - issuer_before,
+        half,
+        "l'émetteur a récupéré la moitié"
+    );
+    assert_eq!(
+        deposited2,
+        deposited - half,
+        "les dépôts ont baissé d'autant"
+    );
+    assert_eq!(pool2["version"].as_u64(), Some(1), "la version a avancé");
+    assert_eq!(onchain, deposited2 - settled, "INVARIANT I1 après retrait");
+
+    // ── (5) La signature capturée n'est PAS rejouable ───────────────────────
+    // Il reste `remaining` (≈ l'autre moitié) au retirable, donc un refus ne
+    // peut PAS venir d'un solde insuffisant : il vient forcément du compteur de
+    // version, qui a avancé et rend la signature v0 invalide. Sans cette
+    // précaution le test serait vert pour la mauvaise raison.
+    assert!(
+        remaining >= half,
+        "le fixture doit laisser de quoi couvrir un rejeu ({remaining} < {half})"
+    );
+    let (st, replay) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"wdrtok","amount": half.to_string(),
+                "auth_pubkey_hex": issuer.public_key_hex, "auth_signature_b64": sig_v0,
+            }),
+        )
+        .await;
+    println!("  REJEU de la sig v0 (retirable restant = {remaining}) → {st} {replay:?}");
+    assert_eq!(
+        st.as_u16(),
+        409,
+        "rejet CONSENSUS pour signature périmée = 409, pas un refus de solde (got {st})"
+    );
+    assert_eq!(
+        replay["code"].as_u64(),
+        Some(3070),
+        "code stable 3070 (Conflict)"
+    );
+    let (_, pool3) = sandbox.admin_get("/v1/sponsor/pool/wdrtok").await;
+    assert_eq!(
+        pool3["deposited"].as_str().unwrap().parse::<Decimal>()?,
+        deposited2,
+        "le rejeu n'a RIEN retiré"
+    );
+
+    println!("  ✅ le créateur récupère ses dépôts, jamais le gaz déjà consommé");
+    Ok(())
+}
+
+/// e2e (protocole 2.9) — **LES MOUVEMENTS DE RÉSERVE SONT VISIBLES**. Les trois
+/// payloads sponsor déplacent du PMS ; tant qu'ils tombaient dans le catch-all
+/// des cinq sites de classification, ils n'apparaissaient NULLE PART — un
+/// émetteur ne voyait ni ses dépôts, ni ses retraits, ni les règlements. Aucune
+/// erreur, aucun test rouge : juste des mouvements d'argent invisibles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_sponsor_movements_appear_in_activity() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 — visibilité des mouvements de réserve] ===");
+
+    let (st, _c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"vistok","symbol":"VIS","name":"Visible","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "200" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+
+    let (st, _d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"vistok","amount":"30",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed");
+    sleep(Duration::from_millis(400)).await;
+
+    let reserve = pms_types::sponsor_pool_address("vistok");
+
+    // La réserve doit voir son dépôt.
+    let (st, act) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    anyhow::ensure!(st.is_success(), "activity query failed: {act}");
+    let items = act["items"].as_array().cloned().unwrap_or_default();
+    let types: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i["activity_type"].as_str())
+        .collect();
+    println!("  activité de la réserve : {types:?}");
+    assert!(
+        types.contains(&"sponsor_deposit"),
+        "le dépôt DOIT apparaître dans l'activité de la réserve, got {types:?}"
+    );
+    let dep = items
+        .iter()
+        .find(|i| i["activity_type"] == "sponsor_deposit")
+        .expect("item de dépôt");
+    println!("  → {dep:?}");
+    assert_eq!(
+        dep["amount"].as_str(),
+        Some("30"),
+        "le montant déposé est rendu"
+    );
+    assert_eq!(
+        dep["asset_id"].as_str(),
+        Some("vistok"),
+        "l'asset sponsorisé est rendu"
+    );
+    assert_eq!(dep["direction"].as_str(), Some("in"));
+
+    // ── Retrait : visible côté réserve ET côté destinataire ─────────────────
+    // Ce bloc a longtemps échoué, et la cause n'était PAS la classification :
+    // le cache d'activité (TTL 30 s, clé = adresse+filtres+pagination, aucune
+    // notion de contenu) renvoyait la réponse calculée avant le retrait. Prouvé
+    // en rejouant la même requête avec un `limit` différent — donc une clé de
+    // cache différente — qui, elle, montrait le retrait immédiatement. D'où
+    // `run_cache_invalidation_loop`, branchée sur `BlockPersisted`.
+    let (st, w) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"vistok","amount":"10",
+                "authorizer_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "withdraw failed: {w}");
+    sleep(Duration::from_millis(600)).await;
+
+    let (_, act2) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let types2: Vec<&str> = act2["items"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["activity_type"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    println!("  activité de la réserve après retrait : {types2:?}");
+    anyhow::ensure!(
+        types2.contains(&"sponsor_withdraw"),
+        "le retrait DOIT apparaître côté réserve (cache invalidé sur BlockPersisted), got {types2:?}"
+    );
+
+    // Côté destinataire : le créateur voit l'argent revenir.
+    let (_, act_to) = sandbox
+        .admin_get(&format!("/v1/wallet/{}/activity", issuer.get_address("8e")))
+        .await;
+    let types_to: Vec<&str> = act_to["items"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["activity_type"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    println!("  activité du créateur : {types_to:?}");
+    anyhow::ensure!(
+        types_to.contains(&"sponsor_withdraw_received"),
+        "le créateur DOIT voir le retrait reçu, got {types_to:?}"
+    );
+
+    // ── Bord : un retrait qui VIDE la réserve n'émet aucun change ───────────
+    // L'adresse de réserve n'apparaît alors dans AUCUN output. Si l'indexation
+    // la cherchait dans les outputs (ce qu'elle faisait), l'opération qui vide
+    // un pool serait invisible pour le pool lui-même — le cas qui compte le
+    // plus pour un émetteur. Elle est désormais dérivée de l'`asset_id`.
+    let (_, pool_before) = sandbox.admin_get("/v1/sponsor/pool/vistok").await;
+    let rest = pool_before["withdrawable"]
+        .as_str()
+        .unwrap_or("0")
+        .to_string();
+    println!("  retirable restant : {rest}");
+    anyhow::ensure!(
+        rest != "0",
+        "le test de bord exige un solde retirable non nul"
+    );
+    let (st, w2) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/withdraw",
+            json!({
+                "asset_id":"vistok","amount": rest,
+                "authorizer_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "withdraw-all failed: {w2}");
+    sleep(Duration::from_millis(600)).await;
+
+    let (_, act4) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let n4 = act4["items"].as_array().map(|a| a.len()).unwrap_or(0);
+    let types4: Vec<&str> = act4["items"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["activity_type"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    println!("  activité de la réserve après retrait TOTAL : {types4:?} ({n4} items)");
+    anyhow::ensure!(
+        types4.iter().filter(|t| **t == "sponsor_withdraw").count() >= 2,
+        "le retrait qui vide la réserve DOIT lui aussi être indexé côté réserve, got {types4:?}"
+    );
+
+    println!("  ✅ dépôts et retraits visibles des deux côtés, vidage de réserve compris");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 P4b) — **QUOTA PAR ADRESSE**. Le plafond journalier borne
+/// la perte TOTALE d'un émetteur ; il ne dit rien de sa RÉPARTITION. Sans quota
+/// par adresse, un attaquant seul absorbe tout le budget du jour et prive les
+/// vrais utilisateurs — le plafond transforme le vol en déni de service, le
+/// quota borne ce qu'UNE adresse peut extraire.
+///
+/// Le test prouve les deux moitiés : l'attaquant est coupé à son quota, ET un
+/// utilisateur honnête est toujours servi APRÈS — c'est cette seconde moitié qui
+/// distingue un vrai quota d'un simple plafond plus bas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_per_address_quota_isolates_an_abuser() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let abuser = Wallet::generate();
+    let abuser_addr = abuser.get_address("8e");
+    let honest = Wallet::generate();
+    let honest_addr = honest.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P4b — le quota par adresse isole l'abuseur] ===");
+
+    // Quota de 3 tx/adresse/jour. Plafond journalier LARGE (10 PMS) pour que le
+    // refus observé vienne du quota et de rien d'autre : si le plafond mordait
+    // en premier, le test passerait au vert en ne prouvant rien du quota.
+    let (st, c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"quotatok","symbol":"QTA","name":"Quota","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+                "sponsor_limits": { "per_address_daily_tx": 3, "daily_cap_pms": "10" },
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed: {c}");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"quotatok","amount":"100",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+
+    // Les deux utilisateurs détiennent des tokens et ZÉRO PMS.
+    for (who, addr) in [("abuseur", &abuser_addr), ("honnête", &honest_addr)] {
+        let (st, m) = sandbox
+            .post(
+                None,
+                "/v1/tokens/mint",
+                json!({
+                    "asset_id":"quotatok","to": addr, "amount":"100000",
+                    "mint_authority_private_key_b64": issuer.private_key_b64,
+                }),
+            )
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {who} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+    let pms_abuser = sandbox.get_balance("main", &abuser_addr).await?;
+    println!("  solde PMS de l'abuseur : {pms_abuser} (il ne paie jamais lui-même)");
+    assert_eq!(pms_abuser, Decimal::ZERO, "l'abuseur ne détient AUCUN PMS");
+
+    // ── L'abuseur tape 8 fois : 3 passent, le reste est coupé ───────────────
+    let mut accepted = 0usize;
+    let mut last_code = 0u64;
+    for i in 0..8 {
+        let (st, body) = sandbox
+            .post(
+                None,
+                "/v1/wallet/send-simple",
+                json!({
+                    "private_key_b64": abuser.private_key_b64,
+                    "to": sink, "amount": "10", "asset_id": "quotatok",
+                }),
+            )
+            .await;
+        if st.is_success() {
+            accepted += 1;
+        } else {
+            last_code = body["code"].as_u64().unwrap_or(0);
+            if accepted == 3 && last_code != 0 && i == 3 {
+                println!("  1er refus au transfert #{} → {st} {body:?}", i + 1);
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    println!("  abuseur : {accepted} transferts acceptés sur 8 (code de refus {last_code})");
+    assert_eq!(
+        accepted, 3,
+        "le quota laisse passer EXACTEMENT 3 transferts"
+    );
+    assert_eq!(
+        last_code, 5012,
+        "le refus doit porter le code STABLE 5012 (quota), pas un 400 générique"
+    );
+
+    // ── La moitié qui compte : l'honnête est toujours servi ─────────────────
+    // C'est ce que le plafond journalier seul ne garantit PAS. Si le quota
+    // n'était qu'un plafond plus bas, la réserve serait déjà close ici.
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": honest.private_key_b64,
+                "to": sink, "amount": "10", "asset_id": "quotatok",
+            }),
+        )
+        .await;
+    println!("  utilisateur honnête APRÈS l'abus → {st}");
+    anyhow::ensure!(
+        st.is_success(),
+        "l'abus d'une adresse NE DOIT PAS priver les autres — c'est tout l'objet du quota: {body}"
+    );
+
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/quotatok").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    println!(
+        "  réserve : consommé={consumed} disponible={}",
+        pool["available"].as_str().unwrap()
+    );
+    // 4 transferts sponsorisés (3 abuseur + 1 honnête) × 10 × 0.001 × 3 %.
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.0012")?,
+        "seuls les 4 transferts réellement passés ont été facturés (consommé={consumed})"
+    );
+
+    println!("  ✅ l'abuseur est coupé à son quota, l'honnête reste servi");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 P4b) — **ALLOWLIST**. Le mode le plus restrictif : seules
+/// les adresses inscrites par l'émetteur dépensent sa réserve. Le test prouve
+/// les trois transitions qui comptent — refusé hors liste, servi une fois
+/// inscrit, re-refusé une fois retiré — parce qu'une allowlist qui inscrit sans
+/// pouvoir retirer est une porte qu'on ne peut plus fermer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_allowlist_gates_who_spends_the_reserve() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let user = Wallet::generate();
+    let user_addr = user.get_address("8e");
+    let sink = Wallet::generate().get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P4b — l'allowlist décide qui dépense la réserve] ===");
+
+    let (st, c) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"allowtok","symbol":"ALW","name":"Allowed","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+                "sponsor_limits": { "allowlist_only": true },
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed: {c}");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(200)).await;
+    let (st, d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"allowtok","amount":"50",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+    let (st, m) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id":"allowtok","to": user_addr, "amount":"10000",
+                "mint_authority_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "mint failed: {m}");
+    sleep(Duration::from_millis(400)).await;
+
+    // ── (1) Hors liste → refusé, alors que la réserve est pleine ────────────
+    let (st1, b1) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user.private_key_b64,
+                "to": sink, "amount": "10", "asset_id": "allowtok",
+            }),
+        )
+        .await;
+    println!("  [1] hors allowlist → {st1} {b1:?}");
+    anyhow::ensure!(
+        !st1.is_success(),
+        "un non-inscrit NE DOIT PAS être sponsorisé"
+    );
+    assert_eq!(
+        b1["code"].as_u64(),
+        Some(5013),
+        "refus attendu en 5013 (non éligible) — un message qui dirait « tu n'es pas \
+         sur l'allowlist » énumérerait la politique de l'émetteur"
+    );
+    let (_, pool1) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    assert_eq!(
+        pool1["consumed"].as_str(),
+        Some("0"),
+        "un refus ne consomme RIEN de la réserve"
+    );
+
+    // ── (2) Inscription par le créateur → servi ─────────────────────────────
+    let (st, a) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/allowlist",
+            json!({
+                "asset_id":"allowtok",
+                "add": [user_addr.clone()],
+                "authorizer_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [2] inscription → {st} {a:?}");
+    anyhow::ensure!(st.is_success(), "allowlist add failed: {a}");
+    sleep(Duration::from_millis(350)).await;
+
+    let (_, list) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    println!("      allowlist : {list:?}");
+    assert_eq!(list["count"].as_u64(), Some(1), "une identité inscrite");
+    assert_eq!(
+        list["allowlist_only"].as_bool(),
+        Some(true),
+        "et elle est opposable"
+    );
+
+    let (st2, b2) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user.private_key_b64,
+                "to": sink, "amount": "10", "asset_id": "allowtok",
+            }),
+        )
+        .await;
+    println!("  [2] inscrit → {st2}");
+    anyhow::ensure!(st2.is_success(), "un inscrit DOIT être sponsorisé: {b2}");
+    sleep(Duration::from_millis(300)).await;
+    let (_, pool2) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    let consumed: Decimal = pool2["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve consommée : {consumed}");
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.0003")?,
+        "10 ALW × 0.001 PMS/unité × 3 % — la réserve a bien payé, pas l'utilisateur"
+    );
+    assert_eq!(
+        sandbox.get_balance("main", &user_addr).await?,
+        Decimal::ZERO,
+        "l'utilisateur n'a toujours AUCUN PMS : c'est tout l'objet de 2.9"
+    );
+
+    // ── (3) Retrait de la liste → re-refusé ─────────────────────────────────
+    // Une allowlist qui n'enlève pas est une porte sans serrure.
+    let (st, r) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/allowlist",
+            json!({
+                "asset_id":"allowtok",
+                "remove": [user_addr.clone()],
+                "authorizer_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "allowlist remove failed: {r}");
+    sleep(Duration::from_millis(350)).await;
+    let (_, list2) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    assert_eq!(
+        list2["count"].as_u64(),
+        Some(0),
+        "la liste est vide après retrait"
+    );
+
+    let (st3, b3) = sandbox
+        .post(
+            None,
+            "/v1/wallet/send-simple",
+            json!({
+                "private_key_b64": user.private_key_b64,
+                "to": sink, "amount": "10", "asset_id": "allowtok",
+            }),
+        )
+        .await;
+    println!("  [3] retiré de la liste → {st3} {b3:?}");
+    anyhow::ensure!(!st3.is_success(), "un retiré NE DOIT PLUS être sponsorisé");
+    assert_eq!(b3["code"].as_u64(), Some(5013), "même code qu'au départ");
+
+    // ── (4) Un tiers ne peut pas modifier l'allowlist ───────────────────────
+    let intruder = Wallet::generate();
+    let (st4, b4) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/allowlist",
+            json!({
+                "asset_id":"allowtok",
+                "add": [intruder.get_address("8e")],
+                "authorizer_private_key_b64": intruder.private_key_b64,
+            }),
+        )
+        .await;
+    println!("  [4] inscription par un tiers → {st4} {b4:?}");
+    anyhow::ensure!(
+        !st4.is_success(),
+        "seul le créateur autorise : sinon n'importe qui s'inscrit aux frais de l'émetteur"
+    );
+    let (_, list3) = sandbox.admin_get("/v1/sponsor/allowlist/allowtok").await;
+    assert_eq!(list3["count"].as_u64(), Some(0), "et rien n'a été inscrit");
+
+    // ── (5) Asset inconnu → 404, pas un « 200 count:0 » trompeur ───────────
+    // Sans ça, une faute de frappe dans l'asset_id se lit comme une allowlist
+    // vide, et l'émetteur en conclut que ses inscriptions n'ont pas pris.
+    let (st5, b5) = sandbox.admin_get("/v1/sponsor/allowlist/nexistepas").await;
+    println!("  [5] allowlist d'un asset inconnu → {st5} {b5:?}");
+    assert_eq!(
+        st5.as_u16(),
+        404,
+        "un asset inconnu DOIT être un 404, comme GET /v1/sponsor/policy — \
+         sinon « vide » et « inexistant » sont indistinguables"
+    );
+
+    // ── (6) Les mutations de politique sont AUDITABLES sur le flux du pool ──
+    // Elles ne déplacent aucun fonds, mais elles décident qui dépense la
+    // réserve : un émetteur doit pouvoir les relire. Deux updates d'allowlist
+    // ont eu lieu ci-dessus (inscription puis retrait).
+    let (_, pool_info) = sandbox.admin_get("/v1/sponsor/pool/allowtok").await;
+    let reserve = pool_info["reserve_address"]
+        .as_str()
+        .expect("reserve_address");
+    let (_, act) = sandbox
+        .admin_get(&format!("/v1/wallet/{reserve}/activity"))
+        .await;
+    let types: Vec<&str> = act["items"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["activity_type"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    println!("  [6] activité du pool : {types:?}");
+    assert_eq!(
+        types
+            .iter()
+            .filter(|t| **t == "sponsor_allowlist_update")
+            .count(),
+        2,
+        "les DEUX mutations d'allowlist doivent être auditables, got {types:?}"
+    );
+    let upd = act["items"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .find(|i| i["activity_type"] == "sponsor_allowlist_update")
+        })
+        .expect("un item de mutation d'allowlist");
+    println!("      item : {upd:?}");
+    assert_eq!(
+        upd["direction"].as_str(),
+        Some("info"),
+        "une mutation de politique n'est pas un flux de fonds : direction=info"
+    );
+    assert!(upd["amount"].is_null(), "et elle ne porte aucun montant");
+
+    println!("  ✅ inscrire, servir, retirer, refuser — et personne d'autre que le créateur");
+    Ok(())
+}
+
+/// e2e (protocole 2.9 P2f) — **LE DERNIER WAIVER EST MORT**. `market_settle`
+/// annulait le frais quand l'acheteur n'avait pas de PMS : vider son solde
+/// suffisait à acheter gratuitement. Le waiver a survécu à toutes les phases
+/// précédentes parce qu'un règlement touche DEUX actifs custom (l'objet et le
+/// paiement) et que le résolveur du chemin ordinaire abandonne dès qu'il en
+/// voit deux — d'où l'arbitrage explicite de P2f.
+///
+/// Le test prouve les trois issues, dans cet ordre : une réserve paie, ou
+/// l'acheteur paie, ou la vente est REFUSÉE. Jamais gratuite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_market_settle_no_longer_gives_away_free_sales() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let issuer = Wallet::generate();
+    let issuer_addr = issuer.get_address("8e");
+    let seller = Wallet::generate();
+    let seller_addr = seller.get_address("8e");
+    let buyer = Wallet::generate();
+    let buyer_addr = buyer.get_address("8e");
+
+    println!("\n=== [SPONSOR 2.9 P2f — plus de vente gratuite sur market_settle] ===");
+
+    // Actif de PAIEMENT sponsorisé, actif VENDU non sponsorisé : la réserve du
+    // paiement doit payer (c'est son gas_rate qui convertit le prix en PMS).
+    let (st, c1) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"paycoin","symbol":"PAY","name":"PayCoin","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "paycoin create failed: {c1}");
+    let (st, c2) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"itemcoin","symbol":"ITM","name":"ItemCoin","decimals":8,
+                "creator_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "itemcoin create failed: {c2}");
+    let (st, _f) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer_addr, "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet failed");
+    sleep(Duration::from_millis(250)).await;
+
+    // Vendeur : des objets. Acheteur : de la monnaie. NI L'UN NI L'AUTRE n'a de PMS.
+    for (asset, to) in [("itemcoin", &seller_addr), ("paycoin", &buyer_addr)] {
+        let (st, m) = sandbox
+            .post(
+                None,
+                "/v1/tokens/mint",
+                json!({
+                    "asset_id": asset, "to": to, "amount":"100000",
+                    "mint_authority_private_key_b64": issuer.private_key_b64,
+                }),
+            )
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+    let buyer_pms0 = sandbox.get_balance("main", &buyer_addr).await?;
+    println!("  PMS de l'acheteur : {buyer_pms0}");
+    assert_eq!(buyer_pms0, Decimal::ZERO, "l'acheteur n'a AUCUN PMS");
+
+    // ── (1) Réserve VIDE → la vente est REFUSÉE, pas offerte ────────────────
+    // C'est le cœur du test : avant P2f, ce même appel réussissait avec fee=0.
+    let (st1, b1) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold":"itemcoin","quantity":"10",
+                "price_asset":"paycoin","price":"100",
+            }),
+        )
+        .await;
+    println!("  [1] réserve vide → {st1} {b1:?}");
+    anyhow::ensure!(
+        !st1.is_success(),
+        "AVANT P2f cette vente passait GRATUITEMENT (fee waivé). Elle doit être refusée: {b1}"
+    );
+    assert_eq!(
+        b1["code"].as_u64(),
+        Some(5011),
+        "refus attendu en 5011 (réserve épuisée) — un code stable, pas un 400 générique"
+    );
+
+    // ── (2) Réserve approvisionnée → la vente passe, la RÉSERVE paie ────────
+    let (st, d) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"paycoin","amount":"50",
+                "depositor_private_key_b64": issuer.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "deposit failed: {d}");
+    sleep(Duration::from_millis(300)).await;
+
+    let (st2, b2) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold":"itemcoin","quantity":"10",
+                "price_asset":"paycoin","price":"100",
+            }),
+        )
+        .await;
+    println!("  [2] réserve approvisionnée → {st2} {b2:?}");
+    anyhow::ensure!(
+        st2.is_success(),
+        "la vente doit passer une fois la réserve garnie: {b2}"
+    );
+    sleep(Duration::from_millis(400)).await;
+
+    // La transaction elle-même ne brûle rien côté acheteur…
+    assert_eq!(
+        b2["fee"].as_str(),
+        Some("0"),
+        "l'acheteur ne brûle rien : c'est la réserve qui règle"
+    );
+    // …mais la réserve, elle, est bien débitée.
+    let (_, pool) = sandbox.admin_get("/v1/sponsor/pool/paycoin").await;
+    let consumed: Decimal = pool["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve consommée : {consumed} PMS");
+    assert_eq!(
+        consumed,
+        Decimal::from_str("0.003")?,
+        "100 PAY × 0.001 PMS/unité × 3 % — la vente est PAYÉE, pas offerte (consommé={consumed})"
+    );
+    assert_eq!(
+        sandbox.get_balance("main", &buyer_addr).await?,
+        Decimal::ZERO,
+        "et l'acheteur n'a toujours aucun PMS — c'est tout l'objet de 2.9"
+    );
+
+    // Les biens ont bien changé de main.
+    let buyer_item = sandbox
+        .get_asset_balance("main", &buyer_addr, Some("itemcoin"))
+        .await?;
+    let seller_pay = sandbox
+        .get_asset_balance("main", &seller_addr, Some("paycoin"))
+        .await?;
+    println!("      acheteur : {buyer_item} ITM · vendeur : {seller_pay} PAY");
+    assert_eq!(
+        buyer_item,
+        Decimal::from(10),
+        "l'acheteur a reçu les 10 objets"
+    );
+    assert_eq!(
+        seller_pay,
+        Decimal::from(100),
+        "le vendeur a reçu les 100 PAY"
+    );
+
+    // ── (3) Repli sur l'actif VENDU quand le paiement ne sponsorise pas ─────
+    // Un jeu peut sponsoriser la vente de ses objets tout en étant libellé dans
+    // une monnaie tierce qu'il ne contrôle pas.
+    let issuer2 = Wallet::generate();
+    let seller2 = Wallet::generate();
+    let buyer2 = Wallet::generate();
+    let (st, _c3) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"gameitem","symbol":"GMI","name":"GameItem","decimals":8,
+                "creator_private_key_b64": issuer2.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.002",
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "gameitem create failed");
+    let (st, _c4) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"thirdusd","symbol":"TUS","name":"ThirdPartyUSD","decimals":8,
+                "creator_private_key_b64": issuer2.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "thirdusd create failed");
+    let (st, _f2) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer2.get_address("8e"), "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet2 failed");
+    sleep(Duration::from_millis(250)).await;
+    let (st, _d2) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"gameitem","amount":"50",
+                "depositor_private_key_b64": issuer2.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "gameitem deposit failed");
+    for (asset, to) in [
+        ("gameitem", seller2.get_address("8e")),
+        ("thirdusd", buyer2.get_address("8e")),
+    ] {
+        let (st, m) = sandbox
+            .post(
+                None,
+                "/v1/tokens/mint",
+                json!({
+                    "asset_id": asset, "to": to, "amount":"100000",
+                    "mint_authority_private_key_b64": issuer2.private_key_b64,
+                }),
+            )
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+
+    let (st3, b3) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller2.private_key_b64,
+                "buyer_private_key_b64": buyer2.private_key_b64,
+                "asset_sold":"gameitem","quantity":"5",
+                "price_asset":"thirdusd","price":"200",
+            }),
+        )
+        .await;
+    println!("  [3] paiement non sponsorisé, objet sponsorisé → {st3} {b3:?}");
+    anyhow::ensure!(
+        st3.is_success(),
+        "l'émetteur de l'objet doit prendre le relais: {b3}"
+    );
+    sleep(Duration::from_millis(400)).await;
+    let (_, pool_game) = sandbox.admin_get("/v1/sponsor/pool/gameitem").await;
+    let consumed_game: Decimal = pool_game["consumed"].as_str().unwrap().parse()?;
+    let (_, pool_usd) = sandbox.admin_get("/v1/sponsor/pool/thirdusd").await;
+    println!("      réserve gameitem consommée : {consumed_game}");
+    println!(
+        "      réserve thirdusd : {:?}",
+        pool_usd["consumed"].as_str()
+    );
+    // Le MONTANT vient de l'assiette du PRIX, pas du `gas_rate` de l'objet :
+    // `thirdusd` n'a déclaré aucun taux, donc le moteur ne sait pas convertir
+    // 200 TUS en PMS et seul le plancher réseau s'applique (§3). Le `gas_rate`
+    // de `gameitem` ne sert PAS ici — l'arbitrage décide QUI paie, jamais
+    // COMBIEN. C'est délibéré : si le montant dépendait du payeur, un vendeur
+    // choisirait le sponsor le moins cher et ferait baisser la recette du
+    // réseau à transaction identique.
+    assert_eq!(
+        consumed_game,
+        Decimal::from_str("0.0000001")?,
+        "la réserve de l'ACTIF VENDU règle, au plancher réseau (consommé={consumed_game})"
+    );
+    assert_eq!(
+        pool_usd["consumed"].as_str(),
+        Some("0"),
+        "et la réserve du paiement n'est pas touchée"
+    );
+
+    // ── (4) L'allowlist de l'émetteur vaut AUSSI sur le chemin marché ──────
+    // Régression trouvée par /simplify : le chemin marché ne consultait pas
+    // l'allowlist, alors que le chemin de transfert ordinaire l'a toujours
+    // fait. Un émetteur ayant restreint sa réserve à des adresses connues la
+    // voyait vidée par n'importe quel acheteur passant par /v1/market/settle.
+    let issuer3 = Wallet::generate();
+    let seller3 = Wallet::generate();
+    let buyer3 = Wallet::generate();
+    let (st, _c5) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"gatedpay","symbol":"GTD","name":"GatedPay","decimals":8,
+                "creator_private_key_b64": issuer3.private_key_b64,
+                "gas_sponsor_mode":"Required","gas_rate":"0.001",
+                "sponsor_limits": { "allowlist_only": true },
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "gatedpay create failed");
+    let (st, _c6) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id":"gateditem","symbol":"GTI","name":"GatedItem","decimals":8,
+                "creator_private_key_b64": issuer3.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "gateditem create failed");
+    let (st, _f3) = sandbox
+        .admin_post(
+            "/admin/faucet",
+            json!({ "to": issuer3.get_address("8e"), "amount": "500" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "faucet3 failed");
+    sleep(Duration::from_millis(250)).await;
+    let (st, _d3) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/deposit",
+            json!({
+                "asset_id":"gatedpay","amount":"50",
+                "depositor_private_key_b64": issuer3.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "gatedpay deposit failed");
+    for (asset, to) in [
+        ("gateditem", seller3.get_address("8e")),
+        ("gatedpay", buyer3.get_address("8e")),
+    ] {
+        let (st, m) = sandbox
+            .post(
+                None,
+                "/v1/tokens/mint",
+                json!({
+                    "asset_id": asset, "to": to, "amount":"100000",
+                    "mint_authority_private_key_b64": issuer3.private_key_b64,
+                }),
+            )
+            .await;
+        anyhow::ensure!(st.is_success(), "mint {asset} failed: {m}");
+    }
+    sleep(Duration::from_millis(400)).await;
+
+    let settle_gated = json!({
+        "seller_private_key_b64": seller3.private_key_b64,
+        "buyer_private_key_b64": buyer3.private_key_b64,
+        "asset_sold":"gateditem","quantity":"5",
+        "price_asset":"gatedpay","price":"100",
+    });
+    let (st4, b4) = sandbox
+        .post(None, "/v1/market/settle", settle_gated.clone())
+        .await;
+    println!("  [4] acheteur hors allowlist → {st4} {b4:?}");
+    anyhow::ensure!(
+        !st4.is_success(),
+        "une réserve en allowlist_only NE DOIT PAS payer pour un acheteur non inscrit: {b4}"
+    );
+    let (_, pool_gated) = sandbox.admin_get("/v1/sponsor/pool/gatedpay").await;
+    assert_eq!(
+        pool_gated["consumed"].as_str(),
+        Some("0"),
+        "et rien n'a été prélevé sur la réserve"
+    );
+
+    // Inscrit → la vente passe et la réserve règle.
+    let (st, al) = sandbox
+        .post(
+            None,
+            "/v1/sponsor/allowlist",
+            json!({
+                "asset_id":"gatedpay",
+                "add": [buyer3.get_address("8e")],
+                "authorizer_private_key_b64": issuer3.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "allowlist add failed: {al}");
+    sleep(Duration::from_millis(350)).await;
+    let (st5, b5) = sandbox.post(None, "/v1/market/settle", settle_gated).await;
+    println!("  [4] acheteur inscrit → {st5}");
+    anyhow::ensure!(
+        st5.is_success(),
+        "une fois inscrit, la vente doit passer: {b5}"
+    );
+    sleep(Duration::from_millis(400)).await;
+    let (_, pool_gated2) = sandbox.admin_get("/v1/sponsor/pool/gatedpay").await;
+    let consumed_gated: Decimal = pool_gated2["consumed"].as_str().unwrap().parse()?;
+    println!("      réserve gatedpay consommée : {consumed_gated}");
+    assert_eq!(
+        consumed_gated,
+        Decimal::from_str("0.003")?,
+        "100 GTD × 0.001 × 3 % — la réserve règle pour un acheteur INSCRIT"
+    );
+
+    println!(
+        "  ✅ une réserve paie, ou l'acheteur paie, ou la vente est refusée — jamais gratuite"
+    );
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MODE RESTREINT (protocole 2.10 P3) — la règle de consensus « accepteurs »
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Construit, signe et soumet **via `/submit/block`** une transaction
+/// `from → to` d'un montant donné, avec rendu de monnaie et frais brûlés.
+///
+/// Passer par `/submit/block` est le cœur du test : c'est le chemin qui
+/// n'emprunte AUCUN handler métier. Si la règle des accepteurs vivait dans un
+/// handler HTTP, cette fonction la contournerait — et le test le prouverait en
+/// échouant. Elle exerce donc le même chokepoint que l'ingestion P2P.
+///
+/// Renvoie `(succès, raison)` — `/submit/block` répond en texte brut.
+async fn submit_transfer_via_raw_block(
+    sandbox: &Sandbox,
+    from: &Wallet,
+    from_addr: &str,
+    to_addr: &str,
+    amount: Decimal,
+) -> Result<(bool, String)> {
+    use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
+
+    const FEE: Decimal = Decimal::ONE;
+
+    let refs = sandbox.get_utxo_refs("main", from_addr).await?;
+    let (oid, _, utxo_amt) = refs
+        .iter()
+        .find(|(_, a, amt)| a.is_none() && *amt >= amount + FEE)
+        .cloned()
+        .context("aucun UTXO PMS assez gros")?;
+
+    // Sortie de paiement + rendu de monnaie vers l'émetteur. Le rendu est
+    // volontaire : il fait passer le test sur la 2e exception de la règle
+    // (une sortie vers une identité qui possède déjà un input est légitime).
+    // Sans lui, on ne saurait pas si le rendu est accepté ou juste absent.
+    let change = utxo_amt - amount - FEE;
+    let mut outputs = vec![TxOutput::new(to_addr.to_string(), amount.to_string(), None)];
+    if change > Decimal::ZERO {
+        outputs.push(TxOutput::new(
+            from_addr.to_string(),
+            change.to_string(),
+            None,
+        ));
+    }
+
+    let unsigned = Transaction {
+        inputs: vec![TxInput { out: oid }],
+        outputs,
+        // Frais BRÛLÉS (`in > out`) : pas de sortie de frais, donc le test ne
+        // dépend pas de la configuration de `allowed_fee_addresses`.
+        fee: FEE.to_string(),
+        unlocks: vec![],
+    };
+    let signed = pms_testkit::sign_tx_inputs(from, &unsigned, &sandbox.network_id);
+
+    let parents = sandbox.tips().await?;
+    let wb = forge_signed_wire_block_for_test(
+        parents,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet,
+        0,
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(signed))),
+    );
+    let resp = sandbox
+        .client
+        .post(format!("{}/submit/block", sandbox.base_url))
+        .json(&wb)
+        .send()
+        .await
+        .context("submit/block")?;
+    let ok = resp.status().is_success();
+    let reason = resp.text().await.unwrap_or_default();
+    Ok((ok, reason))
+}
+
+/// Active le mode restreint par la **vraie voie de gouvernance**.
+///
+/// Fermer la boucle est un *resserrage* : le timelock vaut 0, donc l'enact est
+/// autorisé immédiatement. Si un jour l'asymétrie était cassée (fermeture
+/// classée `Loosen`), ce helper échouerait sur l'enact — le test protège donc
+/// aussi l'invariant de la phase 1.
+async fn enable_restricted_mode(sandbox: &Sandbox) -> Result<()> {
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/governance/propose",
+            json!({
+                "update": { "SetRestrictedMode": { "enabled": true } },
+                "tier": "Constitution",
+                "reason": "close the loop (test)"
+            }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "propose restricted mode: {s} — {body}");
+    let pid = body["proposal_id"]
+        .as_str()
+        .context("proposal_id")?
+        .to_string();
+    anyhow::ensure!(
+        body["enact_after_ms"].as_u64() == body["announced_at_ms"].as_u64(),
+        "fermer la boucle est un RESSERRAGE : le timelock doit être nul, obtenu {body}"
+    );
+
+    let (s, body) = sandbox
+        .admin_post(
+            &format!("/admin/governance/enact/{pid}"),
+            json!({ "reason": "tighten now" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "enact restricted mode: {s} — {body}");
+    sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// **Le test de la phase 3.** En mode restreint, une sortie ne peut viser qu'un
+/// accepteur inscrit, l'émetteur lui-même (rendu de monnaie) ou une adresse de
+/// frais — et cette règle n'est pas contournable en soumettant un bloc brut.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_restricted_mode_enforces_acceptor_only -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_restricted_mode_enforces_acceptor_only() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate(); // pair — ne sera JAMAIS inscrit
+    let shop = Wallet::generate(); // accepteur, inscrit en cours de test
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    let shop_addr = shop.get_address("8e");
+
+    println!("\n=== [MODE RESTREINT 2.10 P3 — accepteurs seuls] ===");
+    println!("  alice = {alice_addr}");
+    println!("  bob   = {bob_addr}  (pair, jamais inscrit)");
+    println!("  shop  = {shop_addr}  (accepteur)");
+
+    sandbox.faucet_mint(None, &alice_addr, "10000").await?;
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 1. MODE OUVERT : le pair-à-pair fonctionne ─────────────────────────
+    // Sans cette étape, un rejet en mode restreint ne prouverait rien : il
+    // pourrait venir du harnais et non de la règle.
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(10))
+            .await?;
+    println!("\n[ouvert]    alice → bob (pair)      : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "en mode ouvert le pair-à-pair doit passer: {reason}");
+    sleep(Duration::from_millis(250)).await;
+    let bob_open = sandbox.get_balance("main", &bob_addr).await?;
+    println!("            balance bob              = {bob_open}");
+    anyhow::ensure!(bob_open == Decimal::from(10), "bob doit avoir reçu 10");
+
+    // ── 2. FERMETURE DE LA BOUCLE (voie de gouvernance réelle) ─────────────
+    enable_restricted_mode(&sandbox).await?;
+    let (_, cfg) = sandbox.public_get("/v1/acceptors").await;
+    println!("\n[bascule]   GET /v1/acceptors        = {cfg}");
+    anyhow::ensure!(
+        cfg["restricted_mode"] == json!(true),
+        "le mode restreint doit être actif: {cfg}"
+    );
+
+    // ── 3. PAIR-À-PAIR REFUSÉ, par le consensus ────────────────────────────
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(10))
+            .await?;
+    println!("\n[restreint] alice → bob (non inscrit): ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok,
+        "un transfert vers un non-accepteur DOIT être rejeté, même via /submit/block"
+    );
+    anyhow::ensure!(
+        reason.to_lowercase().contains("not a registered acceptor"),
+        "le rejet doit nommer SA raison (pas un rejet fortuit): {reason:?}"
+    );
+    sleep(Duration::from_millis(200)).await;
+    let bob_after = sandbox.get_balance("main", &bob_addr).await?;
+    println!("            balance bob (inchangée)  = {bob_after}");
+    anyhow::ensure!(bob_after == bob_open, "aucun fonds n'a dû bouger");
+
+    // ── 4. INSCRIPTION D'UN ACCEPTEUR ──────────────────────────────────────
+    let (s, body) = sandbox
+        .admin_post("/admin/acceptors", json!({ "add": [shop_addr.clone()] }))
+        .await;
+    println!("\n[registre]  POST /admin/acceptors    → {s} {body}");
+    anyhow::ensure!(s.is_success(), "inscription accepteur: {s} — {body}");
+    sleep(Duration::from_millis(250)).await;
+
+    let (_, listed) = sandbox.public_get("/v1/acceptors").await;
+    println!("            GET /v1/acceptors        = {listed}");
+    anyhow::ensure!(
+        listed["count"].as_u64() == Some(1),
+        "le registre public doit lister l'accepteur: {listed}"
+    );
+
+    // ── 5. PAIEMENT VERS L'ACCEPTEUR : ACCEPTÉ ─────────────────────────────
+    // Cette tx porte AUSSI un rendu de monnaie vers alice : son succès prouve
+    // que la 2e exception (retour à un émetteur) est bien accordée.
+    let alice_before = sandbox.get_balance("main", &alice_addr).await?;
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &shop_addr, Decimal::from(25))
+            .await?;
+    println!("\n[restreint] alice → shop (inscrit)   : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        ok,
+        "un paiement vers un accepteur inscrit doit passer: {reason}"
+    );
+    sleep(Duration::from_millis(250)).await;
+
+    let shop_bal = sandbox.get_balance("main", &shop_addr).await?;
+    let alice_after = sandbox.get_balance("main", &alice_addr).await?;
+    println!("            balance shop             = {shop_bal}");
+    println!(
+        "            balance alice {alice_before} → {alice_after} (rendu de monnaie conservé)"
+    );
+    anyhow::ensure!(shop_bal == Decimal::from(25), "shop doit avoir reçu 25");
+    anyhow::ensure!(
+        alice_after > Decimal::ZERO,
+        "le rendu de monnaie doit revenir à alice, sinon la 2e exception ne marche pas"
+    );
+
+    // ── 6. L'ALLOWLIST EST PAR ADRESSE, PAS UN INTERRUPTEUR GLOBAL ─────────
+    let (ok, reason) =
+        submit_transfer_via_raw_block(&sandbox, &alice, &alice_addr, &bob_addr, Decimal::from(5))
+            .await?;
+    println!("\n[restreint] alice → bob (tjrs exclu) : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok && reason.to_lowercase().contains("not a registered acceptor"),
+        "inscrire shop ne doit pas ouvrir bob: {reason:?}"
+    );
+
+    println!(
+        "\n✅ règle « accepteurs seuls » appliquée au CONSENSUS — non contournable via /submit/block"
+    );
+    Ok(())
+}
+
+/// Comme [`submit_transfer_via_raw_block`], mais pour un **actif custom**.
+///
+/// Nécessaire au test de la phase 4 : `send_simple`/`send_asset` enveloppent le
+/// rejet du consensus dans un `400 "transaction validation failed"` générique, si
+/// bien qu'un test bâti dessus ne pourrait pas asserter POURQUOI la transaction
+/// a été refusée — il passerait au vert sur n'importe quel rejet. `/submit/block`
+/// renvoie la raison du consensus telle quelle.
+///
+/// Deux inputs : l'UTXO de l'actif (conservation stricte, `in == out`) et un UTXO
+/// PMS dont la différence paie le frais (brûlé).
+async fn submit_asset_transfer_via_raw_block(
+    sandbox: &Sandbox,
+    from: &Wallet,
+    from_addr: &str,
+    to_addr: &str,
+    asset_id: &str,
+    amount: Decimal,
+) -> Result<(bool, String)> {
+    use pms_types::{PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
+
+    const FEE: Decimal = Decimal::ONE;
+
+    let refs = sandbox.get_utxo_refs("main", from_addr).await?;
+    let (asset_oid, _, asset_amt) = refs
+        .iter()
+        .find(|(_, a, amt)| a.as_deref() == Some(asset_id) && *amt >= amount)
+        .cloned()
+        .context("aucun UTXO de l'actif assez gros")?;
+    let (pms_oid, _, pms_amt) = refs
+        .iter()
+        .find(|(_, a, amt)| a.is_none() && *amt >= FEE)
+        .cloned()
+        .context("aucun UTXO PMS pour le frais")?;
+
+    let mut outputs = vec![TxOutput::new(
+        to_addr.to_string(),
+        amount.to_string(),
+        Some(asset_id.to_string()),
+    )];
+    let asset_change = asset_amt - amount;
+    if asset_change > Decimal::ZERO {
+        outputs.push(TxOutput::new(
+            from_addr.to_string(),
+            asset_change.to_string(),
+            Some(asset_id.to_string()),
+        ));
+    }
+    let pms_change = pms_amt - FEE;
+    if pms_change > Decimal::ZERO {
+        outputs.push(TxOutput::new(
+            from_addr.to_string(),
+            pms_change.to_string(),
+            None,
+        ));
+    }
+
+    let unsigned = Transaction {
+        inputs: vec![TxInput { out: asset_oid }, TxInput { out: pms_oid }],
+        outputs,
+        fee: FEE.to_string(),
+        unlocks: vec![],
+    };
+    let signed = pms_testkit::sign_tx_inputs(from, &unsigned, &sandbox.network_id);
+
+    let parents = sandbox.tips().await?;
+    let wb = forge_signed_wire_block_for_test(
+        parents,
+        &sandbox.wire_meta,
+        &sandbox.admin_wallet,
+        0,
+        Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(signed))),
+    );
+    let resp = sandbox
+        .client
+        .post(format!("{}/submit/block", sandbox.base_url))
+        .json(&wb)
+        .send()
+        .await
+        .context("submit/block")?;
+    let ok = resp.status().is_success();
+    let reason = resp.text().await.unwrap_or_default();
+    Ok((ok, reason))
+}
+
+/// **Le test de la phase 4.** La politique de transfert d'un ACTIF contraint ses
+/// unités **indépendamment du `restricted_mode` global**, et la gravure est
+/// irréversible.
+///
+/// C'est la différence qui compte face à un régulateur : le mode réseau se lève
+/// en 45 jours (« oui, on peut rouvrir »), la gravure jamais (« non »). Ce test
+/// tourne donc **mode global ÉTEINT** de bout en bout — si la restriction
+/// n'était qu'un effet du drapeau réseau, il échouerait.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_asset_transfer_policy_is_irreversible -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_asset_transfer_policy_is_irreversible() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let alice = Wallet::generate();
+    let bob = Wallet::generate(); // pair — jamais accepteur
+    let shop = Wallet::generate(); // accepteur inscrit
+    let intruder = Wallet::generate();
+    let creator_addr = creator.get_address("8e");
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    let shop_addr = shop.get_address("8e");
+
+    println!("\n=== [POLITIQUE DE TRANSFERT PAR ACTIF 2.10 P4] ===");
+    println!("  mode global restreint : ÉTEINT pendant TOUT le test");
+
+    // Token dont le `creator` est notre wallet (voie custodiale : le mode global
+    // est éteint, donc la surface custodiale est ouverte).
+    let (st, _b) = sandbox
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({
+                "asset_id": "loyalty", "symbol": "LOY", "name": "Loyalty", "decimals": 0,
+                "creator_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create failed");
+    sleep(Duration::from_millis(200)).await;
+
+    // Mint par la voie CUSTODIALE : `mint_authority` = le créateur, pas l'admin.
+    let (st, mb) = sandbox
+        .post(
+            None,
+            "/v1/tokens/mint",
+            json!({
+                "asset_id": "loyalty", "to": alice_addr, "amount": "1000",
+                "mint_authority_private_key_b64": creator.private_key_b64,
+            }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token mint failed: {st} — {mb}");
+    sandbox.faucet_mint(None, &alice_addr, "1000").await?;
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 1. AVANT GRAVURE : l'actif circule librement ───────────────────────
+    let r = sandbox
+        .send_asset("main", &alice.private_key_b64, &bob_addr, "10", "loyalty")
+        .await;
+    println!(
+        "\n[ouvert]    alice → bob (LOY)        : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
+    anyhow::ensure!(
+        r.is_ok(),
+        "avant gravure l'actif doit circuler librement: {r:?}"
+    );
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 2. GRAVURE, par la voie non-custodiale exclusive ───────────────────
+    let (st, prep) = sandbox
+        .post(
+            None,
+            "/v1/asset/transfer-policy/prepare",
+            json!({ "asset_id": "loyalty" }),
+        )
+        .await;
+    println!("\n[gravure]   prepare                  → {st} {prep}");
+    anyhow::ensure!(st.is_success(), "prepare failed: {prep}");
+    anyhow::ensure!(
+        prep["irreversible"] == json!(true),
+        "le prepare doit annoncer l'irréversibilité"
+    );
+    let msg = prep["message_hex"].as_str().context("message_hex")?;
+
+    // (a) Un TIERS ne peut pas graver l'actif d'un autre.
+    let intruder_sig = intruder.sign(msg).expect("sign");
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/asset/transfer-policy",
+            json!({
+                "asset_id": "loyalty",
+                "auth_pubkey_hex": intruder.public_key_hex,
+                "auth_signature_b64": intruder_sig,
+            }),
+        )
+        .await;
+    println!("[gravure]   par un tiers             → {st} {body}");
+    anyhow::ensure!(
+        !st.is_success(),
+        "un tiers ne doit pas pouvoir graver l'actif d'autrui"
+    );
+
+    // (b) Le CRÉATEUR grave.
+    let sig = creator.sign(msg).expect("sign");
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/asset/transfer-policy",
+            json!({
+                "asset_id": "loyalty",
+                "auth_pubkey_hex": creator.public_key_hex,
+                "auth_signature_b64": sig,
+            }),
+        )
+        .await;
+    println!("[gravure]   par le créateur          → {st} {body}");
+    anyhow::ensure!(st.is_success(), "le créateur doit pouvoir graver: {body}");
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 3. APRÈS GRAVURE, MODE GLOBAL TOUJOURS ÉTEINT ──────────────────────
+    let (_, acc) = sandbox.public_get("/v1/acceptors").await;
+    println!(
+        "\n[contrôle]  restricted_mode global   = {}",
+        acc["restricted_mode"]
+    );
+    anyhow::ensure!(
+        acc["restricted_mode"] == json!(false),
+        "le mode GLOBAL doit rester éteint : c'est tout l'intérêt du test"
+    );
+
+    let (ok, reason) = submit_asset_transfer_via_raw_block(
+        &sandbox,
+        &alice,
+        &alice_addr,
+        &bob_addr,
+        "loyalty",
+        Decimal::from(10),
+    )
+    .await?;
+    println!("[gravé]     alice → bob (LOY)        : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok,
+        "un actif gravé ne doit PLUS circuler vers un non-accepteur, mode global éteint ou non"
+    );
+    anyhow::ensure!(
+        reason.contains("asset transfer policy"),
+        "le refus doit nommer la politique d'ACTIF, pas le mode réseau : {reason:?}"
+    );
+
+    // Le PMS natif, lui, n'est pas gravé : il circule toujours librement.
+    let r = sandbox
+        .send_simple(None, &alice.private_key_b64, &bob_addr, "5")
+        .await;
+    println!(
+        "[gravé]     alice → bob (PMS natif)  : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
+    anyhow::ensure!(
+        r.is_ok(),
+        "graver LOY ne doit pas contraindre le PMS natif — la politique est PAR ACTIF: {r:?}"
+    );
+    sleep(Duration::from_millis(250)).await;
+
+    // ── 4. VERS UN ACCEPTEUR INSCRIT : ACCEPTÉ ─────────────────────────────
+    let (st, _b) = sandbox
+        .admin_post("/admin/acceptors", json!({ "add": [shop_addr.clone()] }))
+        .await;
+    anyhow::ensure!(st.is_success(), "acceptor register failed");
+    sleep(Duration::from_millis(250)).await;
+
+    let r = sandbox
+        .send_asset("main", &alice.private_key_b64, &shop_addr, "20", "loyalty")
+        .await;
+    println!(
+        "\n[gravé]     alice → shop (accepteur) : {}",
+        if r.is_ok() { "accepté" } else { "REFUSÉ" }
+    );
+    anyhow::ensure!(
+        r.is_ok(),
+        "un paiement vers un accepteur doit passer: {r:?}"
+    );
+    sleep(Duration::from_millis(250)).await;
+    let shop_bal = sandbox
+        .get_asset_balance("main", &shop_addr, Some("loyalty"))
+        .await?;
+    println!("            balance shop (LOY)       = {shop_bal}");
+    anyhow::ensure!(shop_bal == Decimal::from(20), "shop doit avoir reçu 20 LOY");
+
+    // ── 5. IRRÉVERSIBILITÉ ─────────────────────────────────────────────────
+    // (a) Le prepare refuse de re-préparer un actif gravé.
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/asset/transfer-policy/prepare",
+            json!({ "asset_id": "loyalty" }),
+        )
+        .await;
+    println!("\n[immuable]  re-prepare               → {st} {body}");
+    anyhow::ensure!(
+        !st.is_success(),
+        "re-préparer un actif gravé doit être refusé"
+    );
+
+    // (b) Et le CONSENSUS refuse aussi, même en rejouant la signature valide du
+    //     créateur — c'est ce qui rend la gravure définitive et non « défendue
+    //     par le handler ».
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/asset/transfer-policy",
+            json!({
+                "asset_id": "loyalty",
+                "auth_pubkey_hex": creator.public_key_hex,
+                "auth_signature_b64": sig,
+            }),
+        )
+        .await;
+    println!("[immuable]  rejeu de la signature     → {st} {body}");
+    anyhow::ensure!(
+        !st.is_success(),
+        "le consensus doit refuser une seconde gravure"
+    );
+
+    println!(
+        "\n✅ politique PAR ACTIF : contraint mode global éteint, et la gravure est définitive"
+    );
+    println!("   créateur = {creator_addr}");
+    Ok(())
+}
+
+/// **Phase 5** — les deux trous trouvés par la revue sont refermés.
+///
+/// 1. **NFT** : leur propriété vit dans un registre distinct du moteur UTXO,
+///    donc `enforce_transfer_policy` ne les voyait pas. La cession pair-à-pair
+///    d'un NFT restait ouverte en mode restreint — précisément ce que le mode
+///    existe pour fermer.
+/// 2. **Plafond d'accepteurs** : sans lui, l'opérateur annulait l'effet de la
+///    boucle fermée en inscrivant tout le monde comme accepteur, instantanément,
+///    pendant que `restricted_mode` affichait toujours `true`.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_restricted_mode_closes_nft_and_caps_acceptors -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_restricted_mode_closes_nft_and_caps_acceptors() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate(); // pair — jamais accepteur
+    let shop = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    let shop_addr = shop.get_address("8e");
+
+    println!("\n=== [2.10 P5 — NFT + plafond d'accepteurs] ===");
+
+    sandbox.faucet_mint(None, &alice_addr, "1000").await?;
+    let token_id = format!("{:064x}", 0x2105u64);
+    let token_id2 = format!("{:064x}", 0x2106u64);
+    sandbox
+        .mint_nft(
+            "main",
+            &token_id,
+            // Forme bech32m canonique. Le SDK signera en pubkey-hex : depuis
+            // v3.26.0 les deux formes collapsent sur la même identité, donc le
+            // NFT reste transférable par son propriétaire. Avant ce correctif,
+            // minter ainsi le rendait définitivement immobile.
+            &alice_addr,
+            &alice.x25519_pub_hex,
+            json!({ "kind": "cube" }),
+        )
+        .await?;
+    // Second NFT : le premier change de propriétaire au contrôle « mode ouvert »,
+    // donc alice ne pourrait plus le céder ensuite.
+    sandbox
+        .mint_nft(
+            "main",
+            &token_id2,
+            &alice.public_key_hex,
+            &alice.x25519_pub_hex,
+            json!({ "kind": "cube" }),
+        )
+        .await?;
+    sleep(Duration::from_millis(250)).await;
+    println!("  NFT minté à alice : {token_id}");
+
+    // Helper : transfert NFT via bloc brut (le chemin qu'aucun handler ne protège).
+    let transfer_nft = |token: String, to: String| {
+        let sandbox = &sandbox;
+        let alice = &alice;
+        async move {
+            use pms_types::{PayloadEnvelope, PlainPayload};
+            let action = pms_types_nft::NftAction::Transfer {
+                token_id: token,
+                from: alice.public_key_hex.clone(),
+                to,
+                new_owner_x25519_pubkey: None,
+                encrypted_metadata: None,
+            };
+            // Le bloc est signé par ALICE : `validate_nft_action` compare le
+            // signataire au propriétaire courant. Un transfert NFT est
+            // owner-signé, pas coordinator-signé.
+            let parents = sandbox.tips().await.expect("tips");
+            let wb = forge_signed_wire_block_for_test(
+                parents,
+                &sandbox.wire_meta,
+                alice,
+                0,
+                Some(PayloadEnvelope::Plain(PlainPayload::Nft(action))),
+            );
+            let resp = sandbox
+                .client
+                .post(format!("{}/submit/block", sandbox.base_url))
+                .json(&wb)
+                .send()
+                .await
+                .expect("submit");
+            let ok = resp.status().is_success();
+            (ok, resp.text().await.unwrap_or_default())
+        }
+    };
+
+    // ── 1. MODE OUVERT : la cession NFT pair-à-pair passe ──────────────────
+    let (ok, reason) = transfer_nft(token_id.clone(), bob_addr.clone()).await;
+    println!("\n[ouvert]    NFT alice → bob          : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "en mode ouvert la cession NFT doit passer: {reason}");
+    sleep(Duration::from_millis(200)).await;
+
+    // ── 2. FERMETURE + plafond posé (resserrage : instantané) ──────────────
+    enable_restricted_mode(&sandbox).await?;
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/governance/propose",
+            json!({ "update": { "SetMaxAcceptors": { "max": 2 } },
+                    "tier": "Constitution", "reason": "cap the loop (test)" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "propose cap: {body}");
+    anyhow::ensure!(
+        body["enact_after_ms"] == body["announced_at_ms"],
+        "POSER un plafond est un resserrage : timelock nul attendu, obtenu {body}"
+    );
+    let pid = body["proposal_id"].as_str().context("pid")?.to_string();
+    let (s, body) = sandbox
+        .admin_post(
+            &format!("/admin/governance/enact/{pid}"),
+            json!({ "reason": "now" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "enact cap: {body}");
+    sleep(Duration::from_millis(250)).await;
+    println!("\n[bascule]   mode restreint + max_acceptors=2");
+
+    // ── 3. LE PAIR-À-PAIR NFT EST REFUSÉ, AU CONSENSUS ─────────────────────
+    // C'est le trou #2 de la revue.
+    let (ok, reason) = transfer_nft(token_id2.clone(), bob_addr.clone()).await;
+    println!("[restreint] NFT alice → bob          : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        !ok,
+        "la cession NFT vers un non-accepteur doit être refusée"
+    );
+    anyhow::ensure!(
+        reason.contains("NFT recipient is not a registered acceptor"),
+        "le rejet doit nommer SA raison : {reason:?}"
+    );
+
+    // ── 4. LE PLAFOND BORNE L'ÉLARGISSEMENT ────────────────────────────────
+    // C'est le trou #1 : sans plafond, l'opérateur inscrivait tout le monde.
+    let (s, body) = sandbox
+        .admin_post(
+            "/admin/acceptors",
+            json!({ "add": [shop_addr.clone(), bob_addr.clone()] }),
+        )
+        .await;
+    println!("\n[registre]  +2 accepteurs (= max)    → {s} {body}");
+    anyhow::ensure!(
+        s.is_success(),
+        "2 accepteurs doivent tenir sous le plafond: {body}"
+    );
+    sleep(Duration::from_millis(250)).await;
+
+    let third = Wallet::generate().get_address("8e");
+    let (s, body) = sandbox
+        .admin_post("/admin/acceptors", json!({ "add": [third] }))
+        .await;
+    println!("[registre]  +1 de plus (dépasse)     → {s} {body}");
+    anyhow::ensure!(
+        !s.is_success(),
+        "dépasser le plafond doit être REFUSÉ au consensus"
+    );
+    let txt = body.to_string();
+    anyhow::ensure!(
+        txt.contains("acceptor cap") || txt.to_lowercase().contains("conflict"),
+        "le refus doit venir du plafond : {body}"
+    );
+
+    let (_, listed) = sandbox.public_get("/v1/acceptors").await;
+    println!(
+        "            GET /v1/acceptors        = count {}",
+        listed["count"]
+    );
+    anyhow::ensure!(
+        listed["count"].as_u64() == Some(2),
+        "le registre doit rester à 2 — aucune écriture partielle: {listed}"
+    );
+
+    // ── 5. bob EST accepteur : la cession NFT repasse ──────────────────────
+    let (ok, reason) = transfer_nft(token_id2.clone(), bob_addr.clone()).await;
+    println!("\n[restreint] NFT alice → bob (inscrit): ok={ok} {reason:?}");
+    anyhow::ensure!(
+        ok,
+        "vers un accepteur inscrit la cession doit passer: {reason}"
+    );
+
+    println!("\n✅ NFT sous la règle des accepteurs + plafond gouverné opposable");
+    Ok(())
+}
+
+/// **Non-régression « fonds piégés » NFT** (v3.26.0).
+///
+/// `validate_nft_action` comparait le signataire au propriétaire en **chaîne
+/// brute**. Or une même clé a trois formes dans le protocole : bech32m canonique,
+/// pubkey hex compressée, non compressée. Un NFT minté vers une forme devenait
+/// donc **intransférable par son propre propriétaire** dès que celui-ci signait
+/// depuis une autre — et le SDK signe en pubkey-hex.
+///
+/// Le market settle et le token burn avaient été corrigés en v3.16.0 ; ce
+/// fichier avait été oublié. Ce test verrouille les deux sens.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_nft_transfer_accepts_equivalent_address_forms -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_nft_transfer_accepts_equivalent_address_forms() -> Result<()> {
+    use pms_types::{PayloadEnvelope, PlainPayload};
+
+    let sandbox = boot_sandbox().await?;
+    let alice = Wallet::generate();
+    let bob = Wallet::generate();
+    let intruder = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+
+    println!("\n=== [NFT — équivalence des formes d'adresse] ===");
+    println!("  alice bech32m  = {alice_addr}");
+    println!("  alice pubkey   = {}", alice.public_key_hex);
+
+    // Helper : cession signée par `signer`, avec `from` dans la forme demandée.
+    let cede = |token: String, from: String, to: String, signer: &Wallet| {
+        let sandbox = &sandbox;
+        let signer = signer.clone();
+        async move {
+            let action = pms_types_nft::NftAction::Transfer {
+                token_id: token,
+                from,
+                to,
+                new_owner_x25519_pubkey: None,
+                encrypted_metadata: None,
+            };
+            let parents = sandbox.tips().await.expect("tips");
+            let wb = forge_signed_wire_block_for_test(
+                parents,
+                &sandbox.wire_meta,
+                &signer,
+                0,
+                Some(PayloadEnvelope::Plain(PlainPayload::Nft(action))),
+            );
+            let resp = sandbox
+                .client
+                .post(format!("{}/submit/block", sandbox.base_url))
+                .json(&wb)
+                .send()
+                .await
+                .expect("submit");
+            let ok = resp.status().is_success();
+            (ok, resp.text().await.unwrap_or_default())
+        }
+    };
+
+    // Les trois NFT sont mintés d'abord : mêler mints et cessions rend l'ordre
+    // des blocs significatif alors qu'il ne devrait pas l'être ici.
+    let t1 = format!("{:064x}", 0x3260u64);
+    let t2 = format!("{:064x}", 0x3261u64);
+    let t3 = format!("{:064x}", 0x3262u64);
+    sandbox
+        .mint_nft(
+            "main",
+            &t1,
+            &alice_addr,
+            &alice.x25519_pub_hex,
+            json!({ "n": 1 }),
+        )
+        .await?;
+    sandbox
+        .mint_nft(
+            "main",
+            &t2,
+            &alice.public_key_hex,
+            &alice.x25519_pub_hex,
+            json!({ "n": 2 }),
+        )
+        .await?;
+    sandbox
+        .mint_nft(
+            "main",
+            &t3,
+            &alice_addr,
+            &alice.x25519_pub_hex,
+            json!({ "n": 3 }),
+        )
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+
+    // ── 1. Minté en BECH32M, cédé en signant depuis la PUBKEY-HEX ──────────
+    // C'est LE scénario qui piégeait le NFT : le mint utilise la forme
+    // canonique, le SDK signe avec la clé brute.
+    let (ok, reason) = cede(t1, alice.public_key_hex.clone(), bob_addr.clone(), &alice).await;
+    println!("\n[bech32m → pubkey-hex] cession : ok={ok} {reason:?}");
+    anyhow::ensure!(
+        ok,
+        "un NFT minté en bech32m doit rester cessible par son owner: {reason}"
+    );
+
+    // ── 2. Le sens inverse : minté en PUBKEY-HEX, `from` en BECH32M ────────
+    let (ok, reason) = cede(t2, alice_addr.clone(), bob_addr.clone(), &alice).await;
+    println!("[pubkey-hex → bech32m] cession : ok={ok} {reason:?}");
+    anyhow::ensure!(ok, "l'équivalence doit valoir dans les deux sens: {reason}");
+
+    // ── 3. Le desserrage n'ouvre RIEN : un tiers reste refusé ─────────────
+    // Sans cette assertion, « accepter plus de formes » pourrait signifier
+    // « accepter n'importe qui » — c'est la contrepartie à prouver.
+    let (ok, reason) = cede(
+        t3,
+        intruder.public_key_hex.clone(),
+        bob_addr.clone(),
+        &intruder,
+    )
+    .await;
+    println!("[tiers]                cession : ok={ok} {reason:?}");
+    anyhow::ensure!(!ok, "un tiers ne doit JAMAIS pouvoir céder le NFT d'autrui");
+    anyhow::ensure!(
+        reason.to_lowercase().contains("unauthorized"),
+        "le rejet doit venir de l'autorisation : {reason:?}"
+    );
+
+    println!("\n✅ formes équivalentes acceptées, tiers toujours refusé");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A1 — un `ConfigUpdate` BRUT ne contourne plus le timelock
+// ═══════════════════════════════════════════════════════════════════════════
+
+
+/// La clé Coordinator ne peut plus lever le mode restreint (45 j de préavis) ni
+/// changer les frais (7 j) par un bloc brut ; elle peut toujours COUPER le mint
+/// instantanément (contrôle d'urgence).
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_raw_config_update_cannot_bypass_timelock -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_raw_config_update_cannot_bypass_timelock() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+
+    // 1. Fermer la boucle par la vraie voie de gouvernance (resserrage, 0 ms).
+    enable_restricted_mode(&sandbox).await?;
+    let (_, acc) = sandbox.public_get("/v1/acceptors").await;
+    println!("[1] after governed close : restricted_mode = {}", acc["restricted_mode"]);
+    anyhow::ensure!(acc["restricted_mode"] == json!(true), "restricted mode must be on: {acc}");
+
+    // 2. Tenter de la rouvrir par un bloc brut → refusé, état inchangé.
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetRestrictedMode { enabled: false },
+    )
+    .await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, acc) = sandbox.public_get("/v1/acceptors").await;
+    println!("[2] raw lift             : {st} — {reason:?} ; restricted_mode = {}", acc["restricted_mode"]);
+    assert!(!st.is_success(), "raw lift must be refused, got {st}");
+    assert!(
+        reason.contains("raw ConfigUpdate must tighten"),
+        "refused for the timelock rule, got {reason:?}"
+    );
+    assert_eq!(acc["restricted_mode"], json!(true), "restricted mode must stay ON");
+
+    // 3. Tenter de changer les frais par un bloc brut → refusé, 300 bps gardés.
+    let (st, reason) =
+        submit_raw_config_update(&sandbox, pms_config::ConfigUpdate::SetFeeRate { bps: 1 }).await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, cfg) = sandbox.public_get("/v1/config").await;
+    let fee_bps = cfg["fee_rate_bps"].clone();
+    println!("[3] raw fee change       : {st} — {reason:?} ; fee_rate_bps = {fee_bps}");
+    assert!(!st.is_success(), "raw fee change must be refused, got {st}");
+    assert!(reason.contains("raw ConfigUpdate must tighten"), "got {reason:?}");
+    assert_eq!(fee_bps, json!(300), "fee rate must keep its default");
+
+    // 4. Couper le mint par un bloc brut → accepté (urgence instantanée).
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetMintEnabled { enabled: false },
+    )
+    .await?;
+    sleep(Duration::from_millis(200)).await;
+    let (_, cfg) = sandbox.public_get("/v1/config").await;
+    let mint_enabled = cfg["mint_enabled"].clone();
+    println!("[4] raw mint kill-switch : {st} — {reason:?} ; mint_enabled = {mint_enabled}");
+    assert!(st.is_success(), "an emergency tighten must be accepted, got {st} — {reason}");
+    assert_eq!(mint_enabled, json!(false), "mint must be off");
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A3 — émission de PMS natif sous `closed_loop`, moteur complet
+// ═══════════════════════════════════════════════════════════════════════════
+
+
+/// Sous `closed_loop`, les chemins honnêtes continuent de marcher et les
+/// émissions hors budget sont refusées au consensus :
+/// - transferts entre wallets (frais brûlés) puis distribution des frais :
+///   la supply ne dépasse jamais celle de l'entrée en boucle ;
+/// - conversion token → PMS (voie B) : passe, comptée comme émission ;
+/// - `Mint` brut sans voie, ou en voie faucet, soumis par `/submit/block` :
+///   refusé, même signé par le Coordinator.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_emission_end_to_end -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_emission_end_to_end() -> Result<()> {
+    use pms_types::{MintClaim, PlainPayload, TxOutput};
+    let sandbox = boot_sandbox().await?;
+
+    // ── profil open : supply de départ + une token « gold » convertible ──
+    let boot = Wallet::generate();
+    sandbox.faucet_mint(None, &boot.get_address("8e"), "1000000").await?;
+    let alice = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = Wallet::generate().get_address("8e");
+    sandbox.faucet_mint(None, &alice_addr, "1000").await?;
+    let (s, b) = sandbox
+        .admin_post(
+            "/admin/tokens/create",
+            json!({ "asset_id": "gold", "symbol": "GOLD", "name": "Gold", "decimals": 8, "max_supply": "1000000" }),
+        )
+        .await;
+    anyhow::ensure!(s.is_success(), "token create: {s} {b}");
+    let (s, b) = sandbox
+        .admin_post("/admin/tokens/mint", json!({ "asset_id": "gold", "to": alice_addr, "amount": "1000" }))
+        .await;
+    anyhow::ensure!(s.is_success(), "token mint: {s} {b}");
+    let cid = sandbox
+        .register_contract(json!({
+            "name": "gold-to-pms",
+            "scope": "Global",
+            "trigger": { "OnTokenBurn": { "asset_id": "gold" } },
+            "actions": [{ "MintNative": { "rate_numerator": 3, "rate_denominator": 2 } }]
+        }))
+        .await?;
+    let (s, _) = sandbox
+        .admin_post(&format!("/admin/contracts/{cid}/toggle"), json!({ "enabled": true, "reason": "A3" }))
+        .await;
+    anyhow::ensure!(s.is_success(), "contract toggle: {s}");
+
+    // Des frais en attente AU MOMENT d'entrer en boucle : la distribution qui
+    // suit ne doit pas se bloquer (elle recycle ce qui tient sous le plafond).
+    for _ in 0..2 {
+        sandbox.send_simple(None, &alice.private_key_b64, &bob_addr, "10").await?;
+    }
+
+    // ── entrée en boucle fermée (resserrage instantané) ──
+    enter_closed_loop(&sandbox).await?;
+    let entry = native_supply(&sandbox).await?;
+    println!("[entry] closed_loop, native supply = {entry}");
+
+    // ── transferts : des frais sont brûlés, puis redistribués ──
+    for _ in 0..3 {
+        sandbox.send_simple(None, &alice.private_key_b64, &bob_addr, "10").await?;
+    }
+    sleep(Duration::from_millis(300)).await;
+    let after_transfers = native_supply(&sandbox).await?;
+    let dist = sandbox.distribute_fees().await?;
+    sleep(Duration::from_millis(300)).await;
+    let after_distribution = native_supply(&sandbox).await?;
+    println!(
+        "[fees] after transfers = {after_transfers} ; distribution → {dist} ; after distribution = {after_distribution}"
+    );
+    assert!(after_transfers < entry, "transfer fees are burned");
+    assert!(
+        after_distribution <= entry,
+        "recycled fees never push supply above the entry level ({after_distribution} > {entry})"
+    );
+    assert_eq!(sandbox.get_balance("main", &bob_addr).await?, Decimal::from(50));
+    assert_eq!(dist["success"], json!(true), "distribution is not blocked by pre-entry fees");
+
+    // ── conversion voie B : émission budgétée, acceptée ──
+    let (s, body) = sandbox
+        .post(
+            None,
+            "/v1/wallet/token/burn",
+            json!({ "private_key_b64": alice.private_key_b64, "asset_id": "gold", "amount": "10" }),
+        )
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    let after_conversion = native_supply(&sandbox).await?;
+    println!("[voie B] burn 10 gold → {s} converted={} ; supply = {after_conversion}", body["converted_pms"]);
+    assert!(s.is_success(), "conversion under closed_loop: {s} {body}");
+    assert_eq!(body["converted_pms"].as_str(), Some("15"));
+    assert_eq!(after_conversion, after_distribution + Decimal::from(15));
+
+    // ── mints bruts signés Coordinator via /submit/block : refusés ──
+    for (label, claim) in [("no claim", None), ("Faucet", Some(MintClaim::Faucet))] {
+        let (st, reason) = submit_raw_plain(
+            &sandbox,
+            PlainPayload::Mint {
+                outputs: vec![TxOutput::new(bob_addr.clone(), "1000".to_string(), None)],
+                claim,
+            },
+        )
+        .await?;
+        println!("[raw] Mint 1000 ({label}) via /submit/block → {st} — {reason:?}");
+        assert!(!st.is_success(), "raw mint ({label}) must be refused");
+        assert!(reason.contains("closed_loop"), "refused by the closed_loop rule: {reason}");
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(native_supply(&sandbox).await?, after_conversion, "raw mints created nothing");
+
+    // ── faucet HTTP : 3075 ──
+    let (st, body) = sandbox
+        .admin_post("/admin/faucet", json!({ "to": bob_addr, "amount": "5" }))
+        .await;
+    println!("[faucet] closed_loop → {st} {body}");
+    assert_eq!(body["code"], json!(3075));
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 A4 — sous `closed_loop`, le marché vend des items, le bridge reste interne
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Sous `closed_loop` (`fungible_market` éteint) :
+/// - vendre un item (classe SFT) contre du PMS : accepté ;
+/// - vendre un token fongible : `403` + `3073` par HTTP, refusé au consensus en
+///   bloc brut (`/submit/block`) ;
+/// - un `BridgeLock` vers un ledger inconnu : refusé au consensus.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_market_items_only_and_internal_bridge -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> {
+    use pms_types::{PlainPayload, Transaction, TxInput};
+    let sandbox = boot_sandbox().await?;
+    let seller = Wallet::generate();
+    let buyer = Wallet::generate();
+    let seller_addr = seller.get_address("8e");
+    let buyer_addr = buyer.get_address("8e");
+
+    // ── profil open : un item SFT et un token fongible au vendeur ──
+    let (st, b) = sandbox
+        .admin_post(
+            "/admin/sft/classes",
+            json!({ "collection_id": "studio", "class_id": "ticket", "name": "Ticket", "decimals": 0, "max_supply": "10" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "create class: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post("/admin/sft/mint", json!({ "asset_id": "studio:ticket", "to": seller_addr, "amount": "1" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "mint ticket: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post(
+            "/admin/tokens/create",
+            json!({ "asset_id": "gold", "symbol": "GOLD", "name": "Gold", "decimals": 8, "max_supply": "1000000" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create: {st} {b}");
+    let (st, b) = sandbox
+        .admin_post("/admin/tokens/mint", json!({ "asset_id": "gold", "to": seller_addr, "amount": "100" }))
+        .await;
+    anyhow::ensure!(st.is_success(), "token mint: {st} {b}");
+    sandbox.faucet_mint(None, &buyer_addr, "1000").await?;
+    sleep(Duration::from_millis(200)).await;
+
+    // ── entrée en boucle fermée ──
+    enter_closed_loop(&sandbox).await?;
+
+    // ── item : accepté ──
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold": "studio:ticket", "quantity": "1", "price": "100",
+            }),
+        )
+        .await;
+    println!("[item] settle studio:ticket for 100 PMS → {st} — {body}");
+    assert!(st.is_success(), "item sale under closed_loop: {st} {body}");
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        sandbox.get_asset_balance("main", &buyer_addr, Some("studio:ticket")).await?,
+        Decimal::ONE
+    );
+
+    // ── token fongible par HTTP : 3073 ──
+    let gold_before = sandbox.get_asset_balance("main", &seller_addr, Some("gold")).await?;
+    let (st, body) = sandbox
+        .post(
+            None,
+            "/v1/market/settle",
+            json!({
+                "seller_private_key_b64": seller.private_key_b64,
+                "buyer_private_key_b64": buyer.private_key_b64,
+                "asset_sold": "gold", "quantity": "10", "price": "50",
+            }),
+        )
+        .await;
+    println!("[fungible] settle 10 gold for 50 PMS → {st} — {body}");
+    assert_eq!(st, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], json!(3073));
+    assert_eq!(
+        sandbox.get_asset_balance("main", &seller_addr, Some("gold")).await?,
+        gold_before,
+        "no gold moved"
+    );
+
+    // ── token fongible en bloc brut : refusé au consensus ──
+    let (st, reason) = submit_raw_plain(
+        &sandbox,
+        PlainPayload::MarketSettle {
+            tx: Transaction { inputs: vec![], outputs: vec![], fee: "0".into(), unlocks: vec![] },
+            asset_sold: "gold".into(),
+            quantity: "10".into(),
+            price_asset: None,
+            price: "50".into(),
+            seller: seller_addr.clone(),
+            buyer: buyer_addr.clone(),
+        },
+    )
+    .await?;
+    println!("[raw fungible] MarketSettle gold via /submit/block → {st} — {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("may only sell items"), "refused by the closed_loop market rule: {reason}");
+
+    // ── bridge vers un ledger inconnu : refusé au consensus ──
+    let refs = sandbox.get_utxo_refs("main", &buyer_addr).await?;
+    let (oid, _, _) = refs
+        .iter()
+        .find(|(_, a, _)| a.is_none())
+        .cloned()
+        .context("buyer has a PMS UTXO")?;
+    let (st, reason) = submit_raw_plain(
+        &sandbox,
+        PlainPayload::BridgeLock {
+            inputs: vec![TxInput { out: oid }],
+            amount: "1".into(),
+            asset_id: None,
+            dest_ledger_id: "some-outside-chain".into(),
+            dest_address: "0xdeadbeef".into(),
+            change: vec![],
+        },
+    )
+    .await?;
+    println!("[bridge] BridgeLock → some-outside-chain via /submit/block → {st} — {reason:?}");
+    assert!(!st.is_success());
+    assert!(
+        reason.contains("not another registered internal ledger"),
+        "refused by the internal-bridge rule: {reason}"
+    );
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.35.0 — les ledgers custom suivent le `closed_loop` du main, dans leur DAG
+// ═══════════════════════════════════════════════════════════════════════════
+
+
+/// Quand le main entre en `closed_loop` (par `/admin/config` ou par un
+/// `ConfigUpdate` BRUT, sans handler), chaque ledger custom y entre aussi, par un
+/// bloc de gouvernance dans SON propre DAG ; ses règles de consensus
+/// s'appliquent alors aux blocs bruts. Un ledger créé ensuite naît en
+/// `closed_loop`.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_custom_ledgers_follow_closed_loop -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_custom_ledgers_follow_closed_loop() -> Result<()> {
+    use pms_types::{PlainPayload, Transaction, TxOutput};
+    let sandbox = boot_sandbox().await?;
+    let someone = Wallet::generate().get_address("8e");
+    let unclaimed_mint = || PlainPayload::Mint {
+        outputs: vec![TxOutput::new(someone.clone(), "5".to_string(), None)],
+        claim: None,
+    };
+
+    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    let before = ledger_launch_profile(&sandbox, "eden").await;
+    println!("[before] main open → eden launch_profile = {before}");
+    assert_eq!(before, "open");
+
+    // Un ledger encore ouvert accepte un mint natif brut sans voie.
+    let (st, reason) = submit_raw_plain_on(&sandbox, Some("eden"), unclaimed_mint()).await?;
+    println!("[before] raw Mint 5 (no claim) on eden → {st} {reason:?}");
+    assert!(st.is_success(), "an open ledger accepts it: {st} {reason}");
+
+    // ── le main entre en boucle fermée par un bloc BRUT : eden suit ──
+    let (st, reason) = submit_raw_config_update(
+        &sandbox,
+        pms_config::ConfigUpdate::SetLaunchProfile {
+            profile: pms_config::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
+        },
+    )
+    .await?;
+    println!("[raw] SetLaunchProfile(closed_loop) on main via /submit/block → {st} {reason:?}");
+    assert!(st.is_success(), "{st} {reason}");
+    let after = wait_ledger_closed(&sandbox, "eden").await;
+    println!("[after] main closed_loop → eden launch_profile = {after}");
+    assert_eq!(after, "closed_loop");
+    let (_, eden_history) = sandbox.public_get("/l/eden/v1/governance/history").await;
+    println!("[after] eden governance history = {eden_history}");
+    assert_eq!(
+        eden_history["history"][0]["update"]["SetLaunchProfile"]["profile"],
+        json!("closed_loop"),
+        "eden's own DAG records the governance block"
+    );
+    assert_eq!(eden_history["history"][0]["status"], json!("enacted"));
+
+    // ── les règles closed_loop s'appliquent aux blocs bruts d'eden ──
+    let (st, reason) = submit_raw_plain_on(&sandbox, Some("eden"), unclaimed_mint()).await?;
+    println!("[after] raw Mint 5 (no claim) on eden → {st} {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("must declare its emission claim"), "{reason}");
+
+    let (st, reason) = submit_raw_plain_on(
+        &sandbox,
+        Some("eden"),
+        PlainPayload::MarketSettle {
+            tx: Transaction { inputs: vec![], outputs: vec![], fee: "0".into(), unlocks: vec![] },
+            asset_sold: "edenite".into(),
+            quantity: "1".into(),
+            price_asset: None,
+            price: "1".into(),
+            seller: someone.clone(),
+            buyer: someone.clone(),
+        },
+    )
+    .await?;
+    println!("[after] raw fungible MarketSettle on eden → {st} {reason:?}");
+    assert!(!st.is_success());
+    assert!(reason.contains("may only sell items"), "{reason}");
+
+    // ── un ledger créé sous closed_loop naît fermé ──
+    let body = sandbox.create_ledger("late", "late-net", "late", "LTE").await?;
+    println!("[create] ledger 'late' under closed_loop → {body}");
+    assert_eq!(body["ledger"]["launch_profile"], json!("closed_loop"));
+    assert_eq!(ledger_launch_profile(&sandbox, "late").await, "closed_loop");
+    Ok(())
+}
+
+/// Un ledger présent dans le gestionnaire mais jamais aligné (cas d'un ledger
+/// restauré au démarrage, ou d'un événement perdu) alors que le main est déjà
+/// en `closed_loop` : le vrai garde de démarrage (`enforce_launch_profile`,
+/// celui de `serve_api`) l'y fait entrer ; un second passage ne forge plus rien.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_boot_guard_aligns_a_ledger_left_open -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_boot_guard_aligns_a_ledger_left_open() -> Result<()> {
+    use pms_server::api::launch_guard::{enforce_launch_profile, sync_ledger_profiles};
+    let sandbox = boot_sandbox().await?;
+    enter_closed_loop(&sandbox).await?;
+
+    // Ajout direct au gestionnaire : ni handler de création, ni événement.
+    let mgr = sandbox.state.ledger_mgr.clone().context("multi-ledger sandbox")?;
+    mgr.add_ledger(pms_config::LedgerDef {
+        id: "restored".into(),
+        network_id: "restored-net".into(),
+        prefix: "restored".into(),
+        protocol_version: 1,
+        tip_limit: None,
+        fees: None,
+        validation: None,
+        owner_pubkey: None,
+        owner_x25519_pubkey: None,
+        symbol: Some("RST".into()),
+    })
+    .await?;
+    let before = ledger_launch_profile(&sandbox, "restored").await;
+    println!("[before] main closed_loop, ledger added without alignment → {before}");
+    assert_eq!(before, "open");
+
+    // Le démarrage, avec un TOML qui attend `closed_loop`.
+    let mut settings = (*sandbox.state.settings).clone();
+    settings.launch.profile = Some(pms_config::LaunchProfile::ClosedLoop);
+    enforce_launch_profile(&sandbox.state, &settings).await?;
+    let after = ledger_launch_profile(&sandbox, "restored").await;
+    println!("[boot] enforce_launch_profile → restored = {after}");
+    assert_eq!(after, "closed_loop");
+
+    let again = sync_ledger_profiles(&sandbox.state).await?;
+    println!("[again] sync_ledger_profiles → adopted={:?} waiting={:?}", again.adopted, again.waiting);
+    assert!(again.adopted.is_empty() && again.waiting.is_empty());
+    Ok(())
+}
+
+// ============================================================================
+// 0.35.0 A5 — lectures sous `closed_loop`, moteur complet, vrai serveur TCP
+// ============================================================================
+
+/// Sous `closed_loop`, sur le vrai serveur HTTP et sur un ledger custom :
+/// - les annonces de gouvernance restent publiques, `/v1/supply` exige une clé ;
+/// - le registre brut exige `ledger_read` (la clé `"*"` créée par
+///   `/admin/api-keys` ne l'a pas) ;
+/// - les UTXOs d'une adresse exigent la preuve de son propriétaire, signée sur
+///   le chemin TEL QU'ENVOYÉ (`/l/eden/…`) : la même preuve signée sur le chemin
+///   interne (`/v1/…`, préfixe retiré) est refusée ; la bonne rend les fonds.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_closed_loop_reads_over_http -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_closed_loop_reads_over_http() -> Result<()> {
+    use pms_server::api::read_gate::owner_read_signing_message;
+    let sandbox = boot_sandbox().await?;
+    sandbox.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    let owner = Wallet::generate();
+    let addr = owner.get_address("8e");
+    sandbox.faucet_mint(Some("eden"), &addr, "7").await?;
+    sandbox.faucet_mint(None, &addr, "10").await?;
+    sleep(Duration::from_millis(300)).await;
+
+    let (st, created) = sandbox
+        .admin_post("/admin/api-keys", json!({ "label": "game-app" }))
+        .await;
+    println!("[key] POST /admin/api-keys → {st} scopes={}", created["scopes"]);
+    assert_eq!(st, reqwest::StatusCode::CREATED);
+    assert_eq!(created["scopes"], json!(["*"]), "default scope");
+    let app_key = created["key"].as_str().unwrap().to_string();
+
+    enter_closed_loop(&sandbox).await?;
+    assert_eq!(wait_ledger_closed(&sandbox, "eden").await, "closed_loop");
+
+    let net = sandbox.state.settings.network.network_id.clone();
+    let get = |path: String, key: Option<String>, proof: Option<(i64, String)>| {
+        let client = sandbox.client.clone();
+        let url = format!("{}{}", sandbox.base_url, path);
+        let pk = owner.public_key_hex.clone();
+        async move {
+            let mut rb = client.get(url);
+            if let Some(k) = key {
+                rb = rb.header("X-API-Key", k);
+            }
+            if let Some((ts, sig)) = proof {
+                rb = rb
+                    .header("X-PMS-Owner-Pubkey", pk)
+                    .header("X-PMS-Owner-Ts", ts.to_string())
+                    .header("X-PMS-Owner-Sig", sig);
+            }
+            let resp = rb.send().await.expect("GET");
+            let st = resp.status();
+            (st, resp.json::<Value>().await.unwrap_or(json!({})))
+        }
+    };
+    let sign = |path: &str, ts: i64| {
+        let msg = owner_read_signing_message(&net, "GET", path, b"", &owner.public_key_hex, ts);
+        (ts, owner.sign(&msg).expect("sign"))
+    };
+
+    let (st, body) = get("/l/eden/v1/governance/pending".into(), None, None).await;
+    println!("[public] GET /l/eden/v1/governance/pending (anonymous) → {st}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    let (st, body2) = get("/l/eden/v1/supply".into(), None, None).await;
+    println!("[gated] GET /l/eden/v1/supply (anonymous) → {st} {body2}");
+    assert_eq!(body2["code"], json!(1001));
+    let _ = body;
+    let (st, _) = get("/l/eden/v1/supply".into(), Some(app_key.clone()), None).await;
+    println!("[gated] GET /l/eden/v1/supply (app key) → {st}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+
+    let (st, body) = get("/l/eden/v1/blocks/range?limit=5".into(), Some(app_key.clone()), None).await;
+    println!("[raw] GET /l/eden/v1/blocks/range (app key) → {st} {body}");
+    assert_eq!(body["code"], json!(1040));
+
+    let sent = format!("/l/eden/v1/wallet/{addr}/utxos");
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), None).await;
+    println!("[owner] GET {sent} (no proof) → {st} code={}", body["code"]);
+    assert_eq!(body["code"], json!(1060));
+
+    let inner = format!("/v1/wallet/{addr}/utxos");
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), Some(sign(&inner, pms_utils::ts_ms() as i64))).await;
+    println!("[owner] proof signed on the inner path → {st} code={}", body["code"]);
+    assert_eq!(body["code"], json!(4001), "the proof binds the path as sent");
+
+    let (st, body) = get(sent.clone(), Some(app_key.clone()), Some(sign(&sent, pms_utils::ts_ms() as i64 + 1))).await;
+    let eden_total: Decimal = body["utxos"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| u["amount"].as_str().and_then(|s| Decimal::from_str(s).ok()))
+                .sum()
+        })
+        .unwrap_or_default();
+    println!("[owner] GET {sent} (owner proof) → {st} eden total = {eden_total}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(eden_total, Decimal::from(7), "the faucet's 7 on eden");
+
+    let main_path = format!("/v1/wallet/{addr}/utxos");
+    let (st, body) = get(main_path.clone(), Some(app_key.clone()), Some(sign(&main_path, pms_utils::ts_ms() as i64 + 2))).await;
+    let main_total: Decimal = body["utxos"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|u| u["amount"].as_str().and_then(|s| Decimal::from_str(s).ok()))
+                .sum()
+        })
+        .unwrap_or_default();
+    println!("[owner] GET {main_path} (owner proof) → {st} main total = {main_total}");
+    assert_eq!(st, reqwest::StatusCode::OK);
+    assert_eq!(main_total, Decimal::from(10), "the faucet's 10 on main");
     Ok(())
 }

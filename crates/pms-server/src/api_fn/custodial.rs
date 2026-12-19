@@ -70,6 +70,10 @@ pub struct CreateSftClassCustodialRequest {
     pub royalty_bps: Option<u32>,
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     /// Clé privée base64 du CRÉATEUR (custodiée). `creator = mint_authority =`
     /// l'adresse dérivée. C'est cette clé qui autorisera les mints (Q1/Q2).
     pub creator_private_key_b64: String,
@@ -79,15 +83,21 @@ pub async fn create_sft_class_custodial(
     State(state): State<AppState>,
     Json(req): Json<CreateSftClassCustodialRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let wallet = wallet_from_b64(&req.creator_private_key_b64).map_err(|e| ApiError::InvalidField {
-        field: "creator_private_key_b64",
-        reason: e.to_string(),
-    })?;
+    let wallet =
+        wallet_from_b64(&req.creator_private_key_b64).map_err(|e| ApiError::InvalidField {
+            field: "creator_private_key_b64",
+            reason: e.to_string(),
+        })?;
     let creator_addr = wallet.get_address(&state.settings.address.hrp);
     let asset_id = format!("{}:{}", req.collection_id, req.class_id);
+    req.sponsor.validate(&state)?;
     // La validation (format collection:class, unicité, royalty, claim de collection
     // anti-squat) vit au consensus (`SftClassCreate` arm). Handler = thin forge.
     let class = SftClass {
+        // Tout actif naît OUVERT (2.10 P4). Le graver est un acte explicite
+        // et séparé (`AssetTransferPolicySet`) : un actif ne devient jamais
+        // restreint par un défaut de configuration.
+        transfer_policy: pms_types_payload::TransferPolicy::Open,
         asset_id: asset_id.clone(),
         collection_id: req.collection_id.clone(),
         class_id: req.class_id.clone(),
@@ -102,10 +112,21 @@ pub async fn create_sft_class_custodial(
         royalty_bps: req.royalty_bps.filter(|b| *b > 0),
         royalty_beneficiary: req.royalty_beneficiary,
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
-    let block_id =
-        forge_persist_plain(&state, PlainPayload::SftClassCreate(class), "SftClassCreateCustodial")
-            .await?;
+    let block_id = forge_persist_plain(
+        &state,
+        PlainPayload::SftClassCreate(class),
+        "SftClassCreateCustodial",
+    )
+    .await?;
+    // Franchise d'amorçage (2.9 §7). Octroyée APRÈS le forge : c'est l'arm
+    // consensus `SftClassCreate` qui écrit la classe au registre, donc avant ce
+    // point l'asset n'existe pas encore.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &asset_id);
     Ok(Json(json!({
         "status": "ok",
         "asset_id": asset_id,
@@ -141,6 +162,10 @@ pub struct CreateTokenCustodialRequest {
     pub royalty_bps: Option<u32>,
     #[serde(default)]
     pub royalty_beneficiary: Option<String>,
+    /// Politique de sponsorisation du gaz (protocole 2.9). Tous les champs sont
+    /// optionnels ; absents ⇒ pas de sponsorisation (comportement historique).
+    #[serde(flatten)]
+    pub sponsor: crate::api_fn::sponsor::SponsorPolicyInput,
     pub creator_private_key_b64: String,
 }
 
@@ -165,7 +190,9 @@ pub async fn create_token_custodial(
     if state
         .store
         .get_token(&req.asset_id)
-        .map_err(|e| ApiError::StorageError { reason: e.to_string() })?
+        .map_err(|e| ApiError::StorageError {
+            reason: e.to_string(),
+        })?
         .is_some()
     {
         return Err(ApiError::AlreadyExists {
@@ -173,12 +200,18 @@ pub async fn create_token_custodial(
             id: req.asset_id.clone(),
         });
     }
-    let wallet = wallet_from_b64(&req.creator_private_key_b64).map_err(|e| ApiError::InvalidField {
-        field: "creator_private_key_b64",
-        reason: e.to_string(),
-    })?;
+    let wallet =
+        wallet_from_b64(&req.creator_private_key_b64).map_err(|e| ApiError::InvalidField {
+            field: "creator_private_key_b64",
+            reason: e.to_string(),
+        })?;
     let creator_addr = wallet.get_address(&state.settings.address.hrp);
+    req.sponsor.validate(&state)?;
     let metadata = TokenMetadata {
+        // Tout actif naît OUVERT (2.10 P4). Le graver est un acte explicite
+        // et séparé (`AssetTransferPolicySet`) : un actif ne devient jamais
+        // restreint par un défaut de configuration.
+        transfer_policy: pms_types_payload::TransferPolicy::Open,
         asset_id: req.asset_id.clone(),
         symbol: req.symbol,
         name: req.name,
@@ -193,6 +226,10 @@ pub async fn create_token_custodial(
         royalty_bps: req.royalty_bps.filter(|b| *b > 0),
         royalty_beneficiary: req.royalty_beneficiary,
         royalty_version: 0,
+        gas_rate: req.sponsor.gas_rate.clone(),
+        gas_sponsor_mode: req.sponsor.gas_sponsor_mode,
+        sponsor_limits: req.sponsor.sponsor_limits.clone(),
+        sponsor_version: 0,
     };
     // Le registre token n'est PAS reconstruit depuis le DAG (à la différence des
     // classes SFT) → on l'enregistre directement, puis on forge un bloc TokenCreate
@@ -205,6 +242,11 @@ pub async fn create_token_custodial(
             field: "token",
             reason: format!("registry rejected: {e}"),
         })?;
+    // Franchise d'amorçage (2.9 §7) : sans elle, un asset sponsorisé neuf est
+    // bloqué en écriture tant que son émetteur n'a pas déposé — l'œuf et la
+    // poule. Dérivable du bloc de création, donc pas de bloc dédié.
+    crate::api_fn::sponsor::grant_bootstrap_franchise(&state, &req.asset_id);
+
     let block_id = forge_persist_plain(
         &state,
         PlainPayload::TokenCreate(metadata.clone()),
@@ -248,8 +290,17 @@ pub struct CustodialMintRequest {
 
 /// Construit l'output minté (une seule sortie vers `to`). Partagé par mint + prepare
 /// pour que le message signé soit identique des deux côtés.
-fn build_mint_output(to: &str, amount: &Decimal, asset_id: &str, locked_until: Option<u64>) -> TxOutput {
-    let mut out = TxOutput::new(to.to_string(), amount.to_string(), Some(asset_id.to_string()));
+fn build_mint_output(
+    to: &str,
+    amount: &Decimal,
+    asset_id: &str,
+    locked_until: Option<u64>,
+) -> TxOutput {
+    let mut out = TxOutput::new(
+        to.to_string(),
+        amount.to_string(),
+        Some(asset_id.to_string()),
+    );
     out.locked_until = locked_until;
     out
 }
@@ -275,47 +326,65 @@ pub async fn custodial_mint(
     let amount = parse_positive_amount(&req.amount)?;
     // Fail-fast : `to` doit être une forme d'adresse dépensable (sinon fonds piégés).
     crate::api_fn::recipient::validate_recipient_address(&req.to)?;
-    let outputs = vec![build_mint_output(&req.to, &amount, &req.asset_id, req.locked_until)];
+    let outputs = vec![build_mint_output(
+        &req.to,
+        &amount,
+        &req.asset_id,
+        req.locked_until,
+    )];
 
     // Autorisation → (auth_pubkey_hex, auth_signature_b64, mint_nonce).
-    let (auth_pubkey_hex, auth_signature_b64, mint_nonce) =
-        if let Some(pk_b64) = &req.mint_authority_private_key_b64 {
-            // Voie custodiale : reconstruit le wallet, vérifie qu'il EST le
-            // mint_authority (403 sinon), génère le nonce si absent, signe.
-            let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
-                field: "mint_authority_private_key_b64",
-                reason: e.to_string(),
-            })?;
-            if !pms_core::validations::ownership::unlock_matches_address(
-                &wallet.public_key_hex,
-                &meta.mint_authority,
-            ) {
-                return Err(ApiError::Forbidden {
-                    reason: "provided key is not the asset mint_authority".into(),
-                });
-            }
-            let nonce = req.mint_nonce.clone().unwrap_or_else(random_mint_nonce);
-            let msg = pms_types::custodial_mint_signing_message(
-                &state.settings.network.network_id,
-                &req.asset_id,
-                &outputs,
-                &nonce,
-            );
-            let sig = wallet.sign(&msg).map_err(|e| ApiError::Internal {
-                reason: format!("mint_authority sign failed: {e:?}"),
-            })?;
-            (wallet.public_key_hex.clone(), sig, nonce)
-        } else if let (Some(pk), Some(sig), Some(nonce)) =
-            (&req.auth_pubkey_hex, &req.auth_signature_b64, &req.mint_nonce)
-        {
-            // Voie pré-signée : le coordinateur ne voit jamais la clé. Persist vérifie.
-            (pk.clone(), sig.clone(), nonce.clone())
-        } else {
-            return Err(ApiError::InvalidField {
+    let (auth_pubkey_hex, auth_signature_b64, mint_nonce) = if let Some(pk_b64) =
+        &req.mint_authority_private_key_b64
+    {
+        // Mode restreint (2.10) : la branche custodiale est fermée, la voie
+        // pré-signée reste ouverte. Ce mint n'utilise PAS
+        // `resolve_authorization` (il porte en plus un `mint_nonce`), donc le
+        // garde-fou est recopié ici — c'est le seul site dans ce cas, et le
+        // test `restricted_mode_closes_every_custodial_branch` couvre les deux.
+        if state.is_restricted() {
+            return Err(ApiError::RestrictedMode {
+                surface: "custodial",
+            });
+        }
+        // Voie custodiale : reconstruit le wallet, vérifie qu'il EST le
+        // mint_authority (403 sinon), génère le nonce si absent, signe.
+        let wallet = wallet_from_b64(pk_b64).map_err(|e| ApiError::InvalidField {
+            field: "mint_authority_private_key_b64",
+            reason: e.to_string(),
+        })?;
+        if !pms_core::validations::ownership::unlock_matches_address(
+            &wallet.public_key_hex,
+            &meta.mint_authority,
+        ) {
+            return Err(ApiError::Forbidden {
+                reason: "provided key is not the asset mint_authority".into(),
+            });
+        }
+        let nonce = req.mint_nonce.clone().unwrap_or_else(random_mint_nonce);
+        let msg = pms_types::custodial_mint_signing_message(
+            &state.settings.network.network_id,
+            &req.asset_id,
+            &outputs,
+            &nonce,
+        );
+        let sig = wallet.sign(&msg).map_err(|e| ApiError::Internal {
+            reason: format!("mint_authority sign failed: {e:?}"),
+        })?;
+        (wallet.public_key_hex.clone(), sig, nonce)
+    } else if let (Some(pk), Some(sig), Some(nonce)) = (
+        &req.auth_pubkey_hex,
+        &req.auth_signature_b64,
+        &req.mint_nonce,
+    ) {
+        // Voie pré-signée : le coordinateur ne voit jamais la clé. Persist vérifie.
+        (pk.clone(), sig.clone(), nonce.clone())
+    } else {
+        return Err(ApiError::InvalidField {
                 field: "authorization",
                 reason: "provide mint_authority_private_key_b64 OR (auth_pubkey_hex + auth_signature_b64 + mint_nonce)".into(),
             });
-        };
+    };
 
     let payload = PlainPayload::CustodialMint {
         asset_id: req.asset_id.clone(),
@@ -360,7 +429,12 @@ pub async fn custodial_mint_prepare(
     let amount = parse_positive_amount(&req.amount)?;
     // Fail-fast : refuser un `to` non canonique avant de renvoyer un message à signer.
     crate::api_fn::recipient::validate_recipient_address(&req.to)?;
-    let outputs = vec![build_mint_output(&req.to, &amount, &req.asset_id, req.locked_until)];
+    let outputs = vec![build_mint_output(
+        &req.to,
+        &amount,
+        &req.asset_id,
+        req.locked_until,
+    )];
     let mint_nonce = req.mint_nonce.clone().unwrap_or_else(random_mint_nonce);
     let message_hex = pms_types::custodial_mint_signing_message(
         &state.settings.network.network_id,

@@ -3,7 +3,7 @@
 //! Manages the `addr_activity`, `addr_type_activity`, and `activity_items`
 //! column families for per-address activity tracking with pagination.
 
-use crate::rocks_store::store::{RocksStore, ReindexStats};
+use crate::rocks_store::store::{ReindexStats, RocksStore};
 use anyhow::Result;
 use rocksdb::{DBWithThreadMode, Direction, IteratorMode, MultiThreaded};
 use std::collections::HashMap;
@@ -135,7 +135,11 @@ impl RocksStore {
         after_id: Option<String>,
         limit: usize,
     ) -> Result<(
-        Vec<(String, i64, Option<Vec<crate::activity_item::StoredActivityItem>>)>,
+        Vec<(
+            String,
+            i64,
+            Option<Vec<crate::activity_item::StoredActivityItem>>,
+        )>,
         Option<(i64, String, bool)>,
     )> {
         use crate::helpers::{key_addr_activity, parse_addr_activity_key, prefix_addr_activity};
@@ -193,13 +197,18 @@ impl RocksStore {
         }
 
         let next_cursor = if has_more {
-            raw_entries.last().map(|(id, ts, _)| (*ts, id.clone(), true))
+            raw_entries
+                .last()
+                .map(|(id, ts, _)| (*ts, id.clone(), true))
         } else {
             None
         };
 
         // Phase 2: Batch-fetch pre-computed items via multi_get_cf
-        let keys: Vec<_> = raw_entries.iter().map(|(_, _, k)| (&cf_items, k.as_slice())).collect();
+        let keys: Vec<_> = raw_entries
+            .iter()
+            .map(|(_, _, k)| (&cf_items, k.as_slice()))
+            .collect();
         let precomputed_results = self.db.multi_get_cf(keys);
 
         // Phase 3: Zip results
@@ -224,7 +233,11 @@ impl RocksStore {
         after_id: Option<String>,
         limit: usize,
     ) -> Result<(
-        Vec<(String, i64, Option<Vec<crate::activity_item::StoredActivityItem>>)>,
+        Vec<(
+            String,
+            i64,
+            Option<Vec<crate::activity_item::StoredActivityItem>>,
+        )>,
         Option<(i64, String, bool)>,
     )> {
         // Get IDs + timestamps from the typed scan.
@@ -246,7 +259,10 @@ impl RocksStore {
             .collect();
 
         // Batch-fetch all pre-computed items in one multi_get_cf call
-        let multi_keys: Vec<_> = item_keys.iter().map(|k| (&cf_items, k.as_slice())).collect();
+        let multi_keys: Vec<_> = item_keys
+            .iter()
+            .map(|k| (&cf_items, k.as_slice()))
+            .collect();
         let results = self.db.multi_get_cf(multi_keys);
 
         let mut entries = Vec::with_capacity(ids.len());
@@ -291,7 +307,9 @@ impl RocksStore {
         block_id: &str,
         addresses: &[String],
         typed: &[(String, crate::helpers::ActivityCategory)],
-        precomputed_items: Option<&std::collections::HashMap<String, Vec<crate::activity_item::StoredActivityItem>>>,
+        precomputed_items: Option<
+            &std::collections::HashMap<String, Vec<crate::activity_item::StoredActivityItem>>,
+        >,
     ) -> Result<()> {
         if addresses.is_empty() && typed.is_empty() {
             return Ok(());
@@ -312,8 +330,7 @@ impl RocksStore {
         if !typed.is_empty() {
             let cf_ata = self.cf("addr_type_activity");
             for (addr, cat) in typed {
-                let key =
-                    crate::helpers::key_addr_type_activity(addr, cat.as_byte(), ts, block_id);
+                let key = crate::helpers::key_addr_type_activity(addr, cat.as_byte(), ts, block_id);
                 batch.put_cf(&cf_ata, &key, b"");
             }
         }
@@ -362,9 +379,7 @@ impl RocksStore {
                 continue;
             };
 
-            let Ok(env) =
-                serde_json::from_str::<pms_types_payload::PayloadEnvelope>(pjson)
-            else {
+            let Ok(env) = serde_json::from_str::<pms_types_payload::PayloadEnvelope>(pjson) else {
                 continue;
             };
 
@@ -400,8 +415,7 @@ impl RocksStore {
                 batch.put_cf(&cf_aa, &key, b"");
             }
             for (addr, cat) in &typed {
-                let key =
-                    crate::helpers::key_addr_type_activity(addr, cat.as_byte(), ts, &sb.id);
+                let key = crate::helpers::key_addr_type_activity(addr, cat.as_byte(), ts, &sb.id);
                 batch.put_cf(&cf_ata, &key, b"");
             }
 
@@ -458,9 +472,7 @@ impl RocksStore {
                 continue;
             };
 
-            let Ok(env) =
-                serde_json::from_str::<pms_types_payload::PayloadEnvelope>(pjson)
-            else {
+            let Ok(env) = serde_json::from_str::<pms_types_payload::PayloadEnvelope>(pjson) else {
                 continue;
             };
 

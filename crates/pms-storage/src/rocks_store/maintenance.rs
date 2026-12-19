@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
+/// Nombre de checkpoints RocksDB gardés par la rotation (les plus récents).
+const CHECKPOINTS_KEPT: usize = 3;
+
 impl RocksStore {
     /// Walk the `by_time` CF newest-first and feed up to `limit` block
     /// IDs into the recent-blocks Bloom filter, then mark it warmed.
@@ -362,7 +365,8 @@ impl RocksStore {
     /// - flush WAL périodique
     /// - compaction périodique
     /// - log des stats RocksDB
-    /// - checkpoint + rotation (snapshots) 1 fois / 24h
+    /// - checkpoint toutes les `checkpoint_interval` (`[rocks] checkpoint_interval_secs`,
+    ///   24 h si absent), rotation aux 3 derniers (`CHECKPOINTS_KEPT`)
     ///
     /// Elle s'arrête proprement quand `cancel.cancel()` est appelé.
     pub fn spawn_background_maintenance(
@@ -406,7 +410,11 @@ impl RocksStore {
 
             tracing::info!(
                 "[rocks] background maintenance started (flush={:?}, compact={:?}, stats={:?}, checkpoint={:?}, backup_root={})",
-                flush_every, compact_every, stats_every, checkpoint_every, backup_root,
+                flush_every,
+                compact_every,
+                stats_every,
+                checkpoint_every,
+                backup_root,
             );
 
             loop {
@@ -442,7 +450,7 @@ impl RocksStore {
                     _ = checkpoint_tick.tick() => {
                         if let Err(e) = self.create_checkpoint(&backup_root) {
                             tracing::error!("[rocks] create_checkpoint failed: {e:#}");
-                        } else if let Err(e) = rotate_checkpoints(&backup_root, 3) {
+                        } else if let Err(e) = rotate_checkpoints(&backup_root, CHECKPOINTS_KEPT) {
                             tracing::error!("[rocks] rotate_checkpoints failed: {e:#}");
                         }
                     }
@@ -523,10 +531,9 @@ mod trim_tips_tests {
         store.inject_tip_for_test("zombie-recent", 500, 3).unwrap();
         store.inject_tip_for_test("zombie-older", 50, 7).unwrap();
 
-        store.tip_count_estimate.store(
-            count_tips(&store),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        store
+            .tip_count_estimate
+            .store(count_tips(&store), std::sync::atomic::Ordering::Relaxed);
 
         println!("before trim_tips:");
         println!("  count = {}", count_tips(&store));
@@ -639,9 +646,7 @@ mod trim_tips_tests {
         println!("before rebuild: tips = {:?}", before);
         assert!(!before.contains(&"missing-tip".to_string()));
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(0)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(0).expect("rebuild");
         println!("rebuild stats: scanned={scanned} added={added}");
 
         let after = tip_ids(&store);
@@ -660,9 +665,7 @@ mod trim_tips_tests {
             .inject_block_without_tip_entry_for_test("non-tip", 500, 3)
             .unwrap();
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(0)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(0).expect("rebuild");
         println!("scanned={scanned} added={added}");
 
         let after = tip_ids(&store);
@@ -701,16 +704,19 @@ mod trim_tips_tests {
 
         // 5 missing tips, oldest first. With scan_limit=2 the rebuild
         // walks newest-to-oldest and stops after 2 entries.
-        for (i, ts) in [("blk-1", 100), ("blk-2", 200), ("blk-3", 300), ("blk-4", 400), ("blk-5", 500)]
-        {
+        for (i, ts) in [
+            ("blk-1", 100),
+            ("blk-2", 200),
+            ("blk-3", 300),
+            ("blk-4", 400),
+            ("blk-5", 500),
+        ] {
             store
                 .inject_block_without_tip_entry_for_test(i, ts, 0)
                 .unwrap();
         }
 
-        let (scanned, added) = store
-            .rebuild_tips_from_children_count(2)
-            .expect("rebuild");
+        let (scanned, added) = store.rebuild_tips_from_children_count(2).expect("rebuild");
         println!("scanned={scanned} added={added} tips={:?}", tip_ids(&store));
 
         assert_eq!(scanned, 2);

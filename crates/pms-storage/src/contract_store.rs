@@ -56,11 +56,7 @@ pub trait ContractStorage: Send + Sync {
     /// - `trigger` est `OnTokenBurn { asset_id }` ÉGAL à l'asset brûlé
     ///   (`asset_id` du trigger est requis — pas de wildcard, contrairement à
     ///   `OnTransfer`).
-    fn find_token_burn_contracts(
-        &self,
-        asset_id: &str,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>>;
+    fn find_token_burn_contracts(&self, asset_id: &str, ledger_id: &str) -> Result<Vec<Contract>>;
 
     /// Met à jour un contrat existant (actions, scope, enabled, etc.).
     ///
@@ -158,12 +154,12 @@ impl ContractStorage for InMemoryContractStore {
                     return false;
                 }
                 match &c.trigger {
-                    pms_types_contract::ContractTrigger::OnTransfer {
-                        asset_id: filter,
-                    } => match filter {
-                        None => true, // wildcard: match tous les transferts
-                        Some(f) => asset_id.is_some_and(|a| a == f),
-                    },
+                    pms_types_contract::ContractTrigger::OnTransfer { asset_id: filter } => {
+                        match filter {
+                            None => true, // wildcard: match tous les transferts
+                            Some(f) => asset_id.is_some_and(|a| a == f),
+                        }
+                    }
                     _ => false,
                 }
             })
@@ -172,11 +168,7 @@ impl ContractStorage for InMemoryContractStore {
         Ok(results)
     }
 
-    fn find_token_burn_contracts(
-        &self,
-        asset_id: &str,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>> {
+    fn find_token_burn_contracts(&self, asset_id: &str, ledger_id: &str) -> Result<Vec<Contract>> {
         let map = self.contracts.read().unwrap_or_else(|p| p.into_inner());
         let results = map
             .values()

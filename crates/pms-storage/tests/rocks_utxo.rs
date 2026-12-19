@@ -21,7 +21,16 @@ async fn mk_store(prefix: &str, tip_limit: usize) -> Result<TestStore> {
         .join(format!("rocks-utxo-{}", nanoid::nanoid!(5)));
     std::fs::create_dir_all(&path)?;
     let path_str = path.to_string_lossy().to_string();
-    let store = Arc::new(RocksStore::new(&path_str, tip_limit, prefix, None, &RocksMemoryConfig::default()).await?);
+    let store = Arc::new(
+        RocksStore::new(
+            &path_str,
+            tip_limit,
+            prefix,
+            None,
+            &RocksMemoryConfig::default(),
+        )
+        .await?,
+    );
     Ok(TestStore {
         _dir: dir,
         path: path_str,
@@ -80,11 +89,7 @@ async fn stream_all_utxos_matches_iter_all() -> Result<()> {
     let cf_utxo = ts.store.cf("utxo");
     for i in 0..100u32 {
         let key = format!("tx_{:04}#{}", i, i % 3);
-        let val = format!(
-            r#"{{"addr":"addr_{}","amt":"{}.0"}}"#,
-            i % 10,
-            i
-        );
+        let val = format!(r#"{{"addr":"addr_{}","amt":"{}.0"}}"#, i % 10, i);
         ts.store
             .db
             .put_cf(&cf_utxo, key.as_bytes(), val.as_bytes())?;
@@ -184,11 +189,20 @@ async fn stream_all_utxos_receiver_dropped_early() -> Result<()> {
 
     // Producer should complete without panic
     let result = producer.join().unwrap();
-    assert!(result.is_ok(), "producer should not error on disconnected channel");
+    assert!(
+        result.is_ok(),
+        "producer should not error on disconnected channel"
+    );
     let sent = result.unwrap();
     println!("  producer sent {sent} items before channel closed");
-    assert!(sent >= received, "producer should have sent at least what we consumed");
-    assert!(sent < 1000, "producer should have stopped before iterating all 1000");
+    assert!(
+        sent >= received,
+        "producer should have sent at least what we consumed"
+    );
+    assert!(
+        sent < 1000,
+        "producer should have stopped before iterating all 1000"
+    );
     println!("  PASS: producer stops gracefully on receiver drop");
     Ok(())
 }
@@ -219,7 +233,12 @@ async fn locked_until_roundtrips_through_rocksdb() -> Result<()> {
         create: vec![(
             "blk-lkd-1".into(),
             0,
-            TxOutput::new_locked("8e1lockedaddr", "12.5", Some("edenite".into()), 1_900_000_000_000),
+            TxOutput::new_locked(
+                "8e1lockedaddr",
+                "12.5",
+                Some("edenite".into()),
+                1_900_000_000_000,
+            ),
         )],
     };
     ts.store

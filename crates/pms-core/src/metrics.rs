@@ -179,8 +179,8 @@ pub static PERSIST_CONSUMER_BATCH_DURATION_MS: Lazy<Histogram> = Lazy::new(|| {
         "pms_persist_consumer_batch_duration_ms",
         "Wall-time duration of each `append_blocks_batch` call, in milliseconds",
         vec![
-            0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0,
-            1000.0, 2500.0, 5000.0, 10_000.0, 30_000.0,
+            0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0,
+            5000.0, 10_000.0, 30_000.0,
         ]
     )
     .unwrap()
@@ -206,6 +206,72 @@ pub static PERSIST_BLOOM_HITS: Lazy<IntCounter> = Lazy::new(|| {
     prometheus::register_int_counter!(
         "pms_persist_bloom_hits_total",
         "Dedup checks where the bloom said 'maybe' and triggered a fallback multi_get_cf"
+    )
+    .unwrap()
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Sponsorisation du gaz (protocole 2.9 P4b)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Transactions dont le gaz a été réglé par une réserve d'émetteur, par asset.
+///
+/// C'est la métrique de VALEUR de la feature : elle mesure combien
+/// d'utilisateurs ont pu transiger sans détenir un seul PMS. Couplée à
+/// `pms_sponsor_refusals_total`, elle donne le taux de service d'un pool.
+pub static SPONSOR_CHARGES: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_sponsor_charges_total",
+        "Transactions whose gas was paid by an issuer's sponsor reserve",
+        &["asset_id"]
+    )
+    .unwrap()
+});
+
+/// Refus de sponsorisation, par asset ET par motif.
+///
+/// Le motif est ce qui rend cette métrique actionnable — les quatre causes
+/// appellent des réactions OPPOSÉES et les confondre mène à la mauvaise :
+///
+/// - `pool_exhausted` → l'émetteur doit ré-approvisionner ; ses utilisateurs
+///   sont à l'arrêt. C'est la seule qui justifie de réveiller quelqu'un.
+/// - `daily_cap` → le budget du jour est consommé ; soit le trafic a crû, soit
+///   une adresse abuse. À corréler avec `per_address_quota`.
+/// - `per_address_quota` → un utilisateur unique tape au plafond. Un pic ici
+///   SANS pic de `daily_cap` est le signal d'un abus correctement contenu.
+/// - `not_allowlisted` → un non-inscrit a tenté ; attendu et sain sur un token
+///   en `allowlist_only`, sauf s'il explose après un changement d'allowlist
+///   (auquel cas l'émetteur a probablement retiré les mauvaises adresses).
+pub static SPONSOR_REFUSALS: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_sponsor_refusals_total",
+        "Sponsored-gas refusals, by asset and reason",
+        &["asset_id", "reason"]
+    )
+    .unwrap()
+});
+
+/// Nombre de compteurs de quota vivants en RAM.
+///
+/// Surveille l'empreinte mémoire du quota par adresse : une croissance qui ne
+/// redescend jamais malgré la purge signale soit un flux d'adresses jetables
+/// (attaque par dilution d'identités), soit une purge qui ne tourne pas.
+pub static SPONSOR_QUOTA_ENTRIES: Lazy<prometheus::IntGauge> = Lazy::new(|| {
+    prometheus::register_int_gauge!(
+        "pms_sponsor_quota_entries",
+        "Live per-address sponsor quota counters held in RAM"
+    )
+    .unwrap()
+});
+
+/// Transferts rejetés au consensus par une limite de transfert gouvernée
+/// (0.35.0 A6 : plafond, nombre du jour, délai d'adresse neuve). Une hausse
+/// soudaine signale soit un abus qui bute sur les limites, soit des limites
+/// trop serrées pour l'usage réel.
+pub static TRANSFER_LIMIT_REJECTIONS: Lazy<prometheus::IntCounter> = Lazy::new(|| {
+    prometheus::register_int_counter!(
+        "pms_transfer_limit_rejections_total",
+        "Transfers rejected at consensus by a governed transfer limit"
     )
     .unwrap()
 });
