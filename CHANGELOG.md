@@ -24,6 +24,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `game_settlement`, routes `/v1/game/*`, codes), service de jeu (règles des
   cubes, API, worker de règlement, amorçage), phases B1a→B1e.
 
+### Added (phase B1b — primitives du moteur)
+
+- **feat(config)**: `GamePolicy` par actif (`RuntimeConfig.game_settlement`) —
+  clés de service, `daily_budget`, `max_per_output`, `max_outputs_per_batch`
+  (≤ 250), `max_per_wallet_per_day`. `ConfigUpdate::SetGamePolicy`, palier
+  **Policy** : créer une politique ou desserrer une borne attend 15 jours,
+  resserrer ou retirer est immédiat ; un `ConfigUpdate` brut ne peut que
+  resserrer.
+- **feat(payload)**: `PlainPayload::GameSettle { asset_id, batch_id, day,
+  outputs, service_pubkey_hex, service_signature_b64 }` et
+  `game_settle_signing_message` (sha256 du JSON canonique, domaine
+  `pms-game-settle-v1`, lie réseau, ledger, actif, lot, jour et paiements).
+- **feat(consensus)**: admission d'un `GameSettle` dans `persist_block` — bloc
+  signé par le coordinateur, interrupteur `game_settlement` et `mint_enabled`
+  allumés, clé de service enregistrée, signature vérifiée, `day` = jour courant
+  du DAG, taille du lot et plafond par paiement, paiements de l'actif, en clair
+  et non verrouillés, destinataires non gelés (fail-closed), lot jamais réglé
+  (RAM et RocksDB), puis sous un verrou par actif tenu jusqu'à `apply_diff` :
+  budget du jour, plafond par identité, `max_supply`. Compteurs réservés au
+  point de commit, purgés au `ChainDay` suivant.
+- **feat(storage)**: lots réglés, total créé par jour et reçu par identité et
+  par jour, sous trois nouveaux préfixes (`b`, `e`, `w`) du CF existant
+  `transfer_limits` — pas de CF de plus par ledger, pas de migration —, écrits
+  dans le `WriteBatch` du bloc ; le `ChainDay` purge leurs jours révolus avec
+  les compteurs de transferts.
+- **feat(consensus)**: verrou d'émission par actif et contrôle `max_supply` /
+  collatéral extraits (`net_adapter/asset_supply.rs`) et **partagés** par le
+  mint custodial et le règlement de jeu : un lot de jeu et un mint custodial du
+  même actif ne peuvent pas dépasser le plafond ensemble.
+- **feat(api)**: `POST /v1/game/settle/prepare`, `POST /v1/game/settle`,
+  `GET /v1/game/budget` (préfixe `/l/{id}` pour un ledger custom). Sous
+  `closed_loop` : clé API, scope `["/v1/game"]`.
+- **feat(api)**: codes `5041` (budget du jour épuisé, 429), `5042` (plafond
+  d'un joueur, 429), `3077` (lot refusé, 422) ; un refus de lot est aussi
+  rendu en `3050` (rejeu), `1050` (clé inconnue), `4001` (signature), `3074`
+  (interrupteur éteint), `5031` (kill-switch).
+- **feat(activity)**: un gain apparaît chez le joueur comme `game_reward`
+  (`in`, catégorie `reward`) dans l'activité serveur, l'index RocksDB et
+  l'historique / les UTXOs du wallet.
+- **feat(tasks)**: la tâche du jour du DAG forge aussi un `ChainDay` sur un
+  ledger qui a une politique de jeu.
+- **docs**: fiche `documentation/features/game-settlement.md`, référence
+  `documentation/api/game.md`, MOC, profil de lancement, codes d'erreur.
+
+### Fixed (phase B1b)
+
+- **fix(payload)**: `PlainPayload::outputs()` renvoyait `None` pour un
+  `BridgeLock` : la monnaie rendue (`change`, ajoutée en A8) n'apparaissait
+  pas dans l'historique du wallet ni dans l'index d'activité. Le `match` est
+  désormais exhaustif (plus de `_`) : une nouvelle variante doit dire si elle
+  crée des UTXOs.
+- **fix(compliance)**: l'inversion (`/admin/compliance/reverse`) retrouve
+  l'output d'origine d'un input par `PlainPayload::outputs()` au lieu d'une
+  liste de variantes à la main : un input créé par un mint custodial, un gain
+  de jeu, un règlement de marché, un mouvement de sponsorisation, une monnaie
+  rendue de burn ou de bridge n'est plus refusé « cannot resolve original
+  output ».
+- **fix(tests)**: `deployed_configs_keep_tightened_rate_limits` exempte
+  `config.closed-loop-sandbox.toml` (écrit, git-ignoré, par la sandbox A8) :
+  le garde échouait après tout run de `closed_loop_profile`.
+
+### Changed (phase B1b)
+
+- **versions**: DAG `3.34.0` (nouveau payload), API `64` ; schéma inchangé
+  (`18`).
+
+### Tests (phase B1b)
+
+- `pms-core/tests/game_settlement_test.rs` : refus de chaque garde avec sa
+  raison, chaque borne au dernier centime (budget 100 exact, plafond 40 sur
+  deux adresses d'un même joueur), kill-switch / gel / retrait de politique,
+  réouverture au jour suivant et rejeu refusé après redémarrage, 8 lots
+  concurrents de 20 sur un budget de 100 → 5 acceptés, 3 refusés (8 acceptés
+  si l'on retire le verrou de l'actif) ; 4 lots de jeu + 4 mints custodiaux de
+  20 sous `max_supply` 30, cinq manches → 1 création par manche (supply 40,
+  rouge, avec deux verrous distincts).
+- `closed_loop_profile::a_game_service_settles_its_gains_within_the_budget` :
+  parcours HTTP complet sur le ledger `eden` sous `closed_loop` (soldes,
+  activité `game_reward`, `3050`, `3077`, `5042`, `5041`, budget, scope de la
+  clé).
+- `pms-types-payload` : message signé golden, `outputs()` d'un `GameSettle` et
+  d'un `BridgeLock` (avec / sans rendu) ; `api_error` : mapping de chaque refus
+  de lot.
+
 ---
 
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`

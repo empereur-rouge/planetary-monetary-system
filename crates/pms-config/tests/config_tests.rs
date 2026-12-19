@@ -283,6 +283,9 @@ const NON_DEPLOYED_CONFIGS: &[&str] = &[
     "config.e2e-prod.toml",
     "pms-config-user.toml",
     "pms-no-tls.toml",
+    // Écrit (git-ignoré) par la sandbox `closed_loop_profile` à partir de
+    // `config.bench.toml` : présent seulement après un run de cette suite.
+    "config.closed-loop-sandbox.toml",
 ];
 
 /// Garde anti re-desserrage (durcissement anti-DoS v0.30.2) : TOUTE config

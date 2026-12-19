@@ -53,7 +53,7 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
             }
         }
         PlainPayload::BridgeLock { dest_address, .. } => addrs.push(dest_address.clone()),
-        PlainPayload::BridgeMint { outputs, .. } => {
+        PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
@@ -158,7 +158,7 @@ impl ActivityCategory {
             "mint" => Some(Self::Mint),
             "transfer_in" | "transfer_out" | "transfer_self" => Some(Self::Transfer),
             "fee_received" => Some(Self::Fee),
-            "reward" => Some(Self::Reward),
+            "reward" | "game_reward" => Some(Self::Reward),
             "nft_mint" | "nft_transfer_in" | "nft_transfer_out" | "nft_burn" | "nft_use" => {
                 Some(Self::Nft)
             }
@@ -270,6 +270,12 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
                 out.push((o.address.clone(), ActivityCategory::Bridge));
             }
         }
+        // Gains de jeu (0.36.0 B1) : une récompense pour chaque destinataire.
+        PlainPayload::GameSettle { outputs, .. } => {
+            for o in outputs {
+                out.push((o.address.clone(), ActivityCategory::Reward));
+            }
+        }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             out.push((address.clone(), ActivityCategory::Compliance));
         }
@@ -360,6 +366,28 @@ pub fn is_fee_output_only(tx: &pms_types::Transaction, addr: &str) -> bool {
         .sum();
 
     addr_total == fee
+}
+
+/// Un item entrant par output de `outputs` payé à `addr`, pour les payloads qui
+/// ne font que créditer (`BridgeMint`, `GameSettle`).
+fn credited_items(
+    plain: &PlainPayload,
+    outputs: &[pms_types::TxOutput],
+    addr: &str,
+    activity_type: &str,
+) -> Vec<StoredActivityItem> {
+    outputs
+        .iter()
+        .filter(|o| o.address == addr)
+        .map(|o| StoredActivityItem {
+            activity_type: activity_type.into(),
+            direction: "in".into(),
+            amount: Some(o.amount.clone()),
+            asset_id: o.asset_id.clone(),
+            counterparty: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// Classify a `PlainPayload` into `StoredActivityItem`s for a given address.
@@ -745,18 +773,8 @@ pub fn classify_for_storage(
             }]
         }
 
-        PlainPayload::BridgeMint { outputs, .. } => outputs
-            .iter()
-            .filter(|o| o.address == addr)
-            .map(|o| StoredActivityItem {
-                activity_type: "bridge_mint".into(),
-                direction: "in".into(),
-                amount: Some(o.amount.clone()),
-                asset_id: o.asset_id.clone(),
-                counterparty: None,
-                payload: serde_json::to_value(plain).unwrap_or_default(),
-            })
-            .collect(),
+        PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
+        PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
 
         PlainPayload::Freeze {
             address, reason, ..

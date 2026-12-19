@@ -948,7 +948,7 @@
               "thinking": "[Assumption] How much EDN will I get, and when?",
               "feeling": 2,
               "pain": "[Assumption] The EDN is not credited at once: the edenite-cube-burn contract accrues it in the in-memory FeePool.burn_refunds and pays it at the next fee distribution; a crash before that loses it (B1 retires this path).",
-              "opportunity": "[Assumption] Pay game EDN from a budgeted game pool with batch settlement (planned B1, game_settlement switch).",
+              "opportunity": "[Assumption] Move the cube game onto GameSettle: the engine now settles signed payout batches under a governed daily budget (0.36.0 B1b); the cube service adopts it in B1d/B1e and this path is removed in B1c.",
               "evidence": "",
               "frontstage": "Burn confirmation; EDN appears later.",
               "backstage": "ContractListener evaluates OnNftBurn -> AccumulateRefund(AttributeFormula / 13 700); fee distributor mints the refunds.",
@@ -984,6 +984,65 @@
               "frontstage": "Budget error from the burn route; no tokens burned.",
               "backstage": "EmissionGate::reserve fails before any block is forged.",
               "support": "pms_config::emission_budget."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "settle-game-payouts",
+      "title": "Settle a game's payouts in signed batches",
+      "actor": "integrator",
+      "category": "game-market",
+      "scenario": "A game service (its own process, e.g. edenite-pms) computes what its players won and has the engine create the units, in batches it signs with its service key, under the asset's governed game policy.",
+      "goal": "Pay players exactly once, within the day's budget, without the engine knowing the game's rules.",
+      "stages": [
+        {
+          "title": "Settle",
+          "moments": [
+            {
+              "id": "game-settle-batch",
+              "title": "Settles a batch",
+              "doing": "POST /l/eden/v1/game/settle/prepare {asset_id, batch_id, payouts} → signs message_hex with the service key → POST /l/eden/v1/game/settle with day, payouts, service_pubkey_hex, service_signature_b64.",
+              "thinking": "[Assumption] Did it land, and only once?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "[Assumption] Expose the settled batch id on the block in the service's own history view.",
+              "evidence": "",
+              "frontstage": "201 {status: settled, block_id}; replaying the same batch returns 409 3050.",
+              "backstage": "game.rs settle forges a GameSettle block; persist_block → admit_game_settle (switch, mint_enabled, policy, key, day, batch shape, signature, frozen recipients, durable replay check) then, under lock_asset_supply, day budget, per-identity cap, max_supply; commit_game_settle claims the batch.",
+              "support": "pms-core net_adapter/game_settlement.rs + asset_supply.rs; CF transfer_limits (prefixes b/e/w); RuntimeConfig.game_settlement (SetGamePolicy, Policy tier)."
+            },
+            {
+              "id": "game-settle-budget-exhausted",
+              "title": "The day's budget or a player's cap is reached",
+              "doing": "Sends a batch that would go over daily_budget or over a player's max_per_wallet_per_day.",
+              "thinking": "[Assumption] Which payouts do I hold back, and until when?",
+              "feeling": 2,
+              "pain": "[Assumption] The whole batch is refused; the service must work out which payouts to drop and re-sign a new batch.",
+              "opportunity": "[Assumption] Return remaining budget in the error detail available to the service (today only GET /v1/game/budget gives it).",
+              "evidence": "",
+              "frontstage": "429 5041 (budget) or 429 5042 (player cap); GET /l/eden/v1/game/budget shows emitted and remaining.",
+              "backstage": "Rejected before any write; totals reopen at the next ChainDay (GameSettlementState::advance_day, purge in the ChainDay WriteBatch).",
+              "support": "api_error.rs from_consensus_rejection; tasks.rs chain day task (forges a day on ledgers with a game policy)."
+            }
+          ]
+        },
+        {
+          "title": "Player side",
+          "moments": [
+            {
+              "id": "game-payout-received",
+              "title": "Player sees the payout",
+              "doing": "Opens their activity on the eden ledger.",
+              "thinking": "[Assumption] Where did this EDN come from?",
+              "feeling": 4,
+              "pain": "[Assumption] The item says game_reward but not which game or round paid it.",
+              "opportunity": "[Assumption] Show the batch id from the payload in the client.",
+              "evidence": "",
+              "frontstage": "Activity item game_reward, direction in, amount, asset edenite (filter type=reward or type=game_reward).",
+              "backstage": "Activity classifiers (pms-storage helpers/classify.rs, pms-server api_fn/activity/classify.rs credited_items) and wallet history index GameSettle outputs.",
+              "support": "Activity index, pms-wallet history.rs / utxo_store.rs."
             }
           ]
         }

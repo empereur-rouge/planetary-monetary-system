@@ -90,6 +90,8 @@ pub fn is_transfer(p: &PlainPayload) -> bool {
         | PlainPayload::AssetTransferPolicySet { .. }
         | PlainPayload::BridgeMint { .. }
         | PlainPayload::ChainDay { .. }
+        // Émission sous budget (0.36.0 B1), pas un transfert entre détenteurs.
+        | PlainPayload::GameSettle { .. }
         | PlainPayload::ConfigUpdate(_)
         | PlainPayload::ContractRegister(_)
         | PlainPayload::ContractUpdate { .. }

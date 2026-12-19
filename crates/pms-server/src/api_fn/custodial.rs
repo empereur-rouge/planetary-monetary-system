@@ -305,7 +305,8 @@ fn build_mint_output(
     out
 }
 
-fn parse_positive_amount(amount: &str) -> Result<Decimal, ApiError> {
+/// Montant strictement positif, sinon `2030 InvalidField(amount)`.
+pub(crate) fn parse_positive_amount(amount: &str) -> Result<Decimal, ApiError> {
     Decimal::from_str_exact(amount)
         .ok()
         .filter(|d| *d > Decimal::ZERO)

@@ -121,7 +121,9 @@ destinataire.
 
 ### 4.4 Stockage
 
-Nouveau CF `game_settlement` (**CURRENT_VER 18 → 19**, migration additive) :
+Trois nouveaux espaces de clés dans le CF existant `transfer_limits` (un CF de
+plus par ledger coûterait des memtables ; préfixes disjoints de ceux des
+limites `d`, `c`, `f` ; **CURRENT_VER inchangé**, rien à migrer) :
 
 | Clé | Valeur |
 |---|---|
@@ -129,8 +131,8 @@ Nouveau CF `game_settlement` (**CURRENT_VER 18 → 19**, migration additive) :
 | `e‖day‖asset_id` | total créé ce jour |
 | `w‖day‖asset_id‖identité` | total reçu ce jour par l'identité |
 
-Écrit dans le `WriteBatch` du bloc. Un `ChainDay` purge les jours révolus des
-espaces `e` et `w`. La tâche `spawn_chain_day_task` forge aussi le jour sur un
+Écrit dans le `WriteBatch` du bloc. Le `ChainDay` purge les jours révolus des
+espaces `e` et `w` avec les compteurs de transferts. La tâche `spawn_chain_day_task` forge aussi le jour sur un
 ledger dès qu'une `GamePolicy` y est active.
 
 ### 4.5 Routes (API key, scope limité à `/v1/game`)

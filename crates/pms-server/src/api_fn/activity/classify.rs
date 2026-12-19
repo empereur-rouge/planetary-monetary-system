@@ -5,6 +5,32 @@ use pms_types_payload::PlainPayload;
 // Classification logic
 // ═══════════════════════════════════════════════════════════════════
 
+/// One incoming item per output of `outputs` paid to `addr`, for payloads
+/// that only credit (`BridgeMint`, `GameSettle`). Shared by the async and sync
+/// classifiers so they can't diverge.
+fn credited_items(
+    plain: &PlainPayload,
+    outputs: &[pms_types::TxOutput],
+    addr: &str,
+    activity_type: &str,
+) -> Vec<ActivityItem> {
+    outputs
+        .iter()
+        .filter(|o| o.address == addr)
+        .map(|o| ActivityItem {
+            block_id: String::new(),
+            ts_ms: 0,
+            activity_type: activity_type.to_string(),
+            direction: "in".to_string(),
+            amount: Some(o.amount.clone()),
+            asset_id: o.asset_id.clone(),
+            counterparty: None,
+            ledger_id: None,
+            payload: serde_json::to_value(plain).unwrap_or_default(),
+        })
+        .collect()
+}
+
 /// Builds activity items for a `MarketSettle` (protocole 2.7) from `addr`'s
 /// perspective — buyer sees `market_buy`, seller `market_sell`, royalty
 /// beneficiary `royalty_received`. Shared by the async and sync classifiers so
@@ -430,21 +456,8 @@ pub(crate) async fn classify_activity(
             }]
         }
 
-        PlainPayload::BridgeMint { outputs, .. } => outputs
-            .iter()
-            .filter(|o| o.address == addr)
-            .map(|o| ActivityItem {
-                block_id: String::new(),
-                ts_ms: 0,
-                activity_type: "bridge_mint".to_string(),
-                direction: "in".to_string(),
-                amount: Some(o.amount.clone()),
-                asset_id: o.asset_id.clone(),
-                counterparty: None,
-                ledger_id: None,
-                payload: serde_json::to_value(plain).unwrap_or_default(),
-            })
-            .collect(),
+        PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
+        PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
 
         PlainPayload::Freeze {
             address, reason, ..
@@ -876,21 +889,8 @@ pub(crate) fn classify_activity_sync(plain: &PlainPayload, addr: &str) -> Vec<Ac
             }]
         }
 
-        PlainPayload::BridgeMint { outputs, .. } => outputs
-            .iter()
-            .filter(|o| o.address == addr)
-            .map(|o| ActivityItem {
-                block_id: String::new(),
-                ts_ms: 0,
-                activity_type: "bridge_mint".to_string(),
-                direction: "in".to_string(),
-                amount: Some(o.amount.clone()),
-                asset_id: o.asset_id.clone(),
-                counterparty: None,
-                ledger_id: None,
-                payload: serde_json::to_value(plain).unwrap_or_default(),
-            })
-            .collect(),
+        PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
+        PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
 
         PlainPayload::MarketSettle { .. } => market_settle_items(plain, addr),
 

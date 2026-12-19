@@ -403,7 +403,8 @@ pub fn validate_block(
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::CoordinatorKeyRotate { .. }
             | PlainPayload::ReserveSnapshot { .. }
-            | PlainPayload::ChainDay { .. } => {}
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::GameSettle { .. } => {}
         },
         Some(PayloadEnvelope::Encrypted(_ep)) => {
             // MVP privé : on ne peut pas valider le contenu → on se limite à la structure.

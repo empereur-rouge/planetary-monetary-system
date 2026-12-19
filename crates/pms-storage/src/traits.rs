@@ -29,6 +29,10 @@ pub struct BlockWrite<'a> {
     /// compteurs du jour, premiers crédits, nouveau jour du DAG. Calculées au
     /// commit-point par le producteur, écrites en absolu (même règle).
     pub transfer_limits: Option<&'a crate::TransferLimitWrites>,
+    /// Mutations du règlement de jeu causées par ce bloc (0.36.0 B1) : lot
+    /// réglé, totaux du jour, purge au `ChainDay`. Calculées au commit-point,
+    /// écrites en absolu.
+    pub game_settlement: Option<&'a crate::GameSettlementWrites>,
 }
 
 #[async_trait]

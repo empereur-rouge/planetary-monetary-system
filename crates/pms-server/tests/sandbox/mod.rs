@@ -1117,6 +1117,27 @@ impl Sandbox {
             .unwrap_or_default())
     }
 
+    /// Fil d'activité d'une adresse sur le ledger `ledger_id` (`"main"` ou un
+    /// ledger custom), lu avec le token opérateur — comme `get_utxos` : sous
+    /// `closed_loop`, ces helpers contrôlent ce qui est indexé, pas l'accès.
+    pub async fn activity_items_on(&self, ledger_id: &str, address: &str) -> Result<Vec<Value>> {
+        let url = match ledger_id {
+            "main" => format!("{}/v1/wallet/{}/activity", self.base_url, address),
+            lid => format!("{}/l/{}/v1/wallet/{}/activity", self.base_url, lid, address),
+        };
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.admin_token)
+            .send()
+            .await
+            .context("GET activity failed")?;
+        let status = resp.status();
+        let json: Value = resp.json().await.unwrap_or(json!({}));
+        anyhow::ensure!(status.is_success(), "activity query failed: {status} — {json}");
+        Ok(json["items"].as_array().cloned().unwrap_or_default())
+    }
+
     /// Current DAG tips (parents for a hand-forged block).
     pub async fn tips(&self) -> Result<Vec<String>> {
         self.tips_on(None).await

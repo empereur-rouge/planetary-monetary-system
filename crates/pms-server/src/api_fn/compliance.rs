@@ -505,39 +505,18 @@ pub async fn admin_reverse(
             }
         };
 
-        // Parse the creator block to find the output at the given index
+        // Parse the creator block to find the output at the given index.
+        // `PlainPayload::outputs()` is THE ordered list of UTXOs a payload
+        // creates (exhaustive per variant) — custodial mints, game payouts,
+        // market / sponsor moves included.
         let creator_output = match creator_block
             .payload_json
             .as_ref()
             .and_then(|s| serde_json::from_str::<PayloadEnvelope>(s).ok())
         {
-            Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, .. })) => {
-                outputs.get(inp.out.index as usize).cloned()
-            }
-            Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(tx))) => {
-                tx.outputs.get(inp.out.index as usize).cloned()
-            }
-            Some(PayloadEnvelope::Plain(PlainPayload::Reward {
-                fee_outputs,
-                reward_outputs,
-                ..
-            })) => {
-                let all: Vec<_> = fee_outputs
-                    .iter()
-                    .chain(reward_outputs.iter())
-                    .cloned()
-                    .collect();
-                all.get(inp.out.index as usize).cloned()
-            }
-            Some(PayloadEnvelope::Plain(PlainPayload::BridgeMint { outputs, .. })) => {
-                outputs.get(inp.out.index as usize).cloned()
-            }
-            Some(PayloadEnvelope::Plain(PlainPayload::Seize { outputs, .. })) => {
-                outputs.get(inp.out.index as usize).cloned()
-            }
-            Some(PayloadEnvelope::Plain(PlainPayload::Reverse { outputs, .. })) => {
-                outputs.get(inp.out.index as usize).cloned()
-            }
+            Some(PayloadEnvelope::Plain(plain)) => plain
+                .outputs()
+                .and_then(|outs| outs.get(inp.out.index as usize).cloned()),
             _ => None,
         };
 

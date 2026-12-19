@@ -191,7 +191,14 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/tokens/mint/prepare",
             post(crate::api_fn::custodial::custodial_mint_prepare),
-        );
+        )
+        // Règlement de jeu (0.36.0 B1) : message à signer (aucun bloc) et
+        // budget du jour restant.
+        .route(
+            "/v1/game/settle/prepare",
+            post(crate::api_fn::game::settle_prepare),
+        )
+        .route("/v1/game/budget", get(crate::api_fn::game::budget));
 
     // ── Surface CUSTODIALE en lecture (protocole 2.10) ──────────────────────
     // Ces deux routes ne produisent pas de bloc, mais font transiter un secret :
@@ -255,7 +262,10 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/tokens/mint",
             post(crate::api_fn::custodial::custodial_mint),
-        );
+        )
+        // Règlement des gains de jeu (0.36.0 B1) — lot signé par la clé de
+        // service du jeu, vérifiée au consensus. Produit un bloc.
+        .route("/v1/game/settle", post(crate::api_fn::game::settle));
 
     // ── Surface CUSTODIALE en écriture (protocole 2.10) ─────────────────────
     // Chacune de ces routes exige une clé privée dans le corps : le champ est un

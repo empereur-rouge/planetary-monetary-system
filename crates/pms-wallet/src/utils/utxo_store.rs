@@ -95,8 +95,8 @@ pub async fn gather_wallet_utxos_dec(
                     }
                 }
             }
-            PlainPayload::BridgeMint { outputs, .. } => {
-                // Track earned outputs (funds arriving on this ledger)
+            PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
+                // Track earned outputs (funds arriving on this ledger / game payouts)
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()
@@ -241,8 +241,8 @@ pub async fn gather_address_utxos_dec(
                     }
                 }
             }
-            PlainPayload::BridgeMint { outputs, .. } => {
-                // Track earned outputs (funds arriving on this ledger)
+            PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
+                // Track earned outputs (funds arriving on this ledger / game payouts)
                 for (i, o) in outputs.iter().enumerate() {
                     if candidates
                         .iter()

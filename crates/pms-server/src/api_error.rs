@@ -169,6 +169,12 @@ pub enum ApiError {
         lock_block_id: String,
         reason: String,
     },
+    /// 3077 — Lot de gains de jeu refusé au consensus pour une raison autre que
+    /// le budget (5041), le plafond d'un joueur (5042), le rejeu (3050), la clé
+    /// (1050), la signature (4001) ou l'interrupteur (3074) : forme d'un
+    /// paiement, plafond par paiement ou par lot, jour du DAG, politique
+    /// absente, gel (0.36.0 B1). Public vague ; `reason` porte la cause.
+    GameSettleRejected { reason: String },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -223,6 +229,13 @@ pub enum ApiError {
     /// cooldown). Public message stays vague — which limit tripped would
     /// reveal an address's activity or age; `reason` carries it for logs.
     TransferLimitExceeded { reason: String },
+    /// 5041 — Le budget du jour d'une politique de jeu est épuisé (0.36.0 B1).
+    /// Le lot attend le jour du DAG suivant. Public vague ; `reason` porte le
+    /// montant demandé et le reste.
+    GameBudgetExhausted { reason: String },
+    /// 5042 — Un destinataire du lot a atteint son plafond du jour (0.36.0 B1).
+    /// Public vague (lequel, et combien il a reçu, restent internes).
+    GameWalletCapReached { reason: String },
 
     // ── 9xxx internal (vague public always) ───────────────────────
     /// 9001 — RocksDB / persist pipeline error.
@@ -266,6 +279,7 @@ impl ApiError {
             ApiError::FeatureDisabled { .. } => 3074,
             ApiError::FaucetUnavailable { .. } => 3075,
             ApiError::BridgeMintPending { .. } => 3076,
+            ApiError::GameSettleRejected { .. } => 3077,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -278,6 +292,8 @@ impl ApiError {
             ApiError::EmissionBudgetExhausted { .. } => 5030,
             ApiError::MintDisabled => 5031,
             ApiError::TransferLimitExceeded { .. } => 5040,
+            ApiError::GameBudgetExhausted { .. } => 5041,
+            ApiError::GameWalletCapReached { .. } => 5042,
             ApiError::StorageError { .. } => 9001,
             ApiError::ConsensusError { .. } => 9002,
             ApiError::Internal { .. } => 9999,
@@ -330,9 +346,12 @@ impl ApiError {
             | ApiError::AuthorizationSignatureInvalid { .. } => StatusCode::UNAUTHORIZED,
             ApiError::RateLimited
             | ApiError::SponsorQuotaExceeded { .. }
-            | ApiError::TransferLimitExceeded { .. } => {
+            | ApiError::TransferLimitExceeded { .. }
+            | ApiError::GameBudgetExhausted { .. }
+            | ApiError::GameWalletCapReached { .. } => {
                 StatusCode::TOO_MANY_REQUESTS
             }
+            ApiError::GameSettleRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             // Réessayable : le lock est fait, seul le mint reste à livrer.
             ApiError::BridgeMintPending { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::StorageError { .. }
@@ -416,6 +435,7 @@ impl ApiError {
             ApiError::FaucetUnavailable { .. } => {
                 "the faucet is not available on mainnet or under closed_loop".into()
             }
+            ApiError::GameSettleRejected { .. } => "Game settlement refused".into(),
             ApiError::BridgeMintPending { lock_block_id, .. } => format!(
                 "bridge lock {lock_block_id} is recorded but its mint is pending; \
                  retry with POST /admin/bridge/retry"
@@ -441,6 +461,8 @@ impl ApiError {
             }
             ApiError::MintDisabled => "Native mint is disabled".into(),
             ApiError::TransferLimitExceeded { .. } => "Transfer limit reached".into(),
+            ApiError::GameBudgetExhausted { .. } => "Game payouts are paused until tomorrow".into(),
+            ApiError::GameWalletCapReached { .. } => "Game payout limit hit for a recipient".into(),
 
             // Internal — never expose stack traces, RocksDB errors,
             // panics, etc. Operators see these in logs.
@@ -506,6 +528,7 @@ impl ApiError {
                 lock_block_id,
                 reason,
             } => format!("bridge mint for lock {lock_block_id} failed: {reason}"),
+            ApiError::GameSettleRejected { reason } => reason.clone(),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -528,6 +551,8 @@ impl ApiError {
                 "native PMS mint disabled by governance (mint_enabled=false)".into()
             }
             ApiError::TransferLimitExceeded { reason } => reason.clone(),
+            ApiError::GameBudgetExhausted { reason } => reason.clone(),
+            ApiError::GameWalletCapReached { reason } => reason.clone(),
             ApiError::StorageError { reason } => reason.clone(),
             ApiError::ConsensusError { reason } => reason.clone(),
             ApiError::Internal { reason } => reason.clone(),
@@ -571,11 +596,41 @@ impl ApiError {
     /// stable code when the reason belongs to a known class — today the
     /// transfer limits (`5040`). `None` = keep the handler's generic mapping.
     pub fn from_consensus_rejection(reason: &str) -> Option<ApiError> {
-        reason
-            .starts_with(pms_core::transfer_limits::TRANSFER_LIMIT_REJECTION)
-            .then(|| ApiError::TransferLimitExceeded {
-                reason: reason.to_string(),
-            })
+        use pms_core::net_adapter as na;
+        let r = reason.to_string();
+        if reason.starts_with(pms_core::transfer_limits::TRANSFER_LIMIT_REJECTION) {
+            return Some(ApiError::TransferLimitExceeded { reason: r });
+        }
+        if reason.starts_with(na::GAME_BUDGET_EXHAUSTED) {
+            return Some(ApiError::GameBudgetExhausted { reason: r });
+        }
+        if reason.starts_with(na::GAME_WALLET_CAP_REACHED) {
+            return Some(ApiError::GameWalletCapReached { reason: r });
+        }
+        if reason.starts_with(na::GAME_BATCH_REPLAY) {
+            return Some(ApiError::AlreadyExists {
+                kind: "game batch",
+                id: r,
+            });
+        }
+        if reason.starts_with(na::GAME_KEY_UNREGISTERED) {
+            return Some(ApiError::Forbidden { reason: r });
+        }
+        if reason.starts_with(na::GAME_BAD_SIGNATURE) {
+            return Some(ApiError::SignatureMismatch { reason: r });
+        }
+        if reason.starts_with(na::GAME_SWITCH_OFF) {
+            return Some(ApiError::FeatureDisabled {
+                feature: pms_config::Feature::GameSettlement.as_str(),
+            });
+        }
+        if reason.starts_with(na::GAME_MINT_DISABLED) {
+            return Some(ApiError::MintDisabled);
+        }
+        if reason.starts_with(na::GAME_SETTLE_REJECTION) {
+            return Some(ApiError::GameSettleRejected { reason: r });
+        }
+        None
     }
 
     /// Status + JSON body, with the same metric and log as
@@ -736,6 +791,7 @@ mod tests {
                 reason: "y".into(),
             }
             .code(),
+            ApiError::GameSettleRejected { reason: "x".into() }.code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
@@ -757,6 +813,8 @@ mod tests {
             ApiError::EmissionBudgetExhausted { reason: "x".into() }.code(),
             ApiError::MintDisabled.code(),
             ApiError::TransferLimitExceeded { reason: "x".into() }.code(),
+            ApiError::GameBudgetExhausted { reason: "x".into() }.code(),
+            ApiError::GameWalletCapReached { reason: "x".into() }.code(),
             ApiError::StorageError { reason: "x".into() }.code(),
             ApiError::ConsensusError { reason: "x".into() }.code(),
             ApiError::Internal { reason: "x".into() }.code(),
@@ -782,6 +840,28 @@ mod tests {
         assert_eq!(limit.map(|e| e.code()), Some(5040));
         assert!(fault.is_none(), "a storage fault is not a limit");
         assert!(other.is_none());
+    }
+
+    /// Chaque refus d'un lot de jeu a son code stable ; un refus inconnu du
+    /// règlement reste `3077`, un rejet sans rapport n'est pas mappé.
+    #[test]
+    fn game_settle_rejections_map_to_their_codes() {
+        let cases = [
+            ("game settle: daily budget exhausted (requested=12.5, remaining=3.25)", Some(5041)),
+            ("game settle: per-wallet daily cap reached", Some(5042)),
+            ("game settle: batch already settled (block ab12)", Some(3050)),
+            ("game settle: service key not registered for this asset", Some(1050)),
+            ("game settle: invalid service signature", Some(4001)),
+            ("game settle: the game_settlement switch is off", Some(3074)),
+            ("game settle: mint_enabled=false (kill-switch)", Some(5031)),
+            ("game settle: payout 31 above the per-payout cap 30", Some(3077)),
+            ("double-spend: outpoint x:0 already spent", None),
+        ];
+        for (reason, want) in cases {
+            let got = ApiError::from_consensus_rejection(reason).map(|e| e.code());
+            println!("{reason:?} → {got:?}");
+            assert_eq!(got, want, "{reason}");
+        }
     }
 
     #[test]
@@ -828,6 +908,16 @@ mod tests {
             ApiError::TransferLimitExceeded {
                 reason: "transfer limit: new address cooldown (credited on day 20440, may send from day 20441)"
                     .into(),
+            },
+            // Game budget / wallet cap: amounts and remaining stay internal.
+            ApiError::GameBudgetExhausted {
+                reason: "game settle: daily budget exhausted (requested=12.5, remaining=3.25)".into(),
+            },
+            ApiError::GameWalletCapReached {
+                reason: "game settle: per-wallet daily cap reached".into(),
+            },
+            ApiError::GameSettleRejected {
+                reason: "game settle: recipient address is frozen: 8e1secretaddr".into(),
             },
             // Forbidden: the internal reason may name the current royalty
             // beneficiary address — it MUST NOT leak into the public message.

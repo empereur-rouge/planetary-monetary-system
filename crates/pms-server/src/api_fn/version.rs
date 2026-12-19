@@ -207,7 +207,12 @@ use crate::api::AppState;
 /// brûlé dans le lock, rendu de monnaie à l'émetteur), sa réponse porte `fee`,
 /// un mint refusé après le lock renvoie `503` `{"code": 3076}` ; nouvelle route
 /// `POST /admin/bridge/retry`.
-pub const API_VERSION: u32 = 63;
+///
+/// v64 (0.36.0 phase B1) : règlement des gains de jeu — `POST
+/// /v1/game/settle/prepare` (message à signer), `POST /v1/game/settle` (lot
+/// signé → bloc `GameSettle`), `GET /v1/game/budget` ; nouveaux codes `5041`
+/// (budget du jour épuisé) et `5042` (plafond d'un joueur).
+pub const API_VERSION: u32 = 64;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -381,6 +386,6 @@ mod tests {
         //          ledger renvoie `launch_profile`).
         // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
         //          ledger_read, preuve de propriétaire, code 1060).
-        assert_eq!(parsed.api_version, 63);
+        assert_eq!(parsed.api_version, 64);
     }
 }

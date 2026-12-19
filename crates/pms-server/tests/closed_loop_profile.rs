@@ -25,6 +25,7 @@
 //! | `transfer_limits_hold_end_to_end` | item 10 : plafond, compte du jour, délai d'adresse neuve, relèvement temporisé |
 //! | `the_network_keeps_working_under_closed_loop` | ce qui reste allumé : transferts, frais brûlés et recyclés, budget, tokens, SFT, marché à royalty, NFT, gel / saisie / inversion, ledger custom né fermé, gouvernance, cession de ledger |
 //! | `the_internal_bridge_moves_value_without_loss` | bridge main → eden : `amount + fee` exactement, rendu de monnaie validé au consensus, mint en attente livré une fois par `/admin/bridge/retry` |
+//! | `a_game_service_settles_its_gains_within_the_budget` | règlement de jeu (B1) par le chemin HTTP réel : clé `/v1/game`, prepare → signature → settle, rejeu `3050`, plafond `5042`, budget `5041`, scope de la clé |
 //! | `closed_loop_survives_a_coordinator_key_rotation` | rotation de la clé Coordinator : l'autorité passe, le profil reste |
 //!
 //! Run : `cargo test --release -p pms-server --test closed_loop_profile -- --ignored --test-threads=2 --nocapture`
@@ -1356,6 +1357,169 @@ async fn the_internal_bridge_moves_value_without_loss() -> Result<()> {
     assert_eq!((st, code(&b)), (StatusCode::CONFLICT, 3050), "already minted: {b}");
     assert_eq!(eden_again, eden_after, "a lock is minted once");
     assert_supply_under_cap(&sb, "after bridge").await?;
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5c. Règlement des gains de jeu (0.36.0 B1)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Gouvernance brute sur `ledger` : proposition annoncée il y a 16 jours (le
+/// préavis Policy de 15 jours est écoulé), puis enact.
+async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: ConfigUpdate) -> Result<()> {
+    let announced = pms_utils::ts_ms() - 16 * DAY_MS;
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        PlainPayload::GovernanceProposal {
+            proposal_id: id.into(),
+            update,
+            tier: GovernanceTier::Policy,
+            reason: "B1 test".into(),
+            announced_at_ms: announced,
+            enact_after_ms: announced + 15 * DAY_MS,
+        },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} proposal: {st} {r}");
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        PlainPayload::GovernanceEnact { proposal_id: id.into(), reason: "B1 test".into() },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} enact: {st} {r}");
+    Ok(())
+}
+
+/// Le chemin réel d'un service de jeu sous `closed_loop`, sur `eden` :
+/// clé API restreinte à `/v1/game`, `prepare` → signature de la clé de service
+/// → `settle`. Les joueurs reçoivent exactement leurs gains ; un lot rejoué,
+/// un dépassement du budget du jour ou du plafond d'un joueur reçoivent leur
+/// code stable ; la clé du jeu n'ouvre rien d'autre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn a_game_service_settles_its_gains_within_the_budget() -> Result<()> {
+    let sb = boot_closed_loop(None).await?;
+    sb.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    assert_eq!(wait_ledger_closed(&sb, "eden").await, "closed_loop");
+    let (st, b) = sb
+        .admin_post_ledger(
+            "eden",
+            "/admin/tokens/create",
+            json!({ "asset_id": "edenite", "symbol": "EDN", "name": "Edenite", "decimals": 8, "max_supply": "1000000" }),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "token create: {st} {b}");
+
+    let service = Wallet::from_seed(&[0x6A; 32], None).unwrap();
+    govern_on(&sb, "eden", "game-switch", ConfigUpdate::SetFeature { feature: Feature::GameSettlement, enabled: true }).await?;
+    govern_on(
+        &sb,
+        "eden",
+        "game-policy",
+        ConfigUpdate::SetGamePolicy {
+            asset_id: "edenite".into(),
+            policy: Some(pms_config::GamePolicy {
+                service_keys: [service.public_key_hex.clone()].into_iter().collect(),
+                daily_budget: "100".into(),
+                max_per_output: "30".into(),
+                max_outputs_per_batch: 5,
+                max_per_wallet_per_day: "40".into(),
+            }),
+        },
+    )
+    .await?;
+    let today = pms_config::utc_day(pms_utils::ts_ms());
+    let (st, r) = submit_raw_plain_on(&sb, Some("eden"), PlainPayload::ChainDay { day: today }).await?;
+    anyhow::ensure!(st.is_success(), "chain day: {st} {r}");
+    sleep(Duration::from_millis(300)).await;
+
+    let game_key = api_key(&sb, "edenite-pms", &["/v1/game"]).await?;
+    let call = |path: &str, body: Value| {
+        sb.client
+            .post(format!("{}/l/eden{path}", sb.base_url))
+            .header("X-API-Key", &game_key)
+            .json(&body)
+            .send()
+    };
+    let settle = |batch: &str, payouts: Value| {
+        let (batch, payouts) = (batch.to_string(), payouts);
+        let service = service.clone();
+        async move {
+            let r = call("/v1/game/settle/prepare", json!({ "asset_id": "edenite", "batch_id": batch, "payouts": payouts }))
+                .await?;
+            let st = r.status();
+            let prep: Value = r.json().await?;
+            anyhow::ensure!(st.is_success(), "prepare: {st} {prep}");
+            let sig = service.sign(prep["message_hex"].as_str().unwrap_or_default()).unwrap();
+            let r = call(
+                "/v1/game/settle",
+                json!({ "asset_id": "edenite", "batch_id": batch, "day": prep["day"], "payouts": payouts,
+                        "service_pubkey_hex": service.public_key_hex, "service_signature_b64": sig }),
+            )
+            .await?;
+            let st = r.status();
+            let body: Value = r.json().await.unwrap_or(json!({}));
+            Ok::<_, anyhow::Error>((st, body))
+        }
+    };
+    let players: Vec<String> = (0..6).map(|_| Wallet::generate().get_address("8e")).collect();
+
+    let first = json!([{ "address": players[0], "amount": "10" }, { "address": players[1], "amount": "20.5" }]);
+    let (st, body) = settle("lot-1", first.clone()).await?;
+    sleep(Duration::from_millis(300)).await;
+    let (p0, p1) = (sb.get_asset_balance("eden", &players[0], Some("edenite")).await?, sb.get_asset_balance("eden", &players[1], Some("edenite")).await?);
+    println!("[settle] lot-1 (10 + 20.5) → {st} {body} ; players = {p0}, {p1}");
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    assert_eq!((p0, p1), (d("10"), d("20.5")));
+    // Le gain apparaît dans le fil du joueur, comme une récompense entrante.
+    let feed = sb.activity_items_on("eden", &players[1]).await?;
+    let rewards: Vec<_> = feed.iter().filter(|i| i["activity_type"] == "game_reward").collect();
+    println!("[settle] activity of player 1 = {:?}", feed.iter().map(|i| (&i["activity_type"], &i["direction"], &i["amount"], &i["asset_id"])).collect::<Vec<_>>());
+    assert_eq!(rewards.len(), 1, "{feed:?}");
+    assert_eq!((rewards[0]["direction"].as_str(), rewards[0]["amount"].as_str(), rewards[0]["asset_id"].as_str()), (Some("in"), Some("20.5"), Some("edenite")));
+
+    let (st, body) = settle("lot-1", first).await?;
+    println!("[settle] lot-1 again → {st} {body}");
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, 3050));
+
+    let (st, body) = settle("lot-2", json!([{ "address": players[0], "amount": "30.00000001" }])).await?;
+    println!("[settle] 30.00000001 to one player (cap 30/payout) → {st} {body}");
+    assert_eq!((st, code(&body)), (StatusCode::UNPROCESSABLE_ENTITY, 3077));
+    let (st, body) = settle("lot-3", json!([{ "address": players[1], "amount": "20" }])).await?;
+    println!("[settle] +20 to the player who has 20.5 (cap 40/day) → {st} {body}");
+    assert_eq!((st, code(&body)), (StatusCode::TOO_MANY_REQUESTS, 5042));
+    assert_eq!(body["message"], json!("Game payout limit hit for a recipient"));
+
+    let more = json!([
+        { "address": players[2], "amount": "30" }, { "address": players[3], "amount": "30" },
+        { "address": players[4], "amount": "9.5" }
+    ]);
+    let (st, body) = settle("lot-4", more).await?;
+    println!("[settle] lot-4 (30 + 30 + 9.5 → 100 of 100) → {st} {body}");
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    sleep(Duration::from_millis(300)).await;
+    let (st, body) = settle("lot-5", json!([{ "address": players[5], "amount": "0.00000001" }])).await?;
+    println!("[settle] one more unit → {st} {body}");
+    assert_eq!((st, code(&body)), (StatusCode::TOO_MANY_REQUESTS, 5041));
+    assert_eq!(sb.get_asset_balance("eden", &players[5], Some("edenite")).await?, Decimal::ZERO);
+
+    let r = sb
+        .client
+        .get(format!("{}/l/eden/v1/game/budget?asset_id=edenite", sb.base_url))
+        .header("X-API-Key", &game_key)
+        .send()
+        .await?;
+    let budget: Value = r.json().await?;
+    println!("[budget] {budget}");
+    assert_eq!(budget["daily_budget"], json!("100"));
+    assert_eq!(budget["emitted"], json!("100"));
+    assert_eq!(budget["remaining"], json!("0"));
+
+    let (st, body) = key_get(&sb, "/v1/supply", Some(&game_key), None).await;
+    println!("[scope] the game key on /v1/supply → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::FORBIDDEN, 1040));
     Ok(())
 }
 

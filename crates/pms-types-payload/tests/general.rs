@@ -66,6 +66,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::CoordinatorKeyRotate { .. } => println!("Type = CoordinatorKeyRotate"),
         PlainPayload::ReserveSnapshot { .. } => println!("Type = ReserveSnapshot"),
         PlainPayload::ChainDay { .. } => println!("Type = ChainDay"),
+        PlainPayload::GameSettle { .. } => println!("Type = GameSettle"),
     }
 
     // Vérif : bien du bon type
@@ -150,4 +151,79 @@ fn serde_roundtrip_chain_day() {
     assert_eq!(json, r#"{"ChainDay":{"day":20440}}"#);
     let back: PlainPayload = serde_json::from_str(&json).unwrap();
     assert_eq!(back, payload);
+}
+
+/// `GameSettle` (0.36.0 B1) : forme JSON stable et message signé golden.
+/// Le hash a été calculé hors Rust (JSON compact écrit à la main, SHA-256) :
+/// un réordonnancement des champs du message invaliderait toutes les
+/// signatures déjà produites par un service, et ce test le voit.
+#[test]
+fn game_settle_shape_and_signing_message_golden() {
+    use pms_types_payload::game_settle_signing_message;
+    let outputs = vec![pms_types_transaction::TxOutput::new(
+        "8e1alice".to_string(),
+        "1.5".to_string(),
+        Some("edenite".to_string()),
+    )];
+    let msg = game_settle_signing_message("pms-dev-v1", "eden", "edenite", "batch-1", 20_441, &outputs);
+    println!("game settle message = {msg}");
+    assert_eq!(msg, "8f78cc416e5567b591e09225140814fa6bb125bbc4dc69944f20f91a1b131a49");
+    // `created_at` (assigné au persist) n'entre pas dans le message.
+    let mut stamped = outputs.clone();
+    stamped[0].created_at = Some(123);
+    assert_eq!(
+        game_settle_signing_message("pms-dev-v1", "eden", "edenite", "batch-1", 20_441, &stamped),
+        msg
+    );
+    // Le ledger fait partie du message : un lot d'eden ne vaut rien sur main.
+    assert_ne!(
+        game_settle_signing_message("pms-dev-v1", "main", "edenite", "batch-1", 20_441, &outputs),
+        msg
+    );
+
+    let payload = PlainPayload::GameSettle {
+        asset_id: "edenite".into(),
+        batch_id: "batch-1".into(),
+        day: 20_441,
+        outputs,
+        service_pubkey_hex: "02ab".into(),
+        service_signature_b64: "c2ln".into(),
+    };
+    let json = serde_json::to_string(&payload).unwrap();
+    println!("GameSettle json = {json}");
+    assert_eq!(
+        json,
+        r#"{"GameSettle":{"asset_id":"edenite","batch_id":"batch-1","day":20441,"outputs":[{"address":"8e1alice","amount":"1.5","asset_id":"edenite"}],"service_pubkey_hex":"02ab","service_signature_b64":"c2ln"}}"#
+    );
+    let back: PlainPayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, payload);
+
+    // Les paiements sont les UTXOs créés par le bloc, dans l'ordre (index
+    // d'outpoint) : c'est ce que lisent l'indexeur, l'historique et
+    // l'inversion de conformité.
+    let created = payload.outputs().expect("GameSettle creates UTXOs");
+    println!("GameSettle outputs() = {created:?}");
+    assert_eq!(created.len(), 1);
+    assert_eq!((created[0].address.as_str(), created[0].amount.as_str()), ("8e1alice", "1.5"));
+    assert_eq!(created[0].asset_id.as_deref(), Some("edenite"));
+}
+
+/// `BridgeLock` : le montant quitte le ledger (rien n'est créé pour lui), mais
+/// le rendu de monnaie est créé ici — invisible à l'indexeur avant 0.36.0.
+#[test]
+fn bridge_lock_outputs_are_its_change_only() {
+    let lock = |change: Vec<pms_types_transaction::TxOutput>| PlainPayload::BridgeLock {
+        inputs: vec![],
+        amount: "40".into(),
+        asset_id: None,
+        dest_ledger_id: "eden".into(),
+        dest_address: "8e1bob".into(),
+        change,
+    };
+    let with_change = lock(vec![pms_types_transaction::TxOutput::new("8e1alice".to_string(), "9".to_string(), None)]);
+    let created = with_change.outputs();
+    println!("BridgeLock(change 9) outputs() = {created:?} ; without change = {:?}", lock(vec![]).outputs());
+    let created = created.expect("change is a created UTXO");
+    assert_eq!((created.len(), created[0].address.as_str(), created[0].amount.as_str()), (1, "8e1alice", "9"));
+    assert_eq!(lock(vec![]).outputs(), None, "nothing created without change");
 }

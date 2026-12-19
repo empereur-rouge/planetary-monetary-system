@@ -106,6 +106,7 @@ Recupere l'activite complete d'un wallet avec classification, filtrage et pagina
 | `bridge_lock_in` | in | Fonds verouilles pour bridge (dest) |
 | `bridge_lock_out` | out | Fonds verouilles pour bridge (source) |
 | `bridge_mint` | in | Fonds bridge recus |
+| `game_reward` | in | Gain de jeu (lot `GameSettle`, filtre `type=reward` ou `type=game_reward`) |
 | `freeze` | info | Compte gele |
 | `unfreeze` | info | Compte degele |
 | `seized` | out | Fonds saisis |

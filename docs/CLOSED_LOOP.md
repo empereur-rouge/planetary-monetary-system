@@ -66,7 +66,7 @@ forbids is a constant in the engine's code. Governance cannot change that list.
 | `holder_rewards` | Rewards for holding or locking units (not built) | forbidden |
 | `binding_votes` | Votes whose outcome the operator must follow (not built) | forbidden |
 | `weighted_votes` | Votes weighted by the voter's holdings (not built) | forbidden |
-| `game_settlement` | Game payouts in batches from a budgeted pool (not built) | allowed, after a 15-day notice |
+| `game_settlement` | Game payouts, created in signed batches under a fixed daily budget per asset (`GameSettle`) | allowed, after a 15-day notice |
 
 A forbidden switch cannot be turned on while the profile is `closed_loop`, by
 any path: an admin route, a governance proposal, a raw configuration block, or

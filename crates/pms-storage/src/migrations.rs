@@ -259,7 +259,17 @@ pub const CURRENT_VER: i64 = 18;
 // sans `change` : id différent, bloc refusé, le suiveur cale — upgrade
 // coordonné avant d'utiliser le bridge.
 // MINOR, pas de wipe, CURRENT_VER inchangé.
-pub const DAG_VERSION: &str = "3.33.0";
+//
+// 3.34.0 (0.36.0 phase B1) : nouveau payload `PlainPayload::GameSettle` et sa
+// règle de consensus (politique de jeu gouvernée `RuntimeConfig.game_settlement`,
+// clé de service et signature, jour du DAG, anti-rejeu du lot, plafonds par
+// paiement / lot / identité et jour, budget du jour, `max_supply`) ; nouvelle
+// variante `ConfigUpdate::SetGamePolicy`. CURRENT_VER inchangé : l'état vit
+// sous de nouveaux préfixes du CF `transfer_limits`. Aucun bloc existant ne
+// change de verdict. MINOR,
+// pas de wipe ; un nœud 3.33.x ne désérialise pas `GameSettle` : upgrade
+// coordonné avant d'allumer `game_settlement`.
+pub const DAG_VERSION: &str = "3.34.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]
