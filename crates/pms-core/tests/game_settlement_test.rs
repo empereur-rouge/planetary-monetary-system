@@ -377,6 +377,42 @@ async fn concurrent_batches_cannot_overspend_the_budget() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Un service qui renvoie un lot (issue du premier envoi inconnue) pendant que
+/// le premier est encore en cours : chaque copie doit être refusée comme
+/// **rejeu** (`3050`), jamais pour budget épuisé (`5041`). Sinon le service,
+/// qui relâche un lot sur `5041`, repaierait des gains déjà réglés sous un
+/// nouvel id. Huit copies identiques (blocs distincts) d'un lot de 60 pour un
+/// budget de 100 : 1 insérée, 7 rejeux, supply 60.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resent_batch_racing_its_first_send_is_refused_as_replay() -> anyhow::Result<()> {
+    let game = service(7);
+    let mut e = armed("gs-resend", &[&game]).await?;
+    let p = honest(&e, &game, "same-batch", today(), vec![pay(&addr(90), "30"), pay(&addr(91), "30")]);
+    let blocks: Vec<_> = (0..8).map(|_| e.wire(PayloadEnvelope::Plain(p.clone()))).collect();
+    let ids: std::collections::BTreeSet<_> = blocks.iter().map(|b| b.id.clone()).collect();
+    assert_eq!(ids.len(), 8, "eight distinct blocks carrying the same batch");
+    let handles: Vec<_> = blocks
+        .into_iter()
+        .map(|wb| {
+            let adapter = e.adapter.clone();
+            tokio::spawn(async move { adapter.persist_block(&wb).await })
+        })
+        .collect();
+    let (mut inserted, mut replays, mut others) = (0, 0, vec![]);
+    for h in handles {
+        match h.await?? {
+            PutResult::Inserted => inserted += 1,
+            r if rejected_for(&r, GAME_BATCH_REPLAY) => replays += 1,
+            other => others.push(other),
+        }
+    }
+    let supply = e.adapter.circulating_supply_by_asset(Some(ASSET)).await.0;
+    println!("8 copies of one batch of 60 (budget 100) → inserted={inserted} replays={replays} others={others:?} supply={supply}");
+    assert_eq!((inserted, replays), (1, 7), "every losing copy must be a replay, got {others:?}");
+    assert_eq!(supply, d("60"));
+    Ok(())
+}
+
 /// Le jeu et le mint custodial du MÊME actif partagent un seul verrou
 /// d'émission : quatre lots de jeu et quatre mints custodiaux de 20, lancés
 /// ensemble sur un actif plafonné à 30, ne laissent passer qu'UNE création.

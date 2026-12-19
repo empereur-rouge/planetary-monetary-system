@@ -26,6 +26,7 @@
 //! | `the_network_keeps_working_under_closed_loop` | ce qui reste allumé : transferts, frais brûlés et recyclés, budget, tokens, SFT, marché à royalty, NFT, gel / saisie / inversion, ledger custom né fermé, gouvernance, cession de ledger |
 //! | `the_internal_bridge_moves_value_without_loss` | bridge main → eden : `amount + fee` exactement, rendu de monnaie validé au consensus, mint en attente livré une fois par `/admin/bridge/retry` |
 //! | `a_game_service_settles_its_gains_within_the_budget` | règlement de jeu (B1) par le chemin HTTP réel : clé `/v1/game`, prepare → signature → settle, rejeu `3050`, plafond `5042`, budget `5041`, scope de la clé |
+//! | `a_custom_ledger_is_governed_on_its_own_dag` | gouvernance d'un ledger custom (B1d) : `/l/eden/admin/governance/*` forge sur le DAG d'`eden`, préavis exigé (`3071`), application automatique par la tâche, config de `main` intacte |
 //! | `closed_loop_survives_a_coordinator_key_rotation` | rotation de la clé Coordinator : l'autorité passe, le profil reste |
 //!
 //! Run : `cargo test --release -p pms-server --test closed_loop_profile -- --ignored --test-threads=2 --nocapture`
@@ -1372,31 +1373,67 @@ async fn the_internal_bridge_moves_value_without_loss() -> Result<()> {
 // 5c. Règlement des gains de jeu (0.36.0 B1)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Gouvernance brute sur `ledger` : proposition annoncée il y a 16 jours (le
-/// préavis Policy de 15 jours est écoulé), puis enact.
-async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: ConfigUpdate) -> Result<()> {
-    let announced = pms_utils::ts_ms() - 16 * DAY_MS;
-    let (st, r) = submit_raw_plain_on(
-        sb,
-        Some(ledger),
-        PlainPayload::GovernanceProposal {
-            proposal_id: id.into(),
-            update,
-            tier: GovernanceTier::Policy,
-            reason: "B1 test".into(),
-            announced_at_ms: announced,
-            enact_after_ms: announced + 15 * DAY_MS,
-        },
-    )
-    .await?;
-    anyhow::ensure!(st.is_success(), "{id} proposal: {st} {r}");
-    let (st, r) = submit_raw_plain_on(
-        sb,
-        Some(ledger),
-        PlainPayload::GovernanceEnact { proposal_id: id.into(), reason: "B1 test".into() },
-    )
-    .await?;
-    anyhow::ensure!(st.is_success(), "{id} enact: {st} {r}");
+
+/// 0.36.0 B1d — l'interrupteur et la politique du jeu vivent dans la config
+/// d'`eden` : l'opérateur la gouverne par `/l/eden/admin/governance/*`. La
+/// proposition est sur le DAG d'`eden` (pas sur `main`), un `enact` avant le
+/// préavis est refusé (`3071`), et la tâche d'application la traite une fois
+/// le préavis écoulé — sans toucher la config de `main`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn a_custom_ledger_is_governed_on_its_own_dag() -> Result<()> {
+    use pms_storage::GovernanceStorage;
+    let sb = boot_closed_loop(None).await?;
+    sb.create_ledger("eden", "eden-net", "eden", "EDN").await?;
+    assert_eq!(wait_ledger_closed(&sb, "eden").await, "closed_loop");
+    let eden = sb.state.ledger_mgr.as_ref().unwrap().get("eden").unwrap();
+    let main_store = &sb.state.store;
+    let switch_on = |store: &dyn ConfigStorage| {
+        store.get_runtime_config().map(|c| c.features.get(Feature::GameSettlement)).unwrap_or(false)
+    };
+
+    let on = ConfigUpdate::SetFeature { feature: Feature::GameSettlement, enabled: true };
+    let (st, body) = sb
+        .admin_post_ledger(
+            "eden",
+            "/admin/governance/propose",
+            json!({ "update": update_json(&on), "tier": "policy", "reason": "B1d" }),
+        )
+        .await;
+    println!("[eden] propose game switch ON → {st} {body}");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let id = body["proposal_id"].as_str().context("proposal_id")?.to_string();
+    let notice = body["enact_after_ms"].as_u64().unwrap() - body["announced_at_ms"].as_u64().unwrap();
+    assert_eq!(notice, 15 * DAY_MS, "a loosening waits the full Policy notice");
+    let on_eden = eden.store.list_governance_proposals()?.iter().any(|p| p.proposal_id == id);
+    let on_main = main_store.list_governance_proposals()?.iter().any(|p| p.proposal_id == id);
+    println!("[eden] proposal on eden's DAG = {on_eden}, on main's = {on_main}");
+    assert!(on_eden && !on_main);
+
+    let (st, body) = sb
+        .admin_post_ledger("eden", &format!("/admin/governance/enact/{id}"), json!({ "reason": "too early" }))
+        .await;
+    println!("[eden] enact before the notice → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::CONFLICT, 3071));
+    assert!(!switch_on(eden.store.as_ref()));
+
+    // Préavis écoulé (proposition antidatée), appliquée par la VRAIE tâche.
+    propose_due_on(&sb, "eden", "b1d-due", on.clone()).await?;
+    pms_server::api::governance_enact_tick(&sb.state).await;
+    let status = eden
+        .store
+        .list_governance_proposals()?
+        .into_iter()
+        .find(|p| p.proposal_id == "b1d-due")
+        .map(|p| p.status);
+    println!(
+        "[eden] after the tick: b1d-due = {status:?}, eden switch = {}, main switch = {}",
+        switch_on(eden.store.as_ref()),
+        switch_on(main_store.as_ref())
+    );
+    assert_eq!(status, Some(pms_config::GovernanceStatus::Enacted));
+    assert!(switch_on(eden.store.as_ref()), "eden's config changed");
+    assert!(!switch_on(main_store.as_ref()), "main's config untouched");
     Ok(())
 }
 

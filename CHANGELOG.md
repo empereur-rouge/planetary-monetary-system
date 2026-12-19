@@ -181,6 +181,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `edenite`.
 - `fee_pool` / `automated_distribution_test` : tests réécrits sur des frais.
 
+### Added (phase B1d — service `edenite-pms` et gouvernance par ledger)
+
+- **game / edenite-pms**: nouveau service `global-pms/edenite-pms` (dépôt séparé,
+  Axum + PostgreSQL/SQLx, version 0.1.0), sans aucune dépendance de code vers
+  dag-pms. Il possède les règles des cubes, émet les cubes par `/v1/nft/mint`
+  signé de sa clé (propriétaire du ledger `eden`), vérifie chaque burn en
+  relisant son bloc sur le moteur (le service ne voit jamais la clé d'un
+  joueur) et règle les gains par lots `GameSettle` dans les bornes du budget.
+  Détail : son `README.md` et `docs/GAME_SETTLEMENT.md` §5.
+- **governance**: `POST /l/{id}/admin/governance/{propose,enact/{id},cancel/{id}}`
+  : la config d'un ledger custom (interrupteur `game_settlement`,
+  `SetGamePolicy`) se gouverne sur SON DAG. Avant, la gouvernance n'existait
+  que sur `main` : aucun opérateur ne pouvait allumer le jeu sur `eden` par
+  l'API (les tests B1b soumettaient des blocs bruts). Trouvé par l'e2e réel.
+- **governance**: la tâche d'application automatique traite aussi chaque
+  ledger custom (`enact_due_proposals` par ledger).
+
+### Fixed (phase B1d)
+
+- **game/consensus**: l'anti-rejeu d'un lot `GameSettle` est revérifié SOUS le
+  verrou d'émission de l'actif. Avant, une copie du même lot (renvoi d'un
+  service après un envoi sans réponse) qui attendait ce verrou pendant que le
+  premier envoi s'appliquait lisait un total du jour qui l'incluait déjà, et
+  était refusée pour budget (`5041`) ou plafond (`5042`) au lieu de rejeu
+  (`3050`) — un service qui relâche ses gains sur `5041` les aurait payés deux
+  fois. Trouvé par la revue de sécurité d'`edenite-pms`.
+  `game_settlement_test::a_resent_batch_racing_its_first_send_is_refused_as_replay`
+  : 8 copies d'un lot de 60 pour un budget de 100 → 1 insérée, 7 rejeux,
+  supply 60 (rouge 6 fois sur 10 sans le correctif, vert 10 sur 10 avec).
+- **governance**: les routes de gouvernance de `main` et d'un ledger custom
+  partagent une seule définition (`governance_admin_routes`) ; la tâche
+  d'application ne construit l'état d'un ledger que s'il a une proposition
+  échue.
+
+### Tests (phase B1d)
+
+- `edenite_e2e::the_game_service_pays_burned_cubes_through_the_real_engine` :
+  le VRAI binaire `edenite-pms` (processus séparé, Postgres réel) contre la
+  sandbox `closed_loop` — amorçage idempotent (ledger créé à la clé du service,
+  token, clé API `0600`, propositions), cubes émis et signés vérifiés par le
+  moteur, burn par le joueur, déclaration (rejouée → `3003`), solde EDN du
+  joueur = gain annoncé au centime, activité `game_reward` exacte, aucun lot
+  au-delà du budget du jour puis règlement exact une fois le budget relevé,
+  clé du service refusée hors de ses scopes (`403`). Une commande :
+  `../edenite-pms/scripts/e2e.sh`. Config git-ignorée
+  `etc/config/config.edenite-e2e-sandbox.toml` (exemptée du test des configs
+  déployées).
+- `closed_loop_profile::a_custom_ledger_is_governed_on_its_own_dag` :
+  proposition forgée sur `eden` et pas sur `main`, `enact` anticipé `3071`,
+  application par la vraie tâche, config de `main` intacte (rouge vu sans la
+  boucle sur les ledgers : proposition restée `Pending`).
+
 ---
 
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`

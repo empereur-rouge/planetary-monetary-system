@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-06-14
-updated: 2026-12-16
-version: v0.35.0
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Gouvernance Timelock
@@ -107,7 +107,9 @@ Aucune activation requise : les routes sont montées en standard ; les `propose`
 | `GovernanceTier::default_duration_ms` | `pms-config/src/governance.rs` | Durées de timelock 7/15/45 j |
 | persist enact arm | `pms-core/src/net_adapter/persist.rs` | **Rejet si `now < enact_after`** ; sinon `apply_config_update` + `Enacted` |
 | `min_tier` / `direction` / `required_timelock_ms` | `pms-config/src/governance_policy.rs` | **(P2)** palier-min par param + asymétrie tighten/loosen (timelock 0 si resserrage) |
-| `governance_enact_tick` | `pms-server/src/api/tasks.rs` | **(P2)** enacte les `Pending` au timelock écoulé (coordinator-only, check read-only) |
+| `governance_enact_tick` | `pms-server/src/api/tasks.rs` | **(P2)** enacte les `Pending` au timelock écoulé (coordinator-only, check read-only) — sur `main` puis sur **chaque ledger custom** (0.36.0 B1d) |
+| `enact_due_proposals` | `pms-server/src/api/tasks.rs` | Applique les propositions échues du ledger servi par l'état reçu |
+| `build_ledger_admin_routes` | `pms-server/src/api/routes.rs` | Routes admin d'un ledger custom, dont sa gouvernance (0.36.0 B1d) |
 
 ## Politique (P2) — palier-min + asymétrie
 
@@ -144,6 +146,7 @@ Aucune activation requise : les routes sont montées en standard ; les `propose`
 | POST | `/admin/governance/propose` | admin (gated) | Annonce un changement timelocké |
 | POST | `/admin/governance/enact/{id}` | admin (gated) | Applique après expiration (rejeté avant) |
 | POST | `/admin/governance/cancel/{id}` | admin (gated) | Annule une proposition `Pending` |
+| POST | `/l/{ledger}/admin/governance/{propose,enact/{id},cancel/{id}}` | admin (gated) | **(0.36.0 B1d)** même chose pour la config d'un ledger custom (interrupteurs, `SetGamePolicy`) : la proposition est forgée sur le DAG de CE ledger et s'applique à SA config |
 | GET | `/v1/governance/pending` | **public** | Propositions en attente (l'annonce) + block ids du cycle |
 | GET | `/v1/governance/history` | **public** | Propositions enacted / cancelled (audit) + block ids |
 | GET | `/v1/governance/blocks` | **public** | **Journal d'audit** : TOUS les blocs DAG de gouvernance (proposal/enact/cancel) avec `block_id`, `kind`, statut, update |
@@ -170,6 +173,16 @@ Aucune activation requise : les routes sont montées en standard ; les `propose`
 - **(P3)** `pms-config` : `emission_corridor_is_constitution_and_directional` ;
   `pms-server` : `emission_budget_test::t12` (**G9** couloir gouverné — 20 %→5 %
   via `SetEmissionCorridor` change le budget de période).
+
+## Gouvernance d'un ledger custom (0.36.0 B1d)
+
+Chaque ledger a sa `RuntimeConfig` gouvernée : ses interrupteurs (dont
+`game_settlement`) et ses politiques (`SetGamePolicy`) se proposent sur SON
+DAG par `/l/{ledger}/admin/governance/*`, avec les mêmes règles (palier-min,
+asymétrie, préavis). La tâche d'application traite `main` puis chaque ledger
+custom. Test : `closed_loop_profile::a_custom_ledger_is_governed_on_its_own_dag`
+(proposition sur `eden` et pas sur `main`, `enact` anticipé `3071`, application
+par la tâche, config de `main` intacte).
 
 ## Interactions
 Liens : [[budget-emission]] (la politique monétaire que la gouvernance protège),

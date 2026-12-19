@@ -326,7 +326,7 @@ Le mega-commit final est acceptable seulement pour les changements vraiment indi
 
 ### DAG Sandbox — Tests d'intégration production-like
 
-Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
+Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`, `edenite_e2e.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
 
 **Commande d'exécution :**
 ```bash
@@ -413,6 +413,9 @@ Tirage sur 100,000,000. La rareté est **purement cosmétique** — elle n'affec
 
 - Le `token_id` fait 64 hex chars. Le premier char non-zero est garanti `1-f` (pas d'ambiguïté entre tiers).
 - Exemple Rare : `000e8c1d5f7a...` (3 leading zeros).
+
+### Service de jeu `edenite-pms` (0.36.0 B1d)
+Les règles des cubes vivent désormais dans le dépôt frère `global-pms/edenite-pms` (Axum + Postgres) ; celles du simulateur ci-dessus en sont la copie historique jusqu'au rebranchement (B1e). L'e2e réel `crates/pms-server/tests/edenite_e2e.rs` lance le binaire contre la sandbox `closed_loop` : `../edenite-pms/scripts/e2e.sh` (Docker requis pour Postgres). La config d'un ledger custom (interrupteur `game_settlement`, `SetGamePolicy`) se gouverne par `/l/{id}/admin/governance/*`.
 
 ### Contrats smart
 Le simulateur enregistre 1 contrat au setup : **`eden-transfer-fee`** (`OnTransfer` → 5% fee → coordinator wallet).

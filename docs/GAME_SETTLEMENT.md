@@ -119,6 +119,10 @@ Classification : `GameSettle` n'est pas un transfert (`is_transfer` : émission)
 `value_reach` = `WithinLedger`. Activité : `game_reward` pour chaque
 destinataire.
 
+Le rejeu est revérifié **sous** le verrou d'émission de l'actif (0.36.0 B1d) :
+une copie du même lot qui attendait ce verrou est refusée en `3050`, jamais en
+`5041`/`5042` (un service relâche ses gains sur `5041`).
+
 ### 4.4 Stockage
 
 Trois nouveaux espaces de clés dans le CF existant `transfer_limits` (un CF de
@@ -203,36 +207,68 @@ dépend du moteur que par HTTP (aucune dépendance de code vers `dag-pms`).
 
 | Méthode | Route | Rôle |
 |---|---|---|
-| POST | `/v1/players/{addr}/cubes` | mint de cubes pour un joueur |
-| POST | `/v1/players/{addr}/burns` | burn de cubes → gains en attente |
+| POST | `/v1/players/{addr}/cubes` | `{count}` : mint de cubes pour un joueur |
+| POST | `/v1/players/{addr}/burns` | `{block_id}` : déclare un burn déjà fait sur le moteur → gains en attente |
 | GET | `/v1/players/{addr}` | cubes, gains en attente, gains réglés |
 | GET | `/healthz`, `/metrics` | santé, métriques |
 
-Le burn passe par le moteur (`burn-batch-simple`, le joueur restant custodial
-comme aujourd'hui) ; le gain n'est enregistré qu'après le succès du burn.
+**Fait en B1d — le service ne voit jamais la clé d'un joueur.** Le joueur
+brûle ses cubes lui-même sur le moteur (`burn-batch-simple`, il reste
+custodial côté moteur), puis le client de jeu présente l'id du bloc. Le service
+relit ce bloc (`GET /l/eden/v1/blocks/{id}`, scope `ledger_read`) : il ne paie
+que les cubes **de ce jeu** brûlés **par ce joueur** (le `burner` du bloc, dont
+le moteur a vérifié la propriété), une seule fois par cube et par bloc.
 
 ### 5.3 Règlement
 
 Un worker regroupe les gains en attente en lots (respect de
 `max_outputs_per_batch` et des plafonds lus sur `/v1/game/budget`), fige le lot
-en base **avant** de l'envoyer (id stable), puis `prepare` → signature →
+en base **avant** de l'envoyer (id stable), puis `prepare` → **recalcule le
+message** (refus de signer s'il diffère de celui du moteur) → signature →
 `settle`. Discrimination état / transitoire (règle du `CLAUDE.md`) :
 
 - `201` ou `3050` (déjà réglé) → lot réglé ;
-- `5041` / `5042` → le lot attend le jour suivant ;
-- `4xx` d'état (clé, politique) → alerte, lot en échec ;
-- réseau / `5xx` → réessai du **même** lot.
+- `5041` → le lot est relâché, plus de lot jusqu'au jour suivant ; `5042` → lots
+  individuels, puis le joueur au plafond attend le jour suivant ;
+- `3074` / `5031` (interrupteur, kill-switch) → relâché, nouvel essai ;
+- `4xx` d'état (clé, signature, lot refusé) → alerte, lot en échec (requeue
+  opérateur) ;
+- réseau / `5xx` / erreur du `prepare` → réessai du **même** lot.
+
+Le service ne compose jamais un lot au-delà du reste du budget du jour : le
+`5041` ne sert que de filet pour une course entre deux lectures.
 
 ### 5.4 Amorçage
 
-Une commande `edenite-pms bootstrap` (une fois, avec le token admin de
-l'opérateur) : crée le ledger `eden` et le token `edenite` (avec `max_supply`),
-le contrat de frais de transfert, et propose la `GamePolicy`. Le service en
-fonctionnement n'a **pas** le token admin.
+`edenite-pms bootstrap` (une fois, avec le token admin de l'opérateur ; le
+service en fonctionnement ne l'a pas), idempotent :
 
-Les cubes sont des NFT du ledger `eden` ; leur mint par le service sans token
-admin passe par l'émetteur autorisé du ledger (clé propriétaire du ledger) —
-à confirmer pendant l'implémentation, sinon une route d'émission dédiée.
+1. ledger `eden` créé avec la **clé du service comme propriétaire**, ou
+   transféré à elle s'il n'a pas de propriétaire (refus s'il en a un autre).
+   C'est ce qui règle la question laissée ouverte : un propriétaire de ledger
+   est émetteur NFT autorisé par le moteur (`/v1/nft/mint` signé), sur ce
+   ledger seulement — pas besoin d'une route d'émission dédiée. Effet de bord
+   assumé : la clé du service reçoit la part « propriétaire » des frais
+   d'`eden` ;
+2. token `edenite` avec un **`max_supply` obligatoire** (§4.7) ;
+3. contrat de frais de transfert (optionnel) ;
+4. clé API du service, scopes `/v1/game`, `/v1/nft/mint`, `/v1/blocks/`,
+   `ledger_read`, écrite en `0600` ;
+5. propositions `SetFeature game_settlement` et `SetGamePolicy` **sur le DAG
+   d'`eden`** (`/l/eden/admin/governance/propose`, palier `policy`), appliquées
+   après le préavis par la tâche d'application ou par l'opérateur.
+
+Clés publiques : forme SEC1 **non compressée** (`04…`), celle de `pms-wallet`
+sur laquelle l'écosystème hache les adresses.
+
+### 5.5 Gouvernance d'un ledger custom (correctif moteur de B1d)
+
+L'interrupteur `game_settlement` et la `GamePolicy` vivent dans la config
+d'`eden`. Avant B1d, la gouvernance n'existait que sur `main` : aucun opérateur
+ne pouvait régler le jeu par l'API (les tests B1b soumettaient des blocs
+bruts). B1d ajoute `/l/{id}/admin/governance/{propose,enact,cancel}` (mêmes
+handlers, servis avec l'état du ledger) et la tâche d'application parcourt
+désormais chaque ledger custom.
 
 ## 6. Le simulateur
 
@@ -248,7 +284,7 @@ pour le jeu.
 | B1a | cette note | dag-pms |
 | B1b | politique, `GameSettle`, CF, routes, `ChainDay`, codes, tests | dag-pms |
 | B1c | suppression de l'ancien chemin (`AccumulateRefund` en lecture seule) | dag-pms |
-| B1d | service `edenite-pms` (règles, Postgres, API, worker, bootstrap, tests) | edenite-pms |
+| B1d | service `edenite-pms` (règles, Postgres, API, worker, bootstrap, tests) + gouvernance par ledger et e2e réel côté moteur | edenite-pms, dag-pms |
 | B1e | simulateur rebranché, déploiement, métriques, consolidation, docs | dag-pms |
 
 Versions (dag-pms, cible **0.36.0**) : DAG_VERSION MINOR (nouvelle règle,

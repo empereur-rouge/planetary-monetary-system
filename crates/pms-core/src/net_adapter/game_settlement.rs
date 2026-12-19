@@ -232,6 +232,16 @@ where
         // ── Sous le verrou d'émission de l'actif, jusqu'à `apply_diff` ──
         let guard = self.lock_asset_supply(asset_id).await;
 
+        // Rejeu revérifié SOUS le verrou : une copie du même lot a pu être
+        // admise et réclamée pendant l'attente du verrou. Sans ce contrôle, la
+        // copie lirait un total du jour qui inclut le lot lui-même et serait
+        // refusée pour budget ou plafond (5041/5042) au lieu de rejeu (3050) —
+        // un service qui relâche ses gains sur 5041 les paierait deux fois
+        // (0.36.0 B1d, revue de sécurité d'edenite-pms).
+        if self.game_settlement.totals.lock().batches.contains_key(&batch_key) {
+            return Err(GAME_BATCH_REPLAY.to_string());
+        }
+
         let day = g.day;
         let emitted = self.game_emitted(day, asset_id)?;
         let budget = policy.daily_budget();

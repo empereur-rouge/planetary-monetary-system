@@ -216,7 +216,8 @@ use crate::api::AppState;
 /// refuse toute action `AccumulateRefund` (`400`), `POST /admin/contracts` et
 /// `simulate` refusent le trigger `OnNftBurn` (`400`), une simulation
 /// `NftBurn` répond `matched: false`, `GET /v1/fee_pool` ne porte plus
-/// `total_burn_refunds` ni `burn_refund_count`.
+/// `total_burn_refunds` ni `burn_refund_count`. Gouvernance d'un ledger custom
+/// (B1d) : `POST /l/{id}/admin/governance/{propose,enact/{id},cancel/{id}}`.
 pub const API_VERSION: u32 = 64;
 
 /// Réponse pour GET /v1/version

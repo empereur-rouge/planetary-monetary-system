@@ -52,7 +52,10 @@ Un gain apparaît dans le fil d'activité du joueur comme `game_reward`
 1. **Politique de l'actif** — `ConfigUpdate::SetGamePolicy`, palier **Policy**
    (15 jours de préavis pour créer une politique ou desserrer une borne ;
    resserrer ou retirer est immédiat). Un `ConfigUpdate` brut ne peut que
-   resserrer : créer une politique passe par la gouvernance.
+   resserrer : créer une politique passe par la gouvernance **du ledger du jeu**,
+   `POST /l/eden/admin/governance/propose` (0.36.0 B1d) — la politique vit dans
+   la config d'`eden`, pas dans celle de `main`. L'amorçage du service
+   (`edenite-pms bootstrap`) pose ces deux propositions.
 
 ```json
 {"SetGamePolicy": {"asset_id": "edenite", "policy": {
@@ -112,6 +115,17 @@ Un gain apparaît dans le fil d'activité du joueur comme `game_reward`
 
 Détail des requêtes et réponses : [game API](../api/game.md). Préfixer par
 `/l/{ledger_id}` pour un ledger custom (ex. `eden`).
+
+## Le service de jeu (`edenite-pms`, 0.36.0 B1d)
+
+Dépôt séparé `global-pms/edenite-pms` (Axum, PostgreSQL), sans code partagé avec
+dag-pms. La clé du service est propriétaire du ledger `eden` (émetteur NFT
+autorisé, cubes émis par `/v1/nft/mint` signé), le joueur brûle ses cubes sur le
+moteur avec sa propre clé, le service relit le bloc de burn et règle les gains
+par lots dans les bornes de `/v1/game/budget`. Clé API du service : scopes
+`/v1/game`, `/v1/nft/mint`, `/v1/blocks/`, `ledger_read`. Preuve sur le vrai
+chemin : `crates/pms-server/tests/edenite_e2e.rs` (le binaire contre la sandbox
+`closed_loop`), lancé par `../edenite-pms/scripts/e2e.sh`.
 
 ## Interactions
 

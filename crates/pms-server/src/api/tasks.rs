@@ -398,7 +398,9 @@ pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)>
 }
 
 /// Un passage de scan : enacte toute proposition `Pending` dont le timelock est
-/// écoulé. `pub` pour être testable directement (sans attendre le tick).
+/// écoulé, sur le ledger main PUIS sur chaque ledger custom (chacun a sa config
+/// gouvernée et ses propositions, 0.36.0 B1d). `pub` pour être testable
+/// directement (sans attendre le tick).
 pub async fn governance_enact_tick(state: &AppState) {
     // Coordinator-only — comme `perform_fee_distribution` / `perform_daily_inflation_mint`
     // (tâches de fond qui produisent des blocs). Sans ce gate, un follower forgerait
@@ -409,7 +411,30 @@ pub async fn governance_enact_tick(state: &AppState) {
     if !is_coordinator {
         return;
     }
+    enact_due_proposals(state).await;
+    // 0.36.0 B1d — un ledger custom a sa propre config gouvernée (interrupteurs,
+    // `SetGamePolicy`) et ses propres propositions (`/l/{id}/admin/governance`).
+    if let Some(mgr) = state.ledger_mgr.as_ref() {
+        let now = pms_utils::ts_ms();
+        for inst in mgr.list_all() {
+            // L'état du ledger (un `Server` complet) n'est construit que s'il a
+            // une proposition échue.
+            if inst.id != pms_config::MAIN_LEDGER_ID && has_due_proposal(inst.store.as_ref(), now) {
+                enact_due_proposals(&state.for_ledger(&inst)).await;
+            }
+        }
+    }
+}
 
+fn has_due_proposal(store: &impl pms_storage::GovernanceStorage, now: u64) -> bool {
+    store.list_governance_proposals().is_ok_and(|ps| {
+        ps.iter()
+            .any(|r| r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now)
+    })
+}
+
+/// Applique les propositions échues du ledger servi par `state`.
+async fn enact_due_proposals(state: &AppState) {
     let now = pms_utils::ts_ms();
     let proposals = match state.store.list_governance_proposals() {
         Ok(p) => p,
@@ -431,12 +456,14 @@ pub async fn governance_enact_tick(state: &AppState) {
         {
             Ok(block_id) => tracing::info!(
                 target = "governance",
+                ledger = %state.ledger_id,
                 proposal_id = %rec.proposal_id,
                 %block_id,
                 "🏛️ auto-enacted proposal (timelock elapsed)"
             ),
             Err(e) => tracing::warn!(
                 target = "governance",
+                ledger = %state.ledger_id,
                 proposal_id = %rec.proposal_id,
                 "auto-enact failed (possibly enacted/cancelled concurrently): {e}"
             ),

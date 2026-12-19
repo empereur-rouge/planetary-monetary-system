@@ -1243,6 +1243,46 @@ pub async fn submit_raw_plain(
 
 /// [`submit_raw_plain`] sur le ledger `ledger` (`None` = main), au-dessus de
 /// ses tips. L'endpoint attend le `network_id` du nœud.
+/// Proposition de gouvernance (palier `Policy`) **antidatée de 16 jours** sur
+/// `ledger` : son préavis de 15 jours est écoulé (raccourci de test du
+/// timelock ; le bloc est signé par le Coordinator).
+pub async fn propose_due_on(
+    sb: &Sandbox,
+    ledger: &str,
+    id: &str,
+    update: pms_config::ConfigUpdate,
+) -> Result<()> {
+    let announced = pms_utils::ts_ms() - 16 * pms_config::DAY_MS;
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        pms_types::PlainPayload::GovernanceProposal {
+            proposal_id: id.into(),
+            update,
+            tier: pms_config::GovernanceTier::Policy,
+            reason: "sandbox".into(),
+            announced_at_ms: announced,
+            enact_after_ms: announced + 15 * pms_config::DAY_MS,
+        },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} proposal: {st} {r}");
+    Ok(())
+}
+
+/// [`propose_due_on`] puis son application immédiate (desserrage gouverné en test).
+pub async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: pms_config::ConfigUpdate) -> Result<()> {
+    propose_due_on(sb, ledger, id, update).await?;
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        pms_types::PlainPayload::GovernanceEnact { proposal_id: id.into(), reason: "sandbox".into() },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} enact: {st} {r}");
+    Ok(())
+}
+
 pub async fn submit_raw_plain_on(
     sandbox: &Sandbox,
     ledger: Option<&str>,

@@ -998,12 +998,30 @@
       "goal": "Pay players exactly once, within the day's budget, without the engine knowing the game's rules.",
       "stages": [
         {
+          "title": "Set up",
+          "moments": [
+            {
+              "id": "game-bootstrap",
+              "title": "Operator bootstraps the game service",
+              "doing": "Runs edenite-pms keygen, then edenite-pms bootstrap with the engine admin token; after the 15-day notice, enacts the two proposals on /l/eden/admin/governance/enact/{id} (or lets the auto-enact task do it).",
+              "thinking": "[Assumption] Is the game switched on yet, and with which budget?",
+              "feeling": 3,
+              "pain": "[Assumption] The game stays off for the whole Policy notice (15 days) after bootstrap; nothing in the service says when it will start paying.",
+              "opportunity": "[Assumption] Have the service log/expose the pending proposals' enact_after and refuse settlement work until the switch is on.",
+              "evidence": "",
+              "frontstage": "bootstrap prints {service_pubkey, service_address, ledger: created|transferred|already_owned, token: created|exists, api_key_file, proposals:[(id, enact_after_ms)]}.",
+              "backstage": "edenite-pms src/bootstrap.rs: /admin/ledgers/create (owner = service key) or /transfer-ownership, /l/eden/admin/tokens/create (max_supply), /admin/api-keys (scopes /v1/game, /v1/nft/mint, /v1/blocks/, ledger_read → 0600 file), /l/eden/admin/governance/propose (SetFeature game_settlement, SetGamePolicy).",
+              "support": "dag-pms routes.rs build_ledger_admin_routes (per-ledger governance, 0.36.0 B1d); tasks.rs governance_enact_tick over custom ledgers."
+            }
+          ]
+        },
+        {
           "title": "Settle",
           "moments": [
             {
               "id": "game-settle-batch",
               "title": "Settles a batch",
-              "doing": "POST /l/eden/v1/game/settle/prepare {asset_id, batch_id, payouts} → signs message_hex with the service key → POST /l/eden/v1/game/settle with day, payouts, service_pubkey_hex, service_signature_b64.",
+              "doing": "The edenite-pms worker freezes a batch of pending gains, POST /l/eden/v1/game/settle/prepare {asset_id, batch_id, payouts}, recomputes message_hex itself (refuses to sign if it differs), signs it with the service key → POST /l/eden/v1/game/settle with day, payouts, service_pubkey_hex, service_signature_b64.",
               "thinking": "[Assumption] Did it land, and only once?",
               "feeling": 4,
               "pain": "",
@@ -1011,7 +1029,7 @@
               "evidence": "",
               "frontstage": "201 {status: settled, block_id}; replaying the same batch returns 409 3050.",
               "backstage": "game.rs settle forges a GameSettle block; persist_block → admit_game_settle (switch, mint_enabled, policy, key, day, batch shape, signature, frozen recipients, durable replay check) then, under lock_asset_supply, day budget, per-identity cap, max_supply; commit_game_settle claims the batch.",
-              "support": "pms-core net_adapter/game_settlement.rs + asset_supply.rs; CF transfer_limits (prefixes b/e/w); RuntimeConfig.game_settlement (SetGamePolicy, Policy tier)."
+              "support": "pms-core net_adapter/game_settlement.rs + asset_supply.rs; CF transfer_limits (prefixes b/e/w); RuntimeConfig.game_settlement (SetGamePolicy, Policy tier). Service side: edenite-pms src/worker.rs (tick, compose, on_settle_error), src/db.rs (batches, gains)."
             },
             {
               "id": "game-settle-budget-exhausted",
@@ -1019,12 +1037,12 @@
               "doing": "Sends a batch that would go over daily_budget or over a player's max_per_wallet_per_day.",
               "thinking": "[Assumption] Which payouts do I hold back, and until when?",
               "feeling": 2,
-              "pain": "[Assumption] The whole batch is refused; the service must work out which payouts to drop and re-sign a new batch.",
-              "opportunity": "[Assumption] Return remaining budget in the error detail available to the service (today only GET /v1/game/budget gives it).",
+              "pain": "[Assumption] Players over the day's budget wait for the next DAG day with no notice of when they will be paid.",
+              "opportunity": "[Assumption] Expose the expected settlement day per pending gain in GET /v1/players/{addr}.",
               "evidence": "",
               "frontstage": "429 5041 (budget) or 429 5042 (player cap); GET /l/eden/v1/game/budget shows emitted and remaining.",
               "backstage": "Rejected before any write; totals reopen at the next ChainDay (GameSettlementState::advance_day, purge in the ChainDay WriteBatch).",
-              "support": "api_error.rs from_consensus_rejection; tasks.rs chain day task (forges a day on ledgers with a game policy)."
+              "support": "api_error.rs from_consensus_rejection; tasks.rs chain day task (forges a day on ledgers with a game policy). edenite-pms composes batches within GET /v1/game/budget (so 5041 is only a race safety net), releases on 5041/5042 and holds the day (worker_holds)."
             }
           ]
         },
