@@ -240,10 +240,6 @@ pub enum ContractTriggerSim {
 /// Contract action — what happens when the trigger fires
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContractActionSim {
-    AccumulateRefund {
-        asset_id: Option<String>,
-        formula: MintFormulaSim,
-    },
     EmitEvent {
         event_type: String,
     },
@@ -258,22 +254,6 @@ pub enum ContractActionSim {
 pub struct TransferFeeSplitSim {
     pub address: String,
     pub share_bps: u32,
-}
-
-/// Formula for calculating refund amounts
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum MintFormulaSim {
-    FixedRate {
-        rate_numerator: u64,
-        rate_denominator: u64,
-    },
-    AttributeFormula {
-        attribute_names: Vec<String>,
-        divisor: u64,
-    },
-    FixedAmount {
-        amount: String,
-    },
 }
 
 /// Formula for calculating transfer fees

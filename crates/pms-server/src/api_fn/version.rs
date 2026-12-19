@@ -211,7 +211,12 @@ use crate::api::AppState;
 /// v64 (0.36.0 phase B1) : règlement des gains de jeu — `POST
 /// /v1/game/settle/prepare` (message à signer), `POST /v1/game/settle` (lot
 /// signé → bloc `GameSettle`), `GET /v1/game/budget` ; nouveaux codes `5041`
-/// (budget du jour épuisé) et `5042` (plafond d'un joueur).
+/// (budget du jour épuisé) et `5042` (plafond d'un joueur). Retrait de
+/// l'ancien chemin (B1c) : `POST /admin/contracts` (et `PUT`, `simulate`)
+/// refuse toute action `AccumulateRefund` (`400`), `POST /admin/contracts` et
+/// `simulate` refusent le trigger `OnNftBurn` (`400`), une simulation
+/// `NftBurn` répond `matched: false`, `GET /v1/fee_pool` ne porte plus
+/// `total_burn_refunds` ni `burn_refund_count`.
 pub const API_VERSION: u32 = 64;
 
 /// Réponse pour GET /v1/version

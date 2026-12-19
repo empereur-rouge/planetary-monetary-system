@@ -54,9 +54,11 @@ impl ContractScope {
 /// Événement qui déclenche l'évaluation d'un contrat.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ContractTrigger {
-    /// Déclenché quand un NFT est burn.
-    /// `nft_type`: filtre optionnel sur le champ `nft_type` des metadata.
-    /// Si `None`, match tous les burns NFT.
+    /// **Retiré (0.36.0) — lecture seule.** Déclenché quand un NFT est burn
+    /// (`nft_type` : filtre optionnel sur le champ `nft_type` des metadata,
+    /// `None` = tous). Plus aucune action ne s'exécute sur un burn de NFT ;
+    /// [`ContractTrigger::validate`] le refuse ([`ON_NFT_BURN_RETIRED`]). Il
+    /// reste dans le type pour relire les contrats existants.
     OnNftBurn { nft_type: Option<String> },
 
     /// Déclenché quand un token fungible est burn (UTXO burn).
@@ -67,6 +69,21 @@ pub enum ContractTrigger {
     OnTransfer { asset_id: Option<String> },
 }
 
+/// Raison du refus d'un trigger [`ContractTrigger::OnNftBurn`], retiré en 0.36.0.
+pub const ON_NFT_BURN_RETIRED: &str = "OnNftBurn is retired: no contract action runs on NFT \
+     burns; game payouts go through GameSettle";
+
+impl ContractTrigger {
+    /// Valide un trigger à l'enregistrement d'un contrat. `OnNftBurn` est
+    /// refusé ([`ON_NFT_BURN_RETIRED`]) : un tel contrat ne ferait jamais rien.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            ContractTrigger::OnNftBurn { .. } => Err(ON_NFT_BURN_RETIRED.into()),
+            ContractTrigger::OnTokenBurn { .. } | ContractTrigger::OnTransfer { .. } => Ok(()),
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Actions
 // ─────────────────────────────────────────────────────────────────────────────
@@ -74,8 +91,15 @@ pub enum ContractTrigger {
 /// Action exécutée quand un contrat est déclenché.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ContractAction {
-    /// Accumule un refund dans le FeePool.
-    /// Distribué au prochain cycle de fee distribution (Milestone/Reward).
+    /// **Retirée (0.36.0) — lecture seule.** Créditait un remboursement au
+    /// burner d'un NFT, via le FeePool, au cycle suivant de distribution.
+    ///
+    /// Le variant reste dans le type (à sa place, champs inchangés) pour que
+    /// les contrats et blocs `ContractRegister` déjà écrits avec lui se
+    /// désérialisent et se rejouent. Il n'a plus aucun effet :
+    /// [`ContractAction::validate`] le refuse toujours (enregistrement, mise à
+    /// jour, simulation), et le moteur ne l'évalue plus. Les gains de jeu
+    /// passent par le payload `GameSettle` (cf. `docs/GAME_SETTLEMENT.md`).
     AccumulateRefund {
         /// Asset à créditer. `None` = PMS natif.
         asset_id: Option<String>,
@@ -147,6 +171,11 @@ pub struct TransferFeeSplit {
     pub share_bps: u32,
 }
 
+/// Raison du refus d'une action [`ContractAction::AccumulateRefund`], retirée
+/// en 0.36.0.
+pub const ACCUMULATE_REFUND_RETIRED: &str = "AccumulateRefund is retired: burns no longer \
+     credit refunds; game payouts go through GameSettle";
+
 impl ContractAction {
     /// Valide une action de contrat.
     ///
@@ -154,6 +183,8 @@ impl ContractAction {
     /// - `splits` n'est pas vide
     /// - Chaque split a un `share_bps > 0` et une adresse non-vide
     /// - La somme des `share_bps` est exactement 10 000
+    ///
+    /// `AccumulateRefund` est toujours refusée ([`ACCUMULATE_REFUND_RETIRED`]).
     pub fn validate(&self) -> Result<(), String> {
         match self {
             ContractAction::TransferFee { splits, .. } => {
@@ -188,22 +219,11 @@ impl ContractAction {
                 }
                 Ok(())
             }
-            ContractAction::AccumulateRefund { asset_id, .. } => {
-                // Audit rang 3 (B2) : un refund en PMS natif (`asset_id = None`)
-                // mintait du PMS NON gaté par `EmissionGate` (primitive de mint
-                // natif illimité). L'émission de PMS natif DOIT passer par les
-                // voies budgétées (faucet/on-ramp/inflation/token-burn) ; un
-                // contrat de refund ne peut rembourser QU'EN asset custom.
-                if asset_id.is_none() {
-                    return Err(
-                        "AccumulateRefund: native PMS (asset_id=None) refunds are not allowed \
-                         — native issuance is gated by EmissionGate; use a custom asset"
-                            .into(),
-                    );
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+            // 0.36.0 B1c — l'action est retirée : plus aucun remboursement de
+            // burn n'est crédité. Refusée quel que soit l'asset (le PMS natif
+            // l'était déjà depuis l'audit B2).
+            ContractAction::AccumulateRefund { .. } => Err(ACCUMULATE_REFUND_RETIRED.into()),
+            ContractAction::EmitEvent { .. } => Ok(()),
         }
     }
 }
@@ -212,7 +232,10 @@ impl ContractAction {
 // Formules de calcul
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Formule pour calculer le montant d'un mint/refund.
+/// Formule de montant de l'action retirée [`ContractAction::AccumulateRefund`].
+///
+/// Conservée (lecture seule) pour désérialiser les contrats existants ; plus
+/// aucune action en service ne l'utilise depuis 0.36.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MintFormula {
     /// Taux de conversion fixe : `output = count * numerator / denominator`
@@ -426,23 +449,82 @@ mod tests {
         let err = empty_addr.validate().unwrap_err();
         println!("Empty address rejected: {err}");
         assert!(err.contains("empty address"));
+    }
 
-        // AccumulateRefund: native (asset_id=None) is REJECTED (audit rang 3/B2);
-        // custom-asset refunds are allowed.
-        let native_refund = ContractAction::AccumulateRefund {
-            asset_id: None,
-            formula: MintFormula::FixedAmount { amount: "1".into() },
+    /// 0.36.0 B1c — `AccumulateRefund` est retirée : refusée pour TOUT asset,
+    /// natif comme custom (l'EDN du jeu passait par là).
+    #[test]
+    fn accumulate_refund_is_refused_for_every_asset() {
+        for asset_id in [None, Some("edenite".to_string())] {
+            let refund = ContractAction::AccumulateRefund {
+                asset_id: asset_id.clone(),
+                formula: MintFormula::FixedAmount { amount: "1".into() },
+            };
+            let err = refund.validate().unwrap_err();
+            println!("AccumulateRefund {{ asset_id: {asset_id:?} }} → {err}");
+            assert_eq!(
+                err,
+                "AccumulateRefund is retired: burns no longer credit refunds; \
+                 game payouts go through GameSettle"
+            );
+        }
+        // Les autres actions ne sont pas touchées.
+        let event = ContractAction::EmitEvent {
+            event_type: "x".into(),
         };
-        let err = native_refund.validate().unwrap_err();
-        println!("Native AccumulateRefund rejected: {err}");
-        assert!(err.contains("native"), "got: {err}");
+        assert_eq!(event.validate(), Ok(()));
+        println!("EmitEvent still valid: OK");
+    }
 
-        let custom_refund = ContractAction::AccumulateRefund {
-            asset_id: Some("edenite".into()),
-            formula: MintFormula::FixedAmount { amount: "1".into() },
-        };
-        assert!(custom_refund.validate().is_ok());
-        println!("Custom-asset AccumulateRefund valid: OK");
+    /// 0.36.0 B1c — `OnNftBurn` est refusé (aucune action n'y tourne plus) ;
+    /// les deux autres triggers restent valides.
+    #[test]
+    fn on_nft_burn_trigger_is_refused() {
+        for nft_type in [None, Some("cube".to_string())] {
+            let err = ContractTrigger::OnNftBurn { nft_type: nft_type.clone() }
+                .validate()
+                .unwrap_err();
+            println!("OnNftBurn {{ nft_type: {nft_type:?} }} → {err}");
+            assert_eq!(
+                err,
+                "OnNftBurn is retired: no contract action runs on NFT burns; \
+                 game payouts go through GameSettle"
+            );
+        }
+        let transfer = ContractTrigger::OnTransfer { asset_id: None };
+        let token_burn = ContractTrigger::OnTokenBurn { asset_id: "usdx".into() };
+        println!("OnTransfer → {:?}, OnTokenBurn → {:?}", transfer.validate(), token_burn.validate());
+        assert_eq!(transfer.validate(), Ok(()));
+        assert_eq!(token_burn.validate(), Ok(()));
+    }
+
+    /// Le contrat `edenite-cube-burn` tel que le testnet l'a stocké (JSON du CF
+    /// `contracts`) se relit toujours : le variant retiré reste désérialisable.
+    #[test]
+    fn legacy_cube_burn_contract_still_deserializes() {
+        let stored = r#"{"contract_id":"c0ffee","name":"edenite-cube-burn",
+            "scope":{"Ledger":["eden"]},"trigger":{"OnNftBurn":{"nft_type":"cube"}},
+            "actions":[{"AccumulateRefund":{"asset_id":"edenite","formula":
+            {"AttributeFormula":{"attribute_names":["e6c84244b96fe92d",
+            "7f41d7f9c843a618","c0d4a83995fb0edb"],"divisor":13700}}}}],
+            "enabled":true,"version":1}"#;
+        let c: Contract = serde_json::from_str(stored).unwrap();
+        println!("legacy contract: {} {:?} → {:?}", c.name, c.trigger, c.actions);
+        assert_eq!(c.name, "edenite-cube-burn");
+        assert_eq!(
+            c.actions,
+            vec![ContractAction::AccumulateRefund {
+                asset_id: Some("edenite".into()),
+                formula: MintFormula::AttributeFormula {
+                    attribute_names: vec![
+                        "e6c84244b96fe92d".into(),
+                        "7f41d7f9c843a618".into(),
+                        "c0d4a83995fb0edb".into(),
+                    ],
+                    divisor: 13_700,
+                },
+            }]
+        );
     }
 
     #[test]

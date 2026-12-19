@@ -147,22 +147,43 @@ Codes stables : `3074` interrupteur éteint, `3050` lot déjà réglé, `1050` c
 non enregistrée, `4001` signature, `5041` budget du jour épuisé, `5042`
 plafond d'un joueur, `2xxx` lot mal formé.
 
-### 4.6 Ce qui disparaît
+### 4.6 Ce qui disparaît (fait en B1c)
 
 - `ContractAction::AccumulateRefund`, `FeePoolRefundSink`,
   `FeePool.burn_refunds` et le mint des remboursements dans la distribution des
   frais. La distribution ne recycle plus que des frais.
+- Avec eux : le listener de contrats (`spawn_contract_listener`, trait
+  `RefundSink`), `evaluate_nft_burn`, l'événement `PmsEvent::NftBurnProcessed`
+  et le déchiffrement des métadonnées du NFT que les trois routes de burn
+  faisaient pour lui. Plus aucun contrat ne s'exécute sur un burn de NFT ; une
+  simulation `NftBurn` le dit par un avertissement.
+- `GET /v1/fee_pool` perd `total_burn_refunds` et `burn_refund_count`.
 - **Exception nécessaire** : des blocs `ContractRegister` déjà dans le DAG du
   testnet portent `AccumulateRefund`. Pour que l'historique reste lisible (et se
   rejoue), un variant **en lecture seule** est conservé dans le type, refusé à
-  l'enregistrement et ignoré à l'évaluation. Le contrat `edenite-cube-burn` du
-  testnet doit être désactivé avant l'upgrade.
+  l'enregistrement et ignoré à l'évaluation. Le refus est dans l'API
+  (`ContractAction::validate`, `400`), pas au consensus : celui-ci ne refuse que
+  le remboursement en PMS natif (règle 0.35.0), sinon un nœud qui rejoue le DAG
+  du testnet rejetterait son `ContractRegister` en `edenite`. Accepter ce bloc
+  est sans effet (il n'écrit pas le store de contrats, l'action n'est jamais
+  évaluée). Le contrat `edenite-cube-burn` resté actif sur le testnet est donc
+  inerte ; le désactiver (`PUT /admin/contracts/{id}` `{"enabled": false}`,
+  accepté sans revalider ses actions) ne sert qu'à la lisibilité.
+- Entre B1c et B1e, un burn de cube ne paie rien : le simulateur n'enregistre
+  plus le contrat de burn, et le service de jeu n'est pas encore branché.
 
 ### 4.7 Hors de B1, noté
 
 Métriques `pms_tx_total` / `pms_balance_updates_total` et correctifs de la tâche
 de consolidation (read-only, Coordinator, scan borné) : livrés dans la même
 branche, phase B1e.
+
+Le budget de jeu borne `GameSettle` seul. Le Coordinator garde sa voie de mint
+d'un actif custom (`POST /admin/tokens/mint`, et tout `Mint` qu'il signe, y
+compris avec le claim `FeeRecycle` que portaient les anciens remboursements) :
+elle reste bornée par le `max_supply` du token, pas par la `GamePolicy`. Le
+consensus ne peut pas la restreindre sans refuser l'historique du testnet ;
+c'est pourquoi `edenite` doit être créé avec un `max_supply` (amorçage, §5.4).
 
 ## 5. Côté jeu : `global-pms/edenite-pms`
 

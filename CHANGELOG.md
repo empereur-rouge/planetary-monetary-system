@@ -108,6 +108,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   d'un `BridgeLock` (avec / sans rendu) ; `api_error` : mapping de chaque refus
   de lot.
 
+### Removed (phase B1c — retrait de l'ancien chemin du jeu)
+
+- **contracts**: l'action `AccumulateRefund` (remboursement crédité au burner
+  d'un NFT) est retirée. `ContractAction::validate` la refuse pour tout asset
+  (`ACCUMULATE_REFUND_RETIRED`) : `POST /admin/contracts`, `PUT` (si des
+  actions sont fournies) et `POST /admin/contracts/simulate` répondent `400`.
+  Le variant et `MintFormula` restent dans le type, à leur place, pour relire
+  les contrats déjà stockés et rejouer les blocs `ContractRegister` du testnet.
+  Le consensus ne refuse toujours que le remboursement en PMS natif : un nœud
+  qui rejoue le DAG du testnet accepte le `edenite-cube-burn` en `edenite`,
+  sans effet (le bloc n'écrit pas le store de contrats, l'action n'est jamais
+  évaluée).
+- **contracts**: le listener EventBus (`spawn_contract_listener`, trait
+  `RefundSink`), `evaluate_nft_burn` (avec ses formules) et la requête de store
+  `ContractStorage::find_nft_burn_contracts`. Plus aucun contrat ne s'exécute
+  sur un burn de NFT : le trigger `OnNftBurn` est refusé à l'enregistrement et à
+  la simulation (`ContractTrigger::validate`, `400 trigger: OnNftBurn is
+  retired…`, `ON_NFT_BURN_RETIRED`) ; une simulation `NftBurn` répond
+  `matched: false` avec cette raison, sans parcourir le store. `pms-contracts`
+  ne dépend plus de `pms-event`, `tokio` ni `serde_json`.
+- **server**: `FeePoolRefundSink`, `FeePool.burn_refunds` (et
+  `add_burn_refund` / `get_burn_refunds` / `total_burn_refunds`), l'étape
+  « burn refunds » de la distribution des frais (un output par wallet et
+  actif dans le bloc `Reward`). Le pool ne porte plus que des frais en PMS
+  natif ; la série `pms_fees_distributed_total{recipient_type="burn_refund"}`
+  ne croît plus.
+- **api**: `GET /v1/fee_pool` ne renvoie plus `total_burn_refunds` ni
+  `burn_refund_count` (ni le SDK ni le dashboard ne les lisent).
+- **event / nft**: `PmsEvent::ContractFulfilled` (émis par le seul listener) et
+  `ContractFailed` (jamais émis). `PmsEvent::NftBurnProcessed` et son émission par les trois
+  routes de burn NFT, qui déchiffraient pour lui les métadonnées du NFT depuis
+  le DAG à chaque burn (travail sans consommateur une fois le listener retiré).
+- **simulator**: il n'enregistre plus le contrat `edenite-cube-burn` (refusé) ;
+  `CubeAttributes::obfuscated_attr_names` (qui ne servait qu'à ce contrat) est
+  retiré.
+  Jusqu'au branchement d'`edenite-pms` (B1e), un burn de cube ne paie rien.
+
+### Changed (phase B1c)
+
+- **versions**: inchangées par rapport à B1b — DAG `3.34.0` (aucune règle de
+  consensus modifiée), schéma `18`, API `64` (même version non publiée ; la
+  note `v64` de `version.rs` décrit le retrait).
+- **docs**: fiches `smart-contracts`, `event-system`, `fee-distribution`,
+  `node-rewards`, `nft-system`, `budget-emission`, `game-settlement`, API
+  `supply` (`/v1/fee_pool` : la réponse documentée ne correspondait plus au
+  code, corrigée), `docs/GAME_SETTLEMENT.md` §4.6, `CLAUDE.md` (section
+  Edenite), moment `game-burn-cube` de la journey map.
+
+### Tests (phase B1c)
+
+- `pms-types-contract` : `AccumulateRefund` refusée en natif comme en
+  `edenite` (message exact) ; le JSON du contrat `edenite-cube-burn` du testnet
+  se relit à l'identique.
+- `pms-contracts` : une simulation `NftBurn` ne crédite rien, même avec un
+  contrat de remboursement hérité actif en base (`matched: false`, raison
+  exacte).
+- `pms-core/tests/contract_validation` : un `ContractRegister` hérité en
+  `edenite` passe toujours le consensus (rejeu), le natif reste refusé.
+- `pms-types-contract` : trigger `OnNftBurn` refusé (avec et sans filtre),
+  `OnTransfer` / `OnTokenBurn` valides. `pms-storage` : les tests de filtrage du
+  store (asset, scope, désactivé, wildcard) portés sur
+  `find_transfer_contracts`, avec un contrat hérité `OnNftBurn` qui ne remonte
+  jamais. Helper sandbox générique `create_and_mint_token`.
+- `dag_sandbox::test_edn_transfer_fee_flow` réécrit : contrat `OnNftBurn`
+  refusé (`400 trigger: …`), contrat de remboursement hérité injecté actif dans le
+  store, 5 cubes brûlés + deux distributions → `0` EDN (le même test sur B1b
+  donne `1.00` : rouge), puis 0,5 EDN par mint admin, transfert, frais de 5 %
+  et conservation exacts. `test_supply_endpoint_edn_balances` réécrit sur un
+  mint admin (supply EDN `0.5`, solde coordinateur `0.2625` exacts au lieu de
+  `> 0`). `closed_loop_profile` : remboursement refusé en natif et en
+  `edenite`.
+- `fee_pool` / `automated_distribution_test` : tests réécrits sur des frais.
+
 ---
 
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`

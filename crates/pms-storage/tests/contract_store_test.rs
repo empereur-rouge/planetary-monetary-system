@@ -25,6 +25,8 @@ async fn mk_store(prefix: &str) -> Result<(tempfile::TempDir, Arc<RocksStore>)> 
     Ok((dir, store))
 }
 
+/// Contrat hérité (`OnNftBurn` → `AccumulateRefund`, action retirée en 0.36.0) :
+/// le CRUD doit continuer à le stocker et le relire tel quel.
 fn make_contract(id: &str, name: &str, scope: ContractScope, nft_type: Option<&str>) -> Contract {
     Contract {
         contract_id: id.into(),
@@ -178,141 +180,105 @@ async fn test_set_enabled_toggle() -> Result<()> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// find_nft_burn_contracts Tests
+// find_transfer_contracts Tests (filtrage asset / scope / enabled sur RocksDB)
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Contrat de frais de transfert (5 %) déclenché par `OnTransfer { asset }`.
+fn make_fee_contract(id: &str, name: &str, scope: ContractScope, asset: Option<&str>) -> Contract {
+    Contract {
+        contract_id: id.into(),
+        name: name.into(),
+        scope,
+        trigger: ContractTrigger::OnTransfer {
+            asset_id: asset.map(String::from),
+        },
+        actions: vec![ContractAction::TransferFee {
+            formula: TransferFeeFormula::PercentageBps { rate_bps: 500 },
+            splits: vec![TransferFeeSplit {
+                address: "pms1creator".into(),
+                share_bps: 10_000,
+            }],
+        }],
+        enabled: true,
+        version: 1,
+    }
+}
+
+fn ids(contracts: &[Contract]) -> Vec<String> {
+    let mut v: Vec<String> = contracts.iter().map(|c| c.contract_id.clone()).collect();
+    v.sort();
+    v
+}
+
 #[tokio::test]
-async fn test_find_by_nft_type() -> Result<()> {
-    let (_dir, store) = mk_store(&format!("ct:fnt:{}", nanoid::nanoid!(6))).await?;
+async fn test_find_transfer_by_asset() -> Result<()> {
+    let (_dir, store) = mk_store(&format!("ct:fta:{}", nanoid::nanoid!(6))).await?;
+    store.put_contract(&make_fee_contract("c1", "edn-fee", ContractScope::Global, Some("edenite")))?;
+    store.put_contract(&make_fee_contract("c2", "usdx-fee", ContractScope::Global, Some("usdx")))?;
+    // Un contrat hérité sur un autre trigger ne doit jamais remonter.
+    store.put_contract(&make_contract("c3", "cube-burn", ContractScope::Global, Some("cube")))?;
 
-    store.put_contract(&make_contract(
-        "c1",
-        "cube-burn",
-        ContractScope::Global,
-        Some("cube"),
-    ))?;
-    store.put_contract(&make_contract(
-        "c2",
-        "ticket-rebate",
-        ContractScope::Global,
-        Some("ticket"),
-    ))?;
-
-    // Search for cube type
-    let results = store.find_nft_burn_contracts(Some("cube"), "main")?;
-    println!("find(cube): {} contracts", results.len());
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].contract_id, "c1");
-
-    // Search for ticket type
-    let results = store.find_nft_burn_contracts(Some("ticket"), "main")?;
-    println!("find(ticket): {} contracts", results.len());
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].contract_id, "c2");
-
-    // Search for unknown type
-    let results = store.find_nft_burn_contracts(Some("unknown"), "main")?;
-    println!("find(unknown): {} contracts", results.len());
-    assert!(results.is_empty());
-
-    println!("find_by_nft_type: OK");
+    let edn = store.find_transfer_contracts(Some("edenite"), "main")?;
+    let usdx = store.find_transfer_contracts(Some("usdx"), "main")?;
+    let pms = store.find_transfer_contracts(None, "main")?;
+    println!("find(edenite)={:?} find(usdx)={:?} find(PMS)={:?}", ids(&edn), ids(&usdx), ids(&pms));
+    assert_eq!(ids(&edn), vec!["c1"]);
+    assert_eq!(ids(&usdx), vec!["c2"]);
+    assert!(pms.is_empty(), "an asset-filtered contract must not match a PMS transfer");
     Ok(())
 }
 
 #[tokio::test]
-async fn test_find_respects_scope() -> Result<()> {
-    let (_dir, store) = mk_store(&format!("ct:fsc:{}", nanoid::nanoid!(6))).await?;
-
-    // Global contract
-    store.put_contract(&make_contract(
-        "c1",
-        "global",
-        ContractScope::Global,
-        Some("cube"),
-    ))?;
-    // Local to "main" only
-    store.put_contract(&make_contract(
+async fn test_find_transfer_respects_scope() -> Result<()> {
+    let (_dir, store) = mk_store(&format!("ct:fts:{}", nanoid::nanoid!(6))).await?;
+    store.put_contract(&make_fee_contract("c1", "global", ContractScope::Global, None))?;
+    store.put_contract(&make_fee_contract(
         "c2",
         "main-only",
         ContractScope::Ledger(vec!["main".into()]),
-        Some("cube"),
+        None,
     ))?;
-    // Local to "nft" only
-    store.put_contract(&make_contract(
+    store.put_contract(&make_fee_contract(
         "c3",
-        "nft-only",
-        ContractScope::Ledger(vec!["nft".into()]),
-        Some("cube"),
-    ))?;
-
-    // On "main" ledger: should see global + main-only
-    let results = store.find_nft_burn_contracts(Some("cube"), "main")?;
-    println!("find(cube, main): {} contracts", results.len());
-    for c in &results {
-        println!("  - {} ({:?})", c.name, c.scope);
-    }
-    assert_eq!(results.len(), 2);
-
-    // On "nft" ledger: should see global + nft-only
-    let results = store.find_nft_burn_contracts(Some("cube"), "nft")?;
-    println!("find(cube, nft): {} contracts", results.len());
-    assert_eq!(results.len(), 2);
-
-    // On "other" ledger: should see global only
-    let results = store.find_nft_burn_contracts(Some("cube"), "other")?;
-    println!("find(cube, other): {} contracts", results.len());
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].name, "global");
-
-    println!("find_respects_scope: OK");
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_find_ignores_disabled() -> Result<()> {
-    let (_dir, store) = mk_store(&format!("ct:fid:{}", nanoid::nanoid!(6))).await?;
-
-    store.put_contract(&make_contract(
-        "c1",
-        "cube-burn",
-        ContractScope::Global,
-        Some("cube"),
-    ))?;
-    store.set_enabled("c1", false)?;
-
-    let results = store.find_nft_burn_contracts(Some("cube"), "main")?;
-    println!("find(disabled): {} contracts", results.len());
-    assert!(results.is_empty());
-    println!("find_ignores_disabled: OK");
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_find_wildcard_trigger() -> Result<()> {
-    let (_dir, store) = mk_store(&format!("ct:fwt:{}", nanoid::nanoid!(6))).await?;
-
-    // Wildcard contract (nft_type = None)
-    store.put_contract(&make_contract(
-        "c1",
-        "any-burn-rebate",
-        ContractScope::Global,
+        "eden-only",
+        ContractScope::Ledger(vec!["eden".into()]),
         None,
     ))?;
 
-    // Should match any nft_type
-    let r1 = store.find_nft_burn_contracts(Some("cube"), "main")?;
-    let r2 = store.find_nft_burn_contracts(Some("ticket"), "main")?;
-    let r3 = store.find_nft_burn_contracts(None, "main")?;
+    let main = store.find_transfer_contracts(None, "main")?;
+    let eden = store.find_transfer_contracts(None, "eden")?;
+    let other = store.find_transfer_contracts(None, "other")?;
+    println!("main={:?} eden={:?} other={:?}", ids(&main), ids(&eden), ids(&other));
+    assert_eq!(ids(&main), vec!["c1", "c2"]);
+    assert_eq!(ids(&eden), vec!["c1", "c3"]);
+    assert_eq!(ids(&other), vec!["c1"]);
+    Ok(())
+}
 
-    println!(
-        "wildcard(cube): {}, wildcard(ticket): {}, wildcard(None): {}",
-        r1.len(),
-        r2.len(),
-        r3.len()
-    );
-    assert_eq!(r1.len(), 1);
-    assert_eq!(r2.len(), 1);
-    assert_eq!(r3.len(), 1);
-    println!("find_wildcard_trigger: OK");
+#[tokio::test]
+async fn test_find_transfer_ignores_disabled() -> Result<()> {
+    let (_dir, store) = mk_store(&format!("ct:ftd:{}", nanoid::nanoid!(6))).await?;
+    store.put_contract(&make_fee_contract("c1", "fee", ContractScope::Global, None))?;
+    let before = store.find_transfer_contracts(Some("edenite"), "main")?;
+    store.set_enabled("c1", false)?;
+    let after = store.find_transfer_contracts(Some("edenite"), "main")?;
+    println!("before disable={:?} after={:?}", ids(&before), ids(&after));
+    assert_eq!(ids(&before), vec!["c1"]);
+    assert!(after.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_find_transfer_wildcard_asset() -> Result<()> {
+    let (_dir, store) = mk_store(&format!("ct:ftw:{}", nanoid::nanoid!(6))).await?;
+    store.put_contract(&make_fee_contract("c1", "any-asset-fee", ContractScope::Global, None))?;
+
+    let r1 = store.find_transfer_contracts(Some("edenite"), "main")?;
+    let r2 = store.find_transfer_contracts(Some("usdx"), "main")?;
+    let r3 = store.find_transfer_contracts(None, "main")?;
+    println!("wildcard: edenite={:?} usdx={:?} PMS={:?}", ids(&r1), ids(&r2), ids(&r3));
+    assert_eq!(ids(&r1), vec!["c1"]);
+    assert_eq!(ids(&r2), vec!["c1"]);
+    assert_eq!(ids(&r3), vec!["c1"]);
     Ok(())
 }

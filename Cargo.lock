@@ -2478,14 +2478,11 @@ name = "pms-contracts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "pms-event",
  "pms-storage",
  "pms-types-contract",
  "pms-types-nft",
  "rust_decimal",
  "serde",
- "serde_json",
- "tokio",
  "tracing",
 ]
 

@@ -221,18 +221,6 @@ impl CubeAttributes {
         })
         .to_string()
     }
-
-    /// Return obfuscated attribute names for smart contract registration.
-    ///
-    /// Must match the keys produced by [`to_obfuscated_extra`] so the contract
-    /// engine can locate attribute values in the NFT's `extra` JSON.
-    pub fn obfuscated_attr_names() -> Vec<String> {
-        vec![
-            obfuscate_attr("weight"),
-            obfuscate_attr("size"),
-            obfuscate_attr("density"),
-        ]
-    }
 }
 
 /// Game engine — manages the game ledger, edenite token, and cube NFTs
@@ -375,48 +363,10 @@ impl GameEngine {
             }
         }
 
-        // 5. Register smart contract: cube burn → EDN reward via contract engine
-        // The contract evaluates on every NFT burn on the Edenite ledger where nft_type="cube".
-        // Attribute names are SHA256-obfuscated so the formula is not readable in clear text.
-        // Fee distribution then creates EDN UTXOs for the burner.
-        let divisor = config.divisor.unwrap_or(DEFAULT_DIVISOR) as u64;
-        tracing::info!(
-            "Registering smart contract 'edenite-cube-burn' on ledger '{}' (divisor={})...",
-            ledger_id,
-            divisor
-        );
-        match client
-            .register_contract(&RegisterContractRequest {
-                name: "edenite-cube-burn".to_string(),
-                scope: ContractScopeSim::Ledger(vec![ledger_id.clone()]),
-                trigger: ContractTriggerSim::OnNftBurn {
-                    nft_type: Some("cube".to_string()),
-                },
-                actions: vec![ContractActionSim::AccumulateRefund {
-                    asset_id: Some("edenite".to_string()),
-                    formula: MintFormulaSim::AttributeFormula {
-                        attribute_names: CubeAttributes::obfuscated_attr_names(),
-                        divisor,
-                    },
-                }],
-                enabled: true,
-            })
-            .await
-        {
-            Ok(resp) => tracing::info!(
-                "Smart contract registered: {:?}",
-                resp.contract_id.as_deref().unwrap_or("?")
-            ),
-            Err(e) => {
-                let msg = format!("{e}");
-                if msg.contains("409") || msg.contains("already exists") || msg.contains("CONFLICT")
-                {
-                    tracing::info!("Smart contract 'edenite-cube-burn' already exists, reusing");
-                } else {
-                    return Err(e);
-                }
-            }
-        }
+        // 5. (retired, 0.36.0 B1c) The engine no longer credits EDN on a cube
+        //    burn: the `edenite-cube-burn` refund contract (`AccumulateRefund`)
+        //    is refused. Cube burns pay nothing until the game service
+        //    (`edenite-pms`, GameSettle) takes over in phase B1e.
 
         // 6. Register transfer fee contract: 5% fee on all transfers → coordinator
         if let Some(ref coord_addr) = coordinator_address {
@@ -641,8 +591,8 @@ impl GameEngine {
     }
 
     /// Burn a cube NFT on the Edenite ledger.
-    /// The smart contract automatically accumulates EDN refund in the FeePool.
-    /// EDN is distributed to the burner at the next fee distribution cycle.
+    /// Since 0.36.0 (B1c) the engine credits nothing for a burn; the game
+    /// service (`edenite-pms`, GameSettle) takes over payouts in B1e.
     /// Returns the expected edenite amount (for logging/metrics only).
     pub async fn burn_cube_for_edenite(
         &mut self,
@@ -658,7 +608,7 @@ impl GameEngine {
                 crate::error::SimError::Other(anyhow::anyhow!("Cube {} not found in registry", token_id))
             })?;
 
-        // 2. Burn the NFT on the Edenite ledger — contract will auto-accumulate EDN refund
+        // 2. Burn the NFT on the Edenite ledger (no EDN is credited — B1c)
         self.game_client
             .burn_nft_simple(&BurnNftSimpleRequest {
                 private_key_b64: private_key_b64.to_string(),
@@ -666,12 +616,12 @@ impl GameEngine {
             })
             .await?;
 
-        // 3. Calculate expected reward (for logging only — actual mint via contract + fee_distribution)
+        // 3. Calculate expected reward (logging only — not credited until B1e)
         let expected_edn = attrs.edenite_reward(self.divisor);
         let edenite_str = format!("{:.10}", expected_edn);
 
         tracing::info!(
-            "Burned cube {} → expected ~{} EDN (via contract)",
+            "Burned cube {} → expected ~{} EDN (not credited until B1e)",
             &token_id[..16.min(token_id.len())],
             edenite_str,
         );
@@ -680,7 +630,7 @@ impl GameEngine {
     }
 
     /// Burn multiple cube NFTs in a single API call on the Edenite ledger.
-    /// The smart contract accumulates EDN refund in the FeePool for each burn.
+    /// No EDN is credited by the engine since 0.36.0 (B1c).
     /// Returns (expected_edenite_amount_str, count_burned).
     pub async fn burn_cubes_for_edenite(
         &mut self,
@@ -702,7 +652,7 @@ impl GameEngine {
 
         let count = token_ids.len();
 
-        // 2. Batch burn all NFTs on the Edenite ledger — contract handles EDN accumulation
+        // 2. Batch burn all NFTs on the Edenite ledger (no EDN is credited — B1c)
         self.game_client
             .burn_nft_batch_simple(&BurnNftBatchSimpleRequest {
                 private_key_b64: private_key_b64.to_string(),
@@ -713,7 +663,7 @@ impl GameEngine {
         let edenite_str = format!("{:.10}", total_edenite);
 
         tracing::info!(
-            "Batch burned {} cubes → expected ~{} EDN (via contract)",
+            "Batch burned {} cubes → expected ~{} EDN (not credited until B1e)",
             count,
             edenite_str,
         );
@@ -1090,30 +1040,6 @@ mod tests {
         assert!((val_w - 543.2).abs() < 0.01);
         assert!((val_s - 234.5).abs() < 0.01);
         assert!((val_d - 15.3).abs() < 0.01);
-    }
-
-    #[test]
-    fn obfuscated_attr_names_match_extra_keys() {
-        let names = CubeAttributes::obfuscated_attr_names();
-        let attrs = CubeAttributes {
-            weight: 100.0,
-            size: 200.0,
-            density: 3.0,
-            rarity: CubeRarity::Rare,
-        };
-        let extra = attrs.to_obfuscated_extra();
-        let parsed: serde_json::Value = serde_json::from_str(&extra).expect("valid JSON");
-
-        println!("Contract attribute_names: {:?}", names);
-        println!("Extra JSON keys: {:?}", parsed.as_object().unwrap().keys().collect::<Vec<_>>());
-
-        for name in &names {
-            assert!(
-                parsed.get(name).is_some(),
-                "contract attr '{}' missing from extra JSON",
-                name
-            );
-        }
     }
 
     #[test]

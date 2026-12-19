@@ -4,7 +4,7 @@
 //! d'événement (ex: nouveau type de smart contract) sera ajouté comme
 //! un nouveau variant.
 
-use pms_types_nft::{NftAction, NftMetadata};
+use pms_types_nft::NftAction;
 use serde::{Deserialize, Serialize};
 
 /// Événements émis par le système PMS.
@@ -29,30 +29,12 @@ pub enum PmsEvent {
         action: NftAction,
     },
 
-    /// NFT burn traité avec succès — enrichi avec les métadonnées pré-fetchées.
-    ///
-    /// Émis par les handlers burn AVANT `apply_action()` (qui supprime le `block_id`
-    /// du NFT, rendant les métadonnées irrécupérables). Le listener contrat
-    /// consomme cet événement pour évaluer les contrats déclaratifs.
-    NftBurnProcessed {
-        /// ID du bloc contenant l'action burn
-        block_id: String,
-        /// ID du ledger où le burn a eu lieu
-        ledger_id: String,
-        /// Adresse bech32 du burner
-        burner_address: String,
-        /// IDs des tokens brûlés
-        token_ids: Vec<String>,
-        /// Métadonnées pré-fetchées (pour `AttributeFormula`)
-        metadata: Option<NftMetadata>,
-    },
-
     /// Burn de **token fongible** traité avec succès (plan §3.1, voie B).
     ///
-    /// Émis par le handler de burn APRÈS persist du bloc `TokenBurn`. Le listener
-    /// contrat le consomme pour évaluer les contrats `OnTokenBurn{asset_id}`
-    /// (`evaluate_token_burn` → mint de PMS natif au taux R sous budget). Analogue
-    /// fongible de [`PmsEvent::NftBurnProcessed`].
+    /// Émis par le handler de burn APRÈS persist du bloc `TokenBurn`, pour
+    /// l'observabilité : les contrats `OnTokenBurn{asset_id}` sont évalués par
+    /// le handler lui-même (`evaluate_token_burn` → mint de PMS natif au taux R
+    /// sous budget), pas par un abonné du bus.
     TokenBurnProcessed {
         /// ID du bloc contenant le `TokenBurn`.
         block_id: String,
@@ -64,23 +46,6 @@ pub enum PmsEvent {
         asset_id: Option<String>,
         /// Montant brûlé (string décimale).
         amount: String,
-    },
-
-    // ═══════════════════════════════════════════════════════════════════
-    // SMART CONTRACT EVENTS (FUTURE)
-    // ═══════════════════════════════════════════════════════════════════
-    /// Un smart contract a été exécuté avec succès.
-    ContractFulfilled {
-        block_id: String,
-        contract_id: String,
-        result: String,
-    },
-
-    /// Un smart contract a échoué.
-    ContractFailed {
-        block_id: String,
-        contract_id: String,
-        error: String,
     },
 
     // ═══════════════════════════════════════════════════════════════════
@@ -150,10 +115,7 @@ impl PmsEvent {
                 NftAction::Burn { .. } => "nft_burned",
                 NftAction::BatchBurn { .. } => "nft_batch_burned",
             },
-            PmsEvent::NftBurnProcessed { .. } => "nft_burn_processed",
             PmsEvent::TokenBurnProcessed { .. } => "token_burn_processed",
-            PmsEvent::ContractFulfilled { .. } => "contract_fulfilled",
-            PmsEvent::ContractFailed { .. } => "contract_failed",
             PmsEvent::MilestoneConfirmed { .. } => "milestone_confirmed",
             PmsEvent::BlockAdded { .. } => "block_added",
             PmsEvent::NodeRewardDistributed { .. } => "node_reward_distributed",
@@ -166,10 +128,7 @@ impl PmsEvent {
     pub fn block_id(&self) -> &str {
         match self {
             PmsEvent::Nft { block_id, .. } => block_id,
-            PmsEvent::NftBurnProcessed { block_id, .. } => block_id,
             PmsEvent::TokenBurnProcessed { block_id, .. } => block_id,
-            PmsEvent::ContractFulfilled { block_id, .. } => block_id,
-            PmsEvent::ContractFailed { block_id, .. } => block_id,
             PmsEvent::MilestoneConfirmed { block_id, .. } => block_id,
             PmsEvent::BlockAdded { block_id } => block_id,
             PmsEvent::NodeRewardDistributed { milestone_id, .. } => milestone_id,
@@ -181,23 +140,6 @@ impl PmsEvent {
     /// Helper pour créer un événement NFT.
     pub fn nft(block_id: String, action: NftAction) -> Self {
         PmsEvent::Nft { block_id, action }
-    }
-
-    /// Helper pour créer un événement de burn NFT traité (enrichi avec métadonnées).
-    pub fn nft_burn_processed(
-        block_id: String,
-        ledger_id: String,
-        burner_address: String,
-        token_ids: Vec<String>,
-        metadata: Option<NftMetadata>,
-    ) -> Self {
-        PmsEvent::NftBurnProcessed {
-            block_id,
-            ledger_id,
-            burner_address,
-            token_ids,
-            metadata,
-        }
     }
 
     /// Helper pour créer un événement de burn de token fongible traité (voie B).

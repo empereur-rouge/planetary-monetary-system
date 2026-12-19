@@ -91,13 +91,11 @@ pub static FEE_POOL_TOTAL: Lazy<GaugeVec> = Lazy::new(|| {
 /// Counter of PMS distributed by `perform_fee_distribution`, broken
 /// down by where it went. `recipient_type` is one of:
 ///
-///   - `burn_refund` — refund to a user wallet (e.g. cube burn payouts).
-///     Note that custom-asset refunds (Edenite) are recorded with
-///     `recipient_type = "burn_refund"` but the *value* is still in PMS
-///     because we use a single counter unit; the actual payout amount
-///     differs and is best read from the distribution logs.
 ///   - `treasury` — coordinator-tax cut.
 ///   - `node` — share allocated to a registered node.
+///
+/// (`burn_refund` disappeared in 0.36.0 with burn refunds; existing series
+/// with that label stop growing.)
 ///
 /// Lossy `f64` like `FEE_POOL_TOTAL`.
 pub static FEES_DISTRIBUTED: Lazy<prometheus::CounterVec> = Lazy::new(|| {

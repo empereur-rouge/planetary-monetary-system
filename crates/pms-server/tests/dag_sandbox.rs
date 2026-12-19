@@ -19,7 +19,7 @@
 //!   ├─ Server::new(adapter, ledger_mgr)
 //!   ├─ AppState (full production-like)
 //!   ├─ spawn_fee_distributor_task()   // 2s interval
-//!   ├─ FeePoolRefundSink + spawn_contract_listener()
+//!   ├─ activity cache invalidation loop (EventBus)
 //!   └─ axum::serve on random port
 //! ```
 
@@ -31,7 +31,7 @@ use sandbox::*;
 use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
 use pms_server::api::{
-    AppState, FeePoolRefundSink, build_api_router, spawn_chain_day_task,
+    AppState, build_api_router, spawn_chain_day_task,
     spawn_fee_distributor_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use pms_server::stats::Stats;
@@ -977,29 +977,27 @@ async fn test_node_register_crypto_auth() -> Result<()> {
 
 
 // ============================================================================
-// TEST: Full EDN lifecycle — cube burn → EDN refund → EDN transfer → fee
+// TEST: EDN lifecycle — cube burn credits nothing → EDN mint → transfer → fee
 // ============================================================================
 
-/// Validates the COMPLETE Edenite lifecycle:
+/// Validates the Edenite lifecycle on the engine since 0.36.0 (B1c):
 ///
-/// 1. Create eden ledger + register contracts:
-///    - Cube burn contract: NFT burn → 0.1 EDN per cube (AccumulateRefund)
-///    - Transfer fee contract: 5% on all transfers on eden → coordinator
-/// 2. Mint cube NFTs for test user on eden
-/// 3. User burns cubes → EDN refund accumulated in FeePool
-/// 4. Manual fee distribution → EDN UTXOs appear for the user on eden
-/// 5. User sends EDN to a recipient → 5% transfer fee → coordinator gets EDN
-/// 6. Assert coordinator has EDN balance > 0 from transfer fees
-///
-/// This test replicates the exact flow that the VPS simulator runs,
-/// but in a controlled sandbox where we can verify every step.
+/// 1. Create eden ledger + register the 5% transfer fee contract. An NFT-burn
+///    contract is REFUSED (400, retired trigger); a legacy cube-burn refund
+///    contract is seeded straight into the contract store, enabled.
+/// 2. Mint 5 cube NFTs for a user, burn them, run fee distribution twice:
+///    the user's EDN balance stays exactly 0 — burns no longer credit refunds
+///    (game payouts go through `GameSettle`, cf. `closed_loop_profile`).
+/// 3. Fund the user with 0.5 EDN by admin token mint.
+/// 4. User sends EDN to a recipient → 5% transfer fee → coordinator gets EDN;
+///    conservation remaining + sent + fee = funded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore]
 async fn test_edn_transfer_fee_flow() -> Result<()> {
     let sandbox = boot_sandbox().await?;
 
     println!("\n╔═══════════════════════════════════════════════════════════╗");
-    println!("║  TEST: Full EDN Lifecycle — Burn → Refund → Transfer     ║");
+    println!("║  TEST: EDN Lifecycle — Burn (no refund) → Mint → Transfer ║");
     println!("╚═══════════════════════════════════════════════════════════╝\n");
 
     // ── 1. Create eden ledger ─────────────────────────────────────────
@@ -1015,22 +1013,61 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     // ── 3. Register smart contracts ──────────────────────────────────
     println!("   [3/9] Registering contracts...");
 
-    // 3a. Cube burn contract: NFT "cube" burn → 0.1 EDN per cube
-    let burn_contract_id = sandbox
-        .register_contract(json!({
-            "name": "cube-burn-edenite",
-            "scope": { "Ledger": ["eden"] },
-            "trigger": { "OnNftBurn": { "nft_type": "cube" } },
-            "actions": [{
-                "AccumulateRefund": {
-                    "asset_id": "edenite",
-                    "formula": { "FixedRate": { "rate_numerator": 1, "rate_denominator": 10 } }
-                }
+    // 3a. An NFT-burn contract is REFUSED since 0.36.0: nothing runs on NFT
+    //     burns any more (the refund action itself is covered by
+    //     `closed_loop_profile`).
+    let (nft_status, nft_body) = sandbox
+        .admin_post(
+            "/admin/contracts",
+            json!({
+                "name": "cube-burn-event",
+                "scope": { "Ledger": ["eden"] },
+                "trigger": { "OnNftBurn": { "nft_type": "cube" } },
+                "actions": [{ "EmitEvent": { "event_type": "cube_burned" } }],
+                "enabled": true
+            }),
+        )
+        .await;
+    println!("      OnNftBurn contract → {} {}", nft_status, nft_body);
+    assert_eq!(nft_status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        nft_body["error"],
+        format!("trigger: {}", pms_types_contract::ON_NFT_BURN_RETIRED)
+    );
+
+    // 3a'. The testnet still holds such a contract, registered before 0.36.0
+    //      and enabled. Seed the same one straight into the contract store: it
+    //      must stay inert.
+    {
+        use pms_storage::ContractStorage;
+        use pms_types_contract::{
+            Contract, ContractAction, ContractScope, ContractTrigger, MintFormula,
+        };
+        let legacy = Contract {
+            contract_id: "legacy-edenite-cube-burn".into(),
+            name: "edenite-cube-burn".into(),
+            scope: ContractScope::Ledger(vec!["eden".into()]),
+            trigger: ContractTrigger::OnNftBurn {
+                nft_type: Some("cube".into()),
+            },
+            actions: vec![ContractAction::AccumulateRefund {
+                asset_id: Some("edenite".into()),
+                formula: MintFormula::FixedRate {
+                    rate_numerator: 1,
+                    rate_denominator: 10,
+                },
             }],
-            "enabled": true
-        }))
-        .await?;
-    println!("      Burn contract ID: {}...", &burn_contract_id[..16]);
+            enabled: true,
+            version: 1,
+        };
+        sandbox.state.contract_store.put_contract(&legacy)?;
+        let listed = sandbox.state.contract_store.list_contracts()?;
+        println!(
+            "      Seeded legacy contract: {:?}",
+            listed.iter().map(|c| (&c.name, c.enabled)).collect::<Vec<_>>()
+        );
+        assert!(listed.iter().any(|c| c.contract_id == "legacy-edenite-cube-burn" && c.enabled));
+    }
 
     // 3b. Transfer fee contract: 5% on ALL transfers on eden → coordinator
     let coord_addr = sandbox.admin_addr.clone();
@@ -1107,9 +1144,9 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     }
     sleep(Duration::from_millis(300)).await;
 
-    // ── 6. Burn cubes → EDN refund accumulated in FeePool ────────────
+    // ── 6. Burn cubes → NO EDN credited ──────────────────────────────
     println!(
-        "   [6/9] Burning {} cubes (expecting 0.1 EDN each)...",
+        "   [6/9] Burning {} cubes (expecting no EDN at all)...",
         num_cubes
     );
     for (i, token_id) in cube_token_ids.iter().enumerate() {
@@ -1123,20 +1160,8 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
             &block_id[..16]
         );
     }
-    let expected_edn = Decimal::from_str("0.5")?; // 5 cubes * 0.1 EDN
-    println!("      Expected EDN refund: {} (5 * 0.1)", expected_edn);
-
-    // Check user EDN balance BEFORE distribution (should be 0)
-    let user_edn_before_distrib = sandbox
-        .get_asset_balance("eden", &user_addr, Some("edenite"))
-        .await?;
-    println!(
-        "      User EDN before distribution: {}",
-        user_edn_before_distrib
-    );
-
-    // ── 7. Trigger fee distribution → EDN UTXOs appear ───────────────
-    println!("   [7/9] Triggering manual fee distribution...");
+    // ── 7. Fee distribution → still no EDN, then admin mint ──────────
+    println!("   [7/9] Triggering manual fee distribution (twice)...");
     sandbox.distribute_fees().await?;
 
     // Wait a moment for distribution to complete (async task)
@@ -1146,13 +1171,27 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     sandbox.distribute_fees().await?;
     sleep(Duration::from_secs(2)).await;
 
-    let user_edn_after_distrib = sandbox
+    let user_edn_after_burns = sandbox
         .get_asset_balance("eden", &user_addr, Some("edenite"))
         .await?;
     println!(
-        "      User EDN after distribution: {}",
-        user_edn_after_distrib
+        "      User EDN after burns + distribution: {}",
+        user_edn_after_burns
     );
+    assert_eq!(
+        user_edn_after_burns,
+        Decimal::ZERO,
+        "a cube burn must credit no EDN since 0.36.0"
+    );
+
+    let expected_edn = Decimal::from_str("0.5")?;
+    sandbox.mint_edenite("eden", &user_addr, "0.5").await?;
+    sleep(Duration::from_millis(300)).await;
+    let user_edn_funded = sandbox
+        .get_asset_balance("eden", &user_addr, Some("edenite"))
+        .await?;
+    println!("      User EDN after admin mint: {}", user_edn_funded);
+    assert_eq!(user_edn_funded, expected_edn, "admin mint of 0.5 EDN");
 
     // List all user UTXOs on eden for debugging
     let user_utxos = sandbox.get_utxos("eden", &user_addr).await?;
@@ -1166,17 +1205,9 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         );
     }
 
-    anyhow::ensure!(
-        user_edn_after_distrib > Decimal::ZERO,
-        "User should have received EDN refund from cube burns. Got: {}. \
-         Expected: ~{}. FeePool distribution may not have run for eden.",
-        user_edn_after_distrib,
-        expected_edn
-    );
-
     // ── 8. Send EDN → transfer fee → coordinator gets EDN ────────────
     println!("   [8/9] Sending EDN from user to recipient (transfer fee 5%)...");
-    let send_amount = user_edn_after_distrib / Decimal::from(2); // Send half the EDN
+    let send_amount = user_edn_funded / Decimal::from(2); // Send half the EDN
     let send_amount_str = format!("{}", send_amount.round_dp(8));
     let expected_fee = (send_amount * Decimal::from(500) / Decimal::from(10_000)).round_dp(8);
 
@@ -1233,12 +1264,12 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
     println!("   ╠══════════════════════════════════════════════════════════╣");
     println!("   ║  Cubes burned:               {:>24}    ║", num_cubes);
     println!(
-        "   ║  Expected EDN refund:        {:>24}    ║",
-        expected_edn
+        "   ║  EDN after burns:            {:>24}    ║",
+        user_edn_after_burns
     );
     println!(
-        "   ║  Actual EDN refund:          {:>24}    ║",
-        user_edn_after_distrib
+        "   ║  EDN funded (admin mint):    {:>24}    ║",
+        user_edn_funded
     );
     println!("   ║  ─────────────────────────────────────────────────────    ║");
     println!(
@@ -1274,14 +1305,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
 
     // ── ASSERTIONS ───────────────────────────────────────────────────
 
-    // 1. EDN refund should have arrived
-    assert!(
-        user_edn_after_distrib > Decimal::ZERO,
-        "EDN refund from cube burns should be > 0. Got: {}",
-        user_edn_after_distrib,
-    );
-
-    // 2. Transfer fee should be non-zero in the response
+    // 1. Transfer fee should be non-zero in the response
     let transfer_fee_dec = Decimal::from_str(resp_transfer_fee).unwrap_or(Decimal::ZERO);
     assert!(
         transfer_fee_dec > Decimal::ZERO,
@@ -1289,7 +1313,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         resp_transfer_fee,
     );
 
-    // 3. Coordinator should have gained EDN from the transfer fee
+    // 2. Coordinator should have gained EDN from the transfer fee
     assert!(
         coord_edn_gained > Decimal::ZERO,
         "Coordinator should have received EDN transfer fee. \
@@ -1299,7 +1323,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         coord_edn_gained,
     );
 
-    // 4. Transfer fee amount should equal ~5% of send amount
+    // 3. Transfer fee amount should equal ~5% of send amount
     assert_eq!(
         transfer_fee_dec.round_dp(8),
         expected_fee.round_dp(8),
@@ -1309,7 +1333,7 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         transfer_fee_dec,
     );
 
-    // 5. Coordinator gained should equal the transfer fee
+    // 4. Coordinator gained should equal the transfer fee
     assert_eq!(
         coord_edn_gained.round_dp(8),
         transfer_fee_dec.round_dp(8),
@@ -1319,36 +1343,33 @@ async fn test_edn_transfer_fee_flow() -> Result<()> {
         transfer_fee_dec,
     );
 
-    // 6. Recipient should have received EDN
+    // 5. Recipient should have received EDN
     assert!(
         recipient_edn > Decimal::ZERO,
         "Recipient should have received EDN. Got: {}",
         recipient_edn,
     );
 
-    // 7. Conservation: user_edn_remaining + sent + fee = user_edn_after_distrib
+    // 6. Conservation: user_edn_remaining + sent + fee = user_edn_funded
     let edn_sum = user_edn_final + send_amount + transfer_fee_dec;
     assert_eq!(
         edn_sum.round_dp(8),
-        user_edn_after_distrib.round_dp(8),
-        "EDN conservation: remaining({}) + sent({}) + fee({}) = {} != refund({})",
+        user_edn_funded.round_dp(8),
+        "EDN conservation: remaining({}) + sent({}) + fee({}) = {} != funded({})",
         user_edn_final,
         send_amount,
         transfer_fee_dec,
         edn_sum,
-        user_edn_after_distrib,
+        user_edn_funded,
     );
 
-    println!("\n   TEST PASSED: Full EDN lifecycle validated!");
-    println!(
-        "   - {} cubes burned → {} EDN refunded",
-        num_cubes, user_edn_after_distrib
-    );
+    println!("\n   TEST PASSED: EDN lifecycle validated!");
+    println!("   - {} cubes burned → 0 EDN (refunds retired)", num_cubes);
     println!(
         "   - {} EDN sent → {} fee (5%) → coordinator",
         send_amount_str, coord_edn_gained
     );
-    println!("   - Conservation verified: remaining + sent + fee = refund");
+    println!("   - Conservation verified: remaining + sent + fee = funded");
 
     Ok(())
 }
@@ -1375,7 +1396,7 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
     println!("║  TEST: Supply Endpoint — EDN Wallet Balances              ║");
     println!("╚═══════════════════════════════════════════════════════════╝\n");
 
-    // ── 1. Create eden ledger + contracts ──────────────────────────────
+    // ── 1. Create eden ledger + transfer fee contract ──────────────────
     println!("   [1/7] Creating eden ledger...");
     sandbox
         .create_ledger("eden", "eden-net", "eden", "EDN")
@@ -1399,22 +1420,6 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
         }))
         .await?;
 
-    // Register burn contract: cube → 0.1 EDN
-    sandbox
-        .register_contract(json!({
-            "name": "cube-burn-edenite",
-            "scope": { "Ledger": ["eden"] },
-            "trigger": { "OnNftBurn": { "nft_type": "cube" } },
-            "actions": [{
-                "AccumulateRefund": {
-                    "asset_id": "edenite",
-                    "formula": { "FixedRate": { "rate_numerator": 1, "rate_denominator": 10 } }
-                }
-            }],
-            "enabled": true
-        }))
-        .await?;
-
     // ── 2. Check supply BEFORE any EDN exists ──────────────────────────
     println!("   [2/7] Checking supply before EDN...");
     let supply_before = sandbox.get_supply("eden", None).await?;
@@ -1426,53 +1431,18 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
         supply_before["symbol"].as_str().unwrap_or("?"),
     );
 
-    // ── 3. Create user, mint cubes, burn → generate EDN ────────────────
-    println!("   [3/7] Creating user + burning cubes for EDN...");
+    // ── 3. Create user, fund 0.5 EDN by admin token mint ───────────────
+    // (Since 0.36.0 a cube burn credits nothing — refunds are retired.)
+    println!("   [3/7] Creating user + minting 0.5 EDN...");
     let user_wallet = Wallet::generate();
     let user_addr = user_wallet.get_address("8e");
     let user_sk_b64 = user_wallet.private_key_b64.clone();
-    let user_x25519 = user_wallet.x25519_pub_hex().to_string();
 
     sandbox
         .faucet_mint(Some("eden"), &user_addr, "10000")
         .await?;
+    sandbox.mint_edenite("eden", &user_addr, "0.5").await?;
     sleep(Duration::from_millis(300)).await;
-
-    // Mint 5 cubes
-    let mut cube_ids = Vec::new();
-    for i in 0..5 {
-        let token_id = format!("{:064x}", 0xFEED_0000_0000u64 + i as u64);
-        sandbox
-            .mint_nft(
-                "eden",
-                &token_id,
-                &user_addr,
-                &user_x25519,
-                json!({
-                    "name": format!("Test Cube #{}", i),
-                    "nft_type": "cube",
-                    "extra": json!({ "attributes": { "weight": 100, "size": 50, "density": 20 } }).to_string(),
-                }),
-            )
-            .await?;
-        cube_ids.push(token_id);
-    }
-    sleep(Duration::from_millis(300)).await;
-
-    // Burn all cubes → EDN via contract
-    println!("   [4/7] Burning 5 cubes...");
-    for token_id in &cube_ids {
-        sandbox
-            .burn_nft_simple("eden", &user_sk_b64, token_id)
-            .await?;
-    }
-
-    // Distribute fees → EDN UTXOs appear for user
-    println!("   [5/7] Distributing fees (EDN refunds)...");
-    sandbox.distribute_fees().await?;
-    sleep(Duration::from_secs(3)).await;
-    sandbox.distribute_fees().await?;
-    sleep(Duration::from_secs(2)).await;
 
     // ── 4. User sends EDN → 5% transfer fee → coordinator gets EDN ────
     println!("   [6/7] Sending EDN to trigger transfer fee...");
@@ -1480,20 +1450,19 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
         .get_asset_balance("eden", &user_addr, Some("edenite"))
         .await?;
     println!("      User EDN balance: {}", user_edn);
+    assert_eq!(user_edn, Decimal::from_str("0.5")?, "admin mint of 0.5 EDN");
 
-    if user_edn > Decimal::ZERO {
-        let send_amount = (user_edn / Decimal::from(2)).round_dp(8);
-        sandbox
-            .send_asset(
-                "eden",
-                &user_sk_b64,
-                &sandbox.admin_addr.clone(),
-                &send_amount.to_string(),
-                "edenite",
-            )
-            .await?;
-        println!("      Sent {} EDN to coordinator (5% fee)", send_amount);
-    }
+    let send_amount = (user_edn / Decimal::from(2)).round_dp(8);
+    sandbox
+        .send_asset(
+            "eden",
+            &user_sk_b64,
+            &sandbox.admin_addr.clone(),
+            &send_amount.to_string(),
+            "edenite",
+        )
+        .await?;
+    println!("      Sent {} EDN to coordinator (5% fee)", send_amount);
     sleep(Duration::from_millis(500)).await;
 
     // ── 5. Check supply AFTER EDN exists ───────────────────────────────
@@ -1544,36 +1513,33 @@ async fn test_supply_endpoint_edn_balances() -> Result<()> {
         auto_circ
     );
 
-    // 2. Explicit edenite: circulating supply should be > 0 (from cube burns)
+    // 2. Explicit edenite: circulating supply = the 0.5 EDN minted (a
+    //    transfer moves EDN, it does not create or destroy it)
     let edn_circ_dec = Decimal::from_str(edn_circ).unwrap_or(Decimal::ZERO);
-    assert!(
-        edn_circ_dec > Decimal::ZERO,
-        "EDN circulating supply should be > 0 (from cube burns). Got: {}",
+    assert_eq!(
+        edn_circ_dec,
+        Decimal::from_str("0.5")?,
+        "EDN circulating supply must equal the minted 0.5. Got: {}",
         edn_circ
     );
 
-    // 3. THE FIX: explicit edenite query must return real EDN admin balance
+    // 3. THE FIX: explicit edenite query must return real EDN admin balance.
     //    Before the fix, balance_by_address() always returned PMS native → 0 for EDN.
-    if user_edn > Decimal::ZERO {
-        let edn_admin_dec = Decimal::from_str(edn_admin).unwrap_or(Decimal::ZERO);
-        assert!(
-            edn_admin_dec > Decimal::ZERO,
-            "Admin balance with ?asset_id=edenite should show EDN (from transfer fee). \
-             Got: '{}'. This was the bug: supply endpoint used \
-             balance_by_address() instead of balance_by_address_and_asset().",
-            edn_admin
-        );
-        println!("\n   TEST PASSED: Supply endpoint correctly returns EDN wallet balances!");
-        println!(
-            "   Admin (coordinator) EDN balance: {} (from 5% transfer fee)",
-            edn_admin
-        );
-    } else {
-        panic!(
-            "User EDN balance was 0 — cube burns did not produce EDN. \
-             Cannot validate the supply fix."
-        );
-    }
+    //    The coordinator received 0.25 EDN plus the 5% fee on it (0.0125).
+    let edn_admin_dec = Decimal::from_str(edn_admin).unwrap_or(Decimal::ZERO);
+    assert_eq!(
+        edn_admin_dec,
+        Decimal::from_str("0.2625")?,
+        "Admin balance with ?asset_id=edenite should show the EDN it received \
+         (0.25 sent + 0.0125 transfer fee). Got: '{}'. This was the bug: supply \
+         endpoint used balance_by_address() instead of balance_by_address_and_asset().",
+        edn_admin
+    );
+    println!("\n   TEST PASSED: Supply endpoint correctly returns EDN wallet balances!");
+    println!(
+        "   Admin (coordinator) EDN balance: {} (0.25 received + 0.0125 fee)",
+        edn_admin
+    );
 
     Ok(())
 }
@@ -3115,7 +3081,7 @@ async fn boot_one_engine(
         treasury_wallets: TreasuryWallets::empty(),
         node_registry: pms_server::node_registry::create_registry(),
         fee_pool: main_fee_pool,
-        fee_pool_registry: fee_pool_registry.clone(),
+        fee_pool_registry,
         api_key_store: pms_server::api_keys::create_api_key_store(None)
             .expect("empty api key store must work"),
         ledger_mgr: Some(mgr_arc),
@@ -3127,7 +3093,7 @@ async fn boot_one_engine(
         activity_cache: Arc::new(pms_server::api_fn::activity::ActivityCache::new(1_000, 30)),
         tps_tracker: Arc::new(pms_economics::dynamic_fee::TpsTracker::new(60)),
         contract_event_bus: main_event_bus.clone(),
-        contract_store: main_store_for_contracts.clone(),
+        contract_store: main_store_for_contracts,
         compliance_lock: Arc::new(tokio::sync::Mutex::new(())),
         coord_shard_wallets: std::sync::Arc::new(Vec::new()),
         coord_shard_round_robin: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -3154,10 +3120,6 @@ async fn boot_one_engine(
                 state.activity_cache.clone(),
                 bus.subscribe(),
             ));
-            let sink = Arc::new(FeePoolRefundSink {
-                registry: fee_pool_registry.clone(),
-            });
-            pms_contracts::spawn_contract_listener(bus, main_store_for_contracts, sink);
         }
     }
 

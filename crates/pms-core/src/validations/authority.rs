@@ -214,9 +214,16 @@ pub fn validate_payload_authority(
                     "ContractRegister: at least one action required",
                 ));
             }
-            // 0.35.0 A3 — même règle que `ContractAction::validate` côté HTTP, mais
-            // au consensus : un refund en PMS natif minterait du PMS hors de tout
-            // budget d'émission.
+            // 0.35.0 A3 — un refund en PMS natif minterait du PMS hors de tout
+            // budget d'émission : refusé au consensus.
+            //
+            // 0.36.0 B1c — `AccumulateRefund` est retirée : l'API la refuse pour
+            // tout asset et le moteur ne l'évalue plus. Le consensus garde, lui,
+            // le refus du natif SEUL : le DAG du testnet porte des
+            // `ContractRegister` en asset custom (`edenite-cube-burn`) qu'un
+            // nœud doit pouvoir rejouer depuis la genèse. Accepter un tel bloc
+            // est sans effet (le bloc n'écrit pas le store de contrats et
+            // l'action n'est jamais évaluée).
             if contract.actions.iter().any(|a| {
                 matches!(
                     a,

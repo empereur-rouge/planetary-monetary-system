@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-06-14
-updated: 2026-12-16
-version: v0.35.0
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Budget d'Émission Partagé
@@ -64,9 +64,13 @@ Dans **tous** les profils, une voie budgétée est refusée au consensus si
 `mint_enabled = false` (le kill-switch ne dépend plus du handler).
 
 Sous `closed_loop` sont aussi refusés au consensus : `Reward`, `EncryptedReward`
-et le `Milestone` qui distribue le pool de frais du store aux nœuds. Un contrat
-`AccumulateRefund` en PMS natif est refusé à l'enregistrement (consensus) et
-n'est plus honoré à l'évaluation (contrats antérieurs au correctif B2).
+et le `Milestone` qui distribue le pool de frais du store aux nœuds. Un bloc
+`ContractRegister` portant un `AccumulateRefund` en PMS natif est refusé au
+consensus (dans tous les profils). Depuis 0.36.0, l'action `AccumulateRefund`
+est **retirée** pour tout asset : l'API la refuse (`ACCUMULATE_REFUND_RETIRED`)
+et le moteur ne l'évalue plus, donc aucun burn de NFT ne crédite quoi que ce
+soit. Les gains de jeu sont créés par `GameSettle`, sous leur propre budget
+quotidien par actif (voir [[game-settlement]]).
 
 Pourquoi le gate n'est jamais contredit : le budget du consensus se calcule sur
 le plafond, qui est ≥ la supply en circulation sur laquelle le gate calcule le
@@ -188,4 +192,6 @@ Lié à : [[economics]] (fee burn / `burn_rate_bps` — le burn déflationniste 
 côté fees, distinct de l'émission), [[fee-distribution]] (distribution de fees =
 recyclage, **hors** budget d'émission), [[node-rewards]] (CF `node_fee_pool`
 réutilisé pour la persistance), [[protocol-primitives]] (preuve de réserves —
-proof-of-issuance à venir), [[storage-rocksdb]], [[metrics-monitoring]].
+proof-of-issuance à venir), [[storage-rocksdb]], [[metrics-monitoring]],
+[[game-settlement]] (gains de jeu : mint d'actif custom sous budget quotidien
+propre, distinct du budget d'émission PMS natif).

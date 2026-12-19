@@ -118,5 +118,7 @@ Détail des requêtes et réponses : [game API](../api/game.md). Préfixer par
 [[launch-profile]] (interrupteur), [[gouvernance-timelock]] (paliers),
 [[transfer-limits]] (jour du DAG), [[budget-emission]] (budget du PMS natif,
 distinct), [[activity-system]], [[simulator]], [[smart-contracts]]
-(l'ancien chemin `AccumulateRefund` disparaît en phase B1c). Note de
+(l'ancien chemin `AccumulateRefund` est retiré depuis B1c : action refusée à
+l'enregistrement, plus aucun contrat évalué sur un burn de NFT, plus de
+remboursement dans le pool de frais), [[fee-distribution]]. Note de
 conception : `docs/GAME_SETTLEMENT.md`.

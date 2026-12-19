@@ -18,9 +18,8 @@
 //! le gating read-only par la route + le retour immédiat `{converted_pms}`.
 //!
 //! L'event `TokenBurnProcessed` reste émis pour **l'observabilité** (webhooks,
-//! activité, consommateurs futurs) — **aucun listener ne re-déclenche la
-//! conversion** (le `ContractListener` n'écoute que `NftBurnProcessed`), donc
-//! pas de double-mint.
+//! activité, consommateurs futurs) — **aucun abonné ne re-déclenche la
+//! conversion**, donc pas de double-mint.
 //!
 //! Route : `POST /v1/wallet/token/burn` (auth_write → gated read-only).
 

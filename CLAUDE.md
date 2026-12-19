@@ -326,7 +326,7 @@ Le mega-commit final est acceptable seulement pour les changements vraiment indi
 
 ### DAG Sandbox — Tests d'intégration production-like
 
-Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, ContractListener, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
+Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
 
 **Commande d'exécution :**
 ```bash
@@ -349,7 +349,7 @@ cargo test --release -p pms-server --test dag_sandbox test_edn_transfer_fee_flow
 
 **Quand utiliser la sandbox :**
 - Validation de fee distribution (PMS et EDN) sur main et custom ledgers.
-- Tests de smart contracts (burn → refund, transfer fees).
+- Tests de smart contracts (transfer fees, token burn → `MintNative`).
 - Vérification des endpoints supply/balance avec filtrage d'assets.
 - Tout scénario nécessitant un moteur complet (multi-ledger, gas pool, contracts).
 
@@ -364,7 +364,7 @@ cargo test --release -p pms-server --test dag_sandbox test_edn_transfer_fee_flow
 
 ## Edenite Game Engine (Simulator)
 
-Le simulateur embarque un **game engine** qui gère un ledger custom "eden" avec un token "edenite" (EDN). Les agents mintent des cubes NFT, les burn pour recevoir de l'EDN, et s'échangent l'EDN entre eux.
+Le simulateur embarque un **game engine** qui gère un ledger custom "eden" avec un token "edenite" (EDN). Les agents mintent des cubes NFT, les burn (sans gain d'EDN depuis 0.36.0 B1c, jusqu'au branchement d'`edenite-pms` en B1e), et s'échangent l'EDN entre eux.
 
 ### Fichiers clés
 - Game engine : `tools/simulator/src/game.rs`
@@ -372,11 +372,10 @@ Le simulateur embarque un **game engine** qui gère un ledger custom "eden" avec
 - Configs : `tools/simulator/simulator.{dev,docker,testnet}.toml`
 
 ### Attributs de cube — Obfuscation SHA256
-- Les attributs (`weight`, `size`, `density`) sont **obfusqués** dans le JSON `extra` et le contrat.
+- Les attributs (`weight`, `size`, `density`) sont **obfusqués** dans le JSON `extra` du NFT.
 - Algorithme : `SHA256("pms-cube-attrs-v1" || attr_name)[..8]` → 16 hex chars.
 - Clés obfusquées : `weight` → `e6c84244b96fe92d`, `size` → `7f41d7f9c843a618`, `density` → `c0d4a83995fb0edb`.
-- Le contrat `edenite-cube-burn` utilise `CubeAttributes::obfuscated_attr_names()` pour matcher les clés.
-- **CRITICAL** : Le contrat sur le testnet DOIT utiliser les mêmes clés obfusquées. Si le contrat est recréé, les anciennes clés en clair causeront un reward de 0.
+- L'ancien contrat `edenite-cube-burn` (retiré, 0.36.0 B1c) lisait ces clés ; le futur service de jeu (`edenite-pms`) devra produire les mêmes pour relire les cubes existants.
 
 ### Ranges d'attributs
 | Attribut | Range | Unité | Décimales |
@@ -416,9 +415,9 @@ Tirage sur 100,000,000. La rareté est **purement cosmétique** — elle n'affec
 - Exemple Rare : `000e8c1d5f7a...` (3 leading zeros).
 
 ### Contrats smart
-Le simulateur enregistre 2 contrats au setup :
-1. **`edenite-cube-burn`** : `OnNftBurn{nft_type: "cube"}` → `AccumulateRefund{edenite, AttributeFormula{obfuscated_attrs, divisor}}`.
-2. **`eden-transfer-fee`** : `OnTransfer` → 5% fee → coordinator wallet.
+Le simulateur enregistre 1 contrat au setup : **`eden-transfer-fee`** (`OnTransfer` → 5% fee → coordinator wallet).
+
+**Depuis 0.36.0 (B1c), un burn de cube ne crédite plus d'EDN par le moteur.** L'action `AccumulateRefund` est retirée : `POST /admin/contracts` la refuse (400), plus aucun contrat ne s'exécute sur un burn de NFT, le pool de frais ne porte plus de remboursements. L'ancien contrat **`edenite-cube-burn`** (`OnNftBurn{cube}` → `AccumulateRefund{edenite, AttributeFormula}`) reste lisible en base sur le testnet mais inerte. Les gains de jeu passent par `GameSettle` (service `edenite-pms`, phases B1d/B1e) — cf. `docs/GAME_SETTLEMENT.md`.
 
 Les handlers 409 (already exists) sont idempotents. **Attention** : le `contract_id` est `SHA-256(name + trigger + actions)` — si les actions changent (ex: nouveau divisor), un NOUVEAU contrat est créé au lieu de mettre à jour l'ancien. Il faut alors désactiver l'ancien via `PUT /admin/contracts/{id}`.
 

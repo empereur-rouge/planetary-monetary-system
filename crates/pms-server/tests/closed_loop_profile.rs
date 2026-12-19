@@ -432,21 +432,29 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
     assert!(!st.is_success());
     assert!(reason.contains("outside the emission budget"), "{reason}");
 
-    let (st, body) = sb
-        .admin_post(
-            "/admin/contracts",
-            json!({
-                "name": "native-refund",
-                "scope": "Global",
-                "trigger": { "OnNftBurn": { "nft_type": "cube" } },
-                "actions": [{ "AccumulateRefund": { "asset_id": null,
-                    "formula": { "FixedRate": { "rate_numerator": 1, "rate_denominator": 10 } } } }]
-            }),
-        )
-        .await;
-    println!("[4 mint] native AccumulateRefund contract → {st} {body}");
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(body.to_string().contains("native PMS"), "{body}");
+    // 0.36.0 B1c : AccumulateRefund est retirée — refusée en PMS natif comme
+    // en asset custom (l'EDN du jeu passe par GameSettle).
+    for asset in [json!(null), json!("edenite")] {
+        let (st, body) = sb
+            .admin_post(
+                "/admin/contracts",
+                json!({
+                    "name": "cube-refund",
+                    "scope": "Global",
+                    "trigger": { "OnNftBurn": { "nft_type": "cube" } },
+                    "actions": [{ "AccumulateRefund": { "asset_id": asset,
+                        "formula": { "FixedRate": { "rate_numerator": 1, "rate_denominator": 10 } } } }]
+                }),
+            )
+            .await;
+        println!("[4 mint] AccumulateRefund({asset}) contract → {st} {body}");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            format!("action[0]: {}", pms_types_contract::ACCUMULATE_REFUND_RETIRED),
+            "{body}"
+        );
+    }
 
     // ── 7, 8 (+ market_pools, fiat_onramp, fungible_market) : interrupteurs ──
     for feature in Feature::ALL.into_iter().filter(|f| f.forbidden_by_closed_loop()) {

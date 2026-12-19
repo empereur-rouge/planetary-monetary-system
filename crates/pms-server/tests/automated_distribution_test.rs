@@ -381,13 +381,15 @@ async fn test_automated_fee_distribution() {
     println!("🚀 Spawning fee distributor task...");
     spawn_fee_distributor_task(state.clone());
 
-    // 9. Inject Fees (Burn Refund)
+    // 9. Inject fees credited to this node (its share resolves to its own
+    //    wallet, so the Reward block can be built without a node registry).
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     println!("💰 Injecting fees...");
     {
         let mut pool = state.fee_pool.write().await;
-        pool.add_burn_refund("test_address_123", "100.0".parse().unwrap(), None);
+        pool.add_fee("100.0".parse().unwrap(), &node_pk);
+        println!("   pool before: total_fees={} tx_count={}", pool.total_fees, pool.tx_count);
         assert!(pool.has_fees(), "Pool should have fees");
     }
 

@@ -1,7 +1,7 @@
 // pms-server/src/api/serve — TLS/HTTP server bootstrap.
 
 use super::routes::build_api_router;
-use super::state::{AppState, FeePoolRefundSink};
+use super::state::AppState;
 use super::tasks::{
     spawn_activity_backfill_task, spawn_activity_retention_task, spawn_consolidation_task,
     spawn_fee_distributor_task, spawn_governance_enact_task, spawn_inflation_mint_task,
@@ -210,14 +210,13 @@ pub async fn serve_api(
         tracing::error!(target = "pms_boot", "TREASURY CONFIG ERROR: {msg}");
     }
 
-    // Keep a reference to the main store for the contract listener.
-    // Contracts are registered on the main RocksDB, so the listener
-    // needs it regardless of per-ledger store swaps.
+    // Keep a reference to the main store for contract evaluation.
+    // Contracts are registered on the main RocksDB, so handlers need it
+    // regardless of per-ledger store swaps.
     let main_store_for_contracts: std::sync::Arc<dyn pms_storage::ContractStorage> = store.clone();
 
-    // Grab the main EventBus BEFORE building AppState.
-    // This bus is shared across all ledgers so that NftBurnProcessed
-    // events from any ledger reach the single ContractListener.
+    // Grab the main EventBus BEFORE building AppState: shared across all
+    // ledgers (`AppState::contract_event_bus`).
     let main_event_bus = srv.adapter_arc().event_bus();
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -289,8 +288,8 @@ pub async fn serve_api(
         )),
         activity_cache: Arc::new(crate::api_fn::activity::ActivityCache::new(10_000, 30)),
         tps_tracker: Arc::new(pms_economics::dynamic_fee::TpsTracker::new(60)),
-        contract_event_bus: main_event_bus.clone(),
-        contract_store: main_store_for_contracts.clone(),
+        contract_event_bus: main_event_bus,
+        contract_store: main_store_for_contracts,
         compliance_lock: Arc::new(tokio::sync::Mutex::new(())),
         coord_shard_wallets: Arc::new(coord_shard_wallets),
         coord_shard_round_robin: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -428,17 +427,6 @@ pub async fn serve_api(
     // TPS LOGGER (periodic JSONL file — every 10 min)
     // ═══════════════════════════════════════════════════════════════════════
     crate::tps_logger::spawn_tps_logger(state.clone(), settings.rocks.path.clone());
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // CONTRACT EVALUATION LISTENER (EventBus)
-    // ═══════════════════════════════════════════════════════════════════════
-    if let Some(bus) = main_event_bus {
-        let sink = Arc::new(FeePoolRefundSink {
-            registry: state.fee_pool_registry.clone(),
-        });
-        pms_contracts::spawn_contract_listener(bus, main_store_for_contracts, sink);
-        tracing::info!("ContractListener spawned on EventBus");
-    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // AUTO-REGISTER CUSTOM LEDGER OWNERS IN NODE REGISTRY

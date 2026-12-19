@@ -23,18 +23,6 @@ pub trait ContractStorage: Send + Sync {
     /// Liste tous les contrats enregistrés.
     fn list_contracts(&self) -> Result<Vec<Contract>>;
 
-    /// Recherche les contrats activés qui matchent un trigger de type NFT burn.
-    ///
-    /// Retourne les contrats dont :
-    /// - `enabled == true`
-    /// - `scope` matche le `ledger_id` (Global ou Ledger contenant ce ledger)
-    /// - `trigger` est `OnNftBurn` avec `nft_type` matching (None = wildcard)
-    fn find_nft_burn_contracts(
-        &self,
-        nft_type: Option<&str>,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>>;
-
     /// Recherche les contrats activés qui matchent un trigger de type transfert.
     ///
     /// Retourne les contrats dont :
@@ -103,39 +91,6 @@ impl ContractStorage for InMemoryContractStore {
     fn list_contracts(&self) -> Result<Vec<Contract>> {
         let map = self.contracts.read().unwrap_or_else(|p| p.into_inner());
         Ok(map.values().cloned().collect())
-    }
-
-    fn find_nft_burn_contracts(
-        &self,
-        nft_type: Option<&str>,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>> {
-        let map = self.contracts.read().unwrap_or_else(|p| p.into_inner());
-        let results = map
-            .values()
-            .filter(|c| {
-                if !c.enabled {
-                    return false;
-                }
-                if !c.scope.matches(ledger_id) {
-                    return false;
-                }
-                match &c.trigger {
-                    pms_types_contract::ContractTrigger::OnNftBurn {
-                        nft_type: filter, ..
-                    } => {
-                        // Si le contrat filtre sur un nft_type, il doit matcher
-                        match filter {
-                            None => true, // wildcard: match tous les burns
-                            Some(f) => nft_type.is_some_and(|t| t == f),
-                        }
-                    }
-                    _ => false,
-                }
-            })
-            .cloned()
-            .collect();
-        Ok(results)
     }
 
     fn find_transfer_contracts(

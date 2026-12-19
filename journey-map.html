@@ -946,13 +946,13 @@
               "title": "Burns the cube for EDN",
               "doing": "Burns the cube (POST /l/eden/v1/nft/burn-simple).",
               "thinking": "[Assumption] How much EDN will I get, and when?",
-              "feeling": 2,
-              "pain": "[Assumption] The EDN is not credited at once: the edenite-cube-burn contract accrues it in the in-memory FeePool.burn_refunds and pays it at the next fee distribution; a crash before that loses it (B1 retires this path).",
-              "opportunity": "[Assumption] Move the cube game onto GameSettle: the engine now settles signed payout batches under a governed daily budget (0.36.0 B1b); the cube service adopts it in B1d/B1e and this path is removed in B1c.",
+              "feeling": 1,
+              "pain": "[Assumption] Since 0.36.0 B1c the burn pays nothing: the engine no longer evaluates contracts on NFT burns (AccumulateRefund retired, refused with 400) and the payout service is not wired yet, so a player burns a cube for no EDN until B1e.",
+              "opportunity": "[Assumption] Ship edenite-pms (B1d) and rewire the simulator (B1e): the game service records the gain after the burn and settles it in a signed GameSettle batch under the daily budget (see settle-game-payouts).",
               "evidence": "",
-              "frontstage": "Burn confirmation; EDN appears later.",
-              "backstage": "ContractListener evaluates OnNftBurn -> AccumulateRefund(AttributeFormula / 13 700); fee distributor mints the refunds.",
-              "support": "pms-contracts engine, fee_distribution task."
+              "frontstage": "Burn confirmation; no EDN credited.",
+              "backstage": "burn-simple writes a signed NFT burn block on eden; nothing else runs (no contract listener, no refund in the fee pool).",
+              "support": "pms-server api_fn/nft.rs burn handlers."
             }
           ]
         },
