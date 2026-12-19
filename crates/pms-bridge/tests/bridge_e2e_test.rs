@@ -242,6 +242,17 @@ fn test_settings(db_path: &str, coordinator_pk: &str) -> pms_config::Settings {
 }
 
 /// Bootstrap a LedgerManager + BridgeEngine with a coordinator wallet.
+
+/// Le transfert a-t-il été livré (lock ET mint) ? Échoue sinon.
+fn minted(o: pms_bridge::TransferOutcome) -> Result<pms_bridge::BridgeTransferResponse> {
+    match o {
+        pms_bridge::TransferOutcome::Minted(r) => Ok(r),
+        pms_bridge::TransferOutcome::MintPending { lock_block_id, reason } => {
+            anyhow::bail!("mint pending for lock {lock_block_id}: {reason}")
+        }
+    }
+}
+
 async fn setup_e2e() -> Result<(
     Arc<LedgerManager>,
     BridgeEngine,
@@ -280,7 +291,7 @@ async fn execute_transfer_rejects_unauthorized() -> Result<()> {
         amount: "100".to_string(),
         asset_id: None,
     };
-    let res = engine.execute_transfer(&req, false).await;
+    let res = engine.execute_transfer(&req, false, Decimal::ZERO).await;
     assert!(
         res.is_err(),
         "unauthorized bridge transfer must be rejected"
@@ -368,7 +379,7 @@ async fn bridge_full_lifecycle() -> Result<()> {
         asset_id: None,
     };
 
-    let result = engine.execute_transfer(&transfer_req, true).await;
+    let result = engine.execute_transfer(&transfer_req, true, Decimal::ZERO).await;
     assert!(result.is_err(), "transfer should fail without bridge");
     assert!(
         result.unwrap_err().to_string().contains("no active bridge"),
@@ -391,7 +402,7 @@ async fn bridge_full_lifecycle() -> Result<()> {
     assert_eq!(links.len(), 1);
 
     // ── Step 4: Execute transfer main → nft ──────────────────────────
-    let resp = engine.execute_transfer(&transfer_req, true).await?;
+    let resp = minted(engine.execute_transfer(&transfer_req, true, Decimal::ZERO).await?)?;
     assert_eq!(resp.from_ledger, "main");
     assert_eq!(resp.to_ledger, "nft");
     assert_eq!(resp.amount, "100.00000000");
@@ -399,12 +410,15 @@ async fn bridge_full_lifecycle() -> Result<()> {
     assert!(!resp.mint_block_id.is_empty());
 
     // ── Step 5: Verify UTXOs ─────────────────────────────────────────
-    // Sender's UTXO on main should be consumed (BridgeLock spent it)
+    // The 500 UTXO is spent; 100 leaves main, the 400 change comes back to
+    // the sender (0.35.0 A8 — before, the BridgeLock destroyed it).
     let main_utxos_after = main_inst.adapter.utxos_by_address(&sender_addr).await;
+    println!("sender on main after the lock: {:?}", main_utxos_after.iter().map(|(_, o)| &o.amount).collect::<Vec<_>>());
+    assert_eq!(main_utxos_after.len(), 1, "sender keeps exactly the change UTXO");
     assert_eq!(
-        main_utxos_after.len(),
-        0,
-        "sender should have 0 UTXOs on main after lock (all consumed)"
+        Decimal::from_str(&main_utxos_after[0].1.amount)?,
+        Decimal::from_str("400")?,
+        "500 − 100 bridged, no fee"
     );
 
     // Receiver should have UTXO on nft ledger
@@ -418,15 +432,14 @@ async fn bridge_full_lifecycle() -> Result<()> {
     let status = engine.transfer_status(&resp.lock_block_id)?;
     assert_eq!(status, Some(resp.mint_block_id.clone()));
 
-    // ── Step 7: Anti-replay — same lock can't be reused ──────────────
-    // (The lock is already consumed, executing the exact same transfer
-    //  would create a *new* lock since it's a new block, but the sender
-    //  has no UTXOs left so it should fail with insufficient balance)
-    let result2 = engine.execute_transfer(&transfer_req, true).await;
-    assert!(
-        result2.is_err(),
-        "second transfer should fail (no UTXOs left)"
-    );
+    // ── Step 7: a second transfer spends the change ──────────────────
+    // (Replay of a lock is covered by `bridge_mint_replay_is_rejected`.)
+    let resp_again = minted(engine.execute_transfer(&transfer_req, true, Decimal::ZERO).await?)?;
+    assert_ne!(resp_again.lock_block_id, resp.lock_block_id, "a new lock");
+    let left = main_inst.adapter.utxos_by_address(&sender_addr).await;
+    println!("sender on main after a second 100: {:?}", left.iter().map(|(_, o)| &o.amount).collect::<Vec<_>>());
+    assert_eq!(left.len(), 1);
+    assert_eq!(Decimal::from_str(&left[0].1.amount)?, Decimal::from_str("300")?);
 
     // ── Step 8: Disable bridge ───────────────────────────────────────
     let disable_req = BridgeDisableRequest {
@@ -448,7 +461,7 @@ async fn bridge_full_lifecycle() -> Result<()> {
         amount: "50.00000000".into(),
         asset_id: None,
     };
-    let result3 = engine.execute_transfer(&transfer_req2, true).await;
+    let result3 = engine.execute_transfer(&transfer_req2, true, Decimal::ZERO).await;
     assert!(
         result3.is_err(),
         "transfer should fail when bridge is disabled"
@@ -469,22 +482,36 @@ async fn bridge_full_lifecycle() -> Result<()> {
     let link2 = engine.enable_bridge(&enable_req2, true, None)?;
     assert!(link2.enabled);
 
-    let resp2 = engine.execute_transfer(&transfer_req2, true).await?;
+    // With a 1 PMS fee: the largest free coin (the 300 change) pays 50 + 1,
+    // 249 comes back; the 200 mint is untouched.
+    let resp2 =
+        minted(engine.execute_transfer(&transfer_req2, true, Decimal::from_str("1")?).await?)?;
     assert_eq!(resp2.amount, "50.00000000");
+    assert_eq!(resp2.fee, "1");
+    let mut left: Vec<Decimal> = main_inst
+        .adapter
+        .utxos_by_address(&sender_addr)
+        .await
+        .iter()
+        .map(|(_, o)| Decimal::from_str(&o.amount).unwrap())
+        .collect();
+    left.sort();
+    println!("sender on main after 50 + fee 1: {left:?}");
+    assert_eq!(left, vec![Decimal::from(200), Decimal::from(249)]);
 
-    // Verify receiver now has 2 UTXOs on nft (100 + 50)
+    // Verify receiver now has 3 UTXOs on nft (100 + 100 + 50)
     let nft_utxos_final = nft_inst.adapter.utxos_by_address(&receiver_addr).await;
     assert_eq!(
         nft_utxos_final.len(),
-        2,
-        "receiver should have 2 UTXOs on nft"
+        3,
+        "receiver should have 3 UTXOs on nft"
     );
 
     let total: Decimal = nft_utxos_final
         .iter()
         .map(|(_, o)| Decimal::from_str(&o.amount).unwrap())
         .sum();
-    assert_eq!(total, Decimal::from_str("150.00000000")?);
+    assert_eq!(total, Decimal::from_str("250.00000000")?);
 
     Ok(())
 }
@@ -532,7 +559,7 @@ async fn bridge_mint_replay_is_rejected() -> Result<()> {
         amount: "100.00000000".into(),
         asset_id: None,
     };
-    let resp = engine.execute_transfer(&req, true).await?;
+    let resp = minted(engine.execute_transfer(&req, true, Decimal::ZERO).await?)?;
     println!(
         "✅ legit transfer: lock_block_id={} mint_block_id={}",
         resp.lock_block_id, resp.mint_block_id
@@ -684,6 +711,7 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
         asset_id: None,
         dest_ledger_id: "nft".to_string(),
         dest_address: receiver_addr.clone(),
+        change: vec![],
     });
     let main_meta = WireMeta {
         network_id: main_inst.def.network_id.clone(),
@@ -916,6 +944,7 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
         asset_id: None,
         dest_ledger_id: "nft".to_string(),
         dest_address: receiver_addr.clone(),
+        change: vec![],
     });
     let main_meta = WireMeta {
         network_id: main_inst.def.network_id.clone(),
@@ -1089,7 +1118,7 @@ async fn bridge_directional_atob() -> Result<()> {
         amount: "50.00000000".into(),
         asset_id: None,
     };
-    let resp = engine.execute_transfer(&fwd, true).await?;
+    let resp = minted(engine.execute_transfer(&fwd, true, Decimal::ZERO).await?)?;
     assert_eq!(resp.amount, "50.00000000");
 
     // nft → main should fail (wrong direction)
@@ -1101,7 +1130,7 @@ async fn bridge_directional_atob() -> Result<()> {
         amount: "50.00000000".into(),
         asset_id: None,
     };
-    let result = engine.execute_transfer(&rev, true).await;
+    let result = engine.execute_transfer(&rev, true, Decimal::ZERO).await;
     assert!(result.is_err(), "reverse transfer should fail (AtoB only)");
     assert!(result.unwrap_err().to_string().contains("no active bridge"));
 
@@ -1141,7 +1170,7 @@ async fn bridge_insufficient_balance() -> Result<()> {
         asset_id: None,
     };
 
-    let result = engine.execute_transfer(&req, true).await;
+    let result = engine.execute_transfer(&req, true, Decimal::ZERO).await;
     assert!(result.is_err());
     assert!(
         result
@@ -1192,7 +1221,7 @@ async fn bridge_multiple_transfers() -> Result<()> {
             amount: "100.00000000".into(),
             asset_id: None,
         };
-        engine.execute_transfer(&req, true).await?;
+        minted(engine.execute_transfer(&req, true, Decimal::ZERO).await?)?;
     }
 
     // All UTXOs consumed on main

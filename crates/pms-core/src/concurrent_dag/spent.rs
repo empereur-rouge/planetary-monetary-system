@@ -91,12 +91,11 @@ impl ConcurrentDag {
         self.consumed_bridge_locks.insert(lock_block_id.to_string())
     }
 
-    /// Undo a [`ConcurrentDag::try_consume_bridge_lock`] claim. Reserved for
-    /// symmetry with [`ConcurrentDag::unmark_spent`]: there is **no current
-    /// caller** because a BridgeMint claims exactly one lock and has no
-    /// post-claim reject path (its UTXO delta has no `spend`, so the
-    /// double-spend guard is a no-op for it). Kept as cheap insurance for any
-    /// future multi-claim bridge flow that could reject after claiming.
+    /// Undo a [`ConcurrentDag::try_consume_bridge_lock`] claim, for a
+    /// `BridgeMint` rejected AFTER claiming its lock: the `closed_loop` native
+    /// bridge accounting (`note_native_bridge_move`) can still refuse it.
+    /// Without the undo, every retry of that lock would be refused as a replay
+    /// until restart although no mint exists.
     pub fn unconsume_bridge_lock(&self, lock_block_id: &str) {
         self.consumed_bridge_locks.remove(lock_block_id);
     }

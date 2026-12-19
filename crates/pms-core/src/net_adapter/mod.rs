@@ -13,6 +13,7 @@
 //! This file contains only the thin `impl NetDagAdapter for CoreAdapter<S>`
 //! that delegates each method to the corresponding `do_*` helper.
 
+mod compliance_moves;
 mod helpers;
 mod native_emission;
 pub use native_emission::closed_loop_admit;
@@ -153,6 +154,10 @@ where
 
     fn min_pow_leading_zero_bits(&self) -> u8 {
         self.policy.min_pow_leading_zero_bits
+    }
+
+    fn wire_meta(&self) -> Option<pms_wire::WireMeta> {
+        Some(self.wire_meta.clone())
     }
 
     async fn circulating_supply(&self) -> (rust_decimal::Decimal, u64) {

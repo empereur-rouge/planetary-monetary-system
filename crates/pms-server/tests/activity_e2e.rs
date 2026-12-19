@@ -1698,6 +1698,7 @@ async fn activity_bridge_lock_in_appears() -> anyhow::Result<()> {
         asset_id: None,
         dest_ledger_id: "side-ledger".to_string(),
         dest_address: addr.clone(),
+        change: vec![],
     };
 
     let wb = forge_signed_wire_block_for_test(

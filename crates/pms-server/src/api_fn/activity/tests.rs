@@ -415,6 +415,7 @@ fn classify_bridge_lock_in() {
         amount: "250".into(),
         asset_id: Some("edenite".into()),
         dest_ledger_id: "side".into(),
+        change: vec![],
     };
     let items = classify_activity_sync(&plain, "alice");
     assert_eq!(items.len(), 1);
@@ -432,6 +433,7 @@ fn classify_bridge_lock_not_dest() {
         amount: "250".into(),
         asset_id: None,
         dest_ledger_id: "side".into(),
+        change: vec![],
     };
     let items = classify_activity_sync(&plain, "bob");
     assert!(items.is_empty());

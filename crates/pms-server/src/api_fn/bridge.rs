@@ -7,8 +7,11 @@ use axum::response::IntoResponse;
 use pms_bridge::engine::BridgeEngine;
 use pms_bridge::store::BridgeStore;
 use pms_bridge::types::{BridgeDisableRequest, BridgeEnableRequest, BridgeTransferRequest};
+use pms_bridge::{RetryOutcome, TransferOutcome};
+use crate::api_error::ApiError;
 use pms_storage::ConfigStorage;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::json;
 
 /// Fenêtre de fraîcheur (±5 min) d'une preuve de contrôle de `from_address`.
@@ -207,6 +210,171 @@ pub async fn admin_bridge_transfer(
             .into_response();
     }
 
+    let engine = match bridge_gates(&state, req.asset_id.is_none()) {
+        Ok(engine) => engine,
+        Err(resp) => return resp,
+    };
+
+    // Frais cross-ledger (base_fee × cross_ledger_multiplier), coté AVANT le
+    // transfert : il est BRÛLÉ dans le `BridgeLock` (sélection de coins de
+    // `amount + fee`, 0.35.0 A8), puis crédité au pool de frais du ledger
+    // source, comme un frais de transfert. Un lock ne dépense qu'un actif :
+    // un bridge de token ne paie pas de frais en PMS (avant A8, un frais était
+    // crédité au pool sans que personne ne l'ait payé).
+    let fee = cross_ledger_fee(&state, &req);
+
+    // `authorized = true`: the admin token was verified above. This is the
+    // operator (seize-like) path. A future non-admin bridge route must instead
+    // pass `from_address_control_proven(...)` (proof-of-possession signature).
+    // Le lock est inscrit dans les deux issues `Ok` : son frais est brûlé.
+    match engine.execute_transfer(&req, true, fee).await {
+        Ok(TransferOutcome::Minted(resp)) => {
+            credit_burned_fee(&state, &req.from_ledger, fee).await;
+            (StatusCode::CREATED, Json(json!(resp))).into_response()
+        }
+        Ok(TransferOutcome::MintPending {
+            lock_block_id,
+            reason,
+        }) => {
+            credit_burned_fee(&state, &req.from_ledger, fee).await;
+            ApiError::BridgeMintPending {
+                lock_block_id,
+                reason,
+            }
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// Frais cross-ledger d'un transfert de PMS natif : la même cotation qu'un
+/// transfert (assiette native), multipliée par
+/// `[fees].cross_ledger_fee_multiplier`. Un multiplicateur invalide (NaN,
+/// infini, négatif, non représentable) ne fait payer AUCUN frais et le dit
+/// fort : une config invalide ne doit jamais facturer un montant mystère.
+fn cross_ledger_fee(state: &AppState, req: &BridgeTransferRequest) -> Decimal {
+    // Un lock ne dépense qu'un actif : un bridge de token ne peut pas brûler
+    // de PMS, il ne paie donc pas de frais.
+    if req.asset_id.is_some() {
+        return Decimal::ZERO;
+    }
+    let multiplier_f64 = state.settings.fees.cross_ledger_fee_multiplier;
+    match validate_cross_ledger_multiplier(multiplier_f64) {
+        Ok(Some(multiplier_dec)) => {
+            let base_fee = crate::api_fn::tx_helpers::quote_transfer_fee(
+                &state.store,
+                &state.tps_tracker,
+                req.asset_id.as_deref(),
+                Decimal::from_str_exact(&req.amount).unwrap_or(Decimal::ZERO),
+            );
+            base_fee
+                .checked_mul(multiplier_dec)
+                .map(|m| m.round_dp(8))
+                .unwrap_or(Decimal::ZERO)
+        }
+        // multiplier == 0.0 → operator explicitly disabled the surcharge.
+        Ok(None) => Decimal::ZERO,
+        Err(reason) => {
+            tracing::error!(
+                target = "pms_bridge",
+                multiplier = multiplier_f64,
+                from_ledger = %req.from_ledger,
+                to_ledger = %req.to_ledger,
+                %reason,
+                "Invalid cross_ledger_fee_multiplier — cross-ledger fee NOT charged. \
+                 Fix [fees].cross_ledger_fee_multiplier in the config."
+            );
+            Decimal::ZERO
+        }
+    }
+}
+
+/// Crédite au pool de frais du ledger `ledger` un frais que le `BridgeLock`
+/// de ce ledger vient de brûler (le recyclage rend ce qui a été détruit, là où
+/// il l'a été).
+async fn credit_burned_fee(state: &AppState, ledger: &str, fee: Decimal) {
+    if fee <= Decimal::ZERO {
+        return;
+    }
+    let instance = state.ledger_mgr.as_ref().and_then(|m| m.get(ledger));
+    match instance {
+        Some(inst) if ledger != pms_config::MAIN_LEDGER_ID => {
+            crate::api_fn::tx_helpers::accumulate_tx_fee(&state.for_ledger(&inst), fee).await
+        }
+        _ => crate::api_fn::tx_helpers::accumulate_tx_fee(state, fee).await,
+    }
+    tracing::info!(target = "pms_bridge", %fee, ledger, "cross-ledger fee burned in the lock and pooled");
+}
+
+/// Corps de `POST /admin/bridge/retry`.
+#[derive(Debug, Deserialize)]
+pub struct BridgeRetryRequest {
+    /// Ledger où le `BridgeLock` a été persisté.
+    pub from_ledger: String,
+    /// Le lock dont le mint est en attente (cf. code `3076`).
+    pub lock_block_id: String,
+}
+
+/// POST /admin/bridge/retry — livre le `BridgeMint` d'un lock dont le mint a
+/// échoué (code `3076`). Tout est relu dans le lock ; la destination refuse un
+/// second mint du même lock. Mêmes gardes que le transfert (mode restreint,
+/// kill-switch d'émission pour le PMS natif). `201` comme un transfert ;
+/// `404/3040` lock inconnu, `409/3050` déjà livré, `503/3076` mint encore
+/// refusé.
+pub async fn admin_bridge_retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BridgeRetryRequest>,
+) -> impl IntoResponse {
+    if !is_admin_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    // L'actif n'est connu qu'en relisant le lock : le kill-switch natif est
+    // passé à l'engine, qui le juge avant de forger.
+    let engine = match bridge_gates(&state, false) {
+        Ok(engine) => engine,
+        Err(resp) => return resp,
+    };
+    let native_allowed = native_mint_enabled(&state);
+    match engine
+        .retry_mint(&req.from_ledger, &req.lock_block_id, native_allowed)
+        .await
+    {
+        Ok(RetryOutcome::Minted(resp)) => (StatusCode::CREATED, Json(json!(resp))).into_response(),
+        Ok(RetryOutcome::NativeMintDisabled) => native_mint_disabled(),
+        Ok(RetryOutcome::AlreadyMinted) => ApiError::AlreadyExists {
+            kind: "bridge mint",
+            id: req.lock_block_id,
+        }
+        .into_response(),
+        Ok(RetryOutcome::NotALock) => ApiError::NotFound {
+            kind: "bridge lock",
+            id: req.lock_block_id,
+        }
+        .into_response(),
+        Ok(RetryOutcome::MintPending { reason }) => ApiError::BridgeMintPending {
+            lock_block_id: req.lock_block_id,
+            reason,
+        }
+        .into_response(),
+        Err(e) => ApiError::Internal {
+            reason: format!("bridge retry: {e:#}"),
+        }
+        .into_response(),
+    }
+}
+
+/// Gardes communes au transfert et à sa relance : mode restreint, multi-ledger
+/// actif, et — pour du PMS natif (`native`) — le kill-switch d'émission.
+fn bridge_gates(state: &AppState, native: bool) -> Result<BridgeEngine, axum::response::Response> {
     // Mode restreint (2.10) : le bridge est fermé, y compris à l'opérateur.
     // Un transfert cross-ledger fait SORTIR l'actif de la boucle ; l'autoriser
     // parce que « c'est l'admin » viderait l'engagement de son sens — c'est
@@ -214,15 +382,15 @@ pub async fn admin_bridge_transfer(
     // vérification d'activation du bridge, pour que le message soit celui du
     // mode restreint et non « multi-ledger not enabled ».
     if state.is_restricted() {
-        return crate::api_error::ApiError::RestrictedMode { surface: "bridge" }.into_response();
+        return Err(ApiError::RestrictedMode { surface: "bridge" }.into_response());
     }
 
-    let Some(engine) = bridge_engine(&state) else {
-        return (
+    let Some(engine) = bridge_engine(state) else {
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "multi-ledger not enabled"})),
         )
-            .into_response();
+            .into_response());
     };
 
     // Kill-switch d'émission (gouvernance) — defense-in-depth. Un transfert
@@ -232,80 +400,29 @@ pub async fn admin_bridge_transfer(
     // l'opérateur croit l'émission stoppée alors que le bridge peut encore créer
     // du PMS natif). Les transferts d'assets custom (token_id défini) ne sont pas
     // de l'émission de PMS natif → non gatés.
-    if req.asset_id.is_none() {
-        if let Ok(cfg) = state.store.get_runtime_config() {
-            if !cfg.mint_enabled {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": "native mint is disabled by governance"})),
-                )
-                    .into_response();
-            }
-        }
+    if native && !native_mint_enabled(state) {
+        return Err(native_mint_disabled());
     }
 
-    // `authorized = true`: the admin token was verified above. This is the
-    // operator (seize-like) path. A future non-admin bridge route must instead
-    // pass `from_address_control_proven(...)` (proof-of-possession signature).
-    match engine.execute_transfer(&req, true).await {
-        Ok(resp) => {
-            // Charge cross-ledger fee (base_fee * cross_ledger_multiplier).
-            // Any pathological multiplier (NaN, ±Inf, negative, non-representable
-            // as `Decimal`) is rejected with a loud log instead of falling
-            // back to a silent 2× default — an invalid config must never
-            // result in mystery fees being charged to users.
-            let multiplier_f64 = state.settings.fees.cross_ledger_fee_multiplier;
-            match validate_cross_ledger_multiplier(multiplier_f64) {
-                Ok(Some(multiplier_dec)) => {
-                    // MÊME cotation que les transferts : assiette NATIVE, donc
-                    // un bridge d'un token custom n'est pas taxé sur ses unités
-                    // de token (le frais est brûlé en PMS). Le multiplicateur
-                    // cross-ledger s'empile ensuite sur ce socle.
-                    let base_fee = crate::api_fn::tx_helpers::quote_transfer_fee(
-                        &state.store,
-                        &state.tps_tracker,
-                        req.asset_id.as_deref(),
-                        Decimal::from_str_exact(&req.amount).unwrap_or(Decimal::ZERO),
-                    );
-                    let cross_fee = base_fee
-                        .checked_mul(multiplier_dec)
-                        .map(|m| m.round_dp(8))
-                        .unwrap_or(Decimal::ZERO);
+    Ok(engine)
+}
 
-                    if cross_fee > Decimal::ZERO {
-                        crate::api_fn::tx_helpers::accumulate_tx_fee(&state, cross_fee).await;
-                        tracing::info!(
-                            "Cross-ledger fee: {} PMS (x{} multiplier) accumulated for bridge {} -> {}",
-                            cross_fee,
-                            multiplier_f64,
-                            req.from_ledger,
-                            req.to_ledger
-                        );
-                    }
-                }
-                Ok(None) => {
-                    // multiplier == 0.0 → operator explicitly disabled the surcharge.
-                }
-                Err(reason) => {
-                    tracing::error!(
-                        target = "pms_bridge",
-                        multiplier = multiplier_f64,
-                        from_ledger = %req.from_ledger,
-                        to_ledger = %req.to_ledger,
-                        %reason,
-                        "Invalid cross_ledger_fee_multiplier — cross-ledger fee NOT charged. \
-                         Fix [fees].cross_ledger_fee_multiplier in the config."
-                    );
-                }
-            }
-            (StatusCode::CREATED, Json(json!(resp))).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+/// Kill-switch d'émission de la gouvernance (`mint_enabled`). Config
+/// illisible ⇒ coupé (fail-closed).
+fn native_mint_enabled(state: &AppState) -> bool {
+    state
+        .store
+        .get_runtime_config()
+        .map(|c| c.mint_enabled)
+        .unwrap_or(false)
+}
+
+fn native_mint_disabled() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": "native mint is disabled by governance"})),
+    )
+        .into_response()
 }
 
 /// GET /v1/bridge/links — Liste tous les ponts

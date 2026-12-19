@@ -567,7 +567,10 @@ pub enum PlainPayload {
         mint_nonce: String,
     },
     /// Verrouille des UTXOs sur ce ledger pour un transfert cross-ledger.
-    /// Les fonds sont détruits sur le ledger source. Coordinator seulement.
+    /// `amount` quitte le ledger source (il est re-créé sur la destination par
+    /// le `BridgeMint`), `change` revient à l'émetteur, et le reste des inputs
+    /// (`Σ inputs − amount − Σ change`) est le frais brûlé. Coordinator
+    /// seulement.
     BridgeLock {
         /// UTXOs consommés (même format que TxUtxo inputs)
         inputs: Vec<TxInput>,
@@ -580,6 +583,12 @@ pub enum PlainPayload {
         dest_ledger_id: String,
         /// Adresse du destinataire sur le ledger destination
         dest_address: String,
+        /// Rendu de monnaie, recréé sur CE ledger pour le propriétaire des
+        /// inputs, dans l'actif du transfert, sans verrou ni condition. Absent
+        /// de la sérialisation quand il est vide : les blocs antérieurs gardent
+        /// leur id.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        change: Vec<TxOutput>,
     },
     /// Crée des UTXOs sur ce ledger en référençant un BridgeLock source.
     /// Coordinator seulement.

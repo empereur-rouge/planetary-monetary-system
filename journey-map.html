@@ -1219,12 +1219,12 @@
               "doing": "POST /admin/compliance/seize or /admin/compliance/reverse.",
               "thinking": "[Assumption] Is the accounting right after this?",
               "feeling": 2,
-              "pain": "[Assumption] No conservation check on Seize/Reverse yet (open finding, B7).",
-              "opportunity": "[Assumption] Property tests for conservation on every payload (B7).",
+              "pain": "[Assumption] A reversal only works when the reversed transaction and its inputs' creator blocks are plain; under closed_loop almost every user credit is encrypted (send-simple), so a user payment cannot be reversed (422 cannot resolve original output). Freeze and seize still work.",
+              "opportunity": "[Assumption] Resolve original senders without reading the creator block (e.g. keep the spent output record), so a reversal works on encrypted credits; property tests for conservation on every payload (B7).",
               "evidence": "",
-              "frontstage": "Block ids; GET /admin/compliance/log.",
-              "backstage": "Coordinator-signed Seize / Reverse blocks.",
-              "support": "compliance.rs (api_fn), validation."
+              "frontstage": "Block ids; refunded_addresses; GET /admin/compliance/log. Reverse refunds the original inputs minus the burned fee.",
+              "backstage": "Coordinator-signed Seize / Reverse blocks. Under closed_loop, persist_block runs validate_compliance_move (compliance_moves.rs): existing inputs, bound to from_address / original_block_id, per-asset conservation, before any compliance-log write.",
+              "support": "compliance.rs (admin_seize, admin_reverse, refunds_net_of_burn), net_adapter/compliance_moves.rs."
             }
           ]
         }

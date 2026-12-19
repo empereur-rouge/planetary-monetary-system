@@ -376,6 +376,25 @@ where
         }
     }
 
+    /// Taux de démurrage (`bps/jour`, > 0) des actifs custom de `outputs` —
+    /// la carte attendue par la conservation (`check_conservation`). Les
+    /// actifs sans démurrage n'y figurent pas.
+    pub(super) fn demurrage_rates(
+        &self,
+        outputs: &[pms_types::TxOutput],
+    ) -> std::collections::HashMap<String, u32> {
+        let assets: std::collections::HashSet<&str> =
+            outputs.iter().filter_map(|o| o.asset_id.as_deref()).collect();
+        assets
+            .into_iter()
+            .filter_map(|asset| {
+                self.resolve_asset_metadata(asset)
+                    .and_then(|m| m.demurrage_bps_per_day.filter(|bps| *bps > 0))
+                    .map(|bps| (asset.to_string(), bps))
+            })
+            .collect()
+    }
+
     pub(crate) async fn validate_plain_txutxo(
         &self,
         tx: &pms_types::Transaction,
@@ -385,19 +404,7 @@ where
         use crate::validations::transactions::validate_transaction_full;
 
         // Résout les taux de demurrage des assets custom touchés (cf. hot-path).
-        let assets: std::collections::HashSet<&str> = tx
-            .outputs
-            .iter()
-            .filter_map(|o| o.asset_id.as_deref())
-            .collect();
-        let demurrage_rates: std::collections::HashMap<String, u32> = assets
-            .into_iter()
-            .filter_map(|asset| {
-                self.resolve_asset_metadata(asset)
-                    .and_then(|m| m.demurrage_bps_per_day.filter(|bps| *bps > 0))
-                    .map(|bps| (asset.to_string(), bps))
-            })
-            .collect();
+        let demurrage_rates = self.demurrage_rates(&tx.outputs);
 
         let tx_input_outputs =
             validate_transaction_full(&self.utxos, tx, policy, now_ms, &demurrage_rates)
@@ -854,6 +861,20 @@ where
             }
         }
         let t_parents = t_parents_start.elapsed();
+
+        // 1.w') 0.35.0 A8 — sous `closed_loop`, saisie et inversion DÉPLACENT des
+        // UTXOs existants, sans rien créer : inputs non dépensés, liés au
+        // payload, conservation par actif (cf. `compliance_moves`). Sans cette
+        // règle, un `Seize`/`Reverse` brut signé Coordinator était un mint hors
+        // budget. Ici, après le gate structurel (un bloc déjà présent reste
+        // `AlreadyExists`) et AVANT les arms qui écrivent : un refus ne laisse
+        // pas d'entrée « seize »/« reverse » au journal de conformité.
+        if let Err(reason) = self
+            .validate_compliance_move(payload.as_ref(), now_ms_for_signers.max(0) as u64)
+            .await
+        {
+            return Ok(PutResult::Rejected(reason));
+        }
 
         // 1.w) PROFIL `closed_loop` (0.35.0 A3) — payloads qui créent du PMS natif
         // hors de tout budget : `Reward` / `EncryptedReward` (montant libre, aucun
@@ -1339,7 +1360,6 @@ where
                     .map(|c| c.restricted_mode)
                     .unwrap_or(false)
                 {
-                    use pms_storage::AcceptorStorage;
                     let identity = crate::validations::ownership::address_identity(to);
                     // Pas d'exception « rendu de monnaie » ici : un NFT est
                     // indivisible, un transfert vers soi-même est un no-op et non
@@ -2306,7 +2326,6 @@ where
             let cfg = self.store.get_runtime_config().unwrap_or_default();
             if cfg.restricted_mode {
                 if let Some(max) = cfg.max_acceptors {
-                    use pms_storage::AcceptorStorage;
                     let mut resulting: std::collections::HashSet<String> =
                         match self.store.list_acceptors() {
                             Ok(v) => v.into_iter().collect(),
@@ -3213,7 +3232,6 @@ where
                     // verrait n'importe quel acheteur la vider via le marché.
                     // Fail-closed : une erreur de lecture vaut « non inscrit ».
                     use pms_economics::sponsored_gas::MarketSponsorCandidate;
-                    use pms_storage::SponsorAllowlistStorage;
                     let buyer_id = crate::validations::ownership::address_identity(buyer);
                     let side = pms_economics::sponsored_gas::arbitrate_market_sponsor(
                         MarketSponsorCandidate {
@@ -3283,6 +3301,7 @@ where
             amount,
             asset_id,
             dest_ledger_id,
+            change,
             ..
         })) = &block.payload
         {
@@ -3301,22 +3320,44 @@ where
                     "bridge lock: destination '{dest_ledger_id}' is not another registered internal ledger"
                 )));
             }
-            use crate::validations::transactions::validate_bridge_lock_async;
-            if let Err(e) = validate_bridge_lock_async(&self.utxos, inputs, amount, asset_id).await
+            let spent = match crate::validations::transactions::fetch_spent_outputs(
+                &self.utxos,
+                inputs,
+            )
+            .await
             {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(PutResult::Rejected(format!(
+                        "bridge lock utxo validation failed: {e}"
+                    )));
+                }
+            };
+            // Strict sous `closed_loop` (illisible ⇒ oui) ou dès qu'il y a un
+            // rendu : un bloc antérieur sans rendu se rejoue sous la règle d'avant.
+            let strict = !change.is_empty()
+                || pms_interface::NetDagAdapter::closed_loop_status(self).unwrap_or(true);
+            if let Err(e) = crate::validations::transactions::validate_bridge_lock(
+                &spent,
+                amount,
+                asset_id,
+                change,
+                &self.demurrage_rates(&spent),
+                now_ms,
+                strict,
+            ) {
                 return Ok(PutResult::Rejected(format!(
                     "bridge lock utxo validation failed: {e}"
                 )));
             }
-            for inp in inputs {
-                if let Some(out) = self.utxos.get(&inp.out).await {
-                    if self.store.is_frozen(&out.address).unwrap_or(false) {
-                        return Ok(PutResult::Rejected(format!(
-                            "compliance: sender address is frozen: {}",
-                            out.address
-                        )));
-                    }
-                }
+            if let Some(out) = spent
+                .iter()
+                .find(|o| self.store.is_frozen(&o.address).unwrap_or(false))
+            {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: sender address is frozen: {}",
+                    out.address
+                )));
             }
         }
 
@@ -3621,15 +3662,16 @@ where
                     .collect();
                 Some(UtxoDelta { spend, create: stamped_creates(outputs) })
             }
-            Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock { inputs, .. })) => {
-                // BridgeLock = spend inputs, create nothing (funds leave this ledger)
+            Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock { inputs, change, .. })) => {
+                // BridgeLock = spend inputs ; `amount` leaves this ledger, the
+                // change (0.35.0 A8) comes back to the sender here.
                 let spend = inputs
                     .iter()
                     .map(|inp| (inp.out.txid.clone(), inp.out.index))
                     .collect();
                 Some(UtxoDelta {
                     spend,
-                    create: vec![],
+                    create: stamped_creates(change),
                 })
             }
 
@@ -3763,6 +3805,15 @@ where
         if let Some(delta) = bridge_native_delta {
             native_mint_guard = Some(self.native_mint_lock().lock_owned().await);
             if let Err(reason) = self.note_native_bridge_move(delta).await {
+                // Rejet APRÈS la claim anti-rejeu d'un `BridgeMint` : la rendre,
+                // sinon toute relance du même lock serait refusée comme rejeu
+                // jusqu'au redémarrage alors qu'aucun mint n'existe.
+                if let Some(PayloadEnvelope::Plain(PlainPayload::BridgeMint {
+                    lock_block_id, ..
+                })) = &payload
+                {
+                    self.dag.unconsume_bridge_lock(lock_block_id);
+                }
                 return Ok(PutResult::Rejected(reason));
             }
         }

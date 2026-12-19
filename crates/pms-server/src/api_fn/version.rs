@@ -198,7 +198,16 @@ use crate::api::AppState;
 /// renvoie `429` `{"code": 5040}` sur `/v1/wallet/tx/send`,
 /// `/v1/wallet/send-simple`, `/submit/block` et `/v1/market/settle` ;
 /// `GET /v1/config` expose `transfer_limits`.
-pub const API_VERSION: u32 = 62;
+///
+/// v63 (0.35.0 phase A8) : `POST /admin/compliance/reverse` rend les inputs
+/// d'origine MOINS ce que la transaction inversée a brûlé (le consensus exige
+/// la conservation sous `closed_loop`), et répond `422` (au lieu de `500`)
+/// quand un input vient d'un bloc chiffré dont l'émetteur n'est pas lisible.
+/// Bridge : `POST /admin/bridge/transfer` fait payer `amount + fee` (frais
+/// brûlé dans le lock, rendu de monnaie à l'émetteur), sa réponse porte `fee`,
+/// un mint refusé après le lock renvoie `503` `{"code": 3076}` ; nouvelle route
+/// `POST /admin/bridge/retry`.
+pub const API_VERSION: u32 = 63;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -372,6 +381,6 @@ mod tests {
         //          ledger renvoie `launch_profile`).
         // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
         //          ledger_read, preuve de propriétaire, code 1060).
-        assert_eq!(parsed.api_version, 62);
+        assert_eq!(parsed.api_version, 63);
     }
 }

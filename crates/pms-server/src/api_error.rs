@@ -159,6 +159,16 @@ pub enum ApiError {
     /// le profil `closed_loop` (0.35.0 A3). `reason` est une constante
     /// (`"network mode"` / `"closed_loop"`).
     FaucetUnavailable { reason: &'static str },
+    /// 3076 — Transfert de bridge à moitié fait (0.35.0 A8) : le `BridgeLock`
+    /// est persisté sur la source, son `BridgeMint` a été refusé. Les fonds
+    /// sont verrouillés, pas perdus : `POST /admin/bridge/retry` avec
+    /// `lock_block_id` livre le mint. Route opérateur : l'id du lock (un id de
+    /// bloc, déjà au registre) est dans le message public ; la raison du refus
+    /// reste interne.
+    BridgeMintPending {
+        lock_block_id: String,
+        reason: String,
+    },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -255,6 +265,7 @@ impl ApiError {
             ApiError::FeatureForbidden { .. } => 3073,
             ApiError::FeatureDisabled { .. } => 3074,
             ApiError::FaucetUnavailable { .. } => 3075,
+            ApiError::BridgeMintPending { .. } => 3076,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -322,6 +333,8 @@ impl ApiError {
             | ApiError::TransferLimitExceeded { .. } => {
                 StatusCode::TOO_MANY_REQUESTS
             }
+            // Réessayable : le lock est fait, seul le mint reste à livrer.
+            ApiError::BridgeMintPending { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::StorageError { .. }
             | ApiError::ConsensusError { .. }
             | ApiError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -403,6 +416,10 @@ impl ApiError {
             ApiError::FaucetUnavailable { .. } => {
                 "the faucet is not available on mainnet or under closed_loop".into()
             }
+            ApiError::BridgeMintPending { lock_block_id, .. } => format!(
+                "bridge lock {lock_block_id} is recorded but its mint is pending; \
+                 retry with POST /admin/bridge/retry"
+            ),
 
             // Crypto / security — always vague.
             ApiError::SignatureMismatch { .. } => "Authentication failed".into(),
@@ -485,6 +502,10 @@ impl ApiError {
             }
             ApiError::FeatureDisabled { feature } => format!("feature {feature} refused: off"),
             ApiError::FaucetUnavailable { reason } => format!("faucet refused: {reason}"),
+            ApiError::BridgeMintPending {
+                lock_block_id,
+                reason,
+            } => format!("bridge mint for lock {lock_block_id} failed: {reason}"),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -710,6 +731,11 @@ mod tests {
                 reason: "closed_loop",
             }
             .code(),
+            ApiError::BridgeMintPending {
+                lock_block_id: "x".into(),
+                reason: "y".into(),
+            }
+            .code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
@@ -756,6 +782,20 @@ mod tests {
         assert_eq!(limit.map(|e| e.code()), Some(5040));
         assert!(fault.is_none(), "a storage fault is not a limit");
         assert!(other.is_none());
+    }
+
+    #[test]
+    fn bridge_mint_pending_names_the_lock_not_the_reason() {
+        let e = ApiError::BridgeMintPending {
+            lock_block_id: "ab12cd".into(),
+            reason: "rocksdb io error at /var/lib/pms secret-path".into(),
+        };
+        let public = e.public_message();
+        println!("3076 public = {public:?} ; status = {}", e.http_status());
+        assert_eq!(e.code(), 3076);
+        assert_eq!(e.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(public.contains("ab12cd"), "the operator needs the lock id to retry");
+        assert!(!public.contains("rocksdb") && !public.contains("secret-path"));
     }
 
     #[test]

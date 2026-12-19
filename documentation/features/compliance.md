@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-13
-updated: 2026-03-13
-version: v0.1.0
+updated: 2026-12-19
+version: v0.35.0
 ---
 
 # Compliance (Gel, Saisie, Inversion)
@@ -98,6 +98,7 @@ Si aucune adresse n'est trouvée, la saisie échoue avec `400 Bad Request`.
 | `admin_unfreeze()` | Dégèle une adresse : crée un bloc `Unfreeze` avec référence au `freeze_block_id` original |
 | `admin_seize()` | Saisit les UTXOs d'une adresse (tout ou sélection) : crée un bloc `Seize` transférant les fonds au treasury, met à jour le cache UTXO RAM |
 | `admin_reverse()` | Inverse une transaction TxUtxo : vérifie que tous les outputs sont non-dépensés, reconstruit les UTXOs originaux par inspection de la chaîne, crée un bloc `Reverse` |
+| `refunds_net_of_burn()` | (0.35.0 A8) Rend aux émetteurs d'origine ce que l'inversion reprend : leurs inputs MOINS ce que la transaction a brûlé (frais, décote), retranché au plus gros remboursement de l'actif. Avant, les frais brûlés étaient recréés |
 | `admin_list_frozen()` | Retourne la liste de toutes les adresses actuellement gelées |
 | `admin_compliance_log()` | Retourne le journal d'audit complet de toutes les actions compliance |
 | `admin_shadow_balance()` | Calcule et retourne les balances détaillées (par asset) de tous les comptes gelés |
@@ -124,6 +125,7 @@ Si aucune adresse n'est trouvée, la saisie échoue avec `400 Bad Request`.
 | Validation `Unfreeze` | Exige signature Coordinateur + adresse et `freeze_block_id` non vides |
 | Validation `Seize` | Exige signature Coordinateur + inputs/outputs non vides + `from_address` non vide |
 | Validation `Reverse` | Exige signature Coordinateur + `original_block_id`, inputs et outputs non vides |
+| `validate_compliance_move()` (`pms-core/src/net_adapter/compliance_moves.rs`, 0.35.0 A8) | **Sous `closed_loop`** : un `Seize`/`Reverse` ne dépense que des UTXOs existants, chacun une fois, hors réserves de sponsorisation (`spool1…`) ; `Seize` : inputs de `from_address` ; `Reverse` : inputs = outputs de `original_block_id` ; conservation par actif (`Σ outputs = Σ inputs`, valeur effective et `≤` pour un actif à démurrage, sommes contrôlées contre le débordement) ; outputs passés à `validate_output_conditions`. Exécutée après le gate structurel et avant toute écriture (un refus ne laisse pas d'entrée au journal). Inerte en `open` : un historique testnet se rejoue à l'identique |
 
 ### Enforcement dans `persist_block` (`crates/pms-core/src/net_adapter.rs`)
 
@@ -152,7 +154,14 @@ Si aucune adresse n'est trouvée, la saisie échoue avec `400 Bad Request`.
 | `freeze` | Adresse gelée | Adresse vide | Non autorisé | - | Déjà gelée | Bloc rejeté | Erreur interne |
 | `unfreeze` | Adresse dégelée | - | Non autorisé | Pas gelée | Bloc dupliqué | Bloc rejeté | Erreur interne |
 | `seize` | Fonds saisis | Pas de treasury | Non autorisé | Pas d'UTXOs | Bloc dupliqué | Bloc rejeté | Erreur interne |
-| `reverse` | TX inversée | Pas TxUtxo | Non autorisé | Bloc introuvable | Bloc dupliqué | Output dépensé | Erreur interne |
+| `reverse` | TX inversée | Pas TxUtxo | Non autorisé | Bloc introuvable | Bloc dupliqué | Output dépensé, input crédité par un bloc chiffré, bloc rejeté | Erreur interne |
+
+**Limite de l'inversion.** L'émetteur d'origine est lu dans le bloc qui a créé
+chaque input ; seuls les payloads clairs sont lisibles. Une transaction dont un
+input vient d'un crédit chiffré (`send-simple`, `/wallet/tx/send` — sous
+`closed_loop`, faute de faucet, tout crédit d'utilisateur) ne peut pas être
+inversée (`422 cannot resolve original output …`), pas plus qu'une transaction
+elle-même chiffrée (`400`). Le gel et la saisie restent disponibles.
 
 ## Payload Types (DAG)
 
@@ -257,7 +266,7 @@ Cette double vérification garantit que même si un bloc frauduleux contourne l'
 ### Avec le système UTXO
 
 - **Seize** : consomme les UTXOs de la cible et crée de nouveaux UTXOs pour le treasury (même logique de delta que `TxUtxo`).
-- **Reverse** : consomme les outputs de la TX originale et recrée des UTXOs pour les senders originaux.
+- **Reverse** : consomme les outputs de la TX originale et recrée des UTXOs pour les senders originaux, nets des frais brûlés (0.35.0 A8).
 - **Freeze/Unfreeze** : pas de delta UTXO (opérations registre uniquement).
 - La mise à jour du cache RAM UTXO est faite via `apply_utxo_delta()` dans les handlers `admin_seize` et `admin_reverse`.
 

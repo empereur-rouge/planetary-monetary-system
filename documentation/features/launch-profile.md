@@ -1,7 +1,7 @@
 ---
 tags: [feature, governance, security]
 created: 2026-12-16
-updated: 2026-12-18
+updated: 2026-12-19
 version: v0.35.0
 ---
 
@@ -287,6 +287,32 @@ curl -X POST /admin/governance/propose -d '{
 | `p2p_closed_loop` (8 tests) | `pms-server/tests/p2p_closed_loop.rs` | vrai serveur P2P : clé hors liste, usurpation, relais de défi, raccourci `HelloAck`, socket muette, preuve mutuelle, liste vide, deux vrais nœuds |
 | `gateway_keeps_closed_loop_reads_gated` | `pms-gateway/src/main.rs` | vrai `build_app` devant le vrai routeur engine : `1001`/`1040`/`1060` transmis, preuve traversant le proxy |
 | `test_closed_loop_reads_over_http` | `pms-server/tests/dag_sandbox.rs` | vrai serveur TCP, `/l/eden/…` : preuve signée sur le chemin interne refusée, bonne preuve → les 7 EDN / 10 PMS |
+
+### Matrice de bout en bout (A8)
+
+`crates/pms-server/tests/closed_loop_profile.rs` démarre la sandbox avec le TOML
+d'un réseau qui naît fermé (`[launch] profile = "closed_loop"`,
+`genesis_supply = "1000000"`, `[launch.limits]`) : la vraie garde de démarrage
+écrit l'entrée en boucle, la genèse et les limites, sans faucet ni profil `open`
+à aucun moment. Une ligne par promesse de `docs/CLOSED_LOOP.md` :
+
+| Test | Ce qu'il prouve |
+|---|---|
+| `boot_writes_the_profile_once_and_a_file_cannot_undo_it` | historique public (entrée `constitution` avec genèse, limites), genèse unique à la trésorerie, plafond = 1 000 000 ; un TOML `open`, `[features] fiat_onramp = true`, une autre genèse ou des limites plus lâches font refuser le démarrage ; la garde rejouée ne forge rien |
+| `every_forbidden_path_is_refused_and_moves_nothing` | on-ramp `3073` + voie `OnRamp` brute, faucet `3075` + voie `Faucet`, mint sans voie, 2e genèse, budget dépassé, `Reward`, `Milestone` distribuant, contrat de remboursement natif, les 6 interrupteurs interdits par 5 chemins (`/admin/config`, propose, `ConfigUpdate` brut, proposition brute, batch caché), sortie du profil (45 j, enact `3071`, bloc brut refusé), marché fongible, bridge vers une autre chaîne, `Seize`/`Reverse` qui créent de la valeur ; supply, soldes et or inchangés |
+| `reads_and_peers_are_gated` | lectures publiques, `1001`/`1002`, `1040` sur le registre brut, `1060`/`4002`/`1050` sur les données d'une adresse ; P2P : clé hors liste refusée, clé listée prouvée servie |
+| `transfer_limits_hold_end_to_end` | `429/5040` au-delà du plafond (message vague), compte du jour, délai d'adresse neuve (porteur existant épargné), relèvement temporisé 15 j |
+| `the_network_keeps_working_under_closed_loop` | émission de base budgétée (golden 82.19178082, une fois par période), transferts custodial et signé (preuve du propriétaire sur `/v1/tx/prepare`), frais payés par l'émetteur puis recyclés sous le plafond, tokens, SFT et marché à royalty (20 %), NFT, gel / dégel / saisie, inversion d'un `TxUtxo` clair (remboursement net du frais brûlé), ledger custom né fermé, cession d'un ledger, desserrage temporisé et resserrage instantané |
+| `the_internal_bridge_moves_value_without_loss` | bridge main → eden : l'émetteur paie exactement `amount + fee`, eden reçoit `amount` ; rendu de monnaie validé au consensus ; lock sans mint livré une fois par `/admin/bridge/retry` (cf. [[bridge]]) |
+| `closed_loop_survives_a_coordinator_key_rotation` | rotation par un intrus refusée ; après rotation, l'ancienne clé n'a plus d'autorité, la nouvelle reste soumise au profil |
+
+```bash
+cargo test --release -p pms-server --test closed_loop_profile -- --ignored --test-threads=2 --nocapture
+```
+
+Consensus seul (sans HTTP), sur le moteur de test partagé
+`pms_testkit::ConsensusEngine` : `pms-core/tests/compliance_conservation_test.rs`
+(saisie et inversion conservent la valeur par actif).
 
 ### Vérification de bout en bout sur le vrai binaire
 

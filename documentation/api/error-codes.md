@@ -89,6 +89,7 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3073` | **403** | `FeatureForbidden { feature }` | `the {feature} feature is forbidden by the network's closed_loop launch profile` | `feature {feature} refused: launch_profile=closed_loop` |
 | `3074` | **403** | `FeatureDisabled { feature }` | `the {feature} feature is turned off on this network` | `feature {feature} refused: off` |
 | `3075` | **403** | `FaucetUnavailable { reason }` | `the faucet is only available on a dev network outside closed_loop` | `faucet refused: {reason}` |
+| `3076` | **503** | `BridgeMintPending { lock_block_id, reason }` | `bridge lock {lock_block_id} is recorded but its mint is pending; retry with POST /admin/bridge/retry` | `bridge mint for lock {lock_block_id} failed: {reason}` |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une

@@ -39,6 +39,7 @@ fn only_the_bridge_reaches_another_ledger_and_nothing_leaves_the_engine() {
                 asset_id: None,
                 dest_ledger_id: "eden".into(),
                 dest_address: "a".into(),
+                change: vec![],
             },
             ValueReach::OtherInternalLedger,
         ),

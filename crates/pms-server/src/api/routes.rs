@@ -783,6 +783,8 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         )
         // Admin Bridge API - cross-ledger transfer (produces lock + release blocks)
         .route("/admin/bridge/transfer", post(admin_bridge_transfer))
+        // Livre le mint d'un lock dont le mint a échoué (0.35.0 A8, code 3076)
+        .route("/admin/bridge/retry", post(crate::api_fn::bridge::admin_bridge_retry))
         // Admin Faucet - Mint native PMS (dev/testnet)
         .route("/admin/faucet", post(faucet_mint))
         // On-ramp fiat→PMS (voie A, plan §3.1) — mint natif sous budget partagé

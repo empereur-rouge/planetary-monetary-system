@@ -510,6 +510,11 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
                     outputs,
                     ..
                 })) => Some((outputs.clone(), 0)),
+                // BridgeLock : son rendu de monnaie reste sur CE ledger.
+                Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::BridgeLock {
+                    change,
+                    ..
+                })) => Some((change.clone(), 0)),
                 _ => None,
             };
 

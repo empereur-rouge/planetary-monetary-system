@@ -193,6 +193,15 @@ pub trait NetDagAdapter: Send + Sync {
     async fn last_milestone(&self) -> Option<String> {
         None
     }
+    /// `network_id` et `protocol_version` qu'un bloc doit porter pour être
+    /// accepté par CET adapter (comparés au tout début de `persist_block`).
+    /// Un forgeur hors pipeline HTTP (le `BridgeEngine`) doit signer avec cette
+    /// valeur, pas avec celle déclarée par la définition du ledger (0.35.0 A8).
+    /// `None` (défaut des adapters de test) : inconnu — l'appelant refuse.
+    fn wire_meta(&self) -> Option<pms_wire::WireMeta> {
+        None
+    }
+
     /// \[DEPRECATED\] PoW is disabled for Private DAG. Returns 0.
     /// Kept for API compatibility, will be removed in a future version.
     fn min_pow_leading_zero_bits(&self) -> u8;

@@ -241,7 +241,25 @@ pub const CURRENT_VER: i64 = 18;
 // aucun bloc existant ne devient invalide. MINOR, pas de wipe. (Mixed-version
 // P2P : un nœud 3.31.x ne désérialise pas `ChainDay` et n'applique pas la règle —
 // upgrade coordonné AVANT de poser une limite.)
-pub const DAG_VERSION: &str = "3.32.0";
+//
+// 3.33.0 (0.35.0 phase A8) : nouvelle RÈGLE DE CONSENSUS sous `closed_loop` —
+// un `Seize` ou un `Reverse` ne dépense que des UTXOs existants (une fois
+// chacun, hors réserves de sponsorisation), liés au payload (`from_address` /
+// `original_block_id`), et conserve la valeur par actif (valeur effective pour
+// un actif à démurrage) ; ses outputs passent `validate_output_conditions`.
+// Avant, un `Seize` brut pouvait verser plus qu'il ne prenait (mint hors
+// budget). Inerte en profil `open` : un historique testnet qui contient une
+// inversion rendant les frais brûlés (ancien handler) se rejoue à l'identique.
+// Même version, même phase : `BridgeLock` porte un rendu de monnaie
+// (`change`, omis vide — les blocs antérieurs gardent leur id), créé par le
+// delta UTXO ; sous `closed_loop` ou dès qu'il y a un rendu, le lock passe la
+// conservation canonique (valeur effective pour le démurrage, égalité pour un
+// token), n'accepte que des inputs déverrouillés et simples, et un rendu sans
+// verrou ni condition. Un nœud 3.32.x recalcule l'id du bloc depuis un payload
+// sans `change` : id différent, bloc refusé, le suiveur cale — upgrade
+// coordonné avant d'utiliser le bridge.
+// MINOR, pas de wipe, CURRENT_VER inchangé.
+pub const DAG_VERSION: &str = "3.33.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -14,24 +14,16 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use pms_config::{ConfigUpdate, GovernanceTier, LaunchProfile, load_config};
-use pms_core::{ConcurrentDag, CoreAdapter};
-use pms_interface::NetDagAdapter;
-use pms_storage::rocks_store::store::{RocksMemoryConfig, RocksStore};
+use pms_config::{ConfigUpdate, GovernanceTier, LaunchProfile};
 use pms_storage::{ClosedLoopSupplyStorage, PutResult};
-use pms_testkit::{TestCoordinator, forge_signed_wire_block_for_test, sign_tx_inputs};
+use pms_testkit::{ConsensusEngine as Engine, forge_signed_wire_block_for_test, rejected_for, sign_tx_inputs};
 use pms_types::{
-    Block, MintClaim, OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput,
+    MintClaim, OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput,
 };
-use pms_utils::compute_block_id;
 use pms_wallet::{SignerBackend, Wallet};
-use pms_wire::WireMeta;
 use rust_decimal::Decimal;
 
 const DAY_MS: u64 = 86_400_000;
-/// Le même seed partout : `PMS_TEST_ADMIN_PUBKEY` est une variable de processus
-/// partagée par les tests parallèles, elle doit valoir la même clé.
-const COORD_SEED: [u8; 32] = [42u8; 32];
 
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
@@ -42,135 +34,21 @@ fn today() -> u64 {
     pms_utils::ts_ms() / DAY_MS
 }
 
-/// Moteur de test : store éphémère + DAG genesis + adapter réel. Le
-/// coordinateur de test est déclaré admin de mint (override dev documenté de
-/// `validate_mint_policy`).
-struct Engine {
-    adapter: Arc<dyn NetDagAdapter>,
-    store: Arc<RocksStore>,
-    meta: WireMeta,
-    coord: TestCoordinator,
-    tip: String,
-    nonce: u64,
-}
-
-impl Engine {
-    async fn new(tag: &str) -> anyhow::Result<Self> {
-        let coord = TestCoordinator::with_seed(&COORD_SEED);
-        // SAFETY: même valeur écrite par tous les tests du fichier.
-        unsafe { std::env::set_var("PMS_TEST_ADMIN_PUBKEY", coord.wallet.encoded_public_key()) };
-        let dir = tempfile::tempdir()?;
-        let db_path = dir.path().join(format!("rocks-cl-{tag}"));
-        let store = Arc::new(
-            RocksStore::new(
-                db_path.to_string_lossy().as_ref(),
-                256,
-                "pms:test",
-                None,
-                &RocksMemoryConfig::default(),
-            )
-            .await?,
-        );
-        std::mem::forget(dir);
-        let settings = load_config()?;
-        let meta = WireMeta::from(&settings);
-        let genesis = Block::genesis(compute_block_id);
-        let tip = genesis.id.clone();
-        let dag = Arc::new(ConcurrentDag::new_with_genesis(genesis));
-        let adapter: Arc<dyn NetDagAdapter> = CoreAdapter::new(dag, store.clone(), 0, None);
-        Ok(Self {
-            adapter,
-            store,
-            meta,
-            coord,
-            tip,
-            nonce: 0,
-        })
-    }
-
-    /// Forge un bloc signé Coordinator au-dessus du dernier bloc accepté et le
-    /// persiste. Le tip n'avance que si le bloc est inséré.
-    async fn persist(&mut self, payload: PlainPayload) -> anyhow::Result<(PutResult, String)> {
-        self.nonce += 1;
-        let wb = forge_signed_wire_block_for_test(
-            vec![self.tip.clone()],
-            &self.meta,
-            &self.coord.wallet,
-            self.nonce,
-            Some(PayloadEnvelope::Plain(payload)),
-        );
-        let r = self.adapter.persist_block(&wb).await?;
-        if matches!(r, PutResult::Inserted) {
-            self.tip = wb.id.clone();
-        }
-        Ok((r, wb.id))
-    }
-
-    async fn mint(
-        &mut self,
-        to: &str,
-        amount: &str,
-        claim: Option<MintClaim>,
-    ) -> anyhow::Result<(PutResult, String)> {
-        self.persist(PlainPayload::Mint {
-            outputs: vec![TxOutput::new(to.to_string(), amount.to_string(), None)],
-            claim,
-        })
-        .await
-    }
-
-    async fn raw_config(&mut self, update: ConfigUpdate) -> anyhow::Result<PutResult> {
-        Ok(self.persist(PlainPayload::ConfigUpdate(update)).await?.0)
-    }
-
-    async fn supply(&self) -> Decimal {
-        self.adapter.circulating_supply().await.0
-    }
-
-    /// Couloir gouverné : 3 %/an (plafond 10 %, plancher 0), période d'un jour.
-    /// Proposition `Constitution` annoncée il y a 46 jours, enactée maintenant.
-    async fn govern_corridor_3pct_daily(&mut self) -> anyhow::Result<()> {
-        let announced = pms_utils::ts_ms() - 46 * DAY_MS;
-        let (r, _) = self
-            .persist(PlainPayload::GovernanceProposal {
-                proposal_id: "corridor-3pct".to_string(),
-                update: ConfigUpdate::SetEmissionCorridor {
-                    ceiling_bps: 1000,
-                    floor_bps: 0,
-                    target_bps: 300,
-                    epoch_duration_sec: 86_400,
-                },
-                tier: GovernanceTier::Constitution,
-                reason: "test corridor".to_string(),
-                announced_at_ms: announced,
-                enact_after_ms: announced + 45 * DAY_MS,
-            })
-            .await?;
-        anyhow::ensure!(matches!(r, PutResult::Inserted), "corridor proposal: {r:?}");
-        let (r, _) = self
-            .persist(PlainPayload::GovernanceEnact {
-                proposal_id: "corridor-3pct".to_string(),
-                reason: "test".to_string(),
-            })
-            .await?;
-        anyhow::ensure!(matches!(r, PutResult::Inserted), "corridor enact: {r:?}");
-        Ok(())
-    }
-
-    async fn enter_closed_loop(&mut self) -> anyhow::Result<()> {
-        let r = self
-            .raw_config(ConfigUpdate::SetLaunchProfile {
-                profile: LaunchProfile::ClosedLoop,
-                genesis_supply: None,
-            })
-            .await?;
-        anyhow::ensure!(matches!(r, PutResult::Inserted), "enter closed_loop: {r:?}");
-        Ok(())
-    }
-}
-
-fn rejected_for(r: &PutResult, needle: &str) -> bool {
-    matches!(r, PutResult::Rejected(reason) if reason.contains(needle))
+/// Couloir gouverné : 3 %/an (plafond 10 %, plancher 0), période d'un jour.
+/// Proposition `Constitution` annoncée il y a 46 jours, enactée maintenant.
+async fn govern_corridor_3pct_daily(e: &mut Engine) -> anyhow::Result<()> {
+    e.govern(
+        "corridor-3pct",
+        ConfigUpdate::SetEmissionCorridor {
+            ceiling_bps: 1000,
+            floor_bps: 0,
+            target_bps: 300,
+            epoch_duration_sec: 86_400,
+        },
+        GovernanceTier::Constitution,
+        46,
+    )
+    .await
 }
 
 /// Sous `closed_loop`, un mint natif sans voie, une voie faucet ou une voie
@@ -179,14 +57,14 @@ fn rejected_for(r: &PutResult, needle: &str) -> bool {
 async fn closed_loop_refuses_unclaimed_faucet_and_onramp_mints() -> anyhow::Result<()> {
     let mut e = Engine::new("refuse").await?;
     let addr = Wallet::from_seed(&[1u8; 32], None).unwrap().get_address("8e");
-    let (r, _) = e.mint(&addr, "1000000", None).await?;
+    let (r, _) = e.mint_claimed(&addr, "1000000", None).await?;
     assert!(matches!(r, PutResult::Inserted), "open profile: unclaimed mint allowed, got {r:?}");
     e.enter_closed_loop().await?;
     let before = e.supply().await;
 
-    let (none, _) = e.mint(&addr, "10", None).await?;
-    let (faucet, _) = e.mint(&addr, "10", Some(MintClaim::Faucet)).await?;
-    let (onramp, _) = e.mint(&addr, "10", Some(MintClaim::OnRamp { epoch: today() })).await?;
+    let (none, _) = e.mint_claimed(&addr, "10", None).await?;
+    let (faucet, _) = e.mint_claimed(&addr, "10", Some(MintClaim::Faucet)).await?;
+    let (onramp, _) = e.mint_claimed(&addr, "10", Some(MintClaim::OnRamp { epoch: today() })).await?;
     let after = e.supply().await;
     println!("closed_loop, no claim   → {none:?}");
     println!("closed_loop, Faucet     → {faucet:?}");
@@ -206,12 +84,12 @@ async fn closed_loop_refuses_unclaimed_faucet_and_onramp_mints() -> anyhow::Resu
 async fn closed_loop_budget_bounds_baseline_emission() -> anyhow::Result<()> {
     let mut e = Engine::new("budget").await?;
     let treasury = Wallet::from_seed(&[2u8; 32], None).unwrap().get_address("8e");
-    e.mint(&treasury, "1000000", None).await?;
+    e.mint_claimed(&treasury, "1000000", None).await?;
     e.enter_closed_loop().await?;
-    e.govern_corridor_3pct_daily().await?;
+    govern_corridor_3pct_daily(&mut e).await?;
 
-    let (full, _) = e.mint(&treasury, "82.19178082", Some(MintClaim::Baseline { epoch: today() })).await?;
-    let (over, _) = e.mint(&treasury, "0.00000001", Some(MintClaim::Baseline { epoch: today() })).await?;
+    let (full, _) = e.mint_claimed(&treasury, "82.19178082", Some(MintClaim::Baseline { epoch: today() })).await?;
+    let (over, _) = e.mint_claimed(&treasury, "0.00000001", Some(MintClaim::Baseline { epoch: today() })).await?;
     let st = e.store.closed_loop_supply()?;
     println!("baseline 82.19178082 → {full:?}");
     println!("baseline +0.00000001 → {over:?}");
@@ -239,7 +117,7 @@ async fn closed_loop_recycle_returns_only_what_fees_destroyed() -> anyhow::Resul
     let alice_addr = alice.get_address("8e");
     let bob_addr = Wallet::from_seed(&[4u8; 32], None).unwrap().get_address("8e");
     let pool = Wallet::from_seed(&[5u8; 32], None).unwrap().get_address("8e");
-    let (r, mint_id) = e.mint(&alice_addr, "100", None).await?;
+    let (r, mint_id) = e.mint_claimed(&alice_addr, "100", None).await?;
     assert!(matches!(r, PutResult::Inserted));
     e.enter_closed_loop().await?;
 
@@ -261,8 +139,8 @@ async fn closed_loop_recycle_returns_only_what_fees_destroyed() -> anyhow::Resul
     assert!(matches!(r, PutResult::Inserted), "transfer: {r:?}");
     assert_eq!(e.supply().await, d("90"));
 
-    let (ok, _) = e.mint(&pool, "10", Some(MintClaim::FeeRecycle)).await?;
-    let (over, _) = e.mint(&pool, "0.00000001", Some(MintClaim::FeeRecycle)).await?;
+    let (ok, _) = e.mint_claimed(&pool, "10", Some(MintClaim::FeeRecycle)).await?;
+    let (over, _) = e.mint_claimed(&pool, "0.00000001", Some(MintClaim::FeeRecycle)).await?;
     let st = e.store.closed_loop_supply()?;
     println!("recycle 10            → {ok:?}");
     println!("recycle +0.00000001   → {over:?}");
@@ -285,7 +163,7 @@ async fn parallel_recycles_cannot_overfill_the_room() -> anyhow::Result<()> {
     let mut e = Engine::new("parallel").await?;
     let alice = Wallet::from_seed(&[6u8; 32], None).unwrap();
     let alice_addr = alice.get_address("8e");
-    let (_, mint_id) = e.mint(&alice_addr, "100", None).await?;
+    let (_, mint_id) = e.mint_claimed(&alice_addr, "100", None).await?;
     e.enter_closed_loop().await?;
     let tx = Transaction {
         inputs: vec![TxInput {
@@ -355,13 +233,13 @@ async fn parallel_recycles_cannot_overfill_the_room() -> anyhow::Result<()> {
 async fn kill_switch_refuses_budgeted_mints_at_consensus() -> anyhow::Result<()> {
     let mut e = Engine::new("kill").await?;
     let addr = Wallet::from_seed(&[9u8; 32], None).unwrap().get_address("8e");
-    e.mint(&addr, "1000", None).await?;
+    e.mint_claimed(&addr, "1000", None).await?;
     let r = e.raw_config(ConfigUpdate::SetMintEnabled { enabled: false }).await?;
     assert!(matches!(r, PutResult::Inserted));
 
-    let (open_baseline, _) = e.mint(&addr, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
-    let (open_conversion, _) = e.mint(&addr, "1", Some(MintClaim::TokenConversion { epoch: today() })).await?;
-    let (open_recycle, _) = e.mint(&addr, "1", Some(MintClaim::FeeRecycle)).await?;
+    let (open_baseline, _) = e.mint_claimed(&addr, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
+    let (open_conversion, _) = e.mint_claimed(&addr, "1", Some(MintClaim::TokenConversion { epoch: today() })).await?;
+    let (open_recycle, _) = e.mint_claimed(&addr, "1", Some(MintClaim::FeeRecycle)).await?;
     println!("open + mint disabled: Baseline → {open_baseline:?}");
     println!("open + mint disabled: TokenConversion → {open_conversion:?}");
     println!("open + mint disabled: FeeRecycle → {open_recycle:?}");
@@ -370,7 +248,7 @@ async fn kill_switch_refuses_budgeted_mints_at_consensus() -> anyhow::Result<()>
     assert!(matches!(open_recycle, PutResult::Inserted), "recycling is not issuance");
 
     e.enter_closed_loop().await?;
-    let (closed_baseline, _) = e.mint(&addr, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
+    let (closed_baseline, _) = e.mint_claimed(&addr, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
     println!("closed_loop + mint disabled: Baseline → {closed_baseline:?}");
     assert!(rejected_for(&closed_baseline, "mint_enabled=false"));
     Ok(())
@@ -384,7 +262,7 @@ async fn kill_switch_refuses_budgeted_mints_at_consensus() -> anyhow::Result<()>
 async fn closed_loop_freezes_the_cap_and_refuses_unbudgeted_payloads() -> anyhow::Result<()> {
     let mut e = Engine::new("freeze").await?;
     let addr = Wallet::from_seed(&[10u8; 32], None).unwrap().get_address("8e");
-    e.mint(&addr, "4242", None).await?;
+    e.mint_claimed(&addr, "4242", None).await?;
     e.enter_closed_loop().await?;
     let st = e.store.closed_loop_supply()?;
     println!("cap at entry = {:?} (supply {})", st.issued_cap, e.supply().await);
@@ -426,9 +304,9 @@ async fn closed_loop_freezes_the_cap_and_refuses_unbudgeted_payloads() -> anyhow
 async fn duplicate_delivery_is_counted_once() -> anyhow::Result<()> {
     let mut e = Engine::new("dup").await?;
     let treasury = Wallet::from_seed(&[13u8; 32], None).unwrap().get_address("8e");
-    e.mint(&treasury, "1000000", None).await?;
+    e.mint_claimed(&treasury, "1000000", None).await?;
     e.enter_closed_loop().await?;
-    e.govern_corridor_3pct_daily().await?;
+    govern_corridor_3pct_daily(&mut e).await?;
     let wb = forge_signed_wire_block_for_test(
         vec![e.tip.clone()],
         &e.meta,
@@ -469,7 +347,7 @@ async fn unclaimed_mint_does_not_bypass_the_kill_switch() -> anyhow::Result<()> 
     let addr = Wallet::from_seed(&[14u8; 32], None).unwrap().get_address("8e");
     let r = e.raw_config(ConfigUpdate::SetMintEnabled { enabled: false }).await?;
     assert!(matches!(r, PutResult::Inserted));
-    let (r, _) = e.mint(&addr, "1000", None).await?;
+    let (r, _) = e.mint_claimed(&addr, "1000", None).await?;
     println!("open + mint disabled: Mint without claim → {r:?}");
     assert!(rejected_for(&r, "mint_enabled=false"));
     assert_eq!(e.supply().await, Decimal::ZERO);
@@ -482,15 +360,15 @@ async fn unclaimed_mint_does_not_bypass_the_kill_switch() -> anyhow::Result<()> 
 async fn closed_period_is_refused() -> anyhow::Result<()> {
     let mut e = Engine::new("period").await?;
     let treasury = Wallet::from_seed(&[15u8; 32], None).unwrap().get_address("8e");
-    e.mint(&treasury, "1000000", None).await?;
+    e.mint_claimed(&treasury, "1000000", None).await?;
     e.enter_closed_loop().await?;
-    e.govern_corridor_3pct_daily().await?;
-    let (now, _) = e.mint(&treasury, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
+    govern_corridor_3pct_daily(&mut e).await?;
+    let (now, _) = e.mint_claimed(&treasury, "1", Some(MintClaim::Baseline { epoch: today() })).await?;
     let (past, _) = e
-        .mint(&treasury, "1", Some(MintClaim::Baseline { epoch: today() - 1 }))
+        .mint_claimed(&treasury, "1", Some(MintClaim::Baseline { epoch: today() - 1 }))
         .await?;
     let (future, _) = e
-        .mint(&treasury, "1", Some(MintClaim::Baseline { epoch: today() + 2 }))
+        .mint_claimed(&treasury, "1", Some(MintClaim::Baseline { epoch: today() + 2 }))
         .await?;
     println!("period today → {now:?}");
     println!("period yesterday → {past:?}");
@@ -508,7 +386,7 @@ async fn genesis_without_declaration_is_refused() -> anyhow::Result<()> {
     let mut e = Engine::new("genesis").await?;
     let treasury = Wallet::from_seed(&[16u8; 32], None).unwrap().get_address("8e");
     e.enter_closed_loop().await?;
-    let (r, _) = e.mint(&treasury, "1000000", Some(MintClaim::Genesis)).await?;
+    let (r, _) = e.mint_claimed(&treasury, "1000000", Some(MintClaim::Genesis)).await?;
     println!("closed_loop, Genesis without genesis_supply → {r:?}");
     assert!(rejected_for(&r, "no [launch] genesis_supply declared"));
     assert_eq!(e.supply().await, Decimal::ZERO);
@@ -533,7 +411,7 @@ async fn genesis_is_refused_outside_the_main_ledger() -> anyhow::Result<()> {
             })
             .await?;
         anyhow::ensure!(matches!(r, PutResult::Inserted), "{ledger}: enter closed_loop: {r:?}");
-        let (r, _) = e.mint(&treasury, "1000", Some(MintClaim::Genesis)).await?;
+        let (r, _) = e.mint_claimed(&treasury, "1000", Some(MintClaim::Genesis)).await?;
         let supply = e.supply().await;
         println!("[{ledger}] closed_loop + genesis_supply=1000, Genesis mint 1000 → {r:?} ; supply = {supply}");
         if ledger == "main" {

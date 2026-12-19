@@ -15,12 +15,9 @@ use pms_interface::NetDagAdapter;
 use pms_network::messages::NetMsg;
 use pms_server::Server;
 use pms_server::server::p2p_auth_message;
-use pms_testkit::{TestCoordinator, ephemeral_addr, spawn_node_rocks_with_p2p, wait_for_listen};
+use pms_testkit::{RawPeer, TestCoordinator, ephemeral_addr, peer_hello, spawn_node_rocks_with_p2p, wait_for_listen};
 use pms_wallet::{SignerBackend, Wallet};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
 struct Node {
     addr: String,
@@ -89,85 +86,6 @@ async fn node(tag: &str, seed: u8, closed: bool, allowed: Vec<String>) -> Result
     })
 }
 
-enum Next {
-    Msg(NetMsg),
-    Closed,
-    Silent,
-}
-
-struct Client {
-    r: BufReader<OwnedReadHalf>,
-    w: OwnedWriteHalf,
-    /// Défi du serveur (nonce de son Hello) et sa clé annoncée.
-    server_nonce: u64,
-    server_node_id: String,
-}
-
-impl Client {
-    async fn connect(addr: &str) -> Result<Self> {
-        let (r, w) = TcpStream::connect(addr).await?.into_split();
-        let mut c = Self {
-            r: BufReader::new(r),
-            w,
-            server_nonce: 0,
-            server_node_id: String::new(),
-        };
-        match c.next(1_000).await {
-            Next::Msg(NetMsg::Hello { nonce, node_id, .. }) => {
-                c.server_nonce = nonce;
-                c.server_node_id = node_id;
-            }
-            _ => anyhow::bail!("expected the server's Hello"),
-        }
-        Ok(c)
-    }
-
-    async fn send(&mut self, m: &NetMsg) {
-        let line = serde_json::to_string(m).unwrap() + "\n";
-        let _ = self.w.write_all(line.as_bytes()).await;
-        let _ = self.w.flush().await;
-    }
-
-    async fn next(&mut self, ms: u64) -> Next {
-        let mut line = String::new();
-        match timeout(Duration::from_millis(ms), self.r.read_line(&mut line)).await {
-            Err(_) => Next::Silent,
-            Ok(Ok(0)) | Ok(Err(_)) => Next::Closed,
-            Ok(Ok(_)) => match serde_json::from_str(&line) {
-                Ok(m) => Next::Msg(m),
-                Err(_) => Next::Closed,
-            },
-        }
-    }
-
-    /// Tout ce que le serveur envoie pendant `ms`, et s'il a fermé.
-    async fn drain(&mut self, ms: u64) -> (Vec<NetMsg>, bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
-        let mut got = Vec::new();
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return (got, false);
-            }
-            match self.next(left.as_millis() as u64).await {
-                Next::Msg(m) => got.push(m),
-                Next::Closed => return (got, true),
-                Next::Silent => return (got, false),
-            }
-        }
-    }
-}
-
-fn hello(node_id: &str, nonce: u64) -> NetMsg {
-    NetMsg::Hello {
-        proto: 1,
-        node_id: node_id.to_string(),
-        nonce,
-        ping_ms: 1_000,
-        wants_auth: true,
-    }
-}
-
 fn names(msgs: &[NetMsg]) -> Vec<String> {
     msgs.iter()
         .map(|m| match m {
@@ -192,8 +110,8 @@ async fn unlisted_node_key_is_refused() -> Result<()> {
     let honest = Wallet::from_seed(&[0x11; 32], None).unwrap();
     let a = node("unlisted", 0xA1, true, vec![honest.public_key_hex.clone()]).await?;
     let stranger = Wallet::from_seed(&[0x22; 32], None).unwrap();
-    let mut c = Client::connect(&a.addr).await?;
-    c.send(&hello(&stranger.public_key_hex, 7)).await;
+    let mut c = RawPeer::connect(&a.addr).await?;
+    c.send(&peer_hello(&stranger.public_key_hex, 7)).await;
     c.send(&NetMsg::GetTips { limit: 5 }).await;
     let (msgs, closed) = c.drain(2_500).await;
     println!("stranger's Hello → {:?} closed={closed}", names(&msgs));
@@ -212,8 +130,8 @@ async fn impersonating_an_allowed_key_gets_nothing() -> Result<()> {
     let honest = Wallet::from_seed(&[0x11; 32], None).unwrap();
     let a = node("impersonate", 0xA2, true, vec![honest.public_key_hex.clone()]).await?;
     let forger = Wallet::from_seed(&[0x33; 32], None).unwrap();
-    let mut c = Client::connect(&a.addr).await?;
-    c.send(&hello(&honest.public_key_hex, 9)).await;
+    let mut c = RawPeer::connect(&a.addr).await?;
+    c.send(&peer_hello(&honest.public_key_hex, 9)).await;
     let forged = forger
         .sign(&p2p_auth_message(
             &a.network_id,
@@ -237,7 +155,7 @@ async fn impersonating_an_allowed_key_gets_nothing() -> Result<()> {
 #[tokio::test]
 async fn helloack_shortcut_no_longer_opens_the_door() -> Result<()> {
     let a = node("shortcut", 0xA3, true, vec![]).await?;
-    let mut c = Client::connect(&a.addr).await?;
+    let mut c = RawPeer::connect(&a.addr).await?;
     c.send(&NetMsg::HelloAck { ok: true, reason: None }).await;
     c.send(&NetMsg::GetTips { limit: 5 }).await;
     let (msgs, closed) = c.drain(2_500).await;
@@ -252,7 +170,7 @@ async fn helloack_shortcut_no_longer_opens_the_door() -> Result<()> {
 #[tokio::test]
 async fn a_silent_socket_receives_no_broadcast() -> Result<()> {
     let a = node("silent", 0xA4, true, vec![]).await?;
-    let mut c = Client::connect(&a.addr).await?;
+    let mut c = RawPeer::connect(&a.addr).await?;
     a.server
         .broadcast(&NetMsg::Inv { ids: vec!["probe-silent".into()] })
         .await?;
@@ -271,9 +189,9 @@ async fn an_allowed_node_proves_its_key_and_syncs() -> Result<()> {
     let honest = Wallet::from_seed(&[0x11; 32], None).unwrap();
     let a = node("honest", 0xA5, true, vec![honest.public_key_hex.to_uppercase()]).await?;
     assert!(a.adapter.closed_loop_status()?, "the node is under closed_loop");
-    let mut c = Client::connect(&a.addr).await?;
+    let mut c = RawPeer::connect(&a.addr).await?;
     let my_nonce = 0x5eed_u64;
-    c.send(&hello(&honest.public_key_hex, my_nonce)).await;
+    c.send(&peer_hello(&honest.public_key_hex, my_nonce)).await;
     let (early, _) = c.drain(400).await;
     println!("after our Hello, before our proof → {:?}", names(&early));
     assert!(early.is_empty(), "the inbound side signs nothing before the dialer proves");
@@ -341,13 +259,13 @@ async fn a_relayed_proof_is_useless() -> Result<()> {
         vec![x_id.clone(), honest.public_key_hex.clone()],
     )
     .await?;
-    let mut to_v = Client::connect(&v.addr).await?;
+    let mut to_v = RawPeer::connect(&v.addr).await?;
     let victim_challenge = to_v.server_nonce;
 
     // 1. On présente à X le défi de V en se disant `honest` : X attend notre
     //    preuve et ne signe rien.
-    let mut to_x = Client::connect(&x.addr).await?;
-    to_x.send(&hello(&honest.public_key_hex, victim_challenge)).await;
+    let mut to_x = RawPeer::connect(&x.addr).await?;
+    to_x.send(&peer_hello(&honest.public_key_hex, victim_challenge)).await;
     let (msgs, _) = to_x.drain(1_000).await;
     println!("attacker → X with V's challenge → {:?}", names(&msgs));
     assert!(
@@ -364,7 +282,7 @@ async fn a_relayed_proof_is_useless() -> Result<()> {
             &x_id,
         ))
         .unwrap();
-    to_v.send(&hello(&honest.public_key_hex, 3)).await;
+    to_v.send(&peer_hello(&honest.public_key_hex, 3)).await;
     to_v.send(&NetMsg::HelloAuth { sig: for_x }).await;
     to_v.send(&NetMsg::GetTips { limit: 5 }).await;
     let (msgs, closed) = to_v.drain(2_500).await;
@@ -381,8 +299,8 @@ async fn a_relayed_proof_is_useless() -> Result<()> {
 async fn empty_list_refuses_all_and_open_profile_is_unchanged() -> Result<()> {
     let honest = Wallet::from_seed(&[0x11; 32], None).unwrap();
     let closed = node("empty", 0xA6, true, vec![]).await?;
-    let mut c = Client::connect(&closed.addr).await?;
-    c.send(&hello(&honest.public_key_hex, 1)).await;
+    let mut c = RawPeer::connect(&closed.addr).await?;
+    c.send(&peer_hello(&honest.public_key_hex, 1)).await;
     let (msgs, was_closed) = c.drain(2_500).await;
     println!("closed_loop + empty allowed_node_keys → {:?} closed={was_closed}", names(&msgs));
     assert!(was_closed);
@@ -390,8 +308,8 @@ async fn empty_list_refuses_all_and_open_profile_is_unchanged() -> Result<()> {
 
     let open = node("open", 0xA7, false, vec![]).await?;
     assert!(!open.adapter.closed_loop_status()?);
-    let (r, mut w) = TcpStream::connect(&open.addr).await?.into_split();
-    let mut br = BufReader::new(r);
+    let (r, mut w) = tokio::net::TcpStream::connect(&open.addr).await?.into_split();
+    let mut br = tokio::io::BufReader::new(r);
     let legacy = pms_utils::do_handshake(&mut br, &mut w).await;
     println!("open profile, legacy handshake (no wants_auth, no proof) → {legacy:?}");
     assert!(legacy.is_ok());

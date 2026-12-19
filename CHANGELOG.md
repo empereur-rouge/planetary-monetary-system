@@ -798,6 +798,193 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `plan.md`, le schéma §5 remplace l'acheteur fiat par la genèse et l'émission
   de base, et la question ouverte n°3 ne cite plus l'on-ramp.
 
+
+### Added (phase A8 — matrice de bout en bout `closed_loop`)
+
+- **test(e2e)**: `crates/pms-server/tests/closed_loop_profile.rs` (7 tests
+  sandbox, `#[ignore]`) — un réseau qui NAÎT fermé : TOML `[launch] profile =
+  "closed_loop"`, `genesis_supply = "1000000"`, `[launch.limits]`, écrits au DAG
+  par la vraie garde de démarrage ; jamais de faucet ni de profil `open`. Une
+  ligne par promesse de `docs/CLOSED_LOOP.md` :
+  - démarrage : historique public (entrée `constitution` avec genèse, limites),
+    genèse unique à la trésorerie, plafond 1 000 000 ; TOML `open`, `[features]
+    fiat_onramp = true`, autre genèse, limites plus lâches ⇒ refus de démarrer ;
+    garde rejouée sans effet ;
+  - items 1–8 avec le code exact ET l'état inchangé : on-ramp `3073` (+ voie
+    brute), faucet `3075` (+ voie brute), mint sans voie, 2e genèse, budget
+    dépassé (`remaining=82.19178082`), `Reward`, `Milestone` distribuant,
+    contrat de remboursement natif, les 6 interrupteurs interdits par 5 chemins,
+    sortie du profil (45 j, enact `3071`, bloc brut refusé), marché fongible,
+    bridge vers une autre chaîne ;
+  - item 9 : publics / `1001` / `1002` / `1040` / `1060` / `4002` / `1050`, et
+    le P2P sur le listener de la sandbox (clé hors liste refusée, clé listée
+    prouvée servie) ;
+  - item 10 : `429/5040` (message vague), compte du jour, délai d'adresse neuve,
+    relèvement temporisé 15 j ;
+  - ce qui reste allumé : émission de base (golden 82.19178082, une fois par
+    période), transferts custodial et signé, frais, tokens, SFT et royalty
+    (20 %), NFT, gel / dégel / saisie, inversion, ledger custom né fermé,
+    cession d'un ledger, gouvernance ; rotation de la clé Coordinator (l'autorité
+    passe, le profil reste).
+- **test(harness)**: la sandbox sort de `dag_sandbox.rs` vers le module partagé
+  `crates/pms-server/tests/sandbox/mod.rs` (`mod sandbox;`), avec
+  `boot_sandbox_with(SandboxOptions)` : section `[launch]` remplacée, fichier de
+  config par binaire, listener P2P avec `allowed_node_keys`, trésorerie = wallet
+  de l'opérateur ; `Sandbox::use_api_key`. Chaque démarrage de sandbox exécute
+  désormais la vraie garde `enforce_launch_profile` (comme `serve_api`) et
+  `expect_closed_loop` (comme `bin/main.rs`). Les 65 tests de `dag_sandbox`
+  passent inchangés.
+- **test(harness)**: `pms_testkit::ConsensusEngine` — le moteur de consensus de
+  test (RocksDB temporaire + vrai `CoreAdapter` + Coordinator de test), dupliqué
+  dans `closed_loop_emission_test` et `transfer_limits_test`, vit dans
+  `pms-testkit` (`mint_outputs`, `mint_claimed`, `govern` avec le bon
+  `enact_after`, `send`, `chain_day`, …). Les deux fichiers l'utilisent (11 + 8
+  tests verts).
+
+### Fixed (phase A8 — trouvé par la matrice)
+
+- **fix(consensus,compliance)**: sous `closed_loop`, un `Seize` ou un `Reverse`
+  signé Coordinator ne créait aucune garantie de conservation : seuls la
+  signature et des inputs/outputs non vides étaient vérifiés. Reproduit : un
+  `Seize` brut de 1 000 PMS versant 2 000 était **accepté** (`202`), soit
+  1 000 PMS mintés hors budget. Nouvelle règle (`net_adapter/compliance_moves.rs`,
+  après le gate structurel, avant toute écriture) : inputs non dépensés, chacun
+  une fois, hors réserves de sponsorisation ; `Seize` ⇒ inputs de
+  `from_address` ; `Reverse` ⇒ inputs = outputs de `original_block_id` ;
+  `Σ outputs = Σ inputs` par actif (valeur effective, `≤`, pour un actif à
+  démurrage ; sommes contrôlées) ; outputs passés à `validate_output_conditions`.
+  **Inerte en profil `open`** : avant A8, `/admin/compliance/reverse` rendait
+  les frais brûlés, et un suiveur qui rejoue un historique testnet divergerait.
+  Un refus ne laisse plus d'entrée « seize » / « reverse » au journal de
+  conformité (revue A8).
+- **fix(api,compliance)**: `/admin/compliance/reverse` rend les inputs
+  d'origine MOINS ce que la transaction a brûlé (`refunds_net_of_burn`, retranché
+  au plus gros remboursement de l'actif, déterministe) ; un input crédité par un
+  bloc chiffré renvoie `422` au lieu de `500`.
+- **version 0.34.0 → 0.35.0** (`Cargo.toml` du workspace, MOC) : A8 est le
+  dernier commit de la branche `feature/closed-loop-profile`.
+- **DAG_VERSION 3.32.0 → 3.33.0** (MINOR, pas de wipe ; upgrade coordonné des
+  nœuds avant d'utiliser le bridge — un nœud 3.32 recalcule l'id d'un
+  `BridgeLock` sans son `change`, refuse le bloc et cale),
+  **API_VERSION 62 → 63** (inversion, bridge : `fee`, `3076`, `/admin/bridge/retry`).
+  CURRENT_VER inchangé (18).
+- **test**: `pms-core/tests/compliance_conservation_test.rs` (5 tests, vrai
+  `persist_block`) — 3/3 des premiers vus ROUGES avec la règle neutralisée ;
+  matrice sandbox (probes `Seize`/`Reverse` qui créent de la valeur) vue rouge
+  avant le correctif ; `reverse_refund_tests` (3, goldens). Couverts aussi :
+  réserve de sponsorisation, débordement, output indépensable, journal de
+  conformité inchangé après un refus, règle inerte en `open`. Non couvert par
+  un test : la branche démurrage (exige de vieillir un UTXO, pas d'horloge
+  injectable).
+- **chore**: imports inutilisés retirés (`persist.rs`, `tasks.rs`).
+- **docs**: [[launch-profile]] (matrice), [[compliance]] (règle, limite de
+  l'inversion), `CLAUDE.md` (chemins de la sandbox).
+
+### Changed (revue `/simplify` de A8)
+
+- **refactor(consensus)**: la règle `Seize`/`Reverse` réutilise la validation
+  canonique des transactions au lieu d'en recopier une : `fetch_spent_outputs`
+  (existence, unicité) et `check_conservation` (sommes contrôlées, démurrage),
+  extraits de `fetch_input_outputs` / `check_asset_conservation_with_demurrage`
+  sur des listes nues, avec `native_may_burn` (`true` pour une transaction,
+  `false` pour un mouvement de conformité). Un seul résolveur de taux de
+  démurrage (`CoreAdapter::demurrage_rates`) pour les deux chemins ; le profil
+  est lu par `closed_loop_status()`. Les raisons de rejet reprennent les
+  libellés canoniques (`double dépense`, `input missing in block`, `asset
+  balance mismatch …`).
+- **refactor(api)**: `refunds_net_of_burn` groupe les émetteurs par actif une
+  seule fois (plus de filtre par actif ni de `retain`) ; le handler bâtit ses
+  remboursements dans une `BTreeMap` et ses outputs d'un `collect`.
+- **refactor(test)**: client P2P brut partagé `pms_testkit::RawPeer` (+
+  `peer_hello`, `RawPeer::proof`), repris par `p2p_closed_loop.rs` (8 tests
+  verts) ; `pms_testkit::{signed_transfer, rejected_for}` ; sandbox :
+  `submit_plain_signed_by`, `OwnerProof::{sign, apply}` (toute méthode, tout
+  corps), `sandbox_client` (un seul réglage du client HTTP),
+  `upsert_fees_key` pour la trésorerie ; matrice : `native_utxo`, `notice_ms`
+  (soustraction contrôlée), `pms_config::DAY_MS`, assertion exacte sur la
+  saisie d'un UTXO inexistant, `#![allow(dead_code)]` retiré.
+- **non retenu** : remplacer les attentes fixes de la matrice par un
+  sondage (~9 s par passage, tests `#[ignore]`) ; dériver les remboursements
+  d'une inversion des clés des `unlocks` (lèverait la limite des crédits
+  chiffrés — phase dédiée) ; valoriser au démurrage côté handlers
+  (`admin_seize`/`admin_reverse` somment le nominal : sous `closed_loop`, la
+  saisie d'un actif à démurrage déjà décoté est REFUSÉE au consensus — rien
+  n'est créé —, comme un transfert du même actif ; le serveur n'a pas de
+  résolveur de taux public).
+
+### Fixed (phase A8 — le bridge interne détruisait des fonds)
+
+- **fix(bridge)**: `BridgeEngine` signait ses blocs avec le `network_id`
+  déclaré du ledger (`eden-net` pour un ledger créé par `/admin/ledgers/create`),
+  alors que l'adapter de chaque ledger valide contre le `network_id` du nœud : le
+  `BridgeMint` vers un tel ledger était refusé. Il signe désormais avec la meta
+  de l'adapter visé (`NetDagAdapter::wire_meta`, nouvelle méthode, `None` par
+  défaut pour les adapters de test — fail-closed).
+- **fix(consensus,bridge)**: le `BridgeLock` dépensait les UTXOs sélectionnés en
+  entier et ne créait rien : l'excédent sur `amount` était détruit. Nouveau
+  champ `PlainPayload::BridgeLock.change` (omis s'il est vide : les blocs
+  antérieurs gardent leur id), créé par le delta UTXO (et par la reconstruction
+  `bootstrap_utxos`). `validate_bridge_lock` (sur les inputs résolus) : actif du
+  transfert ; rendu destiné au propriétaire des inputs (identité unique), sans
+  verrou ni condition de dépense ; et, sous `closed_loop` ou dès qu'il y a un
+  rendu, inputs déverrouillés (`check_input_time_locks`) et simples (ni MultiSig
+  ni HashLock), puis la conservation canonique `check_conservation` entre les
+  inputs et `change + amount` — valeur EFFECTIVE d'un actif à démurrage (le rendu
+  n'est pas une décote remise à neuf), égalité stricte pour un token, frais
+  natif brûlé autorisé. Un bloc antérieur hors `closed_loop` garde l'ancienne
+  règle (`Σ inputs ≥ amount`) pour se rejouer à l'identique. Le traqueur d'UTXOs
+  du wallet (`pms-wallet`) crédite le rendu.
+- **fix(bridge)**: la sélection de coins ne prend que des UTXOs LIBRES (ni
+  time-lock en cours, ni condition autre que la clé) : un UTXO en vesting n'est
+  plus « libéré » par un bridge.
+- **fix(bridge)**: un `BridgeMint` refusé après le lock laissait les fonds sans
+  recours. `execute_transfer` renvoie un résultat typé
+  (`TransferOutcome::{Minted, MintPending}`) ; le handler répond **`503` `3076
+  BridgeMintPending`** avec le `lock_block_id`, et la nouvelle route **`POST
+  /admin/bridge/retry`** (`{"from_ledger", "lock_block_id"}`, admin, gardée par
+  le read-only, le mode restreint et — pour du PMS natif — le kill-switch
+  d'émission) livre le mint relu dans le bloc du lock, une fois au plus :
+  `409/3050` si déjà livré (CF `bridge_consumed` de la destination OU index de
+  statut), `404/3040` si ce n'est pas un lock, `503/3076` si le mint est encore
+  refusé (`RetryOutcome`). Un échec d'écriture de l'index de statut APRÈS le
+  mint n'est plus présenté comme un mint en attente.
+- **fix(consensus)**: un `BridgeMint` refusé par la comptabilité native du
+  bridge sous `closed_loop` APRÈS avoir pris la claim anti-rejeu de son lock la
+  rend (`unconsume_bridge_lock`) : sinon toute relance de ce lock était refusée
+  comme rejeu jusqu'au redémarrage.
+- **fix(api,fees)**: le frais cross-ledger était crédité au pool de frais sans
+  que personne ne le paie (puis re-minté par la distribution). Il est coté avant
+  le transfert, BRÛLÉ dans le `BridgeLock` (sélection de coins de `amount +
+  fee`), puis crédité au pool du ledger SOURCE ; un bridge de token n'en paie
+  pas (un lock ne dépense qu'un actif). La réponse porte `fee`. Le kill-switch
+  d'émission illisible vaut désormais « coupé » (fail-closed).
+- **test**: `the_internal_bridge_moves_value_without_loss` (matrice, vert) —
+  main → eden 50 : 500 → 446.9999998 (50 + frais golden 3.0000002), eden reçoit
+  50 et le dépense ; rendu à un tiers, verrouillé, dans un autre actif ou
+  au-delà des inputs refusé ; un UTXO bloqué un jour n'est ni sélectionné (« have
+  415.9999998 ») ni accepté en input d'un lock brut (vu rouge avec le contrôle
+  neutralisé : accepté) ; lock brut sans mint livré par `/admin/bridge/retry`,
+  seconde relance `409/3050`. Vu rouge avant le correctif (mint refusé, solde 500
+  → 0). `bridge_full_lifecycle` attendait l'ancienne destruction (0 UTXO après un
+  bridge de 100 sur 500) : il vérifie le rendu (400, 300) et un frais de 1 au
+  niveau de l'engine (249 rendus, 200 intacts).
+  `bridge_mint_pending_names_the_lock_not_the_reason` (`3076` : id du lock
+  public, raison interne).
+- **docs**: [[bridge]] (mécanisme, rendu au consensus, retry), `api/bridge.md`,
+  `error-codes.md` (3076).
+- **non retenu** (revue `/simplify` du bridge) : porter la meta de fil sur
+  `LedgerInstance` plutôt que sur l'adapter (d'autres chemins lisent encore
+  `def.network_id` : genèse d'un ledger, `AppState::for_ledger`, routage P2P par
+  `network_id` — à aligner dans une phase dédiée) ; factoriser les dix boucles
+  « outputs gagnés » de `pms-wallet/utxo_store.rs` ; réutiliser
+  `select_utxos_dec` (il ne filtre pas les UTXOs verrouillés) ; afficher le rendu
+  et la sortie de l'émetteur dans son flux d'activité.
+
+> **Limite restante** : l'inversion ne s'applique qu'aux transactions claires
+> dont les inputs viennent de blocs clairs — sous `closed_loop`, presque jamais
+> pour un utilisateur. Le flux d'activité de l'émetteur d'un `BridgeLock`
+> n'affiche pas le rendu (le solde, lui, est juste).
+
 ---
 
 ## [0.34.0] - Unreleased — Mode restreint « boucle fermée » (protocole 2.10)

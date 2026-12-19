@@ -8,24 +8,16 @@
 //! Run : `cargo test -p pms-core --test transfer_limits_test -- --nocapture --test-threads=4`
 
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use pms_config::{ConfigUpdate, TransferLimits, load_config};
+use pms_config::TransferLimits;
 use pms_core::validations::ownership::address_identity;
-use pms_core::{ConcurrentDag, CoreAdapter};
-use pms_interface::NetDagAdapter;
-use pms_storage::rocks_store::store::{RocksMemoryConfig, RocksStore};
 use pms_storage::{PutResult, TransferLimitStorage};
-use pms_testkit::{TestCoordinator, forge_signed_wire_block_for_test, sign_tx_inputs};
-use pms_types::{Block, OutputId, PayloadEnvelope, PlainPayload, Transaction, TxInput, TxOutput};
+use pms_testkit::ConsensusEngine as Engine;
+use pms_types::{OutputId, PayloadEnvelope, PlainPayload, TxOutput};
 use pms_types::EncryptedPayload;
-use pms_utils::compute_block_id;
 use pms_wallet::{SignerBackend, Wallet};
-use pms_wire::WireMeta;
 use rust_decimal::Decimal;
-
-const COORD_SEED: [u8; 32] = [42u8; 32];
 
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
@@ -37,168 +29,6 @@ fn today() -> u64 {
 
 fn wallet(seed: u8) -> Wallet {
     Wallet::from_seed(&[seed; 32], None).unwrap()
-}
-
-struct Engine {
-    adapter: Arc<dyn NetDagAdapter>,
-    store: Arc<RocksStore>,
-    meta: WireMeta,
-    coord: TestCoordinator,
-    tip: String,
-    nonce: u64,
-}
-
-impl Engine {
-    async fn new(tag: &str) -> anyhow::Result<Self> {
-        Self::build(tag, false).await
-    }
-
-    /// Variante où la clé Coordinator est déclarée dans la policy, comme en
-    /// testnet / mainnet (en dev, aucune clé n'est configurée).
-    async fn with_declared_coordinator(tag: &str) -> anyhow::Result<Self> {
-        Self::build(tag, true).await
-    }
-
-    async fn build(tag: &str, declare_coordinator: bool) -> anyhow::Result<Self> {
-        let coord = TestCoordinator::with_seed(&COORD_SEED);
-        // SAFETY: même valeur écrite par tous les tests du fichier.
-        unsafe { std::env::set_var("PMS_TEST_ADMIN_PUBKEY", coord.wallet.encoded_public_key()) };
-        let dir = tempfile::tempdir()?;
-        let db_path = dir.path().join(format!("rocks-tl-{tag}"));
-        let store = Arc::new(
-            RocksStore::new(
-                db_path.to_string_lossy().as_ref(),
-                256,
-                "pms:test",
-                None,
-                &RocksMemoryConfig::default(),
-            )
-            .await?,
-        );
-        std::mem::forget(dir);
-        let settings = load_config()?;
-        let meta = WireMeta::from(&settings);
-        let genesis = Block::genesis(compute_block_id);
-        let tip = genesis.id.clone();
-        let dag = Arc::new(ConcurrentDag::new_with_genesis(genesis));
-        let adapter: Arc<dyn NetDagAdapter> = if declare_coordinator {
-            let mut policy = pms_core::ValidatePolicy::from_global_config();
-            policy.coordinator_public_key = Some(coord.wallet.encoded_public_key());
-            CoreAdapter::new_with_policy(dag, store.clone(), policy, 0, None)
-        } else {
-            CoreAdapter::new(dag, store.clone(), 0, None)
-        };
-        Ok(Self {
-            adapter,
-            store,
-            meta,
-            coord,
-            tip,
-            nonce: 0,
-        })
-    }
-
-    fn wire(&mut self, payload: PayloadEnvelope) -> pms_wire::WireBlock {
-        self.nonce += 1;
-        forge_signed_wire_block_for_test(
-            vec![self.tip.clone()],
-            &self.meta,
-            &self.coord.wallet,
-            self.nonce,
-            Some(payload),
-        )
-    }
-
-    async fn persist(&mut self, payload: PlainPayload) -> anyhow::Result<(PutResult, String)> {
-        let wb = self.wire(PayloadEnvelope::Plain(payload));
-        let r = self.adapter.persist_block(&wb).await?;
-        if matches!(r, PutResult::Inserted) {
-            self.tip = wb.id.clone();
-        }
-        Ok((r, wb.id))
-    }
-
-    /// Mint (profil `open`, sans voie) de `amounts` vers `to`, un output chacun.
-    async fn mint(&mut self, to: &str, amounts: &[&str]) -> anyhow::Result<Vec<OutputId>> {
-        let (r, id) = self
-            .persist(PlainPayload::Mint {
-                outputs: amounts
-                    .iter()
-                    .map(|a| TxOutput::new(to.to_string(), a.to_string(), None))
-                    .collect(),
-                claim: None,
-            })
-            .await?;
-        anyhow::ensure!(matches!(r, PutResult::Inserted), "mint: {r:?}");
-        Ok((0..amounts.len() as u32)
-            .map(|index| OutputId {
-                txid: id.clone(),
-                index,
-            })
-            .collect())
-    }
-
-    async fn set_limits(&mut self, limits: TransferLimits) -> anyhow::Result<PutResult> {
-        Ok(self
-            .persist(PlainPayload::ConfigUpdate(ConfigUpdate::SetTransferLimits { limits }))
-            .await?
-            .0)
-    }
-
-    async fn chain_day(&mut self, day: u64) -> anyhow::Result<PutResult> {
-        Ok(self.persist(PlainPayload::ChainDay { day }).await?.0)
-    }
-
-    /// `from` dépense `input` (valeur `input_amount`) : `amount` à `to`, 1 de
-    /// frais brûlé, le reste rendu à `from`.
-    fn transfer(
-        &self,
-        from: &Wallet,
-        input: &OutputId,
-        input_amount: &str,
-        to: &str,
-        amount: &str,
-    ) -> Transaction {
-        let change = d(input_amount) - d(amount) - Decimal::ONE;
-        let mut outputs = vec![TxOutput::new(to.to_string(), amount.to_string(), None)];
-        if change > Decimal::ZERO {
-            outputs.push(TxOutput::new(from.get_address("8e"), change.to_string(), None));
-        }
-        let tx = Transaction {
-            inputs: vec![TxInput { out: input.clone() }],
-            outputs,
-            fee: "1".to_string(),
-            unlocks: vec![],
-        };
-        sign_tx_inputs(from, &tx, &self.meta.network_id)
-    }
-
-    async fn send(
-        &mut self,
-        from: &Wallet,
-        input: &OutputId,
-        input_amount: &str,
-        to: &str,
-        amount: &str,
-    ) -> anyhow::Result<(PutResult, String)> {
-        let tx = self.transfer(from, input, input_amount, to, amount);
-        self.persist(PlainPayload::TxUtxo(tx)).await
-    }
-
-    async fn balance(&self, addr: &str) -> Decimal {
-        self.adapter.balance_by_address(addr).await
-    }
-
-    /// Attend que l'écriture de fond ait rendu `check` vrai dans RocksDB.
-    async fn wait_store(&self, label: &str, check: impl Fn(&RocksStore) -> bool) {
-        for _ in 0..100 {
-            if check(&self.store) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("RocksDB never reflected: {label}");
-    }
 }
 
 fn rejected_for(r: &PutResult, needle: &str) -> bool {
@@ -213,7 +43,7 @@ async fn per_transfer_cap_is_enforced_at_consensus() -> anyhow::Result<()> {
     let mut e = Engine::new("cap").await?;
     let alice = wallet(1);
     let (alice_a, bob_a) = (alice.get_address("8e"), wallet(2).get_address("8e"));
-    let utxos = e.mint(&alice_a, &["1000", "1000"]).await?;
+    let utxos = e.mint_outputs(&alice_a, &["1000", "1000"]).await?;
     let r = e
         .set_limits(TransferLimits {
             max_native_per_transfer: Some("100".into()),
@@ -261,7 +91,7 @@ async fn daily_count_follows_the_chain_day() -> anyhow::Result<()> {
     let mut e = Engine::new("daily").await?;
     let alice = wallet(3);
     let (alice_a, bob_a) = (alice.get_address("8e"), wallet(4).get_address("8e"));
-    let utxos = e.mint(&alice_a, &["10", "10", "10", "10"]).await?;
+    let utxos = e.mint_outputs(&alice_a, &["10", "10", "10", "10"]).await?;
     let yesterday = today() - 1;
     assert!(matches!(e.chain_day(yesterday).await?, PutResult::Inserted));
     let r = e
@@ -323,7 +153,7 @@ async fn new_address_cooldown_uses_the_first_credit_day() -> anyhow::Result<()> 
         carol.get_address("8e"),
         wallet(7).get_address("8e"),
     );
-    let dave_utxos = e.mint(&dave_a, &["50", "50"]).await?;
+    let dave_utxos = e.mint_outputs(&dave_a, &["50", "50"]).await?;
     let yesterday = today() - 1;
     assert!(matches!(e.chain_day(yesterday).await?, PutResult::Inserted));
     let r = e
@@ -335,7 +165,7 @@ async fn new_address_cooldown_uses_the_first_credit_day() -> anyhow::Result<()> 
     assert!(matches!(r, PutResult::Inserted), "{r:?}");
 
     // carol est créditée pour la première fois aujourd'hui (jour du DAG = hier).
-    let carol_utxos = e.mint(&carol_a, &["20"]).await?;
+    let carol_utxos = e.mint_outputs(&carol_a, &["20"]).await?;
     let (dave_sends, _) = e.send(&dave, &dave_utxos[0], "50", &erin_a, "10").await?;
     let (carol_sends, _) = e.send(&carol, &carol_utxos[0], "20", &erin_a, "5").await?;
     println!("dave (held funds before the cooldown) → {dave_sends:?}");
@@ -379,8 +209,8 @@ async fn dust_cannot_restart_an_established_holders_cooldown() -> anyhow::Result
         mallory.get_address("8e"),
         wallet(19).get_address("8e"),
     );
-    let frank_utxos = e.mint(&frank_a, &["100"]).await?;
-    let mallory_utxos = e.mint(&mallory_a, &["100"]).await?;
+    let frank_utxos = e.mint_outputs(&frank_a, &["100"]).await?;
+    let mallory_utxos = e.mint_outputs(&mallory_a, &["100"]).await?;
     assert!(matches!(e.chain_day(today()).await?, PutResult::Inserted));
     let r = e
         .set_limits(TransferLimits {
@@ -410,9 +240,9 @@ async fn exempt_addresses_are_outside_the_regime() -> anyhow::Result<()> {
         treasury.get_address("8e"),
         wallet(10).get_address("8e"),
     );
-    let a = e.mint(&alice_a, &["500"]).await?;
-    let t = e.mint(&treasury_a, &["500"]).await?;
-    let c = e.mint(&e.coord.wallet.get_address("8e"), &["500"]).await?;
+    let a = e.mint_outputs(&alice_a, &["500"]).await?;
+    let t = e.mint_outputs(&treasury_a, &["500"]).await?;
+    let c = e.mint_outputs(&e.coord.wallet.get_address("8e"), &["500"]).await?;
     let r = e
         .set_limits(TransferLimits {
             max_native_per_transfer: Some("100".into()),
@@ -444,7 +274,7 @@ async fn encrypted_transfers_are_limited_from_their_delta() -> anyhow::Result<()
     let mut e = Engine::new("enc").await?;
     let alice = wallet(11);
     let (alice_a, bob_a) = (alice.get_address("8e"), wallet(12).get_address("8e"));
-    let utxos = e.mint(&alice_a, &["1000"]).await?;
+    let utxos = e.mint_outputs(&alice_a, &["1000"]).await?;
     let r = e
         .set_limits(TransferLimits {
             max_native_per_transfer: Some("100".into()),
@@ -484,7 +314,7 @@ async fn concurrent_transfers_cannot_exceed_the_daily_count() -> anyhow::Result<
     let mut e = Engine::new("race").await?;
     let alice = wallet(13);
     let (alice_a, bob_a) = (alice.get_address("8e"), wallet(14).get_address("8e"));
-    let utxos = e.mint(&alice_a, &["10"; 8]).await?;
+    let utxos = e.mint_outputs(&alice_a, &["10"; 8]).await?;
     assert!(matches!(e.chain_day(today()).await?, PutResult::Inserted));
     let r = e
         .set_limits(TransferLimits {
@@ -532,7 +362,7 @@ async fn no_limits_means_no_state() -> anyhow::Result<()> {
     let mut e = Engine::new("none").await?;
     let alice = wallet(15);
     let (alice_a, bob_a) = (alice.get_address("8e"), wallet(16).get_address("8e"));
-    let utxos = e.mint(&alice_a, &["1000000"]).await?;
+    let utxos = e.mint_outputs(&alice_a, &["1000000"]).await?;
     let (r, _) = e.send(&alice, &utxos[0], "1000000", &bob_a, "999999").await?;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let alice_id = address_identity(&alice_a);

@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
-use pms_ledger::LedgerManager;
+use pms_ledger::{LedgerInstance, LedgerManager};
 use pms_storage::PutResult;
 use pms_types_payload::{PayloadEnvelope, PlainPayload};
-use pms_types_transaction::{TxInput, TxOutput};
+use pms_types_transaction::{SpendCondition, TxInput, TxOutput};
 use pms_utils::{check_pow_leading_zero_bits, compute_block_id};
 use pms_wallet::utils::signing_wire::canonical_wireblock_message;
 use pms_wallet::{SignerBackend, Wallet};
@@ -151,15 +151,20 @@ impl BridgeEngine {
         self.bridge_store.get_bridge_mint_for_lock(lock_block_id)
     }
 
-    /// Exécute un transfert cross-ledger complet :
-    /// 1. Vérifie le bridge link actif
-    /// 2. Sélection de coins sur le ledger source
-    /// 3. Crée BridgeLock sur source (consomme UTXOs)
-    /// 4. Crée BridgeMint sur dest (crée UTXOs)
-    /// 5. Marque le lock comme consommé (anti-replay)
-    /// Exécute un transfert cross-ledger : forge un `BridgeLock` qui DÉTRUIT des
-    /// UTXOs de `req.from_address` sur le ledger source, puis un `BridgeMint` sur
-    /// la destination.
+    /// Exécute un transfert cross-ledger : un `BridgeLock` sur la source, puis
+    /// le `BridgeMint` correspondant sur la destination.
+    ///
+    /// - La sélection de coins prend les UTXOs LIBRES de `req.from_address`
+    ///   dans l'actif du transfert (ni time-lock en cours, ni condition de
+    ///   dépense autre que la clé du propriétaire : le bridge ne doit pas les
+    ///   rendre libres), les plus gros d'abord, jusqu'à `amount + fee` ;
+    ///   l'excédent revient à l'émetteur comme rendu de monnaie (`change` du
+    ///   `BridgeLock`). `fee` est brûlé dans le lock : PMS natif seulement (un
+    ///   lock ne dépense qu'un actif), `0` pour un token.
+    /// - Si le `BridgeMint` est refusé, le lock reste persisté : le résultat est
+    ///   [`TransferOutcome::MintPending`], et [`Self::retry_mint`] livre le mint
+    ///   plus tard, une fois au plus (anti-rejeu de la destination). Les fonds
+    ///   ne sont jamais perdus.
     ///
     /// **`authorized` est OBLIGATOIRE** : le `BridgeLock` consomme les fonds de
     /// `from_address` sans `unlocks` (le bloc n'est signé que par le
@@ -175,15 +180,17 @@ impl BridgeEngine {
         &self,
         req: &BridgeTransferRequest,
         authorized: bool,
-    ) -> Result<BridgeTransferResponse> {
+        fee: Decimal,
+    ) -> Result<TransferOutcome> {
         if !authorized {
             bail!(
                 "bridge transfer not authorized: caller must be admin OR prove control of from_address '{}'",
                 req.from_address
             );
         }
-
-        // 1) Vérifier que le bridge link est actif
+        if fee < Decimal::ZERO || (fee > Decimal::ZERO && req.asset_id.is_some()) {
+            bail!("bridge fee must be zero or positive, and native PMS only");
+        }
         if !self
             .bridge_store
             .is_bridge_enabled(&req.from_ledger, &req.to_ledger)?
@@ -194,8 +201,6 @@ impl BridgeEngine {
                 req.to_ledger
             );
         }
-
-        // 2) Récupérer les instances des deux ledgers
         let source = self
             .ledger_mgr
             .get(&req.from_ledger)
@@ -210,167 +215,254 @@ impl BridgeEngine {
         if amount_dec <= Decimal::ZERO {
             bail!("amount must be positive");
         }
+        let needed = amount_dec
+            .checked_add(fee)
+            .ok_or_else(|| anyhow::anyhow!("amount + fee overflows"))?;
 
-        // 3) Coin selection sur le ledger source
-        let all_utxos = source.adapter.utxos_by_address(&req.from_address).await;
-        let filtered: Vec<_> = all_utxos
+        // Coin selection : UTXOs libres, les plus gros d'abord.
+        let now = now_ms().max(0) as u64;
+        let mut free: Vec<_> = source
+            .adapter
+            .utxos_by_address(&req.from_address)
+            .await
             .into_iter()
-            .filter(|(_, tx_out)| tx_out.asset_id == req.asset_id)
+            .filter(|(_, o)| o.asset_id == req.asset_id)
+            .filter(|(_, o)| o.locked_until.is_none_or(|until| until <= now))
+            .filter(|(_, o)| matches!(o.spend_condition, None | Some(SpendCondition::PubKey)))
+            .filter_map(|(id, o)| Decimal::from_str(&o.amount).ok().map(|amt| (id, amt)))
             .collect();
-
-        if filtered.is_empty() {
+        if free.is_empty() {
             bail!(
-                "no UTXOs found for address '{}' on ledger '{}'",
+                "no spendable UTXOs for address '{}' on ledger '{}'",
                 req.from_address,
                 req.from_ledger
             );
         }
-
-        // Parse amounts and sort largest-first
-        let mut utxo_list: Vec<_> = filtered
-            .into_iter()
-            .filter_map(|(out_id, tx_out)| {
-                Decimal::from_str(&tx_out.amount)
-                    .ok()
-                    .map(|amt| (out_id, tx_out, amt))
-            })
-            .collect();
-        utxo_list.sort_by(|a, b| b.2.cmp(&a.2));
-
-        let mut selected = Vec::new();
+        free.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut inputs = Vec::new();
         let mut selected_sum = Decimal::ZERO;
-        for (out_id, tx_out, amt) in utxo_list {
-            if selected_sum >= amount_dec {
+        for (out_id, amt) in free {
+            if selected_sum >= needed {
                 break;
             }
             selected_sum += amt;
-            selected.push((out_id, tx_out));
+            inputs.push(TxInput { out: out_id });
         }
-
-        if selected_sum < amount_dec {
+        if selected_sum < needed {
             bail!(
-                "insufficient balance: need {}, have {} on ledger '{}'",
+                "insufficient balance: need {needed} (amount {} + fee {fee}), have {selected_sum} on ledger '{}'",
                 req.amount,
-                selected_sum,
                 req.from_ledger
             );
         }
+        let rest = selected_sum - needed;
+        let change = if rest > Decimal::ZERO {
+            vec![TxOutput::new(
+                req.from_address.clone(),
+                rest.normalize().to_string(),
+                req.asset_id.clone(),
+            )]
+        } else {
+            vec![]
+        };
 
-        // Build TxInputs
-        let inputs: Vec<TxInput> = selected
-            .iter()
-            .map(|(out_id, _)| TxInput {
-                out: out_id.clone(),
-            })
-            .collect();
-
-        // 4) Construire et persister le BridgeLock sur le ledger source
-        let lock_payload = PayloadEnvelope::Plain(PlainPayload::BridgeLock {
-            inputs: inputs.clone(),
+        let locked = LockedTransfer {
             amount: req.amount.clone(),
             asset_id: req.asset_id.clone(),
             dest_ledger_id: req.to_ledger.clone(),
             dest_address: req.to_address.clone(),
+        };
+        let lock_payload = PayloadEnvelope::Plain(PlainPayload::BridgeLock {
+            inputs,
+            amount: locked.amount.clone(),
+            asset_id: locked.asset_id.clone(),
+            dest_ledger_id: locked.dest_ledger_id.clone(),
+            dest_address: locked.dest_address.clone(),
+            change,
         });
-
-        let lock_wb = self
-            .build_and_sign_block(
-                &source.adapter,
-                &source.def.network_id,
-                source.def.protocol_version,
-                lock_payload,
-            )
-            .await?;
-
+        let lock_wb = self.build_and_sign_block(&source.adapter, lock_payload).await?;
         let lock_block_id = lock_wb.id.clone();
-
         match source.adapter.persist_block(&lock_wb).await? {
             PutResult::Inserted => {}
             PutResult::AlreadyExists => bail!("BridgeLock block already exists (race condition)"),
             PutResult::Rejected(r) => bail!("BridgeLock rejected: {}", r),
         }
-
         tracing::info!(
             lock_block_id = %lock_block_id,
             from = %req.from_ledger,
             to = %req.to_ledger,
             amount = %req.amount,
+            %fee,
             "BridgeLock persisted"
         );
 
-        // 5) Anti-replay : AUCUN pré-check ici — il est redondant et était mort
-        // (execute_transfer forge un lock_block_id FRAIS à chaque appel, donc
-        // jamais "déjà consommé"). L'anti-replay AUTORITATIF est enforced au
-        // niveau persist du BridgeMint (claim atomique RAM + CF `bridge_consumed`
-        // du store destination), et la réconciliation montant/asset/destinataire/
-        // ledger l'est aussi — un mint rejoué/mal formé est rejeté par
-        // `persist_block` ci-dessous (audit rang 3, B3). Le marqueur
-        // `bridge_consumed` du `BridgeStore` (store `main`) n'est plus qu'un
-        // INDEX DE STATUT lock→mint pour `transfer_status` (étape 7).
+        // L'anti-rejeu AUTORITATIF est au persist du BridgeMint (claim
+        // atomique RAM + CF `bridge_consumed` de la destination), comme la
+        // réconciliation montant/asset/destinataire avec le lock.
+        match self.mint_for_lock(&req.from_ledger, &lock_block_id, &locked, &dest).await {
+            Ok(mint_block_id) => Ok(TransferOutcome::Minted(locked.response(
+                &req.from_ledger,
+                lock_block_id,
+                mint_block_id,
+                fee,
+            ))),
+            Err(e) => {
+                tracing::error!(
+                    target = "pms_bridge",
+                    lock_block_id = %lock_block_id,
+                    "BridgeMint failed after the lock was persisted (funds locked, mint pending): {e:#}"
+                );
+                Ok(TransferOutcome::MintPending {
+                    lock_block_id,
+                    reason: format!("{e:#}"),
+                })
+            }
+        }
+    }
 
-        // 6) Construire et persister le BridgeMint sur le ledger destination
-        let mint_outputs = vec![TxOutput::new(
-            req.to_address.clone(),
-            req.amount.clone(),
-            req.asset_id.clone(),
-        )];
+    /// Livre le `BridgeMint` d'un `BridgeLock` déjà persisté sur
+    /// `from_ledger` dont le mint a échoué ([`TransferOutcome::MintPending`]).
+    /// Tout est relu dans le bloc du lock (destination, destinataire, montant,
+    /// actif) : rien ne peut être livré ailleurs ni en plus. Le lien de bridge
+    /// n'est pas re-vérifié : un transfert verrouillé est dû même si le lien a
+    /// été désactivé depuis.
+    ///
+    /// `native_mint_allowed` : le kill-switch d'émission de la gouvernance ; un
+    /// lock de PMS natif n'est pas livré quand il est coupé.
+    pub async fn retry_mint(
+        &self,
+        from_ledger: &str,
+        lock_block_id: &str,
+        native_mint_allowed: bool,
+    ) -> Result<RetryOutcome> {
+        let Some(lock) = self.read_lock(from_ledger, lock_block_id).await? else {
+            return Ok(RetryOutcome::NotALock);
+        };
+        if lock.asset_id.is_none() && !native_mint_allowed {
+            return Ok(RetryOutcome::NativeMintDisabled);
+        }
+        let dest = self
+            .ledger_mgr
+            .get(&lock.dest_ledger_id)
+            .ok_or_else(|| anyhow::anyhow!("dest ledger '{}' not found", lock.dest_ledger_id))?;
+        // Déjà livré ? Réponse explicite plutôt que le refus du mint en double.
+        // Deux sources : le CF `bridge_consumed` de la destination (anti-rejeu
+        // du persist) et l'index de statut (seul témoin d'un mint antérieur à
+        // ce CF).
+        if pms_storage::DagStorage::is_bridge_lock_consumed(dest.store.as_ref(), lock_block_id).await?
+            || self.bridge_store.get_bridge_mint_for_lock(lock_block_id)?.is_some()
+        {
+            return Ok(RetryOutcome::AlreadyMinted);
+        }
+        Ok(match self.mint_for_lock(from_ledger, lock_block_id, &lock, &dest).await {
+            Ok(mint_block_id) => RetryOutcome::Minted(lock.response(
+                from_ledger,
+                lock_block_id.to_string(),
+                mint_block_id,
+                Decimal::ZERO,
+            )),
+            Err(e) => RetryOutcome::MintPending {
+                reason: format!("{e:#}"),
+            },
+        })
+    }
 
+    /// Le `BridgeLock` `lock_block_id` de `from_ledger`, relu dans son bloc ;
+    /// `None` si le bloc n'existe pas ou n'est pas un `BridgeLock`.
+    async fn read_lock(
+        &self,
+        from_ledger: &str,
+        lock_block_id: &str,
+    ) -> Result<Option<LockedTransfer>> {
+        let source = self
+            .ledger_mgr
+            .get(from_ledger)
+            .ok_or_else(|| anyhow::anyhow!("source ledger '{from_ledger}' not found"))?;
+        let Some(wb) = source.adapter.get_block(lock_block_id).await? else {
+            return Ok(None);
+        };
+        Ok(match wb
+            .payload_json
+            .as_deref()
+            .map(serde_json::from_str::<PayloadEnvelope>)
+            .transpose()?
+        {
+            Some(PayloadEnvelope::Plain(PlainPayload::BridgeLock {
+                amount,
+                asset_id,
+                dest_ledger_id,
+                dest_address,
+                ..
+            })) => Some(LockedTransfer {
+                amount,
+                asset_id,
+                dest_ledger_id,
+                dest_address,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Forge et persiste sur `dest` le `BridgeMint` du lock `lock_block_id`
+    /// (de contenu `lock`), puis l'inscrit à l'index de statut. La destination
+    /// réconcilie le mint avec le lock réel (montant, actif, destinataire) et
+    /// refuse un second mint du même lock. Renvoie l'id du mint ; `Err` si le
+    /// mint n'est PAS inscrit au DAG.
+    async fn mint_for_lock(
+        &self,
+        from_ledger: &str,
+        lock_block_id: &str,
+        lock: &LockedTransfer,
+        dest: &LedgerInstance,
+    ) -> Result<String> {
         let mint_payload = PayloadEnvelope::Plain(PlainPayload::BridgeMint {
-            outputs: mint_outputs,
-            lock_block_id: lock_block_id.clone(),
-            source_ledger_id: req.from_ledger.clone(),
+            outputs: vec![TxOutput::new(
+                lock.dest_address.clone(),
+                lock.amount.clone(),
+                lock.asset_id.clone(),
+            )],
+            lock_block_id: lock_block_id.to_string(),
+            source_ledger_id: from_ledger.to_string(),
         });
-
-        let mint_wb = self
-            .build_and_sign_block(
-                &dest.adapter,
-                &dest.def.network_id,
-                dest.def.protocol_version,
-                mint_payload,
-            )
-            .await?;
-
+        let mint_wb = self.build_and_sign_block(&dest.adapter, mint_payload).await?;
         let mint_block_id = mint_wb.id.clone();
-
         match dest.adapter.persist_block(&mint_wb).await? {
             PutResult::Inserted => {}
-            PutResult::AlreadyExists => {
-                bail!("BridgeMint block already exists (race condition)")
-            }
+            PutResult::AlreadyExists => bail!("BridgeMint block already exists (race condition)"),
             PutResult::Rejected(r) => bail!("BridgeMint rejected: {}", r),
         }
-
         tracing::info!(
             mint_block_id = %mint_block_id,
             lock_block_id = %lock_block_id,
             "BridgeMint persisted"
         );
-
-        // 7) Index de statut (NON autoritaire) : enregistrer quel BridgeMint a
-        // consommé ce lock, pour `transfer_status`. L'anti-replay autoritaire est
-        // au persist (cf. étape 5). `lock_block_id` étant frais, ce put ne peut
-        // pas échouer sur "déjà consommé".
-        self.bridge_store
-            .mark_bridge_lock_consumed(&lock_block_id, &mint_block_id)?;
-
-        Ok(BridgeTransferResponse {
-            lock_block_id,
-            mint_block_id,
-            from_ledger: req.from_ledger.clone(),
-            to_ledger: req.to_ledger.clone(),
-            amount: req.amount.clone(),
-            asset_id: req.asset_id.clone(),
-        })
+        // Index de statut (NON autoritaire) : le mint est fait, un échec ici ne
+        // doit pas le faire passer pour en attente.
+        if let Err(e) = self.bridge_store.mark_bridge_lock_consumed(lock_block_id, &mint_block_id) {
+            tracing::error!(
+                target = "pms_bridge",
+                lock_block_id = %lock_block_id,
+                mint_block_id = %mint_block_id,
+                "bridge status index not updated after the mint: {e:#}"
+            );
+        }
+        Ok(mint_block_id)
     }
 
     /// Construit un WireBlock signé par le coordinator wallet, prêt à être persisté.
+    ///
+    /// Le `network_id` / `protocol_version` sont ceux qu'attend l'adapter du
+    /// ledger visé ([`pms_interface::NetDagAdapter::wire_meta`]), pas ceux de
+    /// la définition du ledger : un ledger créé avec son propre `network_id`
+    /// valide ses blocs contre le `network_id` du nœud.
     async fn build_and_sign_block(
         &self,
         adapter: &Arc<dyn pms_interface::NetDagAdapter>,
-        network_id: &str,
-        protocol_version: u32,
         payload: PayloadEnvelope,
     ) -> Result<WireBlock> {
+        let meta = adapter
+            .wire_meta()
+            .ok_or_else(|| anyhow::anyhow!("ledger adapter exposes no wire meta"))?;
         // Single-writer mode: 1 parent
         let mut parents = adapter.top_tips(1).await?;
         if parents.is_empty() {
@@ -401,8 +493,8 @@ impl BridgeEngine {
             parents,
             payload_json,
             nonce,
-            network_id: network_id.to_string(),
-            protocol_version: protocol_version as u16,
+            network_id: meta.network_id,
+            protocol_version: meta.protocol_version as u16,
             signer_pk_hex: self.node_wallet.encoded_public_key(),
             signature_hex: String::new(),
             metadata: None,
@@ -420,4 +512,65 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Ce qu'un `BridgeLock` doit livrer sur sa destination.
+struct LockedTransfer {
+    amount: String,
+    asset_id: Option<String>,
+    dest_ledger_id: String,
+    dest_address: String,
+}
+
+impl LockedTransfer {
+    fn response(
+        &self,
+        from_ledger: &str,
+        lock_block_id: String,
+        mint_block_id: String,
+        fee: Decimal,
+    ) -> BridgeTransferResponse {
+        BridgeTransferResponse {
+            lock_block_id,
+            mint_block_id,
+            from_ledger: from_ledger.to_string(),
+            to_ledger: self.dest_ledger_id.clone(),
+            amount: self.amount.clone(),
+            asset_id: self.asset_id.clone(),
+            fee: fee.normalize().to_string(),
+        }
+    }
+}
+
+/// Issue d'un [`BridgeEngine::execute_transfer`] dont le lock a été persisté.
+#[derive(Debug, Clone)]
+pub enum TransferOutcome {
+    /// Lock et mint inscrits.
+    Minted(BridgeTransferResponse),
+    /// Le lock est inscrit, son mint a été refusé : les fonds sont verrouillés,
+    /// pas perdus ; [`BridgeEngine::retry_mint`] le livre.
+    MintPending {
+        /// Le lock persisté sur le ledger source.
+        lock_block_id: String,
+        /// Pourquoi le mint a été refusé (détail interne).
+        reason: String,
+    },
+}
+
+/// Issue d'un [`BridgeEngine::retry_mint`].
+#[derive(Debug, Clone)]
+pub enum RetryOutcome {
+    /// Le mint vient d'être inscrit.
+    Minted(BridgeTransferResponse),
+    /// Ce lock a déjà été livré : rien n'est forgé.
+    AlreadyMinted,
+    /// Aucun `BridgeLock` de cet id sur ce ledger.
+    NotALock,
+    /// Lock de PMS natif alors que le kill-switch d'émission est coupé.
+    NativeMintDisabled,
+    /// Le mint est encore refusé (détail interne).
+    MintPending {
+        /// Pourquoi.
+        reason: String,
+    },
 }

@@ -594,6 +594,7 @@ fn bridge_lock_payload_serialization() {
         asset_id: None,
         dest_ledger_id: "nft".into(),
         dest_address: "8e1dest_addr".into(),
+        change: vec![],
     });
 
     let json = serde_json::to_string(&payload).unwrap();

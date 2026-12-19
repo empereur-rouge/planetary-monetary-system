@@ -94,13 +94,16 @@ pub fn utxo_sufficient_funds(dag: &Dag, tx: &Transaction) -> Result<(), Validati
 /// l'ordre des inputs, en rejetant :
 /// - les doublons internes (même outpoint référencé deux fois) ;
 /// - les inputs absents de l'UTXO set (déjà dépensés ou inexistants).
-async fn fetch_input_outputs(
+///
+/// Partagé par les transactions et les payloads qui dépensent des UTXOs sans
+/// `Transaction` (saisie, inversion, `BridgeLock`).
+pub(crate) async fn fetch_spent_outputs(
     utxos: &crate::utxo::ShardedUtxoSet,
-    tx: &Transaction,
+    inputs: &[TxInput],
 ) -> Result<Vec<TxOutput>, ValidationError> {
     let mut seen = HashSet::new();
-    let mut fetched = Vec::with_capacity(tx.inputs.len());
-    for inp in &tx.inputs {
+    let mut fetched = Vec::with_capacity(inputs.len());
+    for inp in inputs {
         let key = (inp.out.txid.clone(), inp.out.index);
         if !seen.insert(key) {
             return Err(ValidationError::DoubleSpend);
@@ -182,6 +185,23 @@ pub fn check_asset_conservation_with_demurrage(
     demurrage_rates: &HashMap<String, u32>,
     now_ms: u64,
 ) -> Result<(), ValidationError> {
+    check_conservation(input_outputs, &tx.outputs, demurrage_rates, now_ms, true)
+}
+
+/// Cœur de [`check_asset_conservation_with_demurrage`] sur des listes nues.
+///
+/// `native_may_burn` : `true` pour une transaction (le frais natif est brûlé
+/// à la source, `out ≤ in`) ; `false` pour un payload de conformité qui
+/// DÉPLACE des fonds (saisie, inversion : `out = in` en PMS natif aussi).
+/// Les actifs à démurrage restent `out ≤ in` (valeur effective) et les tokens
+/// custom à l'égalité stricte dans les deux cas.
+pub(crate) fn check_conservation(
+    input_outputs: &[TxOutput],
+    outputs: &[TxOutput],
+    demurrage_rates: &HashMap<String, u32>,
+    now_ms: u64,
+    native_may_burn: bool,
+) -> Result<(), ValidationError> {
     // Grouper les inputs par asset_id — valeur effective pour les assets à
     // demurrage, nominale sinon.
     let mut inputs_by_asset: HashMap<Option<String>, Decimal> = HashMap::new();
@@ -206,7 +226,7 @@ pub fn check_asset_conservation_with_demurrage(
 
     // Grouper les outputs par asset_id
     let mut outputs_by_asset: HashMap<Option<String>, Decimal> = HashMap::new();
-    for o in &tx.outputs {
+    for o in outputs {
         let amount = amount_parse_pos_dec(&o.amount)?;
         let e = outputs_by_asset
             .entry(o.asset_id.clone())
@@ -235,7 +255,7 @@ pub fn check_asset_conservation_with_demurrage(
         //  - token custom sans demurrage : égalité stricte (M-7) — le gas se
         //    paie en PMS, jamais dans le token.
         //  Dans TOUS les cas `out > in` reste interdit (création d'asset).
-        let violated = if has_demurrage || asset_id.is_none() {
+        let violated = if has_demurrage || (asset_id.is_none() && native_may_burn) {
             out_sum > *in_sum
         } else {
             *in_sum != out_sum
@@ -284,7 +304,7 @@ pub async fn validate_transaction_async(
     utxos: &crate::utxo::ShardedUtxoSet,
     tx: &Transaction,
 ) -> Result<(), ValidationError> {
-    let input_outputs = fetch_input_outputs(utxos, tx).await?;
+    let input_outputs = fetch_spent_outputs(utxos, &tx.inputs).await?;
     check_asset_conservation(tx, &input_outputs)
 }
 
@@ -353,7 +373,7 @@ pub async fn validate_transaction_full(
 
     // 5+6+7. Existence des inputs, puis autorisation (C-1 généralisé :
     // PubKey/MultiSig/HashLock), time-lock et conservation.
-    let input_outputs = fetch_input_outputs(utxos, tx).await?;
+    let input_outputs = fetch_spent_outputs(utxos, &tx.inputs).await?;
 
     check_spend_authorization(&tx.unlocks, &input_outputs)?;
 
@@ -364,57 +384,91 @@ pub async fn validate_transaction_full(
     Ok(input_outputs)
 }
 
-/// Validation ASYNC des inputs d'un BridgeLock.
-/// Vérifie :
-/// 1. Pas de doublons internes.
-/// 2. Tous les inputs existent dans l'UTXO set.
-/// 3. sum(inputs) >= amount demandé (pour le même asset_id).
-pub async fn validate_bridge_lock_async(
-    utxos: &crate::utxo::ShardedUtxoSet,
-    inputs: &[TxInput],
+/// Validation d'un `BridgeLock` sur ses inputs déjà résolus (`spent`, dans
+/// l'ordre des inputs — cf. [`fetch_spent_outputs`]) :
+/// 1. tous les inputs sont dans l'actif du transfert ;
+/// 2. rendu de monnaie (`change`) : dans l'actif du transfert, sans verrou ni
+///    condition de dépense autre que la clé du propriétaire, aux montants
+///    positifs, destiné au propriétaire des inputs — qui doivent alors tous
+///    avoir la même identité d'adresse (formes hex et bech32m confondues) ;
+/// 3. mode `strict` (le ledger est `closed_loop`, ou le bloc porte un
+///    `change`) : inputs déverrouillés (`check_input_time_locks`) et simples
+///    (sans MultiSig / HashLock : le bridge les rendrait libres de l'autre
+///    côté ou en rendu), puis la conservation canonique
+///    ([`check_conservation`]) entre les inputs et `change + amount` — valeur
+///    EFFECTIVE pour un actif à démurrage, égalité stricte pour un token,
+///    frais natif brûlé autorisé ;
+/// 4. sinon (bloc antérieur, hors `closed_loop`) : `Σ inputs ≥ amount`,
+///    la règle d'avant, pour que l'historique se rejoue à l'identique.
+pub fn validate_bridge_lock(
+    spent: &[TxOutput],
     amount: &str,
     asset_id: &Option<String>,
+    change: &[TxOutput],
+    demurrage_rates: &HashMap<String, u32>,
+    now_ms: u64,
+    strict: bool,
 ) -> Result<(), ValidationError> {
-    use crate::validations::amount::amount_parse_pos_dec;
+    use crate::validations::ownership::address_identity;
+    use pms_types::SpendCondition;
+    let plain = |o: &TxOutput| matches!(o.spend_condition, None | Some(SpendCondition::PubKey));
 
-    // 1. Doublons internes
-    let mut seen = HashSet::new();
-    for inp in inputs {
-        let key = (inp.out.txid.clone(), inp.out.index);
-        if !seen.insert(key) {
-            return Err(ValidationError::DoubleSpend);
+    for out in spent {
+        if &out.asset_id != asset_id {
+            return Err(ValidationError::AssetBalanceMismatch {
+                asset_id: asset_id.clone(),
+                inputs: format!("{:?}", out.asset_id),
+                outputs: format!("{:?}", asset_id),
+            });
+        }
+    }
+    if !change.is_empty() {
+        let owner = spent.first().map(|o| address_identity(&o.address));
+        if spent.iter().any(|o| Some(address_identity(&o.address)) != owner) {
+            return Err(ValidationError::Other(
+                "BridgeLock with change: inputs must share one owner",
+            ));
+        }
+        for c in change {
+            if &c.asset_id != asset_id {
+                return Err(ValidationError::AssetBalanceMismatch {
+                    asset_id: asset_id.clone(),
+                    inputs: format!("{:?}", asset_id),
+                    outputs: format!("{:?}", c.asset_id),
+                });
+            }
+            if Some(address_identity(&c.address)) != owner {
+                return Err(ValidationError::Other(
+                    "BridgeLock change must return to the owner of the inputs",
+                ));
+            }
+            if c.locked_until.is_some() || !plain(c) {
+                return Err(ValidationError::Other(
+                    "BridgeLock change must be a plain, unlocked output",
+                ));
+            }
         }
     }
 
-    // 2. Somme des inputs (par asset)
+    if strict {
+        check_input_time_locks(spent, now_ms)?;
+        if !spent.iter().all(plain) {
+            return Err(ValidationError::Other(
+                "BridgeLock inputs must be plain single-key UTXOs",
+            ));
+        }
+        let mut outputs = change.to_vec();
+        outputs.push(TxOutput::new("bridge:destination".to_string(), amount.to_string(), asset_id.clone()));
+        return check_conservation(spent, &outputs, demurrage_rates, now_ms, true);
+    }
+
     let mut in_sum = Decimal::ZERO;
-    for inp in inputs {
-        let output_opt = utxos.get(&inp.out).await;
-        match output_opt {
-            Some(out) => {
-                // Vérifier que l'asset_id correspond
-                if &out.asset_id != asset_id {
-                    return Err(ValidationError::AssetBalanceMismatch {
-                        asset_id: asset_id.clone(),
-                        inputs: format!("{:?}", out.asset_id),
-                        outputs: format!("{:?}", asset_id),
-                    });
-                }
-                in_sum = checked_sum(in_sum, amount_parse_pos_dec(&out.amount)?)?;
-            }
-            None => {
-                tracing::warn!("BridgeLock input missing: {:?}", inp.out);
-                return Err(ValidationError::MissingInput);
-            }
-        }
+    for out in spent {
+        in_sum = checked_sum(in_sum, amount_parse_pos_dec(&out.amount)?)?;
     }
-
-    // 3. sum(inputs) >= amount
-    let required = amount_parse_pos_dec(amount)?;
-    if in_sum < required {
+    if in_sum < amount_parse_pos_dec(amount)? {
         return Err(ValidationError::InsufficientFunds);
     }
-
     Ok(())
 }
 
@@ -467,7 +521,7 @@ pub async fn validate_token_burn_async(
     validate_output_conditions(&tx.outputs)?;
 
     // 5. Existence des inputs, autorisation de dépense (C-1), time-lock (2.1).
-    let input_outputs = fetch_input_outputs(utxos, tx).await?;
+    let input_outputs = fetch_spent_outputs(utxos, &tx.inputs).await?;
     check_spend_authorization(&tx.unlocks, &input_outputs)?;
     check_input_time_locks(&input_outputs, now_ms)?;
 

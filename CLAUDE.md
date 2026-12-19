@@ -162,7 +162,7 @@ docker inspect pms-engine-testnet --format='RestartCount: {{.RestartCount}} | OO
 
 - Pattern de référence : `spawn_fee_distributor_task` et `spawn_inflation_mint_task` dans `crates/pms-server/src/api/tasks.rs`.
 
-**CRITICAL: toute nouvelle background task doit AUSSI être spawnée dans `crates/pms-server/tests/dag_sandbox.rs`.** La sandbox ne passe pas par `serve_api()` : elle construit son `AppState` et spawne son jeu de tâches **à la main**. Une tâche ajoutée dans `serve.rs` mais pas dans la sandbox compile, se déploie… et n'est **jamais testée** — aucune erreur, aucun test rouge, juste un comportement absent. Même classe de piège que les sites de field-init d'`AppState`. Cas réel (v0.33.0, protocole 2.9) : `spawn_sponsor_settlement_task` absente de la sandbox → le test de règlement échouait sur un timeout, sans que rien n'indique que la tâche n'avait simplement pas démarré. Les deux sites à patcher : `boot_sandbox` et `boot_sandbox_cluster`.
+**CRITICAL: toute nouvelle background task doit AUSSI être spawnée dans la sandbox de test (`crates/pms-server/tests/sandbox/mod.rs`, et le mode cluster de `dag_sandbox.rs`).** La sandbox ne passe pas par `serve_api()` : elle construit son `AppState` et spawne son jeu de tâches **à la main**. Une tâche ajoutée dans `serve.rs` mais pas dans la sandbox compile, se déploie… et n'est **jamais testée** — aucune erreur, aucun test rouge, juste un comportement absent. Même classe de piège que les sites de field-init d'`AppState`. Cas réel (v0.33.0, protocole 2.9) : `spawn_sponsor_settlement_task` absente de la sandbox → le test de règlement échouait sur un timeout, sans que rien n'indique que la tâche n'avait simplement pas démarré. Les deux sites à patcher : `boot_sandbox_with` (`tests/sandbox/mod.rs`) et `boot_one_engine` / `boot_sandbox_cluster` (`tests/dag_sandbox.rs`).
 - Tasks qui ne produisent PAS de blocs (metrics sampler, activity retention, consolidation diagnostic) n'ont pas besoin du check.
 
 ### Bug historique : Prometheus tué par `upgrade-testnet.sh` (v0.7.6→v0.7.10, 2026-04-27)
@@ -326,7 +326,7 @@ Le mega-commit final est acceptable seulement pour les changements vraiment indi
 
 ### DAG Sandbox — Tests d'intégration production-like
 
-Le fichier `crates/pms-server/tests/dag_sandbox.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, ContractListener, fee distribution) pour les tests d'intégration. C'est le lab de référence pour valider les fonctionnalités end-to-end.
+Le module `crates/pms-server/tests/sandbox/mod.rs` fournit un **moteur PMS complet en in-process** (LedgerManager, EventBus, ContractListener, fee distribution, garde du profil de lancement) pour les tests d'intégration ; un fichier de test l'inclut par `mod sandbox;` (`dag_sandbox.rs`, `closed_loop_profile.rs`). C'est le lab de référence pour valider les fonctionnalités end-to-end. `boot_sandbox_with(SandboxOptions)` démarre une variante (section `[launch]` remplacée, P2P, trésorerie = wallet de l'opérateur) ; tous les tests d'un même binaire doivent utiliser les mêmes options (`PMS_CONFIG` est une variable de processus).
 
 **Commande d'exécution :**
 ```bash
@@ -513,7 +513,7 @@ Sites attendus aujourd'hui :
 - `crates/pms-server/src/api/serve.rs` (production)
 - `bin/src/main.rs` (internal API path)
 - `crates/pms-testkit/src/app.rs` (3 helpers de test)
-- `crates/pms-server/tests/dag_sandbox.rs` (2 sites — single + cluster)
+- `crates/pms-server/tests/sandbox/mod.rs` (`boot_sandbox_with`) et `crates/pms-server/tests/dag_sandbox.rs` (`boot_one_engine`, mode cluster)
 - `crates/pms-server/tests/{automated_distribution_test,local_bench,history_separation_test}.rs`
 
 Le compilateur attrape via `cargo check --workspace --tests`, mais **`bin/main.rs` ne tombe que via `cargo build --bin bin`** (cf. règle pre-deploy dans `## VPS Testnet`). Inclure le patch des N sites dans le **même commit** que l'ajout du champ — laisser un seul site cassé bloquera le commit suivant.

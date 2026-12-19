@@ -3,7 +3,6 @@
 use super::state::AppState;
 use crate::read_only::ReadOnlyReason;
 use pms_storage::{DagStorage, GovernanceStorage};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Intervalle de scan de la tâche d'auto-enact de gouvernance (spec §6). Les

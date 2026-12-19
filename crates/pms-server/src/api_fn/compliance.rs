@@ -351,6 +351,64 @@ pub async fn admin_seize(
 
 // ── POST /admin/compliance/reverse ───────────────────────────────────────
 
+/// Remboursements d'une inversion, nets de ce que la transaction d'origine a
+/// brûlé (0.35.0 A8).
+///
+/// `refunds` : ce que chaque émetteur d'origine avait engagé, par
+/// `(adresse, actif)`. `returned` : les outputs d'origine, que l'inversion
+/// reprend. Le consensus exige `Σ outputs = Σ inputs` par actif, donc le total
+/// rendu par actif est celui de `returned` ; l'écart (les frais brûlés) est
+/// retranché aux remboursements de cet actif, du plus gros au plus petit
+/// (égalité : ordre des adresses), pour un résultat déterministe. Un
+/// remboursement ramené à zéro disparaît.
+///
+/// `Err` si un actif repris n'a aucun émetteur d'origine, ou si l'on
+/// reprendrait plus que ce qui avait été engagé (transaction d'origine qui
+/// créait de la valeur — le consensus l'aurait refusée).
+fn refunds_net_of_burn(
+    refunds: std::collections::BTreeMap<(String, Option<String>), Decimal>,
+    returned: &[TxOutput],
+) -> Result<std::collections::BTreeMap<(String, Option<String>), Decimal>, String> {
+    use std::collections::BTreeMap;
+    let mut back: BTreeMap<Option<String>, Decimal> = BTreeMap::new();
+    for out in returned {
+        let v = Decimal::from_str_exact(&out.amount)
+            .map_err(|_| format!("reversed output has an invalid amount: {:?}", out.amount))?;
+        *back.entry(out.asset_id.clone()).or_default() += v;
+    }
+    // Émetteurs d'origine, groupés par actif.
+    let mut by_asset: BTreeMap<Option<String>, Vec<(String, Decimal)>> = BTreeMap::new();
+    for ((addr, asset), v) in refunds {
+        by_asset.entry(asset).or_default().push((addr, v));
+    }
+    let mut net = BTreeMap::new();
+    for (asset, total_back) in back {
+        let name = asset.as_deref().unwrap_or("PMS").to_string();
+        let mut senders = by_asset.remove(&asset).unwrap_or_default();
+        let total_in: Decimal = senders.iter().map(|(_, v)| *v).sum();
+        if total_in.is_zero() {
+            return Err(format!("no original sender of {name} to refund"));
+        }
+        if total_back > total_in {
+            return Err(format!(
+                "the reversed transaction paid out more {name} ({total_back}) than it spent ({total_in})"
+            ));
+        }
+        // Le brûlé est retranché du plus gros remboursement d'abord.
+        senders.sort_by(|(a1, v1), (a2, v2)| v2.cmp(v1).then_with(|| a1.cmp(a2)));
+        let mut burned = total_in - total_back;
+        for (addr, v) in senders {
+            let cut = burned.min(v);
+            burned -= cut;
+            if v > cut {
+                net.insert((addr, asset.clone()), v - cut);
+            }
+        }
+    }
+    // Un actif engagé mais jamais repris (entièrement brûlé) n'est pas rendu.
+    Ok(net)
+}
+
 pub async fn admin_reverse(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -427,24 +485,10 @@ pub async fn admin_reverse(
         })
         .collect();
 
-    // outputs = recreate UTXOs for the original senders
-    // We need to find the original input addresses by looking up the spent UTXOs
-    let mut refund_amounts: std::collections::HashMap<(String, Option<String>), Decimal> =
-        std::collections::HashMap::new();
-    for inp in &original_tx.inputs {
-        // The original inputs were spent, so we can't look them up in the UTXO set.
-        // We need to reconstruct from the original tx outputs amounts.
-        // For simplicity: look up the original UTXO value from the store's utxo_spent CF.
-        // If not available, fall back to the tx metadata.
-        // The UTXO was at inp.out, and should still be in utxo_spent with the block that spent it.
-        // Actually, the address info might not be easily available. Let's use a simpler approach:
-        // the total of original outputs minus fee = total of original inputs.
-        // We refund to a single address from the original inputs if we can resolve it.
-    }
-
-    // Alternative approach: compute the reverse outputs directly from the original tx inputs.
-    // Since the original inputs are already spent, we look them up in the store.
-    let mut reverse_outputs: Vec<TxOutput> = Vec::new();
+    // outputs = recreate UTXOs for the original senders, from the blocks that
+    // created the original inputs (plain payloads only).
+    let mut refund_amounts: std::collections::BTreeMap<(String, Option<String>), Decimal> =
+        std::collections::BTreeMap::new();
     for inp in &original_tx.inputs {
         // Try to find the original UTXO value from the store
         // The utxo_spent CF stores block_id as value, not the UTXO data.
@@ -505,8 +549,11 @@ pub async fn admin_reverse(
                 }
             }
             None => {
+                // Le créateur de l'input n'est pas un payload clair (crédit
+                // chiffré, p. ex. `send-simple`) : l'émetteur d'origine n'est
+                // pas lisible ici, l'inversion ne peut pas le rembourser.
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::UNPROCESSABLE_ENTITY,
                     Json(json!({
                         "error": format!("cannot resolve original output {}#{}", inp.out.txid, inp.out.index),
                     })),
@@ -515,13 +562,22 @@ pub async fn admin_reverse(
         }
     }
 
-    for ((address, asset_id), amount) in &refund_amounts {
-        reverse_outputs.push(TxOutput::new(
-            address.clone(),
-            amount.to_string(),
-            asset_id.clone(),
-        ));
-    }
+    // 0.35.0 A8 — conservation : le consensus exige Σ outputs = Σ inputs par
+    // actif. Ce qui est rendu est ce que l'inversion reprend (les outputs de la
+    // transaction d'origine) ; les frais qu'elle a brûlés ont quitté la supply
+    // et ne reviennent pas.
+    let refund_amounts = match refunds_net_of_burn(refund_amounts, &original_tx.outputs) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e })));
+        }
+    };
+    let reverse_outputs: Vec<TxOutput> = refund_amounts
+        .iter()
+        .map(|((address, asset_id), amount)| {
+            TxOutput::new(address.clone(), amount.to_string(), asset_id.clone())
+        })
+        .collect();
 
     let payload = PayloadEnvelope::Plain(PlainPayload::Reverse {
         original_block_id: req.block_id.clone(),
@@ -778,5 +834,62 @@ mod compliance_lock_tests {
             "compliance_lock must serialise sections — observing > 1 concurrent \
              freeze means the M6 race is open again"
         );
+    }
+}
+
+#[cfg(test)]
+mod reverse_refund_tests {
+    //! `refunds_net_of_burn` : ce qu'une inversion rend, golden values.
+    use super::refunds_net_of_burn;
+    use pms_types::TxOutput;
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).unwrap()
+    }
+
+    fn out(addr: &str, amount: &str, asset: Option<&str>) -> TxOutput {
+        TxOutput::new(addr.to_string(), amount.to_string(), asset.map(String::from))
+    }
+
+    /// dave a engagé 50, payé 10 à erin, gardé 39, brûlé 1 : l'inversion
+    /// reprend 49 et rend 49 à dave.
+    #[test]
+    fn the_burned_fee_is_not_refunded() {
+        let refunds = BTreeMap::from([(("dave".to_string(), None), d("50"))]);
+        let r = refunds_net_of_burn(refunds, &[out("erin", "10", None), out("dave", "39", None)]).unwrap();
+        println!("refunds = {r:?}");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[&("dave".to_string(), None)], d("49"));
+    }
+
+    /// Deux émetteurs : l'écart est pris au plus gros. Un token sans frais
+    /// est rendu en entier.
+    #[test]
+    fn the_burn_comes_off_the_largest_refund_per_asset() {
+        let refunds = BTreeMap::from([
+            (("a".to_string(), None), d("30")),
+            (("b".to_string(), None), d("70")),
+            (("a".to_string(), Some("gold".to_string())), d("5")),
+        ]);
+        let returned = [out("x", "97", None), out("x", "5", Some("gold"))];
+        let r = refunds_net_of_burn(refunds, &returned).unwrap();
+        println!("refunds = {r:?}");
+        assert_eq!(r[&("a".to_string(), None)], d("30"));
+        assert_eq!(r[&("b".to_string(), None)], d("67"));
+        assert_eq!(r[&("a".to_string(), Some("gold".to_string()))], d("5"));
+    }
+
+    /// Reprendre plus que ce qui avait été engagé est refusé, et un actif
+    /// repris sans émetteur aussi.
+    #[test]
+    fn value_creation_is_refused() {
+        let refunds = BTreeMap::from([(("a".to_string(), None), d("10"))]);
+        let over = refunds_net_of_burn(refunds.clone(), &[out("x", "11", None)]);
+        let orphan = refunds_net_of_burn(refunds, &[out("x", "1", Some("gold"))]);
+        println!("over = {over:?} ; orphan = {orphan:?}");
+        assert!(over.is_err_and(|e| e.contains("paid out more PMS (11) than it spent (10)")));
+        assert!(orphan.is_err_and(|e| e.contains("no original sender of gold")));
     }
 }
