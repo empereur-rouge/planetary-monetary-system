@@ -1,0 +1,232 @@
+# Règlement des gains de jeu (B1) — note de conception
+
+> Statut : conception validée par le propriétaire le 2026-12-19 (choix :
+> service séparé `global-pms/edenite-pms`, mint direct sous budget, budget fixe
+> par jour, ancien chemin supprimé, PostgreSQL). Implémentation sur
+> `feature/game-settlement` (moteur) et dans le dépôt `edenite-pms` (jeu).
+
+## 1. Objectif
+
+**Le moteur ne contient aucune règle de jeu.** Changer une règle des cubes
+(attributs, rareté, formule de gain, bonus) se fait dans le service de jeu et ne
+rebuild ni ne redémarre jamais le moteur. Le moteur ne garantit que des bornes
+gouvernées : qui peut payer, combien par jour, combien par joueur, jamais deux
+fois le même lot.
+
+Principe (`global-pms-plan.md`) : **le service propose, le DAG dispose.**
+
+## 2. Ce qui existe aujourd'hui, et pourquoi ça ne va pas
+
+Relevé du 2026-12-19 :
+
+- Le jeu vit dans le simulateur (`tools/simulator/src/game.rs`) : il crée le
+  ledger `eden`, le token `edenite` (EDN, **sans `max_supply`**) et le contrat
+  `edenite-cube-burn` (`OnNftBurn{cube}` → `AccumulateRefund{edenite,
+  AttributeFormula}`), avec le token admin.
+- Le gain d'un burn est calculé par le contrat du moteur, déclenché **par les
+  routes HTTP de burn seulement** (un burn reçu par le P2P ou `/submit/block` ne
+  paie rien), accumulé dans `FeePool.burn_refunds` **en RAM** (perdu au
+  redémarrage), puis minté par la distribution des frais avec le claim
+  `FeeRecycle` — **sans aucun budget** : rien ne borne l'EDN créé.
+- Les cubes et les gains attendus du simulateur ne vivent qu'en RAM : un
+  redémarrage du simulateur les oublie.
+
+## 3. Vue d'ensemble
+
+```
+joueur / simulateur ──HTTP──► edenite-pms (Axum + PostgreSQL)
+                               │  règles des cubes, gains en attente,
+                               │  lots de règlement signés (clé de service)
+                               ▼
+                      dag-pms (moteur)
+                        /l/eden/v1/game/settle/prepare  → message à signer
+                        /l/eden/v1/game/settle          → bloc GameSettle
+                        consensus : clé enregistrée, budget du jour,
+                        plafonds, anti-rejeu, interrupteur game_settlement
+```
+
+## 4. Côté moteur : des primitives génériques
+
+Rien ici ne connaît les cubes : un « jeu » est une clé de service autorisée à
+créer un actif custom sous un budget.
+
+### 4.1 Politique gouvernée
+
+`RuntimeConfig.game_settlement: BTreeMap<asset_id, GamePolicy>` (par ledger) :
+
+| Champ | Rôle |
+|---|---|
+| `service_keys` | clés publiques secp256k1 autorisées à signer des lots pour cet actif |
+| `daily_budget` | EDN créables au total par jour du DAG |
+| `max_per_output` | plafond d'un paiement |
+| `max_outputs_per_batch` | plafond de paiements par lot (le payload reste sous 64 Kio) |
+| `max_per_wallet_per_day` | plafond reçu par une identité d'adresse par jour du DAG |
+
+Changée par `ConfigUpdate::SetGamePolicy { asset_id, policy: Option<GamePolicy> }`,
+palier **Policy** :
+
+- **instantané** (resserrage) : retirer une clé, baisser un budget ou un
+  plafond, supprimer la politique ;
+- **15 jours** (desserrage) : créer la politique, ajouter une clé, monter un
+  budget ou un plafond.
+
+L'interrupteur `Feature::GameSettlement` (déjà défini, jamais appliqué) doit
+être allumé (15 jours de préavis) pour qu'un lot soit accepté. Sous
+`closed_loop`, il est autorisé.
+
+### 4.2 Le payload `GameSettle`
+
+```rust
+PlainPayload::GameSettle {
+    asset_id: String,            // actif custom enregistré (jamais le PMS natif)
+    batch_id: String,            // ≤ 64 caractères, choisi par le service
+    day: u64,                    // jour du DAG du lot
+    outputs: Vec<TxOutput>,      // paiements (actif = asset_id, sans verrou ni condition)
+    service_pubkey_hex: String,
+    service_signature_b64: String,
+}
+```
+
+Message signé (`game_settle_signing_message`) : SHA-256 d'un JSON canonique
+`{domain: "pms-game-settle-v1", network_id, ledger_id, asset_id, batch_id, day,
+outputs}` — le ledger y figure pour qu'un lot ne vaille que sur son ledger. Même
+famille que `custodial_mint_signing_message`.
+
+Le bloc est signé par le Coordinator (single-writer) ; l'autorité du payload
+est la signature de service, vérifiée au consensus.
+
+### 4.3 Règles de consensus (`persist_block`, tous profils — payload neuf)
+
+1. `game_settlement` allumé (config illisible ⇒ refus) ;
+2. une `GamePolicy` existe pour `asset_id` ; l'actif est un token ou une classe
+   enregistré (fail-closed), jamais natif ;
+3. `service_pubkey_hex ∈ service_keys`, signature valide ;
+4. `day` = le jour du DAG courant (`ChainDay`, A6) ;
+5. `(service_pubkey, batch_id)` jamais vu (anti-rejeu durable + claim RAM
+   atomique, comme `CustodialMint`) ;
+6. `1 ≤ outputs ≤ max_outputs_per_batch`, chaque output dans `asset_id`,
+   `0 < montant ≤ max_per_output`, sans `locked_until` ni condition ;
+7. aucun destinataire gelé ;
+8. pour chaque identité : reçu du jour + ce lot ≤ `max_per_wallet_per_day` ;
+9. créé du jour + Σ outputs ≤ `daily_budget` ;
+10. `max_supply` de l'actif respecté.
+
+Les vérifications 5, 8, 9, 10 se font sous un verrou par actif tenu jusqu'à
+l'application du delta, comme les mints custodiaux. Le budget non dépensé n'est
+pas reporté.
+
+Classification : `GameSettle` n'est pas un transfert (`is_transfer` : émission),
+`value_reach` = `WithinLedger`. Activité : `game_reward` pour chaque
+destinataire.
+
+### 4.4 Stockage
+
+Nouveau CF `game_settlement` (**CURRENT_VER 18 → 19**, migration additive) :
+
+| Clé | Valeur |
+|---|---|
+| `b‖service_pk‖batch_id` | id du bloc (permanent : anti-rejeu) |
+| `e‖day‖asset_id` | total créé ce jour |
+| `w‖day‖asset_id‖identité` | total reçu ce jour par l'identité |
+
+Écrit dans le `WriteBatch` du bloc. Un `ChainDay` purge les jours révolus des
+espaces `e` et `w`. La tâche `spawn_chain_day_task` forge aussi le jour sur un
+ledger dès qu'une `GamePolicy` y est active.
+
+### 4.5 Routes (API key, scope limité à `/v1/game`)
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| POST | `/l/{ledger}/v1/game/settle/prepare` | `{asset_id, batch_id, outputs}` → `{day, message}` à signer |
+| POST | `/l/{ledger}/v1/game/settle` | lot signé → `201 {block_id}` |
+| GET | `/l/{ledger}/v1/game/budget?asset_id=` | `{day, daily_budget, emitted, remaining}` |
+
+Codes stables : `3074` interrupteur éteint, `3050` lot déjà réglé, `1050` clé
+non enregistrée, `4001` signature, `5041` budget du jour épuisé, `5042`
+plafond d'un joueur, `2xxx` lot mal formé.
+
+### 4.6 Ce qui disparaît
+
+- `ContractAction::AccumulateRefund`, `FeePoolRefundSink`,
+  `FeePool.burn_refunds` et le mint des remboursements dans la distribution des
+  frais. La distribution ne recycle plus que des frais.
+- **Exception nécessaire** : des blocs `ContractRegister` déjà dans le DAG du
+  testnet portent `AccumulateRefund`. Pour que l'historique reste lisible (et se
+  rejoue), un variant **en lecture seule** est conservé dans le type, refusé à
+  l'enregistrement et ignoré à l'évaluation. Le contrat `edenite-cube-burn` du
+  testnet doit être désactivé avant l'upgrade.
+
+### 4.7 Hors de B1, noté
+
+Métriques `pms_tx_total` / `pms_balance_updates_total` et correctifs de la tâche
+de consolidation (read-only, Coordinator, scan borné) : livrés dans la même
+branche, phase B1e.
+
+## 5. Côté jeu : `global-pms/edenite-pms`
+
+Service Rust (Axum + Tokio), PostgreSQL via SQLx, dépôt git séparé. Il ne
+dépend du moteur que par HTTP (aucune dépendance de code vers `dag-pms`).
+
+### 5.1 Ce qu'il possède
+
+- Les règles des cubes, déplacées de `game.rs` : tirage des attributs (plages),
+  raretés, ids de token, clés d'attributs obfusquées, formule de gain et
+  diviseur. **Changer une règle = redéployer ce service seul.**
+- Les données : cubes émis (propriétaire, attributs, état), gains en attente,
+  lots de règlement (id, contenu, état). Plus rien n'est en RAM seulement.
+- La clé de service (secp256k1), hors git, montée comme secret.
+
+### 5.2 API de jeu
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| POST | `/v1/players/{addr}/cubes` | mint de cubes pour un joueur |
+| POST | `/v1/players/{addr}/burns` | burn de cubes → gains en attente |
+| GET | `/v1/players/{addr}` | cubes, gains en attente, gains réglés |
+| GET | `/healthz`, `/metrics` | santé, métriques |
+
+Le burn passe par le moteur (`burn-batch-simple`, le joueur restant custodial
+comme aujourd'hui) ; le gain n'est enregistré qu'après le succès du burn.
+
+### 5.3 Règlement
+
+Un worker regroupe les gains en attente en lots (respect de
+`max_outputs_per_batch` et des plafonds lus sur `/v1/game/budget`), fige le lot
+en base **avant** de l'envoyer (id stable), puis `prepare` → signature →
+`settle`. Discrimination état / transitoire (règle du `CLAUDE.md`) :
+
+- `201` ou `3050` (déjà réglé) → lot réglé ;
+- `5041` / `5042` → le lot attend le jour suivant ;
+- `4xx` d'état (clé, politique) → alerte, lot en échec ;
+- réseau / `5xx` → réessai du **même** lot.
+
+### 5.4 Amorçage
+
+Une commande `edenite-pms bootstrap` (une fois, avec le token admin de
+l'opérateur) : crée le ledger `eden` et le token `edenite` (avec `max_supply`),
+le contrat de frais de transfert, et propose la `GamePolicy`. Le service en
+fonctionnement n'a **pas** le token admin.
+
+Les cubes sont des NFT du ledger `eden` ; leur mint par le service sans token
+admin passe par l'émetteur autorisé du ledger (clé propriétaire du ledger) —
+à confirmer pendant l'implémentation, sinon une route d'émission dédiée.
+
+## 6. Le simulateur
+
+Il redevient un générateur de charge : ses agents jouent par l'API
+d'`edenite-pms` (mint, burn) et envoient leurs EDN par le moteur comme
+aujourd'hui. Il n'enregistre plus de contrat et n'a plus besoin du token admin
+pour le jeu.
+
+## 7. Phases
+
+| Phase | Contenu | Dépôt |
+|---|---|---|
+| B1a | cette note | dag-pms |
+| B1b | politique, `GameSettle`, CF, routes, `ChainDay`, codes, tests | dag-pms |
+| B1c | suppression de l'ancien chemin (`AccumulateRefund` en lecture seule) | dag-pms |
+| B1d | service `edenite-pms` (règles, Postgres, API, worker, bootstrap, tests) | edenite-pms |
+| B1e | simulateur rebranché, déploiement, métriques, consolidation, docs | dag-pms |
+
+Versions (dag-pms, cible **0.36.0**) : DAG_VERSION MINOR (nouvelle règle,
+nouveau payload), CURRENT_VER 19, API_VERSION +1.

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.36.0] - Unreleased — Règlement des gains de jeu (B1) et sortie du jeu hors du moteur
+
+> Cible de merge `0.36.0`, branche `feature/game-settlement`. Objectif : le
+> moteur ne contient plus aucune règle de jeu ; le jeu des cubes devient le
+> service séparé `global-pms/edenite-pms`, qui règle les EDN par lots signés
+> sous un budget gouverné. Note de conception : `docs/GAME_SETTLEMENT.md`.
+
+### Added (phase B1a — conception)
+
+- **docs**: `docs/GAME_SETTLEMENT.md` — choix du propriétaire (service séparé
+  Axum + PostgreSQL, mint direct sous budget fixe par jour du DAG, ancien chemin
+  `AccumulateRefund` supprimé), relevé de l'existant (EDN sans aucune borne
+  d'émission, gains en RAM déclenchés par le seul HTTP), primitives moteur
+  (`GamePolicy` gouvernée, payload `GameSettle`, règles de consensus, CF
+  `game_settlement`, routes `/v1/game/*`, codes), service de jeu (règles des
+  cubes, API, worker de règlement, amorçage), phases B1a→B1e.
+
+---
+
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`
 
 > Mergé dans `main` le 2026-12-19 avec 0.33.0 et 0.34.0 (branches empilées). Objectif : un profil de lancement
