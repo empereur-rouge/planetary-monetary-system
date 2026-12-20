@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.37.0] - Unreleased — Garde des clés : clé chaude + autorité froide (B4)
+
+### Added
+
+- **docs(key-custody)**: `docs/KEY_CUSTODY.md`, note de conception de B4. Elle
+  dresse l'inventaire des rôles de la clé Coordinator (signature de tous les
+  blocs, autorité de tous les payloads privilégiés, X25519, racine des shards)
+  et de ses copies en clair (`coordinator.key`, `node.key`, `coordinator.json`
+  avec mnémonique, `treasury-keys/`, sauvegarde locale, lecture de la clé
+  privée par `supply.rs`). Elle justifie avec les chiffres des fournisseurs
+  pourquoi un HSM par bloc est infaisable (YubiHSM 2 ≈ 14 sig/s, AWS KMS
+  1 000 req/s et ≈ 5 000 $/jour à 4 000 tx/s). Elle fixe l'architecture :
+  clé chaude bornée par le protocole et autorité froide M-of-N par ledger,
+  vérifiée au consensus pour les desserrages de gouvernance, rotations,
+  transferts de ledger, saisies et renversements, `BridgeMint` et inscriptions
+  d'accepteurs. Elle prévoit une rotation de récupération signée par la
+  nouvelle clé, la séparation des secrets dérivés sans changement d'adresse,
+  un backend PKCS#11 et un exercice de restauration. SLIP-39 et le secondaire
+  en lecture sont seulement décrits.
+
 ## [0.36.1] - 2026-12-20 — Le simulateur testnet configure à nouveau son jeu
 
 ### Fixed
