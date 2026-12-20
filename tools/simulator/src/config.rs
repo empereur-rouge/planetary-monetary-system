@@ -742,3 +742,31 @@ pub const MAX_STARTUP_ATTEMPTS: u64 = 10;
 pub const RETRY_BASE_DELAY_SECS: u64 = 30;
 /// Seconds added to delay on each successive attempt.
 pub const RETRY_INCREMENT_SECS: u64 = 15;
+
+#[cfg(test)]
+mod shipped_config_tests {
+    //! Les configs livrées configurent bien le jeu (0.36.0 B1e). Un en-tête
+    //! `[[simulation.games]]` perdu laissait les champs du jeu sous
+    //! `[simulation]`, qui les ignore : le simulateur démarrait sans aucun jeu
+    //! (vu sur le testnet le 2026-12-20).
+    use super::SimConfig;
+
+    #[test]
+    fn every_shipped_config_declares_the_game_service() {
+        for name in ["simulator.dev.toml", "simulator.docker.toml", "simulator.testnet.toml"] {
+            let path = format!("{}/{name}", env!("CARGO_MANIFEST_DIR"));
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let cfg: SimConfig = toml::from_str(&content).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let games = cfg.simulation.resolved_games();
+            println!(
+                "{name}: {} game(s) {:?}",
+                games.len(),
+                games.iter().map(|g| (&g.ledger_id, &g.service_url, &g.service_token)).collect::<Vec<_>>()
+            );
+            assert_eq!(games.len(), 1, "{name}: exactly one game");
+            assert_eq!(games[0].ledger_id, "eden", "{name}");
+            assert!(games[0].service_url.starts_with("http"), "{name}: service_url");
+            assert_eq!(games[0].service_token, "env:EDENITE_GAME_TOKEN", "{name}");
+        }
+    }
+}
