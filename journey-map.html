@@ -1587,8 +1587,8 @@
               "opportunity": "[Assumption] Operator runbook to add a node key and restart.",
               "evidence": "",
               "frontstage": "Node logs.",
-              "backstage": "Hello with wants_auth; the Coordinator checks [p2p] allowed_node_keys under closed_loop (fail-closed).",
-              "support": "pms-server P2P listener, TLS."
+              "backstage": "Before any byte or TLS handshake, Server::admit_inbound (listener.rs) applies [p2p] strict_whitelist + allowed_peer_ips (TCP and TLS since 0.38.0) and takes a max_connections slot held for the connection's life; an unlisted IP or a full listener is dropped with no message. Then Hello with wants_auth; the Coordinator checks [p2p] allowed_node_keys under closed_loop (fail-closed).",
+              "support": "pms-server P2P listener (TCP/TLS, TLS handshake bounded at 5 s), tests/p2p_limits.rs."
             },
             {
               "id": "p2p-authenticated",

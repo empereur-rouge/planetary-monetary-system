@@ -6,8 +6,9 @@
 > Base : l'audit `documentation/security/security-audit-2026-06-15.md` et
 > l'inventaire du 2026-12-20 (ci-dessous), fait sur `main` en 0.37.0.
 > Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré), B7c
-> (gel par identité, gels et mode restreint fail-closed) et B7d (plafonds de
-> taille, `Decimal` vérifié, borne des montants demandés) faits.
+> (gel par identité, gels et mode restreint fail-closed), B7d (plafonds de
+> taille, `Decimal` vérifié, borne des montants demandés) et B7e (bornes du
+> listener P2P) faits.
 
 ## 1. Objectif
 
@@ -46,7 +47,7 @@ indiscernables. MultiSig/HashLock n'ont aucun test sur le chemin chiffré.
 | F4 | `max_inputs` / `max_outputs` / `max_tx_bytes` ne sont appliqués que par le validateur hérité, retiré du chemin chaud. En production, seuls les 64 Kio du payload bornent une tx ; sur le chemin chiffré, la vérification ECDSA par input tourne avant tout plafond, sur un corps jusqu'à 1 Mio. | **ouverte** (audit E2) |
 | F5 | Arithmétique `Decimal` non vérifiée dans `pms-contracts` (`*`, `+=`, `-`) sur un montant choisi par l'utilisateur : panique, rattrapée en `500`. | **ouverte** (audit E3) |
 | F6 | `wallet_send_tx` (et `prepare_tx`) répondent en JSON ad hoc : pas de code, montants et raisons internes renvoyés tels quels (`double-spend: outpoint …`, `encrypt failed: …`). | **ouverte** (audit C2) |
-| F7 | P2P : `GetBlocks` et `GetTips{limit}` servent sans plafond ; le listener TLS ignore `strict_whitelist` ; `max_connections` n'est pas appliqué (TCP : pas de permis pris ; TLS : permis rendu dès les tâches lancées). | **ouverte** (résidus A5) |
+| F7 | P2P : `GetBlocks` et `GetTips{limit}` servent sans plafond ; le listener TLS ignore `strict_whitelist` ; `max_connections` n'est pas appliqué (TCP : pas de permis pris ; TLS : permis rendu dès les tâches lancées). | **corrigée en B7e** |
 | F8 | Signatures high-S : **refusées** par `k256` (`verify_prehashed` → `s.is_high()`), mais aucun test ne l'épingle. | à épingler |
 | — | `BridgeLock` qui détruit le rendu de monnaie | corrigée (0.35.0 A8) |
 | — | Conservation de `Seize` / `Reverse` | corrigée sous `closed_loop` (0.35.0 A8), inerte en `open` par choix (rejeu du testnet) |
@@ -109,6 +110,19 @@ message public.
 - `max_connections` est un vrai sémaphore, dont le permis est tenu pendant toute
   la vie de la connexion (TCP et TLS).
 
+**Fait en B7e.** `listener.rs` : une seule admission (`admit_inbound`) pour TCP
+et TLS, avant tout octet lu et avant la poignée de main TLS — liste blanche,
+puis créneau. La poignée de main TLS est bornée à 5 s. `peer.rs` : la tâche de
+lecture tient le créneau ; à sa fin (EOF, erreur, délai, pair renvoyé) le pair
+quitte `peers` (par son numéro de connexion, pas par l'adresse), l'écriture vide
+sa file (2 s au plus) puis s'arrête, et le créneau est rendu. Trou trouvé en
+route : la fin de lecture ne retirait pas le pair, si bien qu'un pair qui ne
+fermait que son sens d'écriture gardait son créneau et son entrée pour toujours.
+`GetBlocks` : ids dédoublonnés puis 512 au plus ; `GetTips` : 128 tips par
+ledger au plus. Le format des messages ne change pas (`protocol_version`
+inchangé). Tests : `pms-server/tests/p2p_limits.rs` (vrai `Server::run`, TCP et
+TLS à certificat auto-signé), 7 gardes dans `scripts/prove-guards-red.sh`.
+
 ### F8 — épingler le refus high-S
 
 Un test signe, retourne `s` en `n − s` et vérifie que les vérificateurs du
@@ -137,5 +151,19 @@ Chaque phase est un commit qui compile et dont les tests passent.
   montant borné, ou un plafond dans `amount_parse_pos_dec`. Elle change la
   validité au consensus (bump de `DAG_VERSION` et revue du rejeu), et reste à
   faire.
+- **Côté réception P2P** (relevé en B7e) : `Inv { ids }` et `Tips { ids }`
+  ne sont bornés que par la taille d'une ligne (10 Mio) ; chaque id coûte une
+  lecture `have_block`, et les demandes qui en sortent restent bornées par
+  `max_inflight_requests`. Sous `closed_loop`, seuls des pairs prouvés les
+  envoient. Un plafond par message est à envisager.
+- **Résidus P2P relevés en B7e, hors périmètre** :
+  - Aucun délai d'écriture : un pair prouvé qui envoie des `Ping` sans jamais
+    lire garde son créneau.
+  - `peers` est indexé par adresse : deux connexions sortantes vers la même
+    adresse se partagent une entrée. Le retrait de fin, lui, est déjà fait par
+    numéro de connexion.
+  - `MAX_CONN_PER_IP` (8) est défini mais pas appliqué.
+  - La connexion sortante réelle (`connect_to_peer`) ne consulte pas la liste
+    blanche : elle compose vers les pairs configurés par l'opérateur.
 
 À compléter en B7g.

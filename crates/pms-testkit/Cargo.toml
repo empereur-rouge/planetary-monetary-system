@@ -25,3 +25,8 @@ http = "1.4.0"
 tower = "0.5.2"
 rust_decimal = "1.39.0"
 ipnetwork = "0.20" # CIDR parsing for IP-allowlist test helpers
+# Listener P2P TLS des tests (0.38.0 B7e) : certificat auto-signé jetable,
+# client TLS de `RawPeer::connect_tls`.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }

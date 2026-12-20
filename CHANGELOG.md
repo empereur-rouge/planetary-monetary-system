@@ -154,6 +154,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Deux tests de dépassement dans `pms-contracts`.
   - `wallet_send_tx_e2e::absurd_amounts_are_refused_not_overflowed`.
   - `prove-guards-red.sh` prouve maintenant **14 gardes**.
+- **security(p2p, B7e)**: **`max_connections` est appliqué, en TCP comme en
+  TLS.** Avant, le listener TCP ne prenait aucun créneau : il regardait
+  seulement s'il en restait. Le listener TLS rendait le sien dès que les
+  tâches du pair étaient lancées, si bien que la limite ne bornait rien. Une
+  admission commune (`Server::admit_inbound`) prend maintenant le créneau avant
+  tout octet lu ou toute poignée de main TLS, et la connexion le tient jusqu'à
+  sa fin.
+- **security(p2p, B7e)**: **le listener TLS applique la liste blanche**
+  (`strict_whitelist` + `allowed_peer_ips`). Elle est vérifiée avant la
+  poignée de main TLS, comme en TCP. Aucune config livrée ne change de
+  comportement : seul `config.prod.template.toml` active la liste, et sa liste
+  vide admet tout le monde.
+- **security(p2p, B7e)**: **la poignée de main TLS d'un pair entrant est
+  bornée à 5 s** (`TLS_ACCEPT_TIMEOUT_MS`). Avant, une socket muette gardait
+  son créneau indéfiniment.
+- **fix(p2p, B7e)**: **une connexion terminée quitte la table des pairs et rend
+  son créneau.** La fin de lecture (EOF ou erreur) ne retirait pas le pair : un
+  pair qui fermait seulement son sens d'écriture gardait son entrée dans
+  `peers` et sa tâche d'écriture pour toujours. Maintenant la fin de lecture
+  retire le pair par son numéro de connexion (`PeerState::conn_id`, pas par
+  l'adresse). L'écriture vide sa file, au plus 2 s, ce qui laisse passer un
+  refus motivé, puis s'arrête.
+- **security(p2p, B7e)**: **`GetBlocks` sert au plus 512 blocs, sans doublon,
+  et `GetTips` au plus 128 tips par ledger.** Avant, un pair pouvait demander
+  des milliers d'ids, ou 600 fois le même, et recevoir autant de blocs. Le
+  format des messages ne change pas : `protocol_version` est inchangé.
+- **simplify(B7e)**:
+  - Les trois boucles d'acceptation (TLS, `listen`, `listen_ready`) partagent
+    `accept_next` et `accept_plain`.
+  - Une seule règle de liste blanche (`Server::whitelist_refuses`) sert à
+    l'admission entrante et à `dial`. La connexion sortante ne prend pas de
+    créneau entrant.
+  - Il n'y a plus qu'un seul nettoyage, dans la tâche de lecture. Elle se
+    termine aussi dès que l'écriture s'arrête (socket cassée), au lieu de
+    garder le créneau jusqu'à 60 s d'inactivité.
+  - `GetBlocks` ne copie que les ids nouveaux : au plus 512 copies, même pour
+    une ligne de 10 Mio remplie du même id.
+- **test(B7e)**: `pms-server/tests/p2p_limits.rs`, 7 tests sur le vrai
+  `Server::run`, en TCP et en TLS avec un certificat auto-signé :
+  - créneaux tenus puis rendus ;
+  - pair à demi fermé qui quitte la table ;
+  - liste blanche en TLS, avec un témoin admis ;
+  - socket muette libérée en 5 s ;
+  - `GetBlocks` (600 ids donnent 512 blocs, 600 fois la genèse en donne 1) ;
+  - `GetTips` (`limit` de 1 000 000 donne 128 tips, `limit` de 5 en donne 5).
+
+  Outils de test dans `pms-testkit` :
+  - `spawn_node_rocks_with_extras` et `NodeExtras` (TLS du listener, mode
+    single-writer) ;
+  - `self_signed_tls` (`rcgen`, dépendance de test seulement) ;
+  - `RawPeer::connect_tls` et `RawPeer::half_close`.
+
+  `prove-guards-red.sh` prouve maintenant **21 gardes**.
 - **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
   dans la copie de travail, exige que son test échoue, puis restaure le
   fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du

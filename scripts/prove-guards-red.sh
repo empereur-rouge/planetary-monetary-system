@@ -82,6 +82,16 @@ GUARDS=(
                 / Decimal::from(10_000u32);~            let fee = amount * Decimal::from(*rate_bps) / Decimal::from(10_000u32);~-p pms-contracts --lib engine::tests::an_overflowing_transfer_fee_is_an_error_not_a_panic"
   "contract-mint-checked~crates/pms-contracts/src/engine.rs~                    let Some(scaled) = burn_amount.checked_mul(Decimal::from(*rate_numerator))~                    let Some(scaled) = Some(burn_amount * Decimal::from(*rate_numerator))~-p pms-contracts --lib engine::tests::an_overflowing_token_burn_mints_nothing"
   "request-amount-bound~crates/pms-server/src/api_fn/tx_helpers/mod.rs~    if amount > rust_decimal::Decimal::from(MAX_REQUEST_AMOUNT) {~    if false {~-p pms-server --test wallet_send_tx_e2e absurd_amounts_are_refused_not_overflowed"
+  "p2p-tcp-slot-held~crates/pms-server/src/server/listener.rs~            self.run_peer(r, w, sa, true, Some(permit)).await;~            drop(permit);
+            self.run_peer(r, w, sa, true, None).await;~-p pms-server --test p2p_limits plain_tcp_slot_is_held_for_the_connection_life"
+  "p2p-peer-leaves-on-eof~crates/pms-server/src/server/peer.rs~            this.peers.remove_if(&sa, |_, p| p.conn_id == conn_id);
+            if !writer_done~            if !writer_done~-p pms-server --test p2p_limits half_closed_peer_leaves_and_gives_its_slot_back"
+  "p2p-tls-whitelist~crates/pms-server/src/server/mod.rs~        self.strict_whitelist && !self.is_peer_allowed(addr)~        false~-p pms-server --test p2p_limits tls_listener_applies_the_whitelist"
+  "p2p-tls-slot-held~crates/pms-server/src/server/listener.rs~                        this.run_peer(r, w, sa, true, Some(permit)).await;~                        drop(permit);
+                        this.run_peer(r, w, sa, true, None).await;~-p pms-server --test p2p_limits tls_slot_is_held_for_the_connection_life"
+  "p2p-tls-handshake-timeout~crates/pms-server/src/server/listener.rs~                    Duration::from_millis(TLS_ACCEPT_TIMEOUT_MS),~                    Duration::from_secs(3600),~-p pms-server --test p2p_limits tls_handshake_is_bounded_in_time"
+  "p2p-getblocks-cap~crates/pms-server/src/server/peer.rs~                            let ids = bounded_unique_ids(ids, MAX_BLOCKS_BATCH);~                            let _ = bounded_unique_ids;~-p pms-server --test p2p_limits get_blocks_is_capped_and_deduplicated"
+  "p2p-gettips-cap~crates/pms-server/src/server/peer.rs~this.all_tips(limit.min(MAX_TIPS_PER_REQUEST))~this.all_tips(limit)~-p pms-server --test p2p_limits get_tips_is_capped"
 )
 
 BACKUP=""

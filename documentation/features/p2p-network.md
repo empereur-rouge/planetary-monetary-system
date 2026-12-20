@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, networking]
 created: 2025-12-28
-updated: 2026-12-17
-version: v0.35.0
+updated: 2026-12-20
+version: v0.38.0
 ---
 
 # P2P Network (Reseau Pair-a-Pair)
@@ -56,6 +56,29 @@ Le systeme P2P de DAG-PMS implemente un protocole de gossip pour la diffusion et
   TCP : clé hors liste, usurpation de clé, raccourci `HelloAck`, socket muette,
   nœud honnête avec preuve mutuelle, liste vide + profil `open` inchangé).
 
+### Admission et bornes d'une connexion (0.38.0 B7e)
+
+- **Admission commune TCP et TLS** (`Server::admit_inbound`, `listener.rs`) :
+  avant tout octet lu et avant la poignée de main TLS, la liste blanche
+  (`strict_whitelist` + `allowed_peer_ips`, une liste vide admet tout le monde),
+  puis un créneau de `max_connections`. Jusqu'à 0.37.0, le listener TLS ignorait
+  la liste blanche, le TCP ne prenait aucun créneau et le TLS rendait le sien
+  dès les tâches lancées.
+- **Le créneau est tenu toute la vie de la connexion** (`Server::run_peer`) : la
+  tâche de lecture le garde ; à sa fin (EOF, erreur, délai, pair renvoyé) le pair
+  quitte `peers` par son numéro de connexion (`PeerState::conn_id`), l'écriture
+  vide sa file (`WRITER_DRAIN_TIMEOUT_MS`, 2 s) puis s'arrête, et le créneau est
+  rendu. Un pair qui ne ferme que son sens d'écriture ne garde plus rien.
+- **Poignée de main TLS bornée** à `TLS_ACCEPT_TIMEOUT_MS` (5 s).
+- **Demandes bornées** : `GetBlocks` dédoublonne ses ids et en sert au plus
+  `MAX_BLOCKS_BATCH` (512) ; `GetTips { limit }` sert au plus
+  `MAX_TIPS_PER_REQUEST` (128) tips par ledger.
+- Les connexions sortantes (`connect` / `dial`, `connect_to_peer`) ne prennent
+  pas de créneau entrant.
+- Tests : `crates/pms-server/tests/p2p_limits.rs` (7 tests, vrai `Server::run`,
+  TCP et TLS à certificat auto-signé), gardes prouvées par
+  `scripts/prove-guards-red.sh`.
+
 ## Architecture
 
 ```
@@ -92,8 +115,8 @@ Le systeme P2P de DAG-PMS implemente un protocole de gossip pour la diffusion et
 | `known_peers` | `String` | `""` | Liste de pairs a connecter au demarrage (comma-separated) |
 | `bind_addr` | `Option<String>` | `None` | Adresse d'ecoute P2P (ex: `"0.0.0.0:8050"`) |
 | `allowed_peer_ips` | `Vec<String>` | `[]` | IPs autorisees pour les connexions P2P entrantes |
-| `strict_whitelist` | `bool` | `false` | Si `true`, rejette toute connexion entrante hors `allowed_peer_ips` |
-| `max_connections` | `usize` | `256` | Max connexions P2P entrantes concurrentes (v0.5.9) |
+| `strict_whitelist` | `bool` | `false` | Si `true`, rejette toute connexion entrante hors `allowed_peer_ips` (TCP et TLS depuis 0.38.0 ; liste vide = tout le monde) |
+| `max_connections` | `usize` | `256` | Max connexions P2P entrantes concurrentes (v0.5.9 ; appliqué en TCP et TLS depuis 0.38.0) |
 | `per_peer_queue_cap` | `usize` | `2 000` | Capacite de la file d'envoi par pair (v0.5.9) |
 | `max_orphans` | `usize` | `2 000` | Max blocs orphelins en RAM (v0.5.9) |
 | `max_inflight_requests` | `usize` | `10 000` | Max requetes GetBlock en vol (v0.5.9) |
@@ -248,10 +271,11 @@ pub struct WireMeta {
 | `Server::new()` | Construit le serveur P2P avec adapter, config reseau, wallet, et config P2P. Lance le `spawn_broadcast_worker`. |
 | `Server::api_only()` | Construit un serveur sans listener P2P (pour les routes per-ledger en multi-ledger). |
 | `Server::run()` | Point d'entree principal : lance l'API HTTP, le listener P2P (TLS ou TCP), la maintenance RocksDB, et les taches de sync en arriere-plan. |
-| `Server::listen()` | Listener TCP clair. Boucle `accept()` + `handle_new_peer()`. |
-| `Server::listen_tls()` | Listener TLS. Utilise `TlsAcceptor` (rustls). |
-| `Server::handle_new_peer()` | Verifie la whitelist, split le stream, delegue a `handle_new_peer_from_io()`. |
-| `Server::handle_new_peer_from_io()` | Coeur du protocol P2P : spawn 2 taches (lecture + ecriture), gere le handshake, traite les `NetMsg`. |
+| `Server::listen()` / `listen_ready()` | Listener TCP clair (`accept_plain`) : `accept_next` + `admit_inbound` + `run_peer`. |
+| `Server::listen_tls()` | Listener TLS (`TlsAcceptor` rustls) : `admit_inbound` avant la poignée de main TLS, bornée à 5 s. |
+| `Server::admit_inbound()` | Liste blanche puis créneau de `max_connections` (permis tenu par la connexion) — 0.38.0 B7e. |
+| `Server::handle_new_peer_from_io()` | Point d'entrée public (connexions sortantes, tests) : `run_peer` sans créneau. |
+| `Server::run_peer()` | Coeur du protocole P2P : spawn 2 taches (lecture + ecriture), handshake, `NetMsg` ; tient le créneau jusqu'à la fin de la connexion et retire le pair de `peers`. |
 | `Server::connect_to_peer()` | Connexion sortante (outbound) avec resolution DNS. Supporte TCP et TLS. |
 | `Server::broadcast()` | Diffuse un `NetMsg` a tous les pairs inbound (serialise une fois, partage `Arc<str>`). |
 | `Server::broadcast_except()` | Diffuse a tous les pairs inbound sauf un (evite les echos). |
@@ -338,7 +362,10 @@ Le serveur supporte le routage multi-ledger transparent :
 | `INFLIGHT_TTL_MS` | 10 000 ms | Non | TTL des requetes en vol. |
 | `max_orphans` | 2 000 | **Oui** (`[p2p]`) | Taille max du cache d'orphelins en memoire. |
 | `max_parent_deps` | 5 000 | **Oui** (`[p2p]`) | Taille max de la table de dependances parent-enfant. |
-| `max_connections` | 256 | **Oui** (`[p2p]`) | Max connexions P2P entrantes (semaphore). |
+| `max_connections` | 256 | **Oui** (`[p2p]`) | Max connexions P2P entrantes (semaphore, permis tenu toute la connexion depuis 0.38.0). |
+| `MAX_TIPS_PER_REQUEST` | 128 | Non | Tips servis au plus par ledger pour un `GetTips` (0.38.0). |
+| `TLS_ACCEPT_TIMEOUT_MS` | 5 000 ms | Non | Délai de la poignée de main TLS d'un pair entrant (0.38.0). |
+| `WRITER_DRAIN_TIMEOUT_MS` | 2 000 ms | Non | Délai de vidage de la file d'écriture après la fin de lecture (0.38.0). |
 | `max_peer_retries` | 20 | **Oui** (`[p2p]`) | Max tentatives de connexion par known peer. |
 
 ### Token Bucket (`pms-server/src/rate.rs`)
