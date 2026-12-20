@@ -492,18 +492,78 @@ async fn faucet(
     j["block_id"].as_str().unwrap().to_string()
 }
 
-/// Submit a signed tx via the real CLI helper; returns the HTTP status.
-async fn submit(base: &str, tx: &Transaction, xpks: &[String]) -> StatusCode {
-    let (status, _id) = pms_utils::send_tx_http_to(base, tx, xpks, true)
-        .await
-        .expect("send_tx_http_to");
-    status
+/// `POST /wallet/tx/send` with the body the CLI helper sends; returns the
+/// status AND the JSON body, so a refusal is asserted by its **code**
+/// (0.38.0 B7b) — not just by "not 2xx", which any unrelated refusal (a fee
+/// too low, a malformed body) would also satisfy.
+async fn submit_body(
+    http: &Client,
+    base: &str,
+    tx: &Transaction,
+    xpks: &[String],
+) -> (StatusCode, serde_json::Value) {
+    submit_to(http, base, "/wallet/tx/send", tx, xpks).await
 }
 
-/// **Inflation par input dupliqué** — une tx référençant le même UTXO deux fois,
-/// payant 2× sa valeur, DOIT être rejetée (dédup d'inputs dans
-/// `validate_transaction_full`). Avant le fix, le chemin chiffré la passait
-/// (conservation comptait 2×A, le delta ne dépensait A qu'une fois → monnaie créée).
+/// [`submit_body`] on `path` (`/v1/wallet/tx/send` is the SDK's).
+async fn submit_to(
+    http: &Client,
+    base: &str,
+    path: &str,
+    tx: &Transaction,
+    xpks: &[String],
+) -> (StatusCode, serde_json::Value) {
+    let r = http
+        .post(format!("{base}{path}"))
+        .json(&json!({ "tx": tx, "recipients_xpk": xpks }))
+        .send()
+        .await
+        .expect("wallet/tx/send");
+    let status = r.status();
+    let body = r.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// Asserts a refusal by status + stable code, and that the public message
+/// leaks none of `secrets` (addresses, outpoints, amounts).
+fn assert_refused(
+    label: &str,
+    status: StatusCode,
+    body: &serde_json::Value,
+    want_status: StatusCode,
+    want_code: u64,
+    secrets: &[&str],
+) {
+    println!("[{label}] → {status} {body}");
+    assert_eq!(status, want_status, "{label}: {body}");
+    assert_eq!(body["code"], json!(want_code), "{label}: {body}");
+    let msg = body["message"].as_str().unwrap_or_default();
+    for s in secrets {
+        assert!(!msg.contains(s), "{label}: public message leaks {s}: {msg}");
+    }
+}
+
+/// Spends `utxo` (owned by `owner`, worth `value`) to `to` for `amount`, the
+/// rest burned as the fee — generous enough to clear the protocol minimum
+/// (300 bps + base in the test config), so a refusal can only come from the
+/// rule under test.
+fn spend(owner: &Wallet, utxo: &OutputId, to: &str, amount: &str, network_id: &str) -> Transaction {
+    let tx = Transaction {
+        inputs: vec![TxInput { out: utxo.clone() }],
+        outputs: vec![TxOutput::new(to.to_string(), amount.to_string(), None)],
+        fee: "0".to_string(),
+        unlocks: vec![],
+    };
+    sign_tx_inputs(owner, &tx, network_id)
+}
+
+/// **Inflation par input dupliqué** — le même UTXO référencé deux fois, payant
+/// plus que sa valeur, frais suffisant si l'UTXO comptait double : refusé
+/// `409/3080`, rien ne bouge. Deux couches le refusent : le dédoublonnage de
+/// `validate_transaction_full` (prouvé seul par
+/// `pms-core/tests/spend_conditions.rs::a_duplicated_input_is_refused_by_validation`)
+/// et la claim du commit-point (`try_mark_spent`). Ce test prouve que la
+/// combinaison tient sur le chemin chiffré.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_input_cannot_inflate_via_encrypted_path() {
     let (base, http, hrp, network_id) = spawn_engine().await;
@@ -518,25 +578,28 @@ async fn duplicate_input_cannot_inflate_via_encrypted_path() {
         Decimal::from(100u32)
     );
 
-    // Reference Alice's single 100-PMS UTXO TWICE, paying Bob 200.
+    // [A, A] worth 200 if counted twice → Bob 190, 10 burned (above the 5.7 fee).
     let utxo = OutputId {
-        txid: faucet_id,
+        txid: faucet_id.clone(),
         index: 0,
     };
     let tx = Transaction {
         inputs: vec![TxInput { out: utxo.clone() }, TxInput { out: utxo.clone() }],
-        outputs: vec![TxOutput::new(bob_addr.clone(), "200".to_string(), None)],
+        outputs: vec![TxOutput::new(bob_addr.clone(), "190".to_string(), None)],
         fee: "0".to_string(),
         unlocks: vec![],
     };
     let tx = sign_tx_inputs(&alice, &tx, &network_id);
     let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
-
-    let status = submit(&base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
-    println!("[DUP-INPUT] send → {status} (expect rejection)");
-    assert!(
-        !status.is_success(),
-        "duplicate-input tx MUST be rejected (anti-inflation), got {status}"
+    let (status, body) =
+        submit_body(&http, &base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
+    assert_refused(
+        "DUP-INPUT",
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        3080,
+        &[&faucet_id],
     );
 
     sleep(Duration::from_millis(300)).await;
@@ -551,13 +614,28 @@ async fn duplicate_input_cannot_inflate_via_encrypted_path() {
     assert_eq!(
         alice_bal,
         Decimal::from(100u32),
-        "Alice's UTXO must be untouched (no spend, no inflation)"
+        "Alice's UTXO must be untouched"
     );
 }
 
-/// **Émetteur gelé** — une tx valide (préparée AVANT le gel) mais dont l'émetteur
-/// est gelé DOIT être rejetée au POST `/wallet/tx/send` (gel non vérifié sur ce
-/// chemin avant le fix).
+async fn freeze(http: &Client, base: &str, address: &str) {
+    let fr = http
+        .post(format!("{base}/admin/compliance/freeze"))
+        .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+        .json(&json!({ "address": address, "reason": "audit-test" }))
+        .send()
+        .await
+        .unwrap();
+    println!("[freeze {address}] → {}", fr.status());
+    assert!(fr.status().is_success(), "freeze must succeed");
+    sleep(Duration::from_millis(300)).await;
+}
+
+/// **Émetteur gelé** — une tx valide dont l'émetteur est gelé : refusée
+/// `422/3060`, rien ne bouge. Elle n'a **aucun rendu de monnaie** vers
+/// l'émetteur : sinon le contrôle du destinataire (l'émetteur gelé reçoit son
+/// rendu) la refuserait aussi, et le test resterait vert sans le contrôle de
+/// l'émetteur — c'est ce que `scripts/prove-guards-red.sh` a trouvé.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_sender_cannot_spend_via_encrypted_path() {
     let (base, http, hrp, network_id) = spawn_engine().await;
@@ -565,54 +643,48 @@ async fn frozen_sender_cannot_spend_via_encrypted_path() {
     let bob = Wallet::from_seed(&[54u8; 32], None).unwrap();
     let alice_addr = alice.get_address(&hrp);
     let bob_addr = bob.get_address(&hrp);
-
-    faucet(&http, &base, &alice_addr, "100", None).await;
+    let faucet_id = faucet(&http, &base, &alice_addr, "100", None).await;
     assert_eq!(
         poll_balance(&http, &base, &alice_addr, Decimal::from(100u32)).await,
         Decimal::from(100u32)
     );
 
-    // Prepare a VALID tx BEFORE freezing (prepare itself rejects frozen senders),
-    // so the only reason a later send can fail is the freeze.
-    let prep: serde_json::Value = http
-        .post(format!("{base}/v1/tx/prepare"))
-        .json(&json!({ "from": alice_addr, "to": bob_addr, "amount": "10" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let mut tx: Transaction = serde_json::from_value(prep["unsigned_tx"].clone()).unwrap();
-    tx = sign_tx_inputs(&alice, &tx, &network_id);
-
-    // Freeze Alice (loopback bypasses admin token in dev).
-    let fr = http
-        .post(format!("{base}/admin/compliance/freeze"))
-        .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
-        .json(&json!({ "address": alice_addr, "reason": "audit-test" }))
-        .send()
-        .await
-        .unwrap();
-    println!("[FROZEN-SENDER] freeze → {}", fr.status());
-    assert!(fr.status().is_success(), "freeze must succeed");
-    sleep(Duration::from_millis(300)).await;
-
+    // The whole UTXO to Bob (90, 10 burned): no output to Alice.
+    let tx = spend(
+        &alice,
+        &OutputId {
+            txid: faucet_id,
+            index: 0,
+        },
+        &bob_addr,
+        "90",
+        &network_id,
+    );
+    freeze(&http, &base, &alice_addr).await;
     let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
-    let status = submit(&base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
-    println!("[FROZEN-SENDER] send → {status} (expect rejection)");
-    assert!(
-        !status.is_success(),
-        "frozen sender MUST NOT spend via /wallet/tx/send, got {status}"
+    let (status, body) =
+        submit_body(&http, &base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
+    assert_refused(
+        "FROZEN-SENDER",
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        3060,
+        &[&alice_addr],
     );
     assert_eq!(
         get_balance(&http, &base, &bob_addr).await,
         Decimal::ZERO,
-        "Bob must not receive funds from a frozen sender"
+        "Bob must not be paid"
+    );
+    assert_eq!(
+        get_balance(&http, &base, &alice_addr).await,
+        Decimal::from(100u32),
+        "Alice untouched"
     );
 }
 
-/// **Destinataire gelé** — une tx vers une adresse gelée DOIT être rejetée au POST.
+/// **Destinataire gelé** — refusée `422/3060`, rien ne bouge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_recipient_rejected_via_encrypted_path() {
     let (base, http, hrp, network_id) = spawn_engine().await;
@@ -620,53 +692,48 @@ async fn frozen_recipient_rejected_via_encrypted_path() {
     let bob = Wallet::from_seed(&[56u8; 32], None).unwrap();
     let alice_addr = alice.get_address(&hrp);
     let bob_addr = bob.get_address(&hrp);
-
-    faucet(&http, &base, &alice_addr, "100", None).await;
+    let faucet_id = faucet(&http, &base, &alice_addr, "100", None).await;
     assert_eq!(
         poll_balance(&http, &base, &alice_addr, Decimal::from(100u32)).await,
         Decimal::from(100u32)
     );
 
-    // Prepare BEFORE freezing Bob (prepare rejects frozen recipients too).
-    let prep: serde_json::Value = http
-        .post(format!("{base}/v1/tx/prepare"))
-        .json(&json!({ "from": alice_addr, "to": bob_addr, "amount": "10" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let mut tx: Transaction = serde_json::from_value(prep["unsigned_tx"].clone()).unwrap();
-    tx = sign_tx_inputs(&alice, &tx, &network_id);
-
-    let fr = http
-        .post(format!("{base}/admin/compliance/freeze"))
-        .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
-        .json(&json!({ "address": bob_addr, "reason": "audit-test" }))
-        .send()
-        .await
-        .unwrap();
-    println!("[FROZEN-RECIPIENT] freeze(bob) → {}", fr.status());
-    assert!(fr.status().is_success(), "freeze must succeed");
-    sleep(Duration::from_millis(300)).await;
-
+    let tx = spend(
+        &alice,
+        &OutputId {
+            txid: faucet_id,
+            index: 0,
+        },
+        &bob_addr,
+        "90",
+        &network_id,
+    );
+    freeze(&http, &base, &bob_addr).await;
     let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
-    let status = submit(&base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
-    println!("[FROZEN-RECIPIENT] send → {status} (expect rejection)");
-    assert!(
-        !status.is_success(),
-        "tx to a frozen recipient MUST be rejected, got {status}"
+    let (status, body) =
+        submit_body(&http, &base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
+    assert_refused(
+        "FROZEN-RECIPIENT",
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        3060,
+        &[&bob_addr],
     );
     assert_eq!(
         get_balance(&http, &base, &bob_addr).await,
         Decimal::ZERO,
-        "frozen Bob must not receive funds"
+        "frozen Bob must not be paid"
+    );
+    assert_eq!(
+        get_balance(&http, &base, &alice_addr).await,
+        Decimal::from(100u32),
+        "Alice untouched"
     );
 }
 
-/// **Time-lock** — un UTXO `locked_until` dans le futur ne doit PAS être
-/// dépensable via le chemin chiffré (check `check_input_time_locks`).
+/// **Time-lock** — un UTXO `locked_until` dans le futur, dépensé avec un frais
+/// suffisant : refusé `422/3081`, rien ne bouge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timelocked_input_cannot_be_spent_early_via_encrypted_path() {
     let (base, http, hrp, network_id) = spawn_engine().await;
@@ -674,8 +741,6 @@ async fn timelocked_input_cannot_be_spent_early_via_encrypted_path() {
     let bob = Wallet::from_seed(&[58u8; 32], None).unwrap();
     let alice_addr = alice.get_address(&hrp);
     let bob_addr = bob.get_address(&hrp);
-
-    // Faucet a UTXO locked 1h in the future.
     let locked_until = pms_utils::ts_ms() + 3_600_000;
     let faucet_id = faucet(&http, &base, &alice_addr, "100", Some(locked_until)).await;
     assert_eq!(
@@ -683,7 +748,58 @@ async fn timelocked_input_cannot_be_spent_early_via_encrypted_path() {
         Decimal::from(100u32)
     );
 
-    // Try to spend the locked UTXO now.
+    // 95 to Bob, 5 burned (above the 2.85 fee): only the lock can refuse it.
+    let tx = spend(
+        &alice,
+        &OutputId {
+            txid: faucet_id,
+            index: 0,
+        },
+        &bob_addr,
+        "95",
+        &network_id,
+    );
+    let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
+    let (status, body) =
+        submit_body(&http, &base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
+    assert_refused(
+        "TIMELOCK",
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        3081,
+        &[&locked_until.to_string()],
+    );
+    assert_eq!(
+        get_balance(&http, &base, &bob_addr).await,
+        Decimal::ZERO,
+        "Bob must not be paid early"
+    );
+    assert_eq!(
+        get_balance(&http, &base, &alice_addr).await,
+        Decimal::from(100u32),
+        "Alice untouched"
+    );
+}
+
+/// Locks 50 PMS of a fresh 100-PMS faucet UTXO of `alice` under `condition`
+/// at `address`, through the encrypted path; returns the locked outpoint.
+async fn lock_under_condition(
+    http: &Client,
+    base: &str,
+    alice: &Wallet,
+    alice_addr: &str,
+    network_id: &str,
+    address: String,
+    condition: pms_types::SpendCondition,
+) -> OutputId {
+    let faucet_id = faucet(http, base, alice_addr, "100", None).await;
+    assert_eq!(
+        poll_balance(http, base, alice_addr, Decimal::from(100u32)).await,
+        Decimal::from(100u32)
+    );
+    let mut locked = TxOutput::new(address, "50".to_string(), None);
+    locked.spend_condition = Some(condition);
     let tx = Transaction {
         inputs: vec![TxInput {
             out: OutputId {
@@ -691,23 +807,163 @@ async fn timelocked_input_cannot_be_spent_early_via_encrypted_path() {
                 index: 0,
             },
         }],
-        outputs: vec![TxOutput::new(bob_addr.clone(), "100".to_string(), None)],
+        // 50 locked + 45 change, 5 burned (above the 1.5 fee).
+        outputs: vec![
+            locked,
+            TxOutput::new(alice_addr.to_string(), "45".to_string(), None),
+        ],
         fee: "0".to_string(),
         unlocks: vec![],
     };
-    let tx = sign_tx_inputs(&alice, &tx, &network_id);
-    let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
+    let tx = sign_tx_inputs(alice, &tx, network_id);
+    let (status, body) = submit_body(http, base, &tx, &[alice.x25519_pub_hex.clone()]).await;
+    println!("[lock under condition] → {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sleep(Duration::from_millis(300)).await;
+    OutputId {
+        txid: body["id"].as_str().unwrap().to_string(),
+        index: 0,
+    }
+}
 
-    let status = submit(&base, &tx, &[alice.x25519_pub_hex.clone(), bob_xpk]).await;
-    println!("[TIMELOCK] send → {status} (expect rejection)");
-    assert!(
-        !status.is_success(),
-        "time-locked UTXO MUST NOT be spendable early, got {status}"
+/// **MultiSig 2-of-2 sur le chemin chiffré** — une seule signature : refusée
+/// `401/4001`, rien ne bouge ; les deux : acceptée (le témoin).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multisig_needs_its_quorum_via_encrypted_path() {
+    let (base, http, hrp, network_id) = spawn_engine().await;
+    let alice = Wallet::from_seed(&[61u8; 32], None).unwrap();
+    let (k1, k2) = (
+        Wallet::from_seed(&[62u8; 32], None).unwrap(),
+        Wallet::from_seed(&[63u8; 32], None).unwrap(),
+    );
+    let bob_addr = Wallet::from_seed(&[64u8; 32], None)
+        .unwrap()
+        .get_address(&hrp);
+    let alice_addr = alice.get_address(&hrp);
+    let pubkeys = vec![k1.public_key_hex.clone(), k2.public_key_hex.clone()];
+    let ms_addr = pms_core::validations::conditions::multisig_address(2, &pubkeys);
+    let locked = lock_under_condition(
+        &http,
+        &base,
+        &alice,
+        &alice_addr,
+        &network_id,
+        ms_addr.clone(),
+        pms_types::SpendCondition::MultiSig { m: 2, pubkeys },
+    )
+    .await;
+
+    let unsigned = Transaction {
+        inputs: vec![TxInput {
+            out: locked.clone(),
+        }],
+        outputs: vec![TxOutput::new(bob_addr.clone(), "45".to_string(), None)],
+        fee: "0".to_string(),
+        unlocks: vec![],
+    };
+    let (status, body) = submit_body(
+        &http,
+        &base,
+        &pms_testkit::sign_tx_condition(&unsigned, &network_id, &[&k1], None),
+        &[],
+    )
+    .await;
+    assert_refused(
+        "MULTISIG 1/2",
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        4001,
+        &[&locked.txid],
     );
     assert_eq!(
         get_balance(&http, &base, &bob_addr).await,
         Decimal::ZERO,
-        "Bob must not receive funds from a premature time-locked spend"
+        "nothing moved"
+    );
+
+    let (status, body) = submit_body(
+        &http,
+        &base,
+        &pms_testkit::sign_tx_condition(&unsigned, &network_id, &[&k1, &k2], None),
+        &[],
+    )
+    .await;
+    println!("[MULTISIG 2/2] → {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        poll_balance(&http, &base, &bob_addr, Decimal::from(45u32)).await,
+        Decimal::from(45u32)
+    );
+}
+
+/// **HashLock sur le chemin chiffré** — mauvais préimage : refusé `401/4001`,
+/// rien ne bouge ; le bon : accepté (le témoin).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hashlock_needs_its_preimage_via_encrypted_path() {
+    use sha2::{Digest, Sha256};
+    let (base, http, hrp, network_id) = spawn_engine().await;
+    let alice = Wallet::from_seed(&[65u8; 32], None).unwrap();
+    let claimer = Wallet::from_seed(&[66u8; 32], None).unwrap();
+    let bob_addr = Wallet::from_seed(&[67u8; 32], None)
+        .unwrap()
+        .get_address(&hrp);
+    let alice_addr = alice.get_address(&hrp);
+    let preimage = b"b7 secret preimage";
+    let locked = lock_under_condition(
+        &http,
+        &base,
+        &alice,
+        &alice_addr,
+        &network_id,
+        claimer.get_address(&hrp),
+        pms_types::SpendCondition::HashLock {
+            hash_hex: hex::encode(Sha256::digest(preimage)),
+        },
+    )
+    .await;
+
+    let unsigned = Transaction {
+        inputs: vec![TxInput {
+            out: locked.clone(),
+        }],
+        outputs: vec![TxOutput::new(bob_addr.clone(), "45".to_string(), None)],
+        fee: "0".to_string(),
+        unlocks: vec![],
+    };
+    let wrong = pms_testkit::sign_tx_condition(
+        &unsigned,
+        &network_id,
+        &[&claimer],
+        Some(hex::encode(b"not the preimage")),
+    );
+    let (status, body) = submit_body(&http, &base, &wrong, &[]).await;
+    assert_refused(
+        "HASHLOCK wrong preimage",
+        status,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        4001,
+        &[&locked.txid],
+    );
+    assert_eq!(
+        get_balance(&http, &base, &bob_addr).await,
+        Decimal::ZERO,
+        "nothing moved"
+    );
+
+    let right = pms_testkit::sign_tx_condition(
+        &unsigned,
+        &network_id,
+        &[&claimer],
+        Some(hex::encode(preimage)),
+    );
+    let (status, body) = submit_body(&http, &base, &right, &[]).await;
+    println!("[HASHLOCK right preimage] → {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        poll_balance(&http, &base, &bob_addr, Decimal::from(45u32)).await,
+        Decimal::from(45u32)
     );
 }
 
@@ -809,5 +1065,46 @@ async fn concurrent_double_spend_is_rejected() {
     assert_eq!(
         alice_bal, expected_alice,
         "Alice's UTXO must be spent EXACTLY once (single change output)"
+    );
+}
+
+/// **Chemin du SDK** — `client.send()` poste sur `/v1/wallet/tx/send` : la
+/// route est servie (0.38.0 B7b ; avant, `404`) et le transfert arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sdk_path_v1_wallet_tx_send_is_served() {
+    let (base, http, hrp, network_id) = spawn_engine().await;
+    let alice = Wallet::from_seed(&[68u8; 32], None).unwrap();
+    let bob_addr = Wallet::from_seed(&[69u8; 32], None)
+        .unwrap()
+        .get_address(&hrp);
+    let alice_addr = alice.get_address(&hrp);
+    let faucet_id = faucet(&http, &base, &alice_addr, "100", None).await;
+    assert_eq!(
+        poll_balance(&http, &base, &alice_addr, Decimal::from(100u32)).await,
+        Decimal::from(100u32)
+    );
+    let tx = spend(
+        &alice,
+        &OutputId {
+            txid: faucet_id,
+            index: 0,
+        },
+        &bob_addr,
+        "90",
+        &network_id,
+    );
+    let (status, body) = submit_to(
+        &http,
+        &base,
+        "/v1/wallet/tx/send",
+        &tx,
+        &[alice.x25519_pub_hex.clone()],
+    )
+    .await;
+    println!("[SDK PATH] POST /v1/wallet/tx/send → {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        poll_balance(&http, &base, &bob_addr, Decimal::from(90u32)).await,
+        Decimal::from(90u32)
     );
 }

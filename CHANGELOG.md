@@ -23,6 +23,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - les erreurs de `wallet_send_tx` laissent fuir l'état interne ;
     - résidus P2P ; refus high-S non épinglé ; aucun test de propriétés.
   - Décision pour chacun, découpage B7a→B7g, versions touchées.
+- **feat(api, B7b)**: **codes stables sur les transactions**
+  (`API_VERSION` 68).
+  - `POST /wallet/tx/send`, `POST /v1/tx/prepare` et le refus de validation
+    de send-simple répondent `{"code", "message"}` au lieu d'un JSON ad hoc.
+  - Codes :
+    - `2020` montant ;
+    - `2050` montants déséquilibrés ;
+    - `3001` solde insuffisant ;
+    - `3060` gel ;
+    - `3080` input dépensé, inconnu ou dupliqué : divergence d'état côté
+      client, il faut oublier l'UTXO ;
+    - `3081` time-lock ;
+    - `3082` destinataire non accepteur ;
+    - `3083` frais sous le minimum ;
+    - `3084` autre règle ;
+    - `4001` signature, ownership, MultiSig ou HashLock non satisfaits.
+  - Les statuts changent en conséquence (`409`, `422`, `401` au lieu de
+    `400`/`403`).
+  - Les messages publics sont vagues, et un test vérifie qu'aucun outpoint,
+    adresse ou montant n'y apparaît.
+  - Mécanisme : `NetDagAdapter::validate_txutxo_full` renvoie un
+    `TxRejection { kind, detail }` typé. Le `kind` choisit le code, la raison
+    du consensus reste dans les logs et dans `persist_block`.
+- **fix(api, B7b)**: `POST /v1/wallet/tx/send` est maintenant servi (même
+  handler et mêmes couches que `/wallet/tx/send`). C'est le chemin qu'emploie
+  `client.send()` du SDK, qui recevait un `404` faute de route. La CLI
+  (`pms_utils::send_tx_http_to`) affiche le code et le message des refus.
+- **security(api, B7b)**: `POST /v1/tx/prepare` ne renvoie plus
+  `insufficient balance: available=X` pour une adresse `from` quelconque. Avant,
+  n'importe quel appelant lisait ainsi le solde d'un tiers. Le refus est
+  maintenant `3001`, vague.
+- **test(B7b)**: les tests d'audit du chemin chiffré (`wallet_send_tx_e2e`)
+  sont réparés.
+  - Chaque test paie maintenant un vrai frais, affirme le **code**, et vérifie
+    les deux soldes. Le doublon d'input et le time-lock étaient auparavant
+    refusés pour frais nul, quelle que soit la garde. Le test de l'émetteur
+    gelé était, lui, refusé par le contrôle du destinataire, à cause du rendu
+    de monnaie vers l'émetteur.
+  - Nouveaux tests : MultiSig 2-of-2 et HashLock sur le chemin chiffré, avec
+    un témoin accepté dans chaque cas.
+  - Nouveau test `spend_conditions::a_duplicated_input_is_refused_by_validation`
+    pour le dédoublonnage seul. Le doublon a deux couches de protection : la
+    validation et la claim du commit-point.
+- **simplify(B7b)**:
+  - Les refus « course perdue sur un input » (`DOUBLE_SPEND_REJECTION`,
+    `INPUT_UNAVAILABLE_REJECTION`, constantes de pms-core) sont classés en
+    `3080` par `from_consensus_rejection` : sur toutes les routes
+    (`/wallet/tx/send`, send-simple, `/submit/block`), pas sur une seule.
+  - La table `ValidationError → TxRejectKind` est exhaustive : une nouvelle
+    variante doit recevoir son code.
+  - `resolve_scope` classe `/v1/wallet/tx/send` en portée `wallet`. Sans ça,
+    l'alias tombait dans `/v1/wallet/` (portée `nft`) : une clé `wallet`
+    était refusée et une clé `nft` acceptée.
+  - `pms_testkit::sign_tx_condition` est partagé par les tests MultiSig et
+    HashLock des deux chemins.
+- **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
+  dans la copie de travail, exige que son test échoue, puis restaure le
+  fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du
+  destinataire, time-lock, MultiSig, HashLock. Le script a trouvé le test creux
+  de l'émetteur gelé.
 
 ## [0.37.0] - 2026-12-20 — Garde des clés : clé chaude + autorité froide (B4)
 

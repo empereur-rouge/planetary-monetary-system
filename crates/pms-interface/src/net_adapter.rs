@@ -6,6 +6,57 @@ use pms_types::{TxInput, TxOutput};
 use pms_wire::WireBlock;
 use std::sync::Arc;
 
+/// What kind of rule refused a `TxUtxo` ([`TxRejection`]) — the API code is
+/// chosen from it (0.38.0 B7b), the detail stays in the logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRejectKind {
+    /// An input is spent, unknown, or appears twice.
+    DoubleSpend,
+    /// An input is time-locked past `now`.
+    TimeLocked,
+    /// A signature, ownership binding or spend condition (MultiSig, HashLock)
+    /// does not authorize an input.
+    Unauthorized,
+    /// An input owner or an output address is frozen.
+    Frozen,
+    /// Amounts do not balance per asset, or an amount is malformed.
+    Unbalanced,
+    /// An output goes to an address that is not a registered acceptor (restricted
+    /// mode or an `AcceptorsOnly` asset).
+    NotAcceptor,
+    /// Too many inputs or outputs, or the transaction is too large.
+    TooLarge,
+    /// Any other rule.
+    Other,
+}
+
+/// A `TxUtxo` refused by [`NetDagAdapter::validate_txutxo_full`]: `kind` for the
+/// caller, `detail` (the consensus reason, unchanged) for the logs and for
+/// `persist_block` refusals. `Display` is the detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxRejection {
+    /// Which rule.
+    pub kind: TxRejectKind,
+    /// The reason, as `persist_block` reports it.
+    pub detail: String,
+}
+
+impl TxRejection {
+    /// A refusal of `kind` with `detail`.
+    pub fn new(kind: TxRejectKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for TxRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
 /// Committed fields of a source-ledger `BridgeLock`, resolved cross-ledger so a
 /// `BridgeMint` on the destination ledger can be reconciled against the lock it
 /// claims to back (audit rang 3, B3 — réconciliation cross-ledger).
@@ -320,8 +371,11 @@ pub trait NetDagAdapter: Send + Sync {
         &self,
         _tx: &pms_types::Transaction,
         _now_ms: u64,
-    ) -> std::result::Result<Vec<pms_types::TxOutput>, String> {
-        Err("validate_txutxo_full not implemented for this adapter (fail-closed)".to_string())
+    ) -> std::result::Result<Vec<pms_types::TxOutput>, TxRejection> {
+        Err(TxRejection::new(
+            TxRejectKind::Other,
+            "validate_txutxo_full not implemented for this adapter (fail-closed)",
+        ))
     }
 
     /// Retourne l'EventBus pour s'abonner aux événements (SSE streaming).

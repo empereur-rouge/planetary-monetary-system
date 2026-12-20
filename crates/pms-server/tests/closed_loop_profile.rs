@@ -1081,7 +1081,9 @@ async fn the_network_keeps_working_under_closed_loop() -> Result<()> {
     let c = sb.get_balance("main", &carol_addr).await?;
     println!("[compliance] frozen carol sends → {st} {body} ; carol={c}");
     assert!(!st.is_success());
-    assert_eq!(body["error"], json!("transaction validation failed"), "vague public message");
+    // 0.38.0 B7b: a stable code; the public message stays vague.
+    assert_eq!(body["code"], json!(3060), "{body}");
+    assert_eq!(body["message"], json!("Operation forbidden"), "{body}");
     assert_eq!(c, d("100"));
     // La cause : carol est dans la liste des gels (la même requête passe
     // après le dégel, plus bas).

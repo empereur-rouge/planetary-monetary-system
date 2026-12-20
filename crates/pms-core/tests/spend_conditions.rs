@@ -77,30 +77,7 @@ fn unsigned_spend(utxo_id: &OutputId, dest: &str, amount: &str) -> Transaction {
 /// construit UN unlock (premier signataire en principal, les autres en
 /// cosigners), optionnellement avec un préimage.
 fn sign_with(tx: &Transaction, signers: &[&Wallet], preimage_hex: Option<String>) -> Transaction {
-    let msg = tx.signing_message(NETWORK_ID).expect("signing_message");
-    let mut sigs: Vec<(String, String)> = signers
-        .iter()
-        .map(|w| (w.public_key_hex.clone(), w.sign(&msg).expect("sign")))
-        .collect();
-    let (primary_pk, primary_sig) = sigs.remove(0);
-    let unlock = Unlock {
-        pubkey_hex: primary_pk,
-        signature_b64: primary_sig,
-        cosigners: sigs
-            .into_iter()
-            .map(|(pk, sig)| Cosigner {
-                pubkey_hex: pk,
-                signature_b64: sig,
-            })
-            .collect(),
-        preimage_hex,
-    };
-    Transaction {
-        inputs: tx.inputs.clone(),
-        outputs: tx.outputs.clone(),
-        fee: tx.fee.clone(),
-        unlocks: vec![unlock],
-    }
+    pms_testkit::sign_tx_condition(tx, NETWORK_ID, signers, preimage_hex)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -567,5 +544,51 @@ async fn spend_condition_survives_utxo_cache_roundtrip() {
     assert_eq!(
         fetched.spend_condition, expected_cond,
         "condition lost in cache!"
+    );
+}
+
+/// 0.38.0 B7b — the input dedup of `validate_transaction_full` on its own
+/// (`transactions.rs`, `DoubleSpend`): the same UTXO twice, the outputs paying
+/// what it would be worth counted twice. Without the dedup, conservation would
+/// count 200 in and accept. The e2e (`wallet_send_tx_e2e`) also has the
+/// commit-point claim behind it; this test pins the validation layer.
+#[tokio::test]
+async fn a_duplicated_input_is_refused_by_validation() {
+    let alice = wallet(90);
+    let alice_addr = alice.get_address("8e");
+    let dest = wallet(91).get_address("8e");
+    let utxos = ShardedUtxoSet::new(0, None);
+    utxos
+        .add(
+            out_id("dup-fund", 0),
+            TxOutput::new(alice_addr, "100", None),
+        )
+        .await;
+    let tx = Transaction {
+        inputs: vec![
+            TxInput {
+                out: out_id("dup-fund", 0),
+            },
+            TxInput {
+                out: out_id("dup-fund", 0),
+            },
+        ],
+        outputs: vec![TxOutput::new(dest, "200", None)],
+        fee: "0".into(),
+        unlocks: vec![],
+    };
+    let signed = pms_testkit::sign_tx_inputs(&alice, &tx, NETWORK_ID);
+    let result = validate_transaction_full(
+        &utxos,
+        &signed,
+        &test_policy(),
+        current_time_ms(),
+        &Default::default(),
+    )
+    .await;
+    println!("[A, A] paying 200 → {result:?}");
+    assert!(
+        matches!(result, Err(pms_errors::ValidationError::DoubleSpend)),
+        "{result:?}"
     );
 }

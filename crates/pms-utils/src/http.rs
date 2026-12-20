@@ -18,19 +18,20 @@ struct WalletSendTxBody<'a> {
     recipients_xpk: &'a [String],
 }
 
-/// Réponse de `POST /wallet/tx/send`. Tous les champs sont optionnels car la
-/// forme varie selon le statut (`{id,status}` en succès, `{status,reason}` ou
-/// `{error}` en échec).
+/// Réponse de `POST /wallet/tx/send` : `{id, status}` en succès, `{code,
+/// message}` en échec (code stable, 0.38.0 B7b — `docs/api/error-codes.md`).
 #[derive(Debug, serde::Deserialize)]
 pub struct SendTxResp {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    /// Code stable d'un refus.
     #[serde(default)]
-    pub reason: Option<String>,
+    pub code: Option<u64>,
+    /// Message public d'un refus.
     #[serde(default)]
-    pub error: Option<String>,
+    pub message: Option<String>,
 }
 
 pub async fn submit_block_http_to(
@@ -165,34 +166,21 @@ pub async fn send_tx_http_to(
     let parsed = resp.json::<SendTxResp>().await.ok();
     let id_opt = parsed.as_ref().and_then(|r| r.id.clone());
 
-    match code {
-        StatusCode::CREATED => {
-            println!(
-                "✅ Tx emballée par le coordinateur: 201 Created (id={})",
-                id_opt.as_deref().unwrap_or("?")
-            );
-        }
-        StatusCode::CONFLICT => {
-            println!("ℹ️  Tx déjà présente: 409 Conflict");
-        }
-        StatusCode::UNAUTHORIZED => {
-            println!(
-                "⛔ Autorisation de transaction invalide (401) — signature/ownership des inputs"
-            );
-        }
-        StatusCode::PAYMENT_REQUIRED => {
-            println!("❌ Gas pool insuffisant (402)");
-        }
-        StatusCode::BAD_REQUEST => {
-            let detail = parsed
-                .as_ref()
-                .and_then(|r| r.reason.clone().or_else(|| r.error.clone()))
-                .unwrap_or_else(|| "bad request".to_string());
-            println!("❌ Tx rejetée (400): {detail}");
-        }
-        _ => {
-            println!("❌ Erreur serveur: {code}");
-        }
+    if code == StatusCode::CREATED {
+        println!(
+            "✅ Tx emballée par le coordinateur: 201 Created (id={})",
+            id_opt.as_deref().unwrap_or("?")
+        );
+    } else {
+        let (api_code, message) = parsed
+            .as_ref()
+            .map(|r| (r.code, r.message.clone()))
+            .unwrap_or((None, None));
+        println!(
+            "❌ Tx refusée ({code}, code {}): {}",
+            api_code.map_or("?".to_string(), |c| c.to_string()),
+            message.as_deref().unwrap_or("-")
+        );
     }
 
     Ok((code, id_opt))

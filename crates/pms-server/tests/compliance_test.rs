@@ -194,7 +194,7 @@ async fn test_freeze_blocks_outgoing_tx() {
 
     // Adresses bech32m VALIDES : le garde-fou destinataire (`reject_bad_recipient`,
     // v0.32.0) rejette une adresse malformée AVANT le check de gel — les anciens
-    // placeholders (`"8e1receiver_test"`) faisaient `400` avant d'atteindre le `403`.
+    // placeholders (`"8e1receiver_test"`) faisaient `400` avant d'atteindre le refus de gel (`422/3060` depuis 0.38.0).
     let sender_addr = Wallet::from_seed(&[210u8; 32], None)
         .unwrap()
         .get_address("8e");
@@ -217,7 +217,7 @@ async fn test_freeze_blocks_outgoing_tx() {
         .freeze_address(&sender_addr, "freeze_block", "under investigation")
         .unwrap();
 
-    // prepare_tx from frozen address should return 403
+    // prepare_tx from frozen address is refused (422/3060 since 0.38.0)
     let (status, body) = post_json(
         &ctx.app,
         "/v1/tx/prepare",
@@ -228,14 +228,10 @@ async fn test_freeze_blocks_outgoing_tx() {
         }),
     )
     .await;
-    assert_eq!(
-        status, 403,
-        "prepare_tx from frozen sender should be 403: {body}"
-    );
-    assert!(
-        body["error"].as_str().unwrap_or("").contains("frozen"),
-        "error should mention frozen: {body}"
-    );
+    // 0.38.0 B7b: stable code 3060, vague public message.
+    println!("prepare_tx from frozen sender → {status} {body}");
+    assert_eq!(status, 422, "prepare_tx from frozen sender should be 422: {body}");
+    assert_eq!(body["code"], 3060, "{body}");
 }
 
 #[tokio::test]
@@ -268,7 +264,7 @@ async fn test_freeze_blocks_incoming_tx() {
         )
         .unwrap();
 
-    // prepare_tx to frozen address should return 403
+    // prepare_tx to frozen address is refused (422/3060 since 0.38.0)
     let (status, body) = post_json(
         &ctx.app,
         "/v1/tx/prepare",
@@ -279,14 +275,10 @@ async fn test_freeze_blocks_incoming_tx() {
         }),
     )
     .await;
-    assert_eq!(
-        status, 403,
-        "prepare_tx to frozen receiver should be 403: {body}"
-    );
-    assert!(
-        body["error"].as_str().unwrap_or("").contains("frozen"),
-        "error should mention frozen: {body}"
-    );
+    // 0.38.0 B7b: stable code 3060, vague public message.
+    println!("prepare_tx to frozen receiver → {status} {body}");
+    assert_eq!(status, 422, "prepare_tx to frozen receiver should be 422: {body}");
+    assert_eq!(body["code"], 3060, "{body}");
 }
 
 #[tokio::test]
@@ -322,7 +314,7 @@ async fn test_unfreeze_restores_tx() {
         &json!({ "from": &sender_addr, "to": &receiver_addr, "amount": "10.0" }),
     )
     .await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 422);
 
     // Unfreeze
     ctx.store.unfreeze_address(&sender_addr).unwrap();

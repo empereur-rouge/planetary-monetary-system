@@ -221,6 +221,10 @@ pub(super) fn build_ledger_scoped_routes(
         // clé ne transite. C'est le chemin nominal du SDK (`client.send()`) et
         // il reste ouvert en mode restreint.
         .route("/wallet/tx/send", post(wallet_send_tx))
+        // Le SDK (`client.send()`) poste sur `/v1/wallet/tx/send` : même
+        // handler, mêmes couches (0.38.0 B7b — la route n'existait pas, le
+        // SDK recevait un 404).
+        .route("/v1/wallet/tx/send", post(wallet_send_tx))
         // Royalty change (protocole 2.7) — authorized by the CURRENT beneficiary's
         // co-signature (no admin token). Produces a RoyaltyUpdate block.
         .route(

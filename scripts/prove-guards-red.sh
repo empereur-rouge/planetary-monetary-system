@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# =============================================================================
+# prove-guards-red.sh — each security guard has a test that FAILS without it
+# (0.38.0 B7, docs/SECURITY_B7.md).
+#
+# For every guard below the script:
+#   1. checks that its test passes on the current code;
+#   2. neutralises the guard in the working tree (one exact text replacement);
+#   3. runs the same test and requires it to FAIL;
+#   4. restores the file byte for byte (also on Ctrl-C / error).
+#
+# A guard whose test stays green once removed is reported as HOLLOW and the
+# script exits non-zero. Add a line to GUARDS when you add a guard + its test.
+#
+# Usage : bash scripts/prove-guards-red.sh            (all guards)
+#         bash scripts/prove-guards-red.sh <name>     (one guard)
+# Needs : cargo ; PMS_CONFIG defaults to etc/config/config.dev.toml.
+# =============================================================================
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+export PMS_CONFIG="${PMS_CONFIG:-$ROOT/etc/config/config.dev.toml}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dag-pms-target}"
+LOG_DIR="$ROOT/target/prove-guards"
+mkdir -p "$LOG_DIR"
+
+# name | file | exact text to neutralise | replacement | cargo test args (package, target, filter)
+GUARDS=(
+  "dedup-inputs|crates/pms-core/src/validations/transactions.rs|        if !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);|        if false && !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);|-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
+  "frozen-sender|crates/pms-core/src/net_adapter/persist.rs|            if self.store.is_frozen(&out.address).unwrap_or(false) {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: sender|            if false {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: sender|-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
+  "frozen-recipient|crates/pms-core/src/net_adapter/persist.rs|            if self.store.is_frozen(&out.address).unwrap_or(false) {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: recipient|            if false {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: recipient|-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
+  "time-lock|crates/pms-core/src/validations/transactions.rs|    check_input_time_locks(&input_outputs, now_ms)?;
+
+    check_asset_conservation_with_demurrage|    let _ = check_input_time_locks;
+
+    check_asset_conservation_with_demurrage|-p pms-server --test wallet_send_tx_e2e timelocked_input_cannot_be_spent_early_via_encrypted_path"
+  "spend-condition-multisig|crates/pms-core/src/validations/transactions.rs|    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+
+    check_input_time_locks|    let _ = check_spend_authorization;
+
+    check_input_time_locks|-p pms-server --test wallet_send_tx_e2e multisig_needs_its_quorum_via_encrypted_path"
+  "spend-condition-hashlock|crates/pms-core/src/validations/transactions.rs|    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+
+    check_input_time_locks|    let _ = check_spend_authorization;
+
+    check_input_time_locks|-p pms-server --test wallet_send_tx_e2e hashlock_needs_its_preimage_via_encrypted_path"
+)
+
+BACKUP=""
+FILE=""
+restore() {
+  if [[ -n "$BACKUP" && -f "$BACKUP" ]]; then
+    cp "$BACKUP" "$FILE" && rm -f "$BACKUP"
+    BACKUP=""
+  fi
+}
+trap restore EXIT INT TERM
+
+run_test() { # $1 = cargo args ; $2 = log ; returns cargo's exit code
+  # shellcheck disable=SC2086
+  cargo test $1 -- --exact --nocapture --test-threads=4 >"$2" 2>&1
+  local rc=$?
+  # A filter that matched no test is not a pass.
+  if [[ $rc -eq 0 ]] && grep -q "running 0 tests" "$2" && ! grep -q "test result: ok. [1-9]" "$2"; then
+    echo "      (no test matched — check the filter)"; return 2
+  fi
+  return $rc
+}
+
+ONLY="${1:-}"
+HOLLOW=0
+for entry in "${GUARDS[@]}"; do
+  # Entries span several lines: read up to NUL, then drop the trailing newline.
+  IFS='|' read -r -d '' name file old new args <<<"$entry" || true
+  args="${args%$'\n'}"
+  [[ -n "$ONLY" && "$ONLY" != "$name" ]] && continue
+  echo "── $name  ($file)"
+  if ! run_test "$args" "$LOG_DIR/$name.green.log"; then
+    echo "   ✗ test does not pass WITH the guard — see $LOG_DIR/$name.green.log"; HOLLOW=1; continue
+  fi
+  echo "   ✓ green with the guard"
+  FILE="$file"; BACKUP="$(mktemp)"; cp "$file" "$BACKUP"
+  if ! python3 - "$file" "$old" "$new" <<'PY'
+import sys
+path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(path).read()
+n = s.count(old)
+if n != 1:
+    sys.exit(f"guard text found {n} times in {path}, expected exactly 1")
+open(path, "w").write(s.replace(old, new))
+PY
+  then
+    echo "   ✗ could not neutralise the guard (text drifted?)"; restore; HOLLOW=1; continue
+  fi
+  if run_test "$args" "$LOG_DIR/$name.red.log"; then
+    echo "   ✗ HOLLOW: the test stays green without the guard — see $LOG_DIR/$name.red.log"; HOLLOW=1
+  else
+    reason=$(grep -m1 -E "panicked at|assertion|error\[" "$LOG_DIR/$name.red.log" | cut -c1-160)
+    echo "   ✓ red without the guard: $reason"
+  fi
+  restore
+done
+
+if [[ $HOLLOW -ne 0 ]]; then echo "SOME GUARDS ARE NOT PROVEN"; exit 1; fi
+echo "ALL GUARDS PROVEN (each test fails without its guard)"

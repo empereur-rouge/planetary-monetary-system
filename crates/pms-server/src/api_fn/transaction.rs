@@ -1,4 +1,5 @@
 use crate::api::AppState;
+use crate::api_error::ApiError;
 use crate::api_fn::tx_helpers;
 use axum::Json;
 use axum::extract::State;
@@ -21,10 +22,19 @@ pub struct WalletSendTxRequest {
     pub recipients_xpk: Vec<String>,
 }
 
+/// `POST /v1/wallet/tx/send` — a client-signed `TxUtxo`, validated on its
+/// plaintext with the hot path's own rules, then encrypted and persisted.
+///
+/// Every refusal has a stable code (0.38.0 B7b): `2020` fee field, `2050`
+/// unbalanced, `3060` frozen, `3080` input spent / unknown / duplicated, `3081`
+/// time-locked input, `3082` recipient not an acceptor, `3083` fee below the
+/// minimum, `3084` other rule, `4001` signature / ownership / spend condition,
+/// `5040` transfer limit, `9xxx` internal. Public messages are vague; the
+/// consensus reason is logged.
 pub async fn wallet_send_tx(
     State(state): State<AppState>,
     Json(body): Json<WalletSendTxRequest>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiError> {
     // ============================================================
 
     // ============================================================
@@ -37,21 +47,13 @@ pub async fn wallet_send_tx(
     // ============================================================
     let tx = body.tx;
 
-    let fee_dec = match Decimal::from_str_exact(&tx.fee) {
-        Ok(d) => d,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid tx.fee decimal" })),
-            );
-        }
-    };
-
+    let fee_dec = Decimal::from_str_exact(&tx.fee).map_err(|_| ApiError::InvalidAmount {
+        reason: "tx.fee is not a decimal".into(),
+    })?;
     if fee_dec < Decimal::ZERO {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "tx.fee must be >= 0" })),
-        );
+        return Err(ApiError::InvalidAmount {
+            reason: "tx.fee must be >= 0".into(),
+        });
     }
 
     // ============================================================
@@ -70,16 +72,10 @@ pub async fn wallet_send_tx(
     // Source unique → aucune dérive possible entre les deux chemins. Message
     // public volontairement vague (anti-enumeration) ; détail loggé.
     let adapter = state.srv.adapter_arc();
-    let input_outputs = match adapter.validate_txutxo_full(&tx, pms_utils::ts_ms()).await {
-        Ok(outs) => outs,
-        Err(e) => {
-            tracing::warn!("wallet_send_tx: plaintext validation rejected: {e}");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "transaction validation failed" })),
-            );
-        }
-    };
+    let input_outputs = adapter
+        .validate_txutxo_full(&tx, pms_utils::ts_ms())
+        .await
+        .map_err(|e| ApiError::from_tx_rejection(&e))?;
 
     // ============================================================
     // 2) Validation des FRAIS (frais BRÛLÉ à la source : in − out)
@@ -107,15 +103,11 @@ pub async fn wallet_send_tx(
     let expected_fee = tx_helpers::compute_protocol_fee(&fee_policy, taxable_amount);
 
     if burned_fee < expected_fee {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "insufficient fees",
-                "provided": burned_fee.to_string(),
-                "expected": expected_fee.to_string(),
-                "taxable_amount": taxable_amount.to_string()
-            })),
-        );
+        return Err(ApiError::InsufficientFee {
+            provided: burned_fee.to_string(),
+            expected: expected_fee.to_string(),
+            taxable: taxable_amount.to_string(),
+        });
     }
 
     // ============================================================
@@ -135,32 +127,26 @@ pub async fn wallet_send_tx(
     }
 
     let plain = PlainPayload::TxUtxo(tx);
-    let enc = match EncryptedPayload::encrypt_for_plain(&plain, &recipients_xpk) {
-        Ok(e) => e,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("encrypt failed: {e}") })),
-            );
+    let enc = EncryptedPayload::encrypt_for_plain(&plain, &recipients_xpk).map_err(|e| {
+        ApiError::InvalidField {
+            field: "recipients_xpk",
+            reason: format!("cannot encrypt for these keys: {e}"),
         }
-    };
+    })?;
     let payload = Some(PayloadEnvelope::Encrypted(enc));
 
     // ============================================================
     // 4) Parents via store
     // ============================================================
-    let parents = match tx_helpers::get_block_parents(&state.store, settings).await {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })));
-        }
-    };
+    let parents = tx_helpers::get_block_parents(&state.store, settings)
+        .await
+        .map_err(|reason| ApiError::StorageError { reason })?;
 
     // ============================================================
     // 5) Forge bloc + WireBlock + signature
     // ============================================================
     // `adapter` déjà lié plus haut (validation) — on le réutilise.
-    let wb = match tx_helpers::forge_and_sign_block(
+    let wb = tx_helpers::forge_and_sign_block(
         payload,
         parents,
         &adapter,
@@ -169,15 +155,7 @@ pub async fn wallet_send_tx(
         None,
     )
     .await
-    {
-        Ok(wb) => wb,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            );
-        }
-    };
+    .map_err(|reason| ApiError::Internal { reason })?;
 
     // ============================================================
     // 6) Persist + UTXO delta + broadcast + reward
@@ -244,26 +222,20 @@ pub async fn wallet_send_tx(
             // real burn keeps `Σ minted == Σ burned` → net-zero (audit rang 2c).
             tx_helpers::accumulate_tx_fee(&state, burned_fee).await;
 
-            (
+            Ok((
                 StatusCode::CREATED,
                 Json(json!({ "id": wb.id, "status": "inserted" })),
-            )
+            ))
         }
-        Ok(PutResult::AlreadyExists) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "id": wb.id, "status": "duplicate" })),
-        ),
-        Ok(PutResult::Rejected(reason)) => match crate::api_error::ApiError::from_consensus_rejection(&reason) {
-            Some(e) => e.into_json_reply(),
-            None => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "status": "rejected", "reason": reason })),
-            ),
-        },
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        ),
+        Ok(PutResult::AlreadyExists) => Err(ApiError::AlreadyExists {
+            kind: "block",
+            id: wb.id,
+        }),
+        // Refused by `persist_block` after the plaintext checks passed: the
+        // commit-point claim of an input (a concurrent spend), a transfer limit…
+        Ok(PutResult::Rejected(reason)) => Err(ApiError::from_consensus_rejection(&reason)
+            .unwrap_or(ApiError::TransactionRejected { reason })),
+        Err(reason) => Err(ApiError::StorageError { reason }),
     }
 }
 
@@ -323,33 +295,33 @@ pub struct PrepareTxResponse {
 /// 3. Client signe `tx_hash` avec sa clé privée ECDSA
 /// 4. Client remplit `unsigned_tx.unlocks` avec sa signature
 /// 5. Client appelle POST /wallet/tx/send avec la TX signée
+///
+/// Refusals carry stable codes (0.38.0 B7b): `2010` recipient, `2020` amount,
+/// `3001` insufficient balance — **vague**: the balance of `from`, which any
+/// caller may name, is never returned — `3060` frozen, `9999` internal.
 pub async fn prepare_tx(
     State(state): State<AppState>,
     Json(req): Json<PrepareTxRequest>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiError> {
     // ════════════════════════════════════════════════════════════════════════
     // 1) Parse et validation du montant demandé
     // ════════════════════════════════════════════════════════════════════════
     let amount_dec = match Decimal::from_str_exact(&req.amount) {
         Ok(d) if d > Decimal::ZERO => d,
         Ok(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "amount must be > 0" })),
-            );
+            return Err(ApiError::InvalidAmount {
+                reason: "amount must be > 0".into(),
+            });
         }
         Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid amount decimal format" })),
-            );
+            return Err(ApiError::InvalidAmount {
+                reason: "invalid amount decimal format".into(),
+            });
         }
     };
 
     // Fail-fast : destinataire valide (sinon output construit vers un piège).
-    if let Some(rejection) = crate::api_fn::recipient::reject_bad_recipient(&req.to) {
-        return rejection;
-    }
+    crate::api_fn::recipient::validate_recipient_address(&req.to)?;
 
     // ════════════════════════════════════════════════════════════════════════
     // 2) Charger la policy de frais depuis la config runtime
@@ -383,18 +355,20 @@ pub async fn prepare_tx(
     // ════════════════════════════════════════════════════════════════════════
     // 2.b) Compliance: check frozen addresses
     // ════════════════════════════════════════════════════════════════════════
-    if state.store.is_frozen(&req.from).unwrap_or(false) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "sender address is frozen" })),
-        );
+    for address in [&req.from, &req.to] {
+        if state.store.is_frozen(address).unwrap_or(false) {
+            return Err(ApiError::AddressFrozen(address.clone()));
+        }
     }
-    if state.store.is_frozen(&req.to).unwrap_or(false) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "recipient address is frozen" })),
-        );
-    }
+    // The coin-selection reason names the balance: internal detail only.
+    let insufficient = |asset_id: &Option<String>, requested: Decimal, detail: String| {
+        ApiError::InsufficientBalance {
+            addr: req.from.clone(),
+            asset_id: asset_id.clone(),
+            requested: requested.to_string(),
+            available: detail,
+        }
+    };
 
     // ════════════════════════════════════════════════════════════════════════
     // 3) Récupérer les UTXOs + Coin Selection
@@ -402,15 +376,9 @@ pub async fn prepare_tx(
     let adapter = state.srv.adapter_arc();
 
     let (selected_inputs, selected_sum) =
-        match tx_helpers::select_utxos(&adapter, &req.from, total_needed, &req.asset_id).await {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": e })),
-                );
-            }
-        };
+        tx_helpers::select_utxos(&adapter, &req.from, total_needed, &req.asset_id)
+            .await
+            .map_err(|e| insufficient(&req.asset_id, total_needed, e))?;
 
     // ════════════════════════════════════════════════════════════════════════
     // 5) Construire les inputs (TxInput)
@@ -434,16 +402,9 @@ pub async fn prepare_tx(
     // 5b) For custom token transfers, also select PMS UTXOs for fee payment
     let mut pms_change = Decimal::ZERO;
     if req.asset_id.is_some() && fee_dec > Decimal::ZERO {
-        let (pms_selected, pms_sum) =
-            match tx_helpers::select_utxos(&adapter, &req.from, fee_dec, &None).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(json!({ "error": format!("insufficient PMS for fee: {e}") })),
-                    );
-                }
-            };
+        let (pms_selected, pms_sum) = tx_helpers::select_utxos(&adapter, &req.from, fee_dec, &None)
+            .await
+            .map_err(|e| insufficient(&None, fee_dec, format!("PMS for the fee: {e}")))?;
         for (output_id, _, amt) in &pms_selected {
             tx_inputs.push(TxInput {
                 out: output_id.clone(),
@@ -523,20 +484,16 @@ pub async fn prepare_tx(
     // 8) Calculer le hash à signer
     //    Le client signera ce hash avec sa clé privée ECDSA
     // ════════════════════════════════════════════════════════════════════════
-    let tx_hash = match unsigned_tx.signing_message(&state.settings.network.network_id) {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("failed to compute tx hash: {}", e) })),
-            );
-        }
-    };
+    let tx_hash = unsigned_tx
+        .signing_message(&state.settings.network.network_id)
+        .map_err(|e| ApiError::Internal {
+            reason: format!("failed to compute tx hash: {e}"),
+        })?;
 
     // ════════════════════════════════════════════════════════════════════════
     // 9) Retourner la réponse
     // ════════════════════════════════════════════════════════════════════════
-    (
+    Ok((
         StatusCode::OK,
         Json(json!(PrepareTxResponse {
             unsigned_tx,
@@ -545,5 +502,5 @@ pub async fn prepare_tx(
             transfer_fee: total_transfer_fee.to_string(),
             inputs_detail,
         })),
-    )
+    ))
 }

@@ -8407,11 +8407,14 @@ async fn test_sponsor_pool_is_really_backed() -> Result<()> {
     });
     let (st, steal) = sandbox.post(None, "/wallet/tx/send", stolen_tx).await;
     println!("      tentative de vol (tx client-signée sur l'UTXO de la réserve) → {st} {steal:?}");
+    // 0.38.0 B7b : refusé par l'autorisation de l'input (la pubkey ne dérive
+    // pas l'adresse de la réserve) — code stable 4001, pas un 400 quelconque.
     assert_eq!(
         st.as_u16(),
-        400,
+        401,
         "dépenser la réserve doit être rejeté à la validation (got {st})"
     );
+    assert_eq!(steal["code"], serde_json::json!(4001), "{steal:?}");
     let onchain3 = sandbox.get_balance("main", &reserve).await?;
     assert_eq!(
         onchain3,

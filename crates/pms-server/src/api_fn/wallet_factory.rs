@@ -848,11 +848,7 @@ pub async fn wallet_send_simple(
         .validate_txutxo_full(&signed_tx, pms_utils::ts_ms())
         .await
     {
-        tracing::warn!("wallet_send_simple: plaintext validation rejected: {e}");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "transaction validation failed" })),
-        );
+        return crate::api_error::ApiError::from_tx_rejection(&e).into_json_reply();
     }
 
     // ════════════════════════════════════════════════════════════════════
