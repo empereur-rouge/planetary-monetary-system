@@ -295,7 +295,9 @@ pub const CURRENT_VER: i64 = 18;
 // MINOR, pas de wipe, pas de changement de schéma (la CF `compliance_frozen`
 // reste indexée par la forme gelée). Un bloc historique qui aurait dépensé
 // depuis l'autre forme d'une identité gelée serait refusé au rejeu : upgrade
-// coordonné.
+// coordonné. B7d : une `TxUtxo` de plus de `max_inputs` inputs ou
+// `max_outputs` outputs (64 dans toutes les configs livrées) est refusée au
+// consensus (le plafond n'était appliqué que par le validateur hérité).
 pub const DAG_VERSION: &str = "3.36.0";
 
 /// Erreurs possibles lors des migrations.

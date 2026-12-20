@@ -5,8 +5,9 @@
 > de dev). Branche `feature/security-audit-b7`, version cible **0.38.0**.
 > Base : l'audit `documentation/security/security-audit-2026-06-15.md` et
 > l'inventaire du 2026-12-20 (ci-dessous), fait sur `main` en 0.37.0.
-> Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré) et B7c
-> (gel par identité, gels et mode restreint fail-closed) faits.
+> Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré), B7c
+> (gel par identité, gels et mode restreint fail-closed) et B7d (plafonds de
+> taille, `Decimal` vérifié, borne des montants demandés) faits.
 
 ## 1. Objectif
 
@@ -129,4 +130,12 @@ Chaque phase est un commit qui compile et dont les tests passent.
 
 ## 5. Ouvert à la fin (mis à jour en B7g)
 
-À compléter.
+- **Borne des montants au niveau du type** (relevé en B7d) : la borne
+  `MAX_REQUEST_AMOUNT` (10^18) protège les routes de transfert, qui la
+  partagent par `tx_helpers::parse_request_amount`. Le consensus, lui, accepte
+  tout montant que `Decimal` représente. La correction de fond serait un type de
+  montant borné, ou un plafond dans `amount_parse_pos_dec`. Elle change la
+  validité au consensus (bump de `DAG_VERSION` et revue du rejeu), et reste à
+  faire.
+
+À compléter en B7g.

@@ -100,6 +100,9 @@ where
         if let Ok(runtime_config) = self.store.get_runtime_config() {
             policy.update_from_runtime_config(&runtime_config);
         }
+        // The encrypted handlers receive bodies up to `max_body_bytes`: the
+        // serialized size is bounded here, before any signature (0.38.0 B7d).
+        crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;
         self.validate_plain_txutxo(tx, &policy, now_ms).await
     }
 

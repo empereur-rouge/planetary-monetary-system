@@ -37,20 +37,36 @@ pub fn amounts_positive_outputs(outs: &[TxOutput]) -> Result<(), ValidationError
     Ok(())
 }
 
-/// Vérifie montants/fees + quotas (taille/IO) d'une Tx (MVP).
-
-pub fn tx_amounts_valid(tx: &Transaction, p: &ValidatePolicy) -> Result<(), ValidationError> {
+/// Plafonds du nombre d'inputs et d'outputs (`max_inputs`, `max_outputs`).
+/// Gratuit : appliqué par le consensus à toute `TxUtxo` (0.38.0 B7d), avant
+/// toute signature ou lecture d'UTXO.
+pub fn check_tx_shape(tx: &Transaction, p: &ValidatePolicy) -> Result<(), ValidationError> {
     if tx.inputs.len() > p.max_inputs {
         return Err(ValidationError::TooManyInputs);
     }
     if tx.outputs.len() > p.max_outputs {
         return Err(ValidationError::TooManyOutputs);
     }
+    Ok(())
+}
 
+/// Plafond de taille sérialisée (`max_tx_bytes`). Coûte une sérialisation :
+/// appliqué là où la taille n'est pas déjà bornée (entrée des handlers
+/// chiffrés, corps HTTP jusqu'à `max_body_bytes`) ; sur le chemin clair, le
+/// plafond du payload (`max_payload_bytes`) la borne déjà.
+pub fn check_tx_bytes(tx: &Transaction, p: &ValidatePolicy) -> Result<(), ValidationError> {
     let raw = serde_json::to_vec(tx).map_err(|_| ValidationError::Other("serde tx"))?;
     if raw.len() > p.max_tx_bytes {
         return Err(ValidationError::TxTooLarge);
     }
+    Ok(())
+}
+
+/// Vérifie montants/fees + quotas (taille/IO) d'une Tx (MVP).
+
+pub fn tx_amounts_valid(tx: &Transaction, p: &ValidatePolicy) -> Result<(), ValidationError> {
+    check_tx_shape(tx, p)?;
+    check_tx_bytes(tx, p)?;
 
     for o in &tx.outputs {
         let _ = amount_parse_pos_dec(&o.amount)?;

@@ -111,6 +111,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Chacun a été vu rouge avant son correctif, et `prove-guards-red.sh` couvre
   maintenant 9 gardes, toutes prouvées. Le séparateur du script passe à `~`,
   car `|` apparaît dans les closures.
+- **security(consensus, B7d)**: **plafonds de taille d'une transaction
+  appliqués en production.**
+  - Avant, `max_inputs` / `max_outputs` / `max_tx_bytes` (64 / 64 / 64 Kio)
+    n'étaient vérifiés que par le validateur hérité, retiré du chemin chaud.
+    En production, seuls les 64 Kio du payload bornaient une transaction. Sur
+    le chemin chiffré, la vérification ECDSA de chaque input tournait avant
+    tout plafond, sur un corps HTTP jusqu'à 1 Mio.
+  - Maintenant :
+    - `check_tx_shape` (inputs et outputs) est vérifié au consensus pour toute
+      `TxUtxo` ;
+    - `check_tx_bytes` est vérifié à l'entrée des handlers chiffrés
+      (`validate_txutxo_full`), avant toute signature ou lecture d'UTXO ;
+    - sur le chemin clair, la taille reste bornée par le plafond du payload,
+      ce qui évite de sérialiser la transaction sur le chemin chaud ;
+    - nouveau code `2041` (`413`).
+  - `POST /admin/consolidate-utxos` est borné au plafond du consensus (au
+    lieu de 256), sinon le consensus aurait refusé la consolidation.
+- **security(api, B7d)**: **plus de panique de dépassement `Decimal`.**
+  - Le moteur de contrats calcule en arithmétique vérifiée.
+    `evaluate_transfer` renvoie une erreur (`2020`) au lieu de paniquer ou
+    de sauter le frais en silence. Un `MintNative` qui déborde ne mint rien.
+  - `/v1/tx/prepare`, `/v1/estimate-fee` et send-simple refusent un montant
+    au-delà de `10^18` (`2020`). Avant, `Decimal::MAX` faisait paniquer le
+    calcul des frais (`500`).
+- **simplify(B7d)**:
+  - Un seul `utxo_rejection` construit les refus de validation : la nature du
+    refus vient de `tx_reject_kind`, même pour les plafonds.
+  - `check_tx_shape` passe avant la résolution du demurrage.
+  - `TransferFeeError` typée : `Overflow` donne `2020` (montant de
+    l'appelant), `InvalidFormula` donne `9999` (contrat mal configuré, en
+    log).
+  - `tx_helpers::parse_request_amount` est le parseur unique de `tx/prepare`
+    et de send-simple, ce qui supprime le `{"error"}` ad hoc. Send-simple
+    borne le montant **avant** sa cotation de gaz : la formule sponsorisée
+    multipliait le montant sans vérification.
+- **test(B7d)**:
+  - `pms-core/tests/tx_size_caps_test.rs` passe par le vrai `persist_block` :
+    65 inputs ou 65 outputs sont refusés, 64 inputs sont acceptés. À l'entrée
+    chiffrée, une transaction trop grosse, aux signatures fausses et aux UTXO
+    inexistants est refusée pour sa taille.
+  - Deux tests de dépassement dans `pms-contracts`.
+  - `wallet_send_tx_e2e::absurd_amounts_are_refused_not_overflowed`.
+  - `prove-guards-red.sh` prouve maintenant **14 gardes**.
 - **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
   dans la copie de travail, exige que son test échoue, puis restaure le
   fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du

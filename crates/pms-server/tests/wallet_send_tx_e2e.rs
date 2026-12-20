@@ -1108,3 +1108,31 @@ async fn the_sdk_path_v1_wallet_tx_send_is_served() {
         Decimal::from(90u32)
     );
 }
+
+/// **Montant absurde** (0.38.0 B7d) — `Decimal::MAX` sur `/v1/estimate-fee`,
+/// `/v1/tx/prepare` et send-simple : refusé `400/2020`. Avant, `amount × fee_rate_bps`
+/// débordait et la requête paniquait (`500`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn absurd_amounts_are_refused_not_overflowed() {
+    let (base, http, hrp, _network_id) = spawn_engine().await;
+    let sender = Wallet::from_seed(&[75u8; 32], None).unwrap();
+    let from = sender.get_address(&hrp);
+    let to = Wallet::from_seed(&[76u8; 32], None).unwrap().get_address(&hrp);
+    let max = rust_decimal::Decimal::MAX.to_string();
+    for (path, body) in [
+        ("/v1/estimate-fee", json!({ "amount": max })),
+        ("/v1/tx/prepare", json!({ "from": from, "to": to, "amount": max })),
+        // send-simple bounds the amount before its gas quote (B7d review).
+        (
+            "/v1/wallet/send-simple",
+            json!({ "private_key_b64": sender.private_key_b64, "to": to, "amount": max }),
+        ),
+    ] {
+        let r = http.post(format!("{base}{path}")).json(&body).send().await.unwrap();
+        let status = r.status();
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        println!("[ABSURD AMOUNT] {path} amount=Decimal::MAX → {status} {body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], json!(2020), "{path}: {body}");
+    }
+}

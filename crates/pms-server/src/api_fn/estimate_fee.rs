@@ -10,7 +10,6 @@
 use crate::api::AppState;
 use axum::extract::State;
 use axum::{Json, http::StatusCode};
-use pms_contracts::evaluate_transfer;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -64,6 +63,7 @@ pub async fn estimate_fee(
             Json(json!({ "code": 2020, "message": "amount must be non-negative" })),
         ));
     }
+    crate::api_fn::tx_helpers::check_request_amount(amount_dec).map_err(|e| e.into_json_reply())?;
 
     // MÊME fonction que `prepare_tx` / `send-simple` : la cotation ne peut pas
     // diverger de ce que le moteur facture réellement.
@@ -74,12 +74,9 @@ pub async fn estimate_fee(
         amount_dec,
     );
 
-    let transfer_results = evaluate_transfer(
-        state.contract_store.as_ref(),
-        &state.ledger_id,
-        req.asset_id.as_deref(),
-        amount_dec,
-    );
+    let transfer_results =
+        crate::api_fn::tx_helpers::transfer_fees(&state, req.asset_id.as_deref(), amount_dec)
+            .map_err(|e| e.into_json_reply())?;
 
     let transfer_fee_total: Decimal = transfer_results.iter().map(|r| r.fee_amount).sum();
     let total = amount_dec + fee_dec + transfer_fee_total;

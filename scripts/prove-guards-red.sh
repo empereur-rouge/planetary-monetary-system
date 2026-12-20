@@ -74,6 +74,14 @@ GUARDS=(
                 )
             })?;~            .map(|c| c.restricted_mode)
             .unwrap_or(false);~-p pms-core --test freeze_identity_test restricted_mode_fails_closed_on_an_unreadable_config"
+  "tx-shape-consensus~crates/pms-core/src/net_adapter/persist.rs~        crate::validations::amount::check_tx_shape(tx, policy).map_err(utxo_rejection)?;~        let _ = crate::validations::amount::check_tx_shape;~-p pms-core --test tx_size_caps_test sixty_five_inputs_or_outputs_are_refused_at_consensus"
+  "tx-bytes-encrypted~crates/pms-core/src/net_adapter/mod.rs~        crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;~        let _ = crate::validations::amount::check_tx_bytes;~-p pms-core --test tx_size_caps_test the_encrypted_entry_refuses_an_oversized_tx_before_any_signature"
+  "contract-fee-checked~crates/pms-contracts/src/engine.rs~            let fee = amount
+                .checked_mul(Decimal::from(*rate_bps))
+                .ok_or_else(|| Overflow(format!(\"PercentageBps: amount {amount} too large\")))?
+                / Decimal::from(10_000u32);~            let fee = amount * Decimal::from(*rate_bps) / Decimal::from(10_000u32);~-p pms-contracts --lib engine::tests::an_overflowing_transfer_fee_is_an_error_not_a_panic"
+  "contract-mint-checked~crates/pms-contracts/src/engine.rs~                    let Some(scaled) = burn_amount.checked_mul(Decimal::from(*rate_numerator))~                    let Some(scaled) = Some(burn_amount * Decimal::from(*rate_numerator))~-p pms-contracts --lib engine::tests::an_overflowing_token_burn_mints_nothing"
+  "request-amount-bound~crates/pms-server/src/api_fn/tx_helpers/mod.rs~    if amount > rust_decimal::Decimal::from(MAX_REQUEST_AMOUNT) {~    if false {~-p pms-server --test wallet_send_tx_e2e absurd_amounts_are_refused_not_overflowed"
 )
 
 BACKUP=""

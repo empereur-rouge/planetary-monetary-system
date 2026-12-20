@@ -252,6 +252,12 @@ use crate::api::AppState;
 /// internes), `3084` autre règle, `4001` signature / condition de dépense. Les
 /// statuts changent en conséquence (`409`, `422`, `401` au lieu de `400`).
 /// Nouvel alias `POST /v1/wallet/tx/send` (le chemin du SDK, qui recevait 404).
+/// B7d : `2041` (`413`) pour une transaction au-delà des plafonds
+/// `max_inputs` / `max_outputs` / `max_tx_bytes` ; un montant au-delà de
+/// `10^18` sur `tx/prepare`, `estimate-fee` et send-simple est un `400/2020` (send-simple répond aussi `2020` à un montant mal formé ou ≤ 0, au lieu de `{"error"}`)
+/// (il faisait paniquer le calcul des frais : `500`) ; un frais de contrat
+/// incalculable pour ce montant aussi. `POST /admin/consolidate-utxos` borne
+/// `max_inputs` au plafond du consensus (au lieu de 256).
 pub const API_VERSION: u32 = 68;
 
 /// Réponse pour GET /v1/version

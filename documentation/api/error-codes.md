@@ -67,6 +67,7 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason) |
 | `2030` | 400 | `InvalidField { field, reason }` | `Invalid field '<field>': <reason>` | `field=<f> reason=<r>` |
 | `2040` | 413 | `TooLarge { kind, limit }` | `<kind> exceeds limit of <limit> bytes` | `<kind> > <limit> bytes` |
+| `2041` | 413 | `TransactionTooLarge { reason }` | `transaction exceeds the protocol size limits (inputs, outputs, bytes)` | Plus de `max_inputs` inputs, de `max_outputs` outputs ou de `max_tx_bytes` octets (64 / 64 / 64 Kio livrés). Vérifié avant toute signature sur le chemin chiffré (0.38.0 B7d) |
 | `2050` | 400 | `UnbalancedTransaction { reason }` | `the amounts do not add up` | Transaction dont les montants ne s'équilibrent pas par actif, ou montant mal formé (0.38.0 B7b : `/wallet/tx/send`, send-simple) |
 
 > Note : `InvalidAddress` est un cas borderline. Le champ `addr` n'est PAS

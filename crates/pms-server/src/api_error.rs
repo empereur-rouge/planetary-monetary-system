@@ -98,6 +98,10 @@ pub enum ApiError {
     InvalidField { field: &'static str, reason: String },
     /// 2040 — Body / parameter exceeded a configured size limit.
     TooLarge { kind: &'static str, limit: u64 },
+    /// 2041 — The transaction has more inputs or outputs, or more bytes, than
+    /// the protocol allows (`[validation].max_inputs / max_outputs /
+    /// max_tx_bytes`, 0.38.0 B7d).
+    TransactionTooLarge { reason: String },
     /// 2050 — The transaction's amounts do not balance per asset, or an amount
     /// is malformed (0.38.0 B7b). Specific public message, the detail is logged.
     UnbalancedTransaction { reason: String },
@@ -313,6 +317,7 @@ impl ApiError {
             ApiError::AuthorityApprovalRequired { .. } => 3078,
             ApiError::AuthorityRejected { .. } => 3079,
             ApiError::UnbalancedTransaction { .. } => 2050,
+            ApiError::TransactionTooLarge { .. } => 2041,
             ApiError::DoubleSpend { .. } => 3080,
             ApiError::InputTimeLocked { .. } => 3081,
             ApiError::RecipientNotAcceptor { .. } => 3082,
@@ -395,6 +400,7 @@ impl ApiError {
                 StatusCode::BAD_REQUEST
             }
             ApiError::DoubleSpend { .. } => StatusCode::CONFLICT,
+            ApiError::TransactionTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::InputTimeLocked { .. }
             | ApiError::RecipientNotAcceptor { .. }
             | ApiError::TransactionRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
@@ -488,6 +494,9 @@ impl ApiError {
             ),
             ApiError::AuthorityRejected { reason } => reason.clone(),
             ApiError::UnbalancedTransaction { .. } => "the amounts do not add up".into(),
+            ApiError::TransactionTooLarge { .. } => {
+                "transaction exceeds the protocol size limits (inputs, outputs, bytes)".into()
+            }
             ApiError::DoubleSpend { .. } => "this input cannot be used".into(),
             ApiError::InputTimeLocked { .. } => "locked funds cannot move yet".into(),
             ApiError::RecipientNotAcceptor { .. } => {
@@ -593,6 +602,7 @@ impl ApiError {
             ApiError::AuthorityApprovalRequired { reason, .. } => reason.clone(),
             ApiError::AuthorityRejected { reason } => reason.clone(),
             ApiError::UnbalancedTransaction { reason }
+            | ApiError::TransactionTooLarge { reason }
             | ApiError::DoubleSpend { reason }
             | ApiError::InputTimeLocked { reason }
             | ApiError::RecipientNotAcceptor { reason }
@@ -731,7 +741,8 @@ impl ApiError {
             K::Frozen => ApiError::AddressFrozen(reason),
             K::Unbalanced => ApiError::UnbalancedTransaction { reason },
             K::NotAcceptor => ApiError::RecipientNotAcceptor { reason },
-            K::TooLarge | K::Other => ApiError::TransactionRejected { reason },
+            K::TooLarge => ApiError::TransactionTooLarge { reason },
+            K::Other => ApiError::TransactionRejected { reason },
         }
     }
 
@@ -901,6 +912,7 @@ mod tests {
             .code(),
             ApiError::AuthorityRejected { reason: "x".into() }.code(),
             ApiError::UnbalancedTransaction { reason: "x".into() }.code(),
+            ApiError::TransactionTooLarge { reason: "x".into() }.code(),
             ApiError::DoubleSpend { reason: "x".into() }.code(),
             ApiError::InputTimeLocked { reason: "x".into() }.code(),
             ApiError::RecipientNotAcceptor { reason: "x".into() }.code(),

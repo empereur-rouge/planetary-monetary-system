@@ -5,7 +5,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use http::StatusCode;
-use pms_contracts::engine::evaluate_transfer;
 use pms_storage::PutResult;
 use pms_types::{Transaction, TxInput, TxOutput};
 use pms_types_payload::{EncryptedPayload, PayloadEnvelope, PlainPayload};
@@ -306,19 +305,7 @@ pub async fn prepare_tx(
     // ════════════════════════════════════════════════════════════════════════
     // 1) Parse et validation du montant demandé
     // ════════════════════════════════════════════════════════════════════════
-    let amount_dec = match Decimal::from_str_exact(&req.amount) {
-        Ok(d) if d > Decimal::ZERO => d,
-        Ok(_) => {
-            return Err(ApiError::InvalidAmount {
-                reason: "amount must be > 0".into(),
-            });
-        }
-        Err(_) => {
-            return Err(ApiError::InvalidAmount {
-                reason: "invalid amount decimal format".into(),
-            });
-        }
-    };
+    let amount_dec = tx_helpers::parse_request_amount(&req.amount)?;
 
     // Fail-fast : destinataire valide (sinon output construit vers un piège).
     crate::api_fn::recipient::validate_recipient_address(&req.to)?;
@@ -336,12 +323,7 @@ pub async fn prepare_tx(
     // ════════════════════════════════════════════════════════════════════════
     // 2.a) Évaluer les contrats de frais de transfert (smart contract fees)
     // ════════════════════════════════════════════════════════════════════════
-    let transfer_fees = evaluate_transfer(
-        state.contract_store.as_ref(),
-        &state.ledger_id,
-        req.asset_id.as_deref(),
-        amount_dec,
-    );
+    let transfer_fees = tx_helpers::transfer_fees(&state, req.asset_id.as_deref(), amount_dec)?;
     let total_transfer_fee: Decimal = transfer_fees.iter().map(|f| f.fee_amount).sum();
 
     // For PMS native: total_needed = amount + fee + transfer_fee

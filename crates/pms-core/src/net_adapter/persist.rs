@@ -443,15 +443,17 @@ where
         use pms_interface::{TxRejectKind, TxRejection};
         use crate::validations::transactions::validate_transaction_full;
 
+        // Plafonds d'inputs / outputs (0.38.0 B7d) — avant toute autre lecture,
+        // signature ou UTXO.
+        crate::validations::amount::check_tx_shape(tx, policy).map_err(utxo_rejection)?;
+
         // Résout les taux de demurrage des assets custom touchés (cf. hot-path).
         let demurrage_rates = self.demurrage_rates(&tx.outputs);
 
         let tx_input_outputs =
             validate_transaction_full(&self.utxos, tx, policy, now_ms, &demurrage_rates)
                 .await
-                .map_err(|e| {
-                    TxRejection::new(tx_reject_kind(&e), format!("utxo validation failed: {e}"))
-                })?;
+                .map_err(utxo_rejection)?;
 
         // Compliance : ni un input gelé, ni une sortie vers une adresse gelée.
         for out in &tx_input_outputs {
@@ -4716,6 +4718,12 @@ fn single_writer_gate(
         ));
     }
     Ok(())
+}
+
+/// A [`pms_errors::ValidationError`] of the `TxUtxo` validation as a
+/// refusal: its kind (API code) and the consensus reason.
+pub(super) fn utxo_rejection(e: pms_errors::ValidationError) -> pms_interface::TxRejection {
+    pms_interface::TxRejection::new(tx_reject_kind(&e), format!("utxo validation failed: {e}"))
 }
 
 /// The API kind of a [`pms_errors::ValidationError`] raised by
