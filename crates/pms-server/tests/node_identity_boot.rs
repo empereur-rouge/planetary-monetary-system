@@ -150,7 +150,7 @@ fn mainnet_refuses_a_plain_text_copy_next_to_the_envelope() {
         &[(PASSPHRASE_FILE_ENV, &f.pass_file)],
     ));
     println!("mainnet, envelope + plain copy → {err}");
-    assert!(err.contains("plain-text key file"), "{err}");
+    assert!(err.contains("copy of the node key"), "{err}");
     assert!(err.contains("delete it"), "{err}");
 
     // Same config, plain copy deleted → boots.
@@ -184,7 +184,7 @@ fn mainnet_refuses_a_legacy_plain_copy_that_no_config_names() {
         ));
         println!("mainnet, leftover {legacy} → {err}");
         assert!(
-            err.contains(&format!("{legacy} exists next to the encrypted envelope")),
+            err.contains(&format!("{legacy} exists next to")),
             "{err}"
         );
         std::fs::remove_file(&path).unwrap();
@@ -364,5 +364,61 @@ fn node_secrets_that_do_not_match_the_coordinator_are_refused() {
     let err = err_of(run(&s, NetworkMode::Mainnet, &[(PASSPHRASE_FILE_ENV, &f.pass_file)]));
     println!("configured node secrets missing → {err}");
     assert!(err.contains("node secrets") && err.contains("do not exist"), "{err}");
+}
+
+/// An engine built WITHOUT `--features pkcs11` must refuse a PKCS#11 config
+/// with the cause, not fall back to anything.
+#[cfg(not(feature = "pkcs11"))]
+#[test]
+fn a_pkcs11_config_on_an_engine_built_without_it_is_refused() {
+    let s = SecretSettings {
+        pkcs11: Some(pms_config::Pkcs11Settings {
+            module_path: "/usr/lib/softhsm/libsofthsm2.so".into(),
+            token_label: "pms".into(),
+            key_label: "node".into(),
+        }),
+        node_secrets_encrypted_path: Some("/nonexistent/node-secrets.enc".into()),
+        ..Default::default()
+    };
+    let err = err_of(run(&s, NetworkMode::Mainnet, &[]));
+    println!("pkcs11 config, engine without the feature → {err}");
+    assert!(err.contains("rebuild with `--features pkcs11`"), "{err}");
+}
+
+/// Mainnet with the key in a token: ANY software copy of the key next to the
+/// node secrets is refused — the sealed envelope too, since its passphrase is
+/// mounted for the node secrets. Checked before the token is even opened, so
+/// it holds on an engine built with or without `pkcs11`.
+#[test]
+fn mainnet_pkcs11_refuses_a_leftover_envelope_and_requires_node_secrets() {
+    let f = fixture();
+    let secrets_file = f.dir.path().join("node-secrets.enc");
+    let secrets_file = secrets_file.to_str().unwrap().to_string();
+    NodeSecrets::derive_v1(&f.wallet).unwrap().seal_to_file(PASS, &secrets_file).unwrap();
+    let p11 = pms_config::Pkcs11Settings {
+        module_path: "/nonexistent/libpkcs11.so".into(),
+        token_label: "pms".into(),
+        key_label: "node".into(),
+    };
+    // f.envelope = <dir>/node.key.enc, right next to the node secrets.
+    let s = SecretSettings {
+        pkcs11: Some(p11.clone()),
+        node_secrets_encrypted_path: Some(secrets_file),
+        ..Default::default()
+    };
+    let leftover = err_of(run(&s, NetworkMode::Mainnet, &[(PASSPHRASE_FILE_ENV, &f.pass_file)]));
+    let no_secrets = err_of(run(
+        &SecretSettings {
+            pkcs11: Some(p11),
+            ..Default::default()
+        },
+        NetworkMode::Testnet,
+        &[],
+    ));
+    println!("mainnet pkcs11 + leftover node.key.enc → {leftover}");
+    println!("pkcs11 without node secrets → {no_secrets}");
+    assert!(leftover.contains("node.key.enc exists next to"), "{leftover}");
+    assert!(leftover.contains("no software copy may stay on the host"), "{leftover}");
+    assert!(no_secrets.contains("needs [secrets].node_secrets_encrypted_path"), "{no_secrets}");
 }
 

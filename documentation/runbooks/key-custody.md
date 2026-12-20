@@ -18,7 +18,8 @@ Le moteur mainnet **refuse de démarrer** si :
 |---|---|
 | pas de `[secrets].node_identity_key_encrypted_path` | `mainnet refuses a plain-text node key` |
 | l'enveloppe configurée n'existe pas | `does not exist — refusing to fall back to the plain-text key` |
-| un `node.key` en clair existe à côté | `a plain-text key file … exists next to the encrypted envelope — delete it` |
+| un `node.key` en clair existe à côté | `a copy of the node key … exists next to … — delete it` |
+| clé en token PKCS#11 et une copie logicielle (même `node.key.enc`) à côté des secrets du nœud | `… no software copy may stay on the host` |
 | passphrase passée par `PMS_COORDINATOR_KEY_PASSPHRASE` | `the passphrase must come from a file` |
 | enveloppe ou passphrase lisible par le groupe/le monde | `has permissive mode 644; expected 0600 / 0400` |
 | mauvaise passphrase | `wrong passphrase or corrupt envelope` |
@@ -156,6 +157,62 @@ l'autorité froide sans l'ancienne clé).
    l'ancienne — puis redémarrer le moteur.
 5. Ne pas modifier `coordinator_public_key` dans le TOML : c'est la clé de
    démarrage dont l'historique de rotation part.
+
+## 5. Clé dans un HSM (PKCS#11, 0.37.0 B4d)
+
+Le moteur sait signer par un token PKCS#11 (`[secrets.pkcs11]`). La clé ne quitte
+jamais le token : le moteur tient une session et un handle. Prérequis :
+
+- une image moteur construite avec le support : `docker build --build-arg
+  CARGO_FEATURES="--features bin/pkcs11,tools-cli/pkcs11" .` (sans lui, le
+  moteur refuse une config `[secrets.pkcs11]` : `rebuild with --features pkcs11`) ;
+- le module PKCS#11 du fournisseur (`.so`) monté dans le conteneur ;
+- le PIN utilisateur dans un fichier 0600 nommé par `PMS_PKCS11_PIN_FILE`.
+
+**Scripts** : `deploy-mainnet.sh` gère le backend *enveloppe* et refuse une config
+`[secrets.pkcs11]` (mise en place manuelle). `upgrade-mainnet.sh` lit le backend
+dans la config déployée : en PKCS#11 il exige `node-secrets.enc` + la passphrase et
+refuse toute copie logicielle de la clé (y compris `node.key.enc`) — comme le
+moteur, qui refuse de démarrer dans ce cas. Monter le module `.so` et le fichier
+de PIN par un `docker-compose.override.yml` propre au VPS, et construire l'image
+avec `CARGO_FEATURES` (un redéploiement sans la feature donne un moteur qui refuse
+de démarrer).
+
+**Débit** : un HSM USB (YubiHSM 2 ≈ 14 sig/s) ne tient pas la signature de
+chaque bloc — c'est un usage pour l'autorité froide (B4e). Pour la clé chaude, il
+faut un HSM réseau à fort débit (CloudHSM, Luna) : mesurer avant la mise en
+service (`signing_throughput_on_this_token`, `scripts/test-pkcs11.sh`).
+
+### 5.1 Migrer la clé existante (adresses inchangées)
+
+1. `tools-cli export-node-secrets node.key.enc node-secrets.enc` **d'abord** :
+   une fois la clé dans le token, plus rien ne peut dériver sa clé X25519 ni ses
+   shards.
+2. Écrire `[secrets.pkcs11]` dans la config du moteur (étape 3), puis
+   `PMS_PKCS11_PIN_FILE=… tools-cli pkcs11-import config.mainnet.toml node.key.enc` :
+   l'outil lit le token dans **la même config que le moteur**, la clé entre non
+   extractible et sensible, il vérifie que le token rend la même clé publique.
+   Un second import sous le même label est refusé ; un import qui échoue ne
+   laisse rien dans le token.
+3. `[secrets]` : retirer `node_identity_key_encrypted_path`, ajouter
+   ```toml
+   node_secrets_encrypted_path = "/home/pms/config/pms/node-secrets.enc"
+   [secrets.pkcs11]
+   module_path = "/usr/lib/<vendor>/libpkcs11.so"
+   token_label = "<token>"
+   key_label = "node"
+   ```
+   Une seule clé de signature est acceptée : enveloppe **ou** PKCS#11.
+4. Détruire toutes les copies logicielles de la clé (enveloppe comprise) une fois
+   le démarrage vérifié : journal `[node-key] loaded from PKCS#11 key … ;
+   signer=pkcs11 ; node secrets file …`, `/v1/coordinator/info` inchangé.
+
+### 5.2 Nouvelle clé générée dans le token
+
+`tools-cli pkcs11-keygen config.mainnet.toml node-secrets.enc` (PIN + passphrase
+des secrets ; si le scellement échoue, la clé générée est détruite) : la clé privée n'existe que dans le token, la clé X25519 et les shards
+sont **nouveaux** (aucune dérivation possible sans clé brute). C'est une nouvelle
+clé Coordinator : genèse neuve, ou rotation (§4).
 
 ## Interactions
 

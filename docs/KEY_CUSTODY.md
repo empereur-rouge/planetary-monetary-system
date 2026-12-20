@@ -6,8 +6,8 @@
 > backend PKCS#11, approbations M-of-N au consensus, exercice de restauration).
 > Implémentation sur `feature/key-custody`, version cible **0.37.0**.
 > Avancement : B4a (cette note), B4b (clé scellée, refus du clair, exercice de
-> restauration) et B4c (signataire abstrait, secrets du nœud séparés) faits le
-> 2026-12-20.
+> restauration), B4c (signataire abstrait, secrets du nœud séparés) et B4d
+> (signataire PKCS#11, testé contre SoftHSM2 dans Docker) faits le 2026-12-20.
 
 ## 1. Objectif
 
@@ -97,7 +97,7 @@ Faits fournisseurs (vérifiés le 2026-12-20) :
 | YubiHSM 2 | oui (`eck256`, **désactivé en mode FIPS**) ; PKCS#11 2.40/3.0, `CKM_ECDSA` mappé sur l'OID secp256k1 dans `yubihsm-shell` | ECDSA-P256 ≈ **73 ms** à vide (≈ 13–14 sig/s, lien USB Full Speed) ; aucun chiffre k256 publié | matériel USB | data sheet Yubico ; `pkcs11/util_pkcs11.c` |
 | AWS KMS | oui (`ECC_SECG_P256K1`, `ECDSA_SHA_256`) | quota **1 000 req/s** par défaut (partagé Sign+Verify ECC du compte/région, ajustable) ; latence non publiée | **0,15 $ / 10 000** signatures + 1 $/clé/mois | docs AWS KMS (key spec, quotas, pricing) |
 | GCP Cloud KMS | oui (`EC_SIGN_SECP256K1_SHA256`), niveau **HSM uniquement** | — | — | docs Cloud KMS algorithms |
-| SoftHSM v2 | très probable (pas de liste blanche de courbes, `d2i_ECPKParameters` d'OpenSSL) — **à confirmer par un test de signature** | logiciel | gratuit (`brew install softhsm` 2.7.0, Debian `softhsm2` 2.6.1) | source `OSSLUtil.cpp` |
+| SoftHSM v2 | **confirmé** (Debian trixie, 2.6.1) : génération de paires secp256k1, `CKM_ECDSA` sur condensat → `r‖s` 64 octets ; `CKM_ECDSA_SHA256` **non offert** | **682 sig/s** mesurés (une session, conteneur arm64) | gratuit (Debian `softhsm2` 2.6.1) | `scripts/test-pkcs11.sh` |
 
 Conséquences :
 

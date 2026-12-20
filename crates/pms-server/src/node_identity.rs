@@ -48,6 +48,15 @@ pub enum NodeKeySource {
         /// Path of the key file.
         path: String,
     },
+    /// Key pair in a PKCS#11 token (B4d).
+    Pkcs11 {
+        /// Module path.
+        module: String,
+        /// Token label.
+        token: String,
+        /// Key label.
+        key: String,
+    },
 }
 
 impl std::fmt::Display for NodeKeySource {
@@ -60,6 +69,9 @@ impl std::fmt::Display for NodeKeySource {
                 )
             }
             NodeKeySource::PlainText { path } => write!(f, "PLAIN-TEXT key {path}"),
+            NodeKeySource::Pkcs11 { module, token, key } => {
+                write!(f, "PKCS#11 key {key:?} in token {token:?} ({module})")
+            }
         }
     }
 }
@@ -97,13 +109,7 @@ pub fn load_node_identity_with(
             Wallet::check_key_file_permissions(path, strict)?;
             let pass = match &key.passphrase {
                 Some(p) => p.value.clone(),
-                None => node_key::resolve_passphrase(lookup, strict)?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "node secrets {path} need their passphrase: set {PASSPHRASE_FILE_ENV}"
-                        )
-                    })?
-                    .value,
+                None => required_passphrase(lookup, strict, mode.is_prod(), "node secrets", path)?.value,
             };
             NodeSecrets::unseal_from_file(path, &pass)?
         }
@@ -170,6 +176,16 @@ fn load_signing_key(
     }
     let mainnet = mode.is_prod();
 
+    if let Some(p11) = &secrets.pkcs11 {
+        // config_violation guarantees the node secrets path. With the key in
+        // a token, ANY software copy next to them is refused — an envelope
+        // included: its passphrase is mounted for the node secrets.
+        if mainnet && let Some(anchor) = secrets.node_secrets_path() {
+            refuse_software_copies(secrets, anchor, KeyBackend::Pkcs11)?;
+        }
+        return load_pkcs11_key(p11, strict, lookup);
+    }
+
     let Some(enc_path) = secrets.encrypted_key_path() else {
         // Not mainnet (config_violation above): the plain-text key is allowed.
         let path = secrets.plain_key_path().ok_or_else(|| {
@@ -190,26 +206,10 @@ fn load_signing_key(
         );
     }
     if mainnet {
-        if let Some(p) = plain_copies(secrets, enc_path)
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-        {
-            bail!(
-                "mainnet: a plain-text key file {p} exists next to the encrypted \
-                 envelope — delete it (the envelope is the only copy the node may hold)"
-            );
-        }
+        refuse_software_copies(secrets, enc_path, KeyBackend::Envelope)?;
     }
     Wallet::check_key_file_permissions(enc_path, strict)?;
-    let pass = node_key::resolve_passphrase(lookup, strict)?.ok_or_else(|| {
-        anyhow!("encrypted node key {enc_path} needs its passphrase: set {PASSPHRASE_FILE_ENV}")
-    })?;
-    if mainnet && pass.source == PassphraseSource::Env {
-        bail!(
-            "mainnet: the passphrase must come from a file ({PASSPHRASE_FILE_ENV}), \
-             not from an environment variable visible in `docker inspect`"
-        );
-    }
+    let pass = required_passphrase(lookup, strict, mainnet, "encrypted node key", enc_path)?;
     let wallet = node_key::unseal_wallet(enc_path, &pass.value)?;
     let source = NodeKeySource::Envelope {
         path: enc_path.to_string(),
@@ -217,6 +217,99 @@ fn load_signing_key(
     };
     LoadedKey::software(wallet, source, Some(pass))
 }
+
+/// The passphrase of a sealed file, by the same rules everywhere: required;
+/// on mainnet from a file only (never an env variable `docker inspect` shows).
+fn required_passphrase(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    strict: bool,
+    mainnet: bool,
+    what: &str,
+    path: &str,
+) -> Result<Passphrase> {
+    let pass = node_key::resolve_passphrase(lookup, strict)?
+        .ok_or_else(|| anyhow!("{what} {path} needs its passphrase: set {PASSPHRASE_FILE_ENV}"))?;
+    if mainnet && pass.source == PassphraseSource::Env {
+        bail!(
+            "mainnet: the passphrase must come from a file ({PASSPHRASE_FILE_ENV}), \
+             not from an environment variable visible in `docker inspect`"
+        );
+    }
+    Ok(pass)
+}
+
+pub use pms_wallet::node_key::PKCS11_PIN_FILE_ENV;
+
+#[cfg(feature = "pkcs11")]
+fn load_pkcs11_key(
+    p11: &pms_config::Pkcs11Settings,
+    strict: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<LoadedKey> {
+    let pin_file = lookup(PKCS11_PIN_FILE_ENV)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("[secrets.pkcs11] needs its PIN: set {PKCS11_PIN_FILE_ENV}"))?;
+    let cfg = pms_wallet::pkcs11::Pkcs11Config::with_pin_file(
+        &p11.module_path,
+        &p11.token_label,
+        &p11.key_label,
+        &pin_file,
+        strict,
+    )?;
+    let signer = pms_wallet::pkcs11::Pkcs11Signer::open(cfg)?;
+    Ok(LoadedKey {
+        signer: Arc::new(signer),
+        v1_source: None,
+        source: NodeKeySource::Pkcs11 {
+            module: p11.module_path.clone(),
+            token: p11.token_label.clone(),
+            key: p11.key_label.clone(),
+        },
+        passphrase: None,
+    })
+}
+
+#[cfg(not(feature = "pkcs11"))]
+fn load_pkcs11_key(
+    _p11: &pms_config::Pkcs11Settings,
+    _strict: bool,
+    _lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<LoadedKey> {
+    bail!(
+        "[secrets.pkcs11] is configured but this engine was built without PKCS#11 \
+         support — rebuild with `--features pkcs11`"
+    )
+}
+
+/// Where the node's signing key lives — decides which other copies are forbidden.
+#[derive(Clone, Copy)]
+enum KeyBackend {
+    /// Sealed envelope: no plain-text copy may sit beside it.
+    Envelope,
+    /// PKCS#11 token: no software copy at all, sealed or not.
+    Pkcs11,
+}
+
+/// On mainnet, refuses to boot while a forbidden copy of the key sits next to
+/// the key material at `anchor` (the envelope, or the node secrets).
+fn refuse_software_copies(secrets: &SecretSettings, anchor: &str, backend: KeyBackend) -> Result<()> {
+    let mut forbidden = plain_copies(secrets, anchor);
+    if let KeyBackend::Pkcs11 = backend {
+        let dir = Path::new(anchor).parent().unwrap_or_else(|| Path::new("."));
+        forbidden.push(dir.join(SEALED_KEY_NAME).to_string_lossy().into_owned());
+    }
+    if let Some(p) = forbidden.into_iter().find(|p| Path::new(p).exists()) {
+        let why = match backend {
+            KeyBackend::Envelope => "the envelope is the only copy the node may hold",
+            KeyBackend::Pkcs11 => "with the key in a PKCS#11 token, no software copy may stay on the host",
+        };
+        bail!("mainnet: a copy of the node key {p} exists next to {anchor} — delete it ({why})");
+    }
+    Ok(())
+}
+
+/// File name of the sealed node key written by the deploy tooling.
+pub const SEALED_KEY_NAME: &str = "node.key.enc";
 
 /// Plain-text key files that must not exist on mainnet: the configured
 /// `node_identity_key_path` (if any) and the names earlier deployments wrote

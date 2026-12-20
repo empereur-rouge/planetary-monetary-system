@@ -29,6 +29,9 @@ pub const PASSPHRASE_ENV: &str = "PMS_COORDINATOR_KEY_PASSPHRASE";
 /// Variable naming a file that holds the passphrase (Docker-secret style).
 pub const PASSPHRASE_FILE_ENV: &str = "PMS_COORDINATOR_KEY_PASSPHRASE_FILE";
 
+/// Variable naming the file that holds the PKCS#11 user PIN (B4d).
+pub const PKCS11_PIN_FILE_ENV: &str = "PMS_PKCS11_PIN_FILE";
+
 /// Minimum passphrase length accepted when **sealing** a key. Unsealing does
 /// not enforce it, so an envelope made before this rule still opens.
 pub const MIN_PASSPHRASE_LEN: usize = 12;
@@ -84,16 +87,7 @@ pub fn resolve_passphrase(
              (the file is the recommended source)"
         ),
         (Some(path), None) => {
-            Wallet::check_key_file_permissions(&path, strict)?;
-            let raw =
-                std::fs::read(&path).map_err(|e| anyhow!("read passphrase file {path}: {e}"))?;
-            let raw = Zeroizing::new(raw);
-            let text = std::str::from_utf8(&raw)
-                .map_err(|_| anyhow!("passphrase file {path} is not valid UTF-8"))?;
-            let value = Zeroizing::new(text.trim_end_matches(['\n', '\r']).to_string());
-            if value.is_empty() {
-                bail!("passphrase file {path} is empty");
-            }
+            let value = read_secret_file(&path, strict, "passphrase file")?;
             Ok(Some(Passphrase {
                 value,
                 source: PassphraseSource::File(path),
@@ -110,6 +104,22 @@ pub fn resolve_passphrase(
         }
         (None, None) => Ok(None),
     }
+}
+
+/// Reads a one-line secret file (passphrase, PIN): permissions checked by
+/// [`Wallet::check_key_file_permissions`] (an error when `strict`), valid
+/// UTF-8, non-empty once the trailing line break is removed. Only trailing
+/// `\n` / `\r` are stripped: other whitespace is part of the secret. `what`
+/// names the file in errors.
+pub fn read_secret_file(path: &str, strict: bool, what: &str) -> Result<Zeroizing<String>> {
+    Wallet::check_key_file_permissions(path, strict)?;
+    let raw = Zeroizing::new(std::fs::read(path).map_err(|e| anyhow!("read {what} {path}: {e}"))?);
+    let text = std::str::from_utf8(&raw).map_err(|_| anyhow!("{what} {path} is not valid UTF-8"))?;
+    let value = Zeroizing::new(text.trim_end_matches(['\n', '\r']).to_string());
+    if value.is_empty() {
+        bail!("{what} {path} is empty");
+    }
+    Ok(value)
 }
 
 /// Resolves the passphrase from the real process environment.

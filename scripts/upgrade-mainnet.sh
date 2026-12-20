@@ -383,16 +383,29 @@ chmod 644 secrets/telegram_bot_token
 # bouclerait au démarrage, service coupé.
 case " $SERVICES_TO_RECREATE " in
     *" pms-engine "*)
-        if [ ! -s etc/pms/node.key.enc ] || [ ! -s etc/pms/node-secrets.enc ] || [ ! -f secrets/coordinator-key-passphrase ]; then
-            echo -e "\${RED}   Sealed Coordinator key missing (etc/pms/node.key.enc, etc/pms/node-secrets.enc, secrets/coordinator-key-passphrase).\${NC}"
-            echo -e "\${RED}   Seal the key first: documentation/runbooks/key-custody.md. Nothing was restarted.\${NC}"
+        # Mêmes règles que le moteur (pms_server::node_identity) selon où vit
+        # la clé : enveloppe scellée, ou token PKCS#11 ([secrets.pkcs11], B4d).
+        if grep -q '^\[secrets\.pkcs11\]' "$CONFIG_FILE"; then
+            KEY_FILES="etc/pms/node-secrets.enc"; FORBIDDEN="etc/pms/node.key etc/pms/coordinator.key etc/pms/node.key.enc"
+        else
+            KEY_FILES="etc/pms/node.key.enc etc/pms/node-secrets.enc"; FORBIDDEN="etc/pms/node.key etc/pms/coordinator.key"
+        fi
+        for _f in \$KEY_FILES; do
+            if [ ! -s "\$_f" ]; then
+                echo -e "\${RED}   \$_f missing (or secrets/coordinator-key-passphrase): see documentation/runbooks/key-custody.md. Nothing was restarted.\${NC}"
+                exit 1
+            fi
+        done
+        if [ ! -f secrets/coordinator-key-passphrase ]; then
+            echo -e "\${RED}   secrets/coordinator-key-passphrase missing. Nothing was restarted.\${NC}"
             exit 1
         fi
-        if [ -e etc/pms/node.key ] || [ -e etc/pms/coordinator.key ]; then
-            echo -e "\${RED}   Plain-text Coordinator key still present (etc/pms/node.key or coordinator.key):\${NC}"
-            echo -e "\${RED}   the engine would refuse to boot. Delete it once sealed. Nothing was restarted.\${NC}"
-            exit 1
-        fi
+        for _f in \$FORBIDDEN; do
+            if [ -e "\$_f" ]; then
+                echo -e "\${RED}   Forbidden copy of the Coordinator key present: \$_f — the engine would refuse to boot. Nothing was restarted.\${NC}"
+                exit 1
+            fi
+        done
         ;;
 esac
 

@@ -3,6 +3,10 @@ name = "pms-server"
 version.workspace = true
 edition = "2024"
 
+[features]
+# Signing key in a PKCS#11 token (0.37.0 B4d). Off by default.
+pkcs11 = ["pms-wallet/pkcs11"]
+
 [dependencies]
 tokio = "1.47.1"
 pms-network = { path = "../pms-network" }

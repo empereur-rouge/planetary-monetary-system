@@ -172,7 +172,7 @@ expect_refusal() {
 }
 # Shipped config (no plain path): a leftover node.key next to the envelope.
 head -c 32 /dev/urandom | xxd -p -c 64 > "$WORK/etc/pms/node.key"; chmod 600 "$WORK/etc/pms/node.key"
-expect_refusal plain_copy "plain-text key file" \
+expect_refusal plain_copy "copy of the node key" \
     PMS_COORDINATOR_KEY_PASSPHRASE_FILE="$WORK/secrets/coordinator-key-passphrase"
 rm -f "$WORK/etc/pms/node.key"
 expect_refusal env_passphrase "must come from a file" \

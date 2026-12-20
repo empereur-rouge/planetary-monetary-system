@@ -624,6 +624,23 @@ pub struct SecretSettings {
     /// with the same passphrase. Empty = derived from the software key (v1).
     #[serde(default)]
     pub node_secrets_encrypted_path: Option<String>,
+    /// Signing key held in a PKCS#11 token (B4d) instead of an envelope. The
+    /// user PIN is read from the file named by `PMS_PKCS11_PIN_FILE`; the node
+    /// secrets file is then mandatory (nothing can derive them from a token).
+    /// Needs an engine built with `--features pkcs11`.
+    #[serde(default)]
+    pub pkcs11: Option<Pkcs11Settings>,
+}
+
+/// `[secrets.pkcs11]` — where the node's PKCS#11 key lives.
+#[derive(Deserialize, Clone, Debug)]
+pub struct Pkcs11Settings {
+    /// PKCS#11 module (`.so`) path, e.g. `/usr/lib/softhsm/libsofthsm2.so`.
+    pub module_path: String,
+    /// Label of the token.
+    pub token_label: String,
+    /// Label of the key pair (private + public objects).
+    pub key_label: String,
 }
 
 impl SecretSettings {
@@ -652,11 +669,25 @@ impl SecretSettings {
     /// boot policy `pms_server::node_identity` (which adds the checks that
     /// need the filesystem and the environment).
     pub fn config_violation(&self, mode: &NetworkMode) -> Option<String> {
-        (mode.is_prod() && self.encrypted_key_path().is_none()).then(|| {
+        if self.pkcs11.is_some() && (self.encrypted_key_path().is_some() || self.plain_key_path().is_some()) {
+            return Some(
+                "[secrets]: configure exactly one signing key — [secrets.pkcs11] OR a key file, not both"
+                    .to_string(),
+            );
+        }
+        if self.pkcs11.is_some() && self.node_secrets_path().is_none() {
+            return Some(
+                "[secrets.pkcs11] needs [secrets].node_secrets_encrypted_path: nothing can derive \
+                 the X25519 key and shard seeds from a token (tools-cli export-node-secrets \
+                 before pkcs11-import, or pkcs11-keygen)"
+                    .to_string(),
+            );
+        }
+        (mode.is_prod() && self.encrypted_key_path().is_none() && self.pkcs11.is_none()).then(|| {
             "mainnet refuses a plain-text node key: set \
              [secrets].node_identity_key_encrypted_path (tools-cli \
              encrypt-coordinator-key / gen-coordinator --sealed) and \
-             PMS_COORDINATOR_KEY_PASSPHRASE_FILE"
+             PMS_COORDINATOR_KEY_PASSPHRASE_FILE, or [secrets.pkcs11]"
                 .to_string()
         })
     }

@@ -140,6 +140,15 @@ ask_yes_no() {
     done
 }
 
+# 0.37.0 B4d : ce script gère la clé Coordinator en ENVELOPPE scellée. Une clé
+# dans un token PKCS#11 (HSM) se met en place à la main — image construite avec
+# CARGO_FEATURES, module du fournisseur et PIN montés dans le conteneur :
+# documentation/runbooks/key-custody.md §5.
+if grep -q '^\[secrets\.pkcs11\]' "$CONFIG_FILE"; then
+    echo -e "${RED}$CONFIG_FILE configures [secrets.pkcs11]: an HSM deployment is manual (runbook key-custody §5).${NC}"
+    exit 1
+fi
+
 # -----------------------------------------------------------------------------
 # 1. Token Admin
 # -----------------------------------------------------------------------------

@@ -543,6 +543,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // B4d : clé du nœud dans un token PKCS#11 (feature `pkcs11`). Le token est
+    // désigné par PMS_PKCS11_MODULE / PMS_PKCS11_TOKEN_LABEL /
+    // PMS_PKCS11_KEY_LABEL, le PIN est lu dans PMS_PKCS11_PIN_FILE.
+    if args.len() > 1 && (args[1] == "pkcs11-import" || args[1] == "pkcs11-keygen") {
+        return run_pkcs11_command(&args);
+    }
+
     // B4c (docs/KEY_CUSTODY.md §7.2) : exporte les secrets du nœud — clé X25519
     // et graines des 256 shards — calculés avec les dérivations v1 depuis la clé
     // existante, scellés à part (même passphrase). Les adresses ne changent pas,
@@ -725,3 +732,69 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
     eprintln!("Grace   : {grace_window_seconds}s");
     Ok(())
 }
+
+/// `pkcs11-import <config.toml> <coordinator_key_file>` et
+/// `pkcs11-keygen <config.toml> <out_node_secrets_enc>` : le token est celui de
+/// `[secrets.pkcs11]` de la config du moteur (une seule source de vérité), le
+/// PIN est lu dans le fichier nommé par `PMS_PKCS11_PIN_FILE`.
+#[cfg(feature = "pkcs11")]
+fn run_pkcs11_command(args: &[String]) -> Result<()> {
+    use pms_wallet::BlockSigner;
+    use pms_wallet::node_key;
+    use pms_wallet::pkcs11::{Pkcs11Config, Pkcs11Signer, generate_key, import_key};
+    if args.len() != 4 {
+        eprintln!("Usage: tools-cli pkcs11-import <config.toml> <coordinator_key_file>   (64-hex or sealed envelope)");
+        eprintln!("       tools-cli pkcs11-keygen <config.toml> <out_node_secrets_enc>");
+        eprintln!("  token : [secrets.pkcs11] of the engine config (module_path, token_label, key_label)");
+        eprintln!("  PIN   : {} (0600)", node_key::PKCS11_PIN_FILE_ENV);
+        eprintln!("  pkcs11-import: run `export-node-secrets` FIRST — once the key is in the");
+        eprintln!("                 token, nothing can derive its X25519 key and shard seeds.");
+        eprintln!("  pkcs11-keygen: new key, new X25519 key and shards; the node secrets are");
+        eprintln!("                 sealed with {}.", node_key::PASSPHRASE_FILE_ENV);
+        std::process::exit(1);
+    }
+    let text = std::fs::read_to_string(&args[2]).map_err(|e| anyhow::anyhow!("read {}: {e}", args[2]))?;
+    let root: toml::Value = toml::from_str(&text).map_err(|e| anyhow::anyhow!("parse {}: {e}", args[2]))?;
+    let p11: pms_config::Pkcs11Settings = root
+        .get("secrets")
+        .and_then(|s| s.get("pkcs11"))
+        .ok_or_else(|| anyhow::anyhow!("{} has no [secrets.pkcs11] section", args[2]))?
+        .clone()
+        .try_into()
+        .map_err(|e| anyhow::anyhow!("[secrets.pkcs11] in {}: {e}", args[2]))?;
+    let pin_file = std::env::var(node_key::PKCS11_PIN_FILE_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{} is not set", node_key::PKCS11_PIN_FILE_ENV))?;
+    let cfg = || Pkcs11Config::with_pin_file(&p11.module_path, &p11.token_label, &p11.key_label, &pin_file, true);
+    if args[1] == "pkcs11-import" {
+        let wallet = node_key::load_coordinator_key_file_from_env(&args[3])?;
+        import_key(&cfg()?, &wallet)?;
+        let signer = Pkcs11Signer::open(cfg()?)?;
+        if signer.public_key_hex() != wallet.public_key_hex {
+            anyhow::bail!("the token does not return the imported public key");
+        }
+        println!("✅ Key imported into token {:?} as {:?} (non-extractable)", p11.token_label, p11.key_label);
+        println!("   public key = {}", signer.public_key_hex());
+        println!("   Now delete every software copy of the key (envelope included).");
+    } else {
+        let pass = node_key::resolve_passphrase_from_env(true)?.ok_or_else(|| {
+            anyhow::anyhow!("pkcs11-keygen needs {} to seal the node secrets", node_key::PASSPHRASE_FILE_ENV)
+        })?;
+        let pk = generate_key(&cfg()?, |secrets| secrets.seal_to_file(&pass.value, &args[3]))?;
+        let secrets = pms_wallet::NodeSecrets::unseal_from_file(&args[3], &pass.value)?;
+        let id = pms_wallet::NodeIdentity::new(std::sync::Arc::new(Pkcs11Signer::open(cfg()?)?), secrets)?;
+        println!("✅ Key generated inside token {:?} as {:?}", p11.token_label, p11.key_label);
+        println!("   coordinator_public_key        = \"{pk}\"");
+        println!("   coordinator_x25519_public_key = \"{}\"", id.x25519_pub_hex());
+        println!("   address                       = {}", id.get_address("8e"));
+        println!("   node secrets sealed           : {}", args[3]);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "pkcs11"))]
+fn run_pkcs11_command(_args: &[String]) -> Result<()> {
+    anyhow::bail!("this tools-cli was built without PKCS#11 support — rebuild with `--features pkcs11`")
+}
+

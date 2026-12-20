@@ -60,6 +60,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             admin_wallet_file: None,
             node_identity_key_encrypted_path: None,
             node_secrets_encrypted_path: None,
+            pkcs11: None,
             strict_key_permissions: false,
         },
         validation: pms_config::ValidationSettings {

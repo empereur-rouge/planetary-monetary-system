@@ -120,6 +120,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signature vérifiable comme celle d'un wallet, aller-retour et séparation des
   domaines, fichier tronqué refusé) ; `node_identity_boot` +2 (secrets du
   nœud fidèles aux adresses v1 ; secrets d'une autre clé ou absents refusés).
+- **feat(key-custody, B4d)**: **signataire PKCS#11** (`pms-wallet/src/pkcs11.rs`,
+  feature `pkcs11`, désactivée par défaut, dépendance `cryptoki` 0.12.1). La clé
+  du nœud reste dans un token : le moteur ne tient qu'une session et un handle.
+  - Signature : SHA-256 calculé localement, puis `CKM_ECDSA` sur le condensat
+    (`CKM_ECDSA_SHA256` n'est pas offert par SoftHSM 2.6.1). La signature est
+    normalisée en **low-S**, vérifiée contre la clé publique avant d'être
+    émise, puis encodée en DER.
+  - Au démarrage, la courbe est vérifiée (secp256k1, `CKA_EC_PARAMS`) et une
+    signature d'auto-test doit être valide.
+  - `import_key` importe une clé existante, non extractible et sensible, avec
+    les mêmes adresses ; `generate_key` génère la clé dans le token, avec des
+    secrets du nœud neufs (`NodeSecrets::generate`). Un second objet sous le
+    même label est refusé.
+  - Config : `[secrets.pkcs11] { module_path, token_label, key_label }`, PIN
+    lu dans `PMS_PKCS11_PIN_FILE` (0600). Une seule clé de signature est
+    admise : enveloppe **ou** PKCS#11. En mainnet, PKCS#11 suffit à la place
+    de l'enveloppe, et le fichier de secrets du nœud est obligatoire.
+  - Un moteur construit sans la feature refuse une config PKCS#11 en donnant
+    la cause.
+  - `tools-cli pkcs11-import` / `pkcs11-keygen`. Le `Dockerfile` accepte
+    `--build-arg CARGO_FEATURES="--features bin/pkcs11,tools-cli/pkcs11"`.
+- **simplify(B4d)**: corrections issues de la revue `/simplify` à quatre angles :
+  - en mainnet avec PKCS#11, **toute copie logicielle** de la clé est refusée à
+    côté des secrets du nœud, enveloppe `node.key.enc` comprise, puisque sa
+    passphrase est montée pour les secrets ; le message nomme le backend ;
+  - « PKCS#11 sans fichier de secrets » devient une règle de config
+    (`config_violation`), vérifiée avant d'ouvrir le token ;
+  - après `create_object`, la copie de la clé brute contenue dans le gabarit
+    d'import est effacée ;
+  - import et génération « tout ou rien » : un échec ne laisse aucun objet
+    dans le token, le label reste libre ; `generate_key` reçoit la fonction de
+    scellement ;
+  - une session perdue (déconnexion, redémarrage du HSM) est rouverte une fois
+    (testé : déconnexion par une autre session) ;
+  - la vérification se fait sur le condensat signé par le token
+    (`verify_prehash`) ;
+  - un seul lecteur de fichier secret (`node_key::read_secret_file`, pour la
+    passphrase et le PIN) et `PKCS11_PIN_FILE_ENV` dans `pms-wallet` ;
+  - les attributs de garde de la paire de clés sont communs à l'import et à la
+    génération ;
+  - les commandes `tools-cli pkcs11-*` lisent `[secrets.pkcs11]` dans **la
+    config du moteur** (une seule source de vérité) ;
+  - `upgrade-mainnet.sh` connaît le backend de clé, et `deploy-mainnet.sh`
+    refuse une config PKCS#11 (mise en place manuelle, runbook §5) ;
+  - les tests passent par le vrai code de session ; la vérification du double
+    import dans le script échoue désormais vraiment.
+- **fix(key-custody, B4d)**: en mainnet, la passphrase du **fichier de secrets
+  du nœud** doit elle aussi venir d'un fichier ; la règle ne s'appliquait
+  qu'à l'enveloppe de clé (`required_passphrase`, partagée).
+- **test(B4d)**: `scripts/test-pkcs11.sh` lance un conteneur Debian trixie avec
+  SoftHSM2 2.6.1 (rien n'est installé sur l'hôte, dépôt monté en lecture
+  seule). Il exécute :
+  - `pms-wallet/tests/pkcs11_softhsm.rs` (7 tests, dont le retour en arrière
+    d'une génération ratée et la réouverture d'une session perdue) : clé importée, adresses
+    inchangées, 32 signatures valides et low-S ; clé générée dans le token et
+    illisible (`CKA_VALUE` absent, `Extractable(false)`) ; refus (label en
+    double, clé ou token inconnus, mauvais PIN) ; débit mesuré **682 sig/s**
+    (SoftHSM2, une session) ;
+  - `pms-server/tests/node_identity_pkcs11.rs` (2 tests) : démarrage mainnet
+    par la vraie politique avec un signataire PKCS#11, un bloc signé par le
+    token **inséré par le vrai chemin de consensus** (`persist_block`) et la
+    même signature sur un autre bloc rejetée (`invalid signature`) ; refus
+    (sans secrets du nœud, passphrase en variable, sans PIN, deux clés
+    configurées) ;
+  - la vraie CLI : `pkcs11-keygen`, `pkcs11-import`, double import refusé.
+
+  Hors conteneur : refus d'une config PKCS#11 sur un moteur sans la feature
+  (`node_identity_boot`).
 - **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
   (premier déploiement, migration d'une clé claire, exercice de restauration
   trimestriel, rotation par ledger) ; fiches `wallet-encryption`,

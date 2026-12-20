@@ -3,6 +3,10 @@ name = "bin"
 version.workspace = true
 edition = "2024"
 
+[features]
+# Signing key in a PKCS#11 token (0.37.0 B4d). Off by default.
+pkcs11 = ["pms-server/pkcs11"]
+
 [dependencies]
 anyhow = "1"
 tracing = "0.1"

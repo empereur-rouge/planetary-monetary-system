@@ -14,6 +14,8 @@ mod helpers;
 pub mod history;
 pub mod key_encryption;
 pub mod node_key;
+#[cfg(feature = "pkcs11")]
+pub mod pkcs11;
 pub mod shard_derivation;
 mod transaction;
 mod types;

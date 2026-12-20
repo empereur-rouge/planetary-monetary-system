@@ -42,5 +42,24 @@ docker run --rm \
             -- --ignored --nocapture --test-threads=1 $PKCS11_TEST_FILTER
         cargo test --locked -p pms-server --features pkcs11 --test node_identity_pkcs11 \
             -- --ignored --nocapture --test-threads=1 $PKCS11_TEST_FILTER
+        echo "== tools-cli pkcs11-keygen / pkcs11-import (real CLI) =="
+        cargo build --locked -q -p tools-cli --features pkcs11
+        CLI=/target/debug/tools-cli
+        umask 077; printf "cli node secrets passphrase\n" > /softhsm/pass
+        export PMS_COORDINATOR_KEY_PASSPHRASE_FILE=/softhsm/pass
+        # The CLI reads the token from the engine config, like the engine.
+        p11cfg() { printf "[secrets.pkcs11]\nmodule_path = \"%s\"\ntoken_label = \"pms-test\"\nkey_label = \"%s\"\n" "$PMS_PKCS11_MODULE" "$1" > "/softhsm/$1.toml"; }
+        p11cfg cli-generated; p11cfg cli-imported
+        $CLI pkcs11-keygen /softhsm/cli-generated.toml /softhsm/node-secrets.enc
+        test -s /softhsm/node-secrets.enc
+        $CLI gen-coordinator /softhsm/node.key.enc /softhsm/coord.json --sealed >/dev/null
+        $CLI export-node-secrets /softhsm/node.key.enc /softhsm/imported-secrets.enc >/dev/null
+        $CLI pkcs11-import /softhsm/cli-imported.toml /softhsm/node.key.enc
+        if $CLI pkcs11-import /softhsm/cli-imported.toml /softhsm/node.key.enc 2>/tmp/dup; then
+            echo "FAIL: a second import under the same label was accepted"; exit 1
+        fi
+        grep -q "already holds objects labelled" /tmp/dup \
+            || { echo "FAIL: second import refused for the wrong reason:"; cat /tmp/dup; exit 1; }
+        echo "  second import under the same label refused"
         echo "PKCS11 TESTS PASSED"
     '

@@ -127,6 +127,8 @@ pub enum SecretsOrigin {
     DerivedV1,
     /// Read from a node-secrets envelope at this path.
     File(String),
+    /// Freshly generated for a key created inside a token.
+    Generated,
 }
 
 impl std::fmt::Display for SecretsOrigin {
@@ -134,6 +136,7 @@ impl std::fmt::Display for SecretsOrigin {
         match self {
             SecretsOrigin::DerivedV1 => write!(f, "derived from the signing key (v1)"),
             SecretsOrigin::File(p) => write!(f, "file {p}"),
+            SecretsOrigin::Generated => write!(f, "freshly generated"),
         }
     }
 }
@@ -164,6 +167,29 @@ impl NodeSecrets {
             x25519_sk,
             shard_seeds,
             origin: SecretsOrigin::DerivedV1,
+        })
+    }
+
+    /// **Fresh** random secrets bound to `signer_pk_hex`, for a key generated
+    /// inside a token (B4d): no raw key exists to run the v1 derivations, so
+    /// the X25519 key and the shard addresses are new. Randomness from the OS.
+    pub fn generate(signer_pk_hex: &str) -> Result<Self> {
+        use rand::RngCore;
+        let mut rng = rand::rng();
+        let mut x25519_sk = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *x25519_sk);
+        let shard_seeds = (0..NODE_SECRETS_SHARDS)
+            .map(|_| {
+                let mut s = Zeroizing::new([0u8; 32]);
+                rng.fill_bytes(&mut *s);
+                s
+            })
+            .collect();
+        Ok(Self {
+            signer_pk: pubkey_bytes(signer_pk_hex)?,
+            x25519_sk,
+            shard_seeds,
+            origin: SecretsOrigin::Generated,
         })
     }
 
@@ -251,7 +277,7 @@ impl NodeSecrets {
     }
 }
 
-fn pubkey_bytes(hex_pk: &str) -> Result<[u8; PUBKEY_LEN]> {
+pub(crate) fn pubkey_bytes(hex_pk: &str) -> Result<[u8; PUBKEY_LEN]> {
     hex::decode(hex_pk)
         .ok()
         .and_then(|v| <[u8; PUBKEY_LEN]>::try_from(v.as_slice()).ok())
