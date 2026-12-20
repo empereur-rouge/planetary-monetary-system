@@ -838,7 +838,7 @@
               "opportunity": "[Assumption] A support link with the compliance case reference.",
               "evidence": "",
               "frontstage": "Error from the send route (frozen address).",
-              "backstage": "Compliance check in validation (is_frozen) rejects the spend.",
+              "backstage": "Compliance check in validation (is_frozen, by address identity since 0.38.0: the bech32m and pubkey-hex forms of a frozen key are both blocked) rejects the spend with 3060.",
               "support": "ComplianceStorage (frozen DashSet cache)."
             }
           ]

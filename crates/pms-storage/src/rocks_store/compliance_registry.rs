@@ -3,7 +3,9 @@ use crate::rocks_store::store::RocksStore;
 use anyhow::Result;
 use rocksdb::BoundColumnFamily;
 use serde::{Deserialize, Serialize};
+use pms_types::address_identity;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenEntry {
@@ -38,15 +40,24 @@ impl RocksStore {
         self.cf("compliance_log")
     }
 
+    /// Is the **identity** of `address` frozen? Every form of one key (bech32m,
+    /// pubkey hex) answers the same (0.38.0 B7c). In-memory, no RocksDB I/O.
     pub fn is_frozen(&self, address: &str) -> Result<bool> {
-        // Fast path: in-memory DashSet lookup (no RocksDB I/O).
-        // The frozen_set is populated at bootstrap and maintained on freeze/unfreeze.
-        Ok(self.frozen_set.contains(address))
+        if self.frozen_count.load(Ordering::Acquire) == 0 {
+            return Ok(false);
+        }
+        Ok(self.frozen_set.contains_key(&address_identity(address)))
     }
 
+    /// The freeze of `address`'s identity, whatever form it was recorded under.
     pub fn get_freeze_entry(&self, address: &str) -> Result<Option<FrozenEntry>> {
+        let stored = self
+            .frozen_set
+            .get(&address_identity(address))
+            .and_then(|forms| forms.first().cloned())
+            .unwrap_or_else(|| address.to_string());
         let cf = self.cf_compliance_frozen();
-        if let Some(val) = self.db.get_cf(&cf, address.as_bytes())? {
+        if let Some(val) = self.db.get_cf(&cf, stored.as_bytes())? {
             let entry: FrozenEntry = serde_json::from_slice(&val)?;
             Ok(Some(entry))
         } else {
@@ -54,21 +65,27 @@ impl RocksStore {
         }
     }
 
+    /// Freezes `address`'s **identity**; refused if it is already frozen
+    /// under any form.
     pub fn freeze_address(&self, address: &str, block_id: &str, reason: &str) -> Result<()> {
-        if self.is_frozen(address)? {
-            anyhow::bail!("address already frozen: {}", address);
+        {
+            let dashmap::mapref::entry::Entry::Vacant(slot) =
+                self.frozen_set.entry(address_identity(address))
+            else {
+                anyhow::bail!("address already frozen: {}", address);
+            };
+            let entry = FrozenEntry {
+                address: address.to_string(),
+                block_id: block_id.to_string(),
+                reason: reason.to_string(),
+                frozen_at_ms: now_ms(),
+            };
+            let cf = self.cf_compliance_frozen();
+            self.db.put_cf(&cf, address.as_bytes(), serde_json::to_vec(&entry)?)?;
+            // Keep in-memory cache in sync
+            slot.insert(vec![address.to_string()]);
         }
-        let entry = FrozenEntry {
-            address: address.to_string(),
-            block_id: block_id.to_string(),
-            reason: reason.to_string(),
-            frozen_at_ms: now_ms(),
-        };
-        let cf = self.cf_compliance_frozen();
-        let json = serde_json::to_vec(&entry)?;
-        self.db.put_cf(&cf, address.as_bytes(), json)?;
-        // Keep in-memory cache in sync
-        self.frozen_set.insert(address.to_string());
+        self.frozen_count.fetch_add(1, Ordering::Release);
         self.log_compliance_action(
             "freeze",
             block_id,
@@ -78,14 +95,20 @@ impl RocksStore {
         Ok(())
     }
 
+    /// Unfreezes `address`'s **identity**: every form it was frozen under.
     pub fn unfreeze_address(&self, address: &str) -> Result<()> {
-        if !self.frozen_set.contains(address) {
+        let id = address_identity(address);
+        let Some(forms) = self.frozen_set.get(&id).map(|f| f.clone()) else {
             anyhow::bail!("address is not frozen: {}", address);
-        }
+        };
         let cf = self.cf_compliance_frozen();
-        self.db.delete_cf(&cf, address.as_bytes())?;
+        for form in &forms {
+            self.db.delete_cf(&cf, form.as_bytes())?;
+        }
         // Keep in-memory cache in sync
-        self.frozen_set.remove(address);
+        if self.frozen_set.remove(&id).is_some() {
+            self.frozen_count.fetch_sub(1, Ordering::Release);
+        }
         Ok(())
     }
 

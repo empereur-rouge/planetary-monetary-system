@@ -2915,6 +2915,7 @@ name = "pms-types-transaction"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bech32",
  "hex",
  "serde",
  "serde_json",

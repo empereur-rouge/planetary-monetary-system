@@ -485,8 +485,7 @@ where
         // payloads chiffrés via `validate_txutxo_full`. Un contrôle posé dans un
         // handler HTTP serait contourné par un bloc soumis directement ou reçu
         // d'un pair — exactement le piège que `CLAUDE.md` documente.
-        self.enforce_transfer_policy(tx, &tx_input_outputs, policy)
-            .map_err(|e| TxRejection::new(TxRejectKind::NotAcceptor, e))?;
+        self.enforce_transfer_policy(tx, &tx_input_outputs, policy)?;
 
         Ok(tx_input_outputs)
     }
@@ -519,16 +518,24 @@ where
         tx: &pms_types::Transaction,
         tx_input_outputs: &[pms_types::TxOutput],
         policy: &crate::ValidatePolicy,
-    ) -> Result<(), String> {
+    ) -> Result<(), pms_interface::TxRejection> {
+        use pms_interface::{TxRejectKind, TxRejection};
         use std::collections::HashSet;
 
         // Le mode GLOBAL contraint toutes les sorties ; sinon seules celles dont
         // l'ACTIF est gravé le sont (2.10 P4).
+        // Fail-closed (0.38.0 B7c): a config that cannot be read refuses the
+        // transfer — it must not open the loop.
         let global = self
             .store
             .get_runtime_config()
             .map(|c| c.restricted_mode)
-            .unwrap_or(false);
+            .map_err(|e| {
+                TxRejection::new(
+                    TxRejectKind::Other,
+                    format!("restricted mode: runtime config unreadable — transfer refused: {e}"),
+                )
+            })?;
 
         // Court-circuit du chemin chaud : hors mode global, une transaction qui ne
         // porte que du PMS natif (`asset_id = None`) ne peut être contrainte par
@@ -579,9 +586,9 @@ where
             } else {
                 "restricted mode"
             };
-            return Err(format!(
-                "{origin}: recipient is not a registered acceptor: {}",
-                out.address
+            return Err(TxRejection::new(
+                TxRejectKind::NotAcceptor,
+                format!("{origin}: recipient is not a registered acceptor: {}", out.address),
             ));
         }
         Ok(())

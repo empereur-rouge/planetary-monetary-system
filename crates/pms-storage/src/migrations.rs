@@ -285,7 +285,18 @@ pub const CURRENT_VER: i64 = 18;
 // installé, aucun bloc ne change de verdict (sauf `SetAuthority` brut, refusé).
 // MINOR, pas de wipe ; un nœud 3.34.x ignore les approbations : upgrade
 // coordonné avant d'installer un ensemble.
-pub const DAG_VERSION: &str = "3.35.0";
+//
+// 3.36.0 (0.38.0 phase B7c) : le gel porte sur l'IDENTITÉ d'une adresse
+// (`address_identity` : les formes bech32m et pubkey hex d'une même clé
+// partagent les mêmes UTXO). Une identité gelée ne reçoit ni ne dépense plus
+// sous aucune de ses formes ; geler une seconde forme d'une identité gelée est
+// refusé, dégeler une forme dégèle l'identité. Le mode restreint global refuse
+// un transfert quand la config gouvernée est illisible (au lieu de l'ouvrir).
+// MINOR, pas de wipe, pas de changement de schéma (la CF `compliance_frozen`
+// reste indexée par la forme gelée). Un bloc historique qui aurait dépensé
+// depuis l'autre forme d'une identité gelée serait refusé au rejeu : upgrade
+// coordonné.
+pub const DAG_VERSION: &str = "3.36.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -78,6 +78,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     était refusée et une clé `nft` acceptée.
   - `pms_testkit::sign_tx_condition` est partagé par les tests MultiSig et
     HashLock des deux chemins.
+- **security(consensus, B7c)**: **le gel porte sur l'identité d'une adresse**
+  (`DAG_VERSION` 3.36.0).
+  - La faille, vue sur le vrai `persist_block` avant le correctif : une
+    adresse gelée sous sa forme bech32m dépensait l'UTXO qu'elle détenait
+    sous sa forme pubkey hex (`Inserted`), et pouvait y recevoir des fonds.
+    Les deux formes ont la même `address_identity` et possèdent les mêmes
+    UTXO, mais le gel comparait la chaîne brute.
+  - Correctif : `frozen_set` devient `identité → formes gelées`. Le contrôle,
+    le gel, le dégel et `get_freeze_entry` passent par l'identité. Geler une
+    seconde forme d'une identité gelée est refusé (« already frozen »), et
+    dégeler n'importe quelle forme dégèle l'identité. La CF
+    `compliance_frozen` reste indexée par la forme gelée, donc pas de
+    changement de schéma.
+  - `address_identity`, `pubkey_hash20` et `decode_address` descendent dans
+    `pms-types-transaction` (source unique, sous la couche de stockage).
+    `pms-core` et `pms-wallet` les ré-exportent sous les mêmes chemins.
+- **security(boot, B7c)**: un ledger dont les gels ne se lisent pas refuse
+  de démarrer. Avant, `load_frozen_cache` qui échouait ne faisait que logger
+  un avertissement, et le nœud tournait avec un ensemble vide ou partiel.
+  Le chargement est maintenant en tout ou rien.
+- **security(consensus, B7c)**: le mode restreint global refuse le transfert
+  quand la config gouvernée est illisible, au lieu de l'ouvrir. Le refus
+  vaut au persist et dans la validation en clair des handlers chiffrés,
+  avec le code `3084`.
+- **perf(simplify, B7c)**: `is_frozen` répond `false` sur une seule lecture
+  atomique quand rien n'est gelé (le cas normal), sans dériver l'identité.
+  `freeze_address` vérifie et insère en un seul `entry()`.
+- **test(B7c)**: `pms-core/tests/freeze_identity_test.rs` (vrai
+  `persist_block`, toutes les formes ; mode restreint sur config illisible) et
+  `pms-ledger/tests/multi_ledger_test.rs::a_ledger_with_unreadable_freezes_refuses_to_start`.
+  Chacun a été vu rouge avant son correctif, et `prove-guards-red.sh` couvre
+  maintenant 9 gardes, toutes prouvées. Le séparateur du script passe à `~`,
+  car `|` apparaît dans les closures.
 - **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
   dans la copie de travail, exige que son test échoue, puis restaure le
   fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du

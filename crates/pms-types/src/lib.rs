@@ -12,6 +12,7 @@ pub use pms_types_payload::{
     validate_sponsor_fields,
 };
 pub use pms_types_transaction::{
+    address_identity,
     Cosigner, OutputId, SpendCondition, Transaction, TxInput, TxOutput, Unlock,
 };
 

@@ -1,15 +1,15 @@
 ---
 tags: [feature]
 created: 2026-02-13
-updated: 2026-12-19
-version: v0.35.0
+updated: 2026-12-20
+version: v0.38.0
 ---
 
 # Compliance (Gel, Saisie, Inversion)
 
 ## Résumé
 
-Le module Compliance fournit des outils d'administration réglementaire pour le réseau PMS : gel d'adresses (freeze/unfreeze), saisie de fonds (seize) et inversion de transactions (reverse). Chaque action de compliance est enregistrée dans le DAG sous forme de bloc signé exclusivement par le Coordinateur, garantissant un audit trail immutable et vérifiable. Les adresses gelées sont bloquées en temps réel au niveau de `prepare_tx` (API) et de `persist_block` (consensus), empêchant toute transaction entrante ou sortante.
+Le module Compliance fournit des outils d'administration réglementaire pour le réseau PMS : gel d'adresses (freeze/unfreeze), saisie de fonds (seize) et inversion de transactions (reverse). Chaque action de compliance est enregistrée dans le DAG sous forme de bloc signé exclusivement par le Coordinateur, garantissant un audit trail immutable et vérifiable. Les adresses gelées sont bloquées en temps réel au niveau de `prepare_tx` (API) et de `persist_block` (consensus), empêchant toute transaction entrante ou sortante. **Depuis 0.38.0 (B7c), le gel porte sur l'identité** (`address_identity`) : les formes bech32m et pubkey hex d'une même clé possèdent les mêmes UTXO, et une identité gelée ne reçoit ni ne dépense sous aucune d'elles. Geler une seconde forme d'une identité gelée est refusé ; dégeler n'importe quelle forme dégèle l'identité. Un ledger dont les gels ne se lisent pas au démarrage refuse de démarrer.
 
 ## Dates
 
@@ -107,14 +107,14 @@ Si aucune adresse n'est trouvée, la saisie échoue avec `400 Bad Request`.
 
 | Fonction | Description |
 |----------|-------------|
-| `is_frozen()` | Lookup O(1) dans le `frozen_set` DashSet (aucun I/O RocksDB sur le hot path) |
-| `freeze_address()` | Écrit un `FrozenEntry` dans le CF `compliance_frozen`, insère dans `frozen_set`, log l'action dans `compliance_log` |
-| `unfreeze_address()` | Supprime l'entrée du CF `compliance_frozen` et retire du `frozen_set` |
-| `get_freeze_entry()` | Lecture directe dans le CF `compliance_frozen` par clé (adresse) |
+| `is_frozen()` | Lookup O(1) par **identité** dans `frozen_set` (`DashMap<identité, formes gelées>`, aucun I/O RocksDB sur le hot path) |
+| `freeze_address()` | Refuse si l'identité est déjà gelée ; écrit un `FrozenEntry` dans le CF `compliance_frozen` (clé = forme gelée), ajoute la forme à l'identité dans `frozen_set`, log l'action dans `compliance_log` |
+| `unfreeze_address()` | Dégèle l'identité : supprime du CF chaque forme gelée, retire l'identité de `frozen_set` |
+| `get_freeze_entry()` | Le gel de l'identité, quelle que soit la forme sous laquelle il a été enregistré |
 | `list_frozen()` | Itère sur toutes les entrées du CF `compliance_frozen` |
 | `log_compliance_action()` | Écrit un `ComplianceLogEntry` (action, block_id, target_address, details, timestamp_ms) dans le CF `compliance_log` |
 | `list_compliance_log()` | Itère sur toutes les entrées du CF `compliance_log` |
-| `load_frozen_cache()` | Charge toutes les adresses gelées du CF `compliance_frozen` dans le `frozen_set` DashSet au bootstrap. Après cet appel, `is_frozen()` ne touche jamais RocksDB. |
+| `load_frozen_cache()` | Charge tout le CF `compliance_frozen` dans `frozen_set` (par identité) au bootstrap, en tout ou rien ; un échec **refuse le démarrage du ledger** (0.38.0 B7c). Après cet appel, `is_frozen()` ne touche jamais RocksDB. |
 
 ### Validation (`crates/pms-core/src/validations/check.rs`)
 

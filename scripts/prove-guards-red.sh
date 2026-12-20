@@ -24,40 +24,56 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dag-pms-target}"
 LOG_DIR="$ROOT/target/prove-guards"
 mkdir -p "$LOG_DIR"
 
-# name | file | exact text to neutralise | replacement | cargo test args (package, target, filter)
+# name ~ file ~ exact text to neutralise ~ replacement ~ cargo test args (`~` never
+# appears in the guarded code; `|` would, in closures).
 GUARDS=(
-  "dedup-inputs|crates/pms-core/src/validations/transactions.rs|        if !seen.insert(key) {
-            return Err(ValidationError::DoubleSpend);|        if false && !seen.insert(key) {
-            return Err(ValidationError::DoubleSpend);|-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
-  "frozen-sender|crates/pms-core/src/net_adapter/persist.rs|            if self.store.is_frozen(&out.address).unwrap_or(false) {
+  "dedup-inputs~crates/pms-core/src/validations/transactions.rs~        if !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);~        if false && !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);~-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
+  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
                 return Err(TxRejection::new(
                     TxRejectKind::Frozen,
-                    format!(\"compliance: sender|            if false {
+                    format!(\"compliance: sender~            if false {
                 return Err(TxRejection::new(
                     TxRejectKind::Frozen,
-                    format!(\"compliance: sender|-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
-  "frozen-recipient|crates/pms-core/src/net_adapter/persist.rs|            if self.store.is_frozen(&out.address).unwrap_or(false) {
+                    format!(\"compliance: sender~-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
+  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
                 return Err(TxRejection::new(
                     TxRejectKind::Frozen,
-                    format!(\"compliance: recipient|            if false {
+                    format!(\"compliance: recipient~            if false {
                 return Err(TxRejection::new(
                     TxRejectKind::Frozen,
-                    format!(\"compliance: recipient|-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
-  "time-lock|crates/pms-core/src/validations/transactions.rs|    check_input_time_locks(&input_outputs, now_ms)?;
+                    format!(\"compliance: recipient~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
+  "time-lock~crates/pms-core/src/validations/transactions.rs~    check_input_time_locks(&input_outputs, now_ms)?;
 
-    check_asset_conservation_with_demurrage|    let _ = check_input_time_locks;
+    check_asset_conservation_with_demurrage~    let _ = check_input_time_locks;
 
-    check_asset_conservation_with_demurrage|-p pms-server --test wallet_send_tx_e2e timelocked_input_cannot_be_spent_early_via_encrypted_path"
-  "spend-condition-multisig|crates/pms-core/src/validations/transactions.rs|    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+    check_asset_conservation_with_demurrage~-p pms-server --test wallet_send_tx_e2e timelocked_input_cannot_be_spent_early_via_encrypted_path"
+  "spend-condition-multisig~crates/pms-core/src/validations/transactions.rs~    check_spend_authorization(&tx.unlocks, &input_outputs)?;
 
-    check_input_time_locks|    let _ = check_spend_authorization;
+    check_input_time_locks~    let _ = check_spend_authorization;
 
-    check_input_time_locks|-p pms-server --test wallet_send_tx_e2e multisig_needs_its_quorum_via_encrypted_path"
-  "spend-condition-hashlock|crates/pms-core/src/validations/transactions.rs|    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+    check_input_time_locks~-p pms-server --test wallet_send_tx_e2e multisig_needs_its_quorum_via_encrypted_path"
+  "spend-condition-hashlock~crates/pms-core/src/validations/transactions.rs~    check_spend_authorization(&tx.unlocks, &input_outputs)?;
 
-    check_input_time_locks|    let _ = check_spend_authorization;
+    check_input_time_locks~    let _ = check_spend_authorization;
 
-    check_input_time_locks|-p pms-server --test wallet_send_tx_e2e hashlock_needs_its_preimage_via_encrypted_path"
+    check_input_time_locks~-p pms-server --test wallet_send_tx_e2e hashlock_needs_its_preimage_via_encrypted_path"
+  "freeze-by-identity~crates/pms-storage/src/rocks_store/compliance_registry.rs~        Ok(self.frozen_set.contains_key(&address_identity(address)))~        Ok(self.frozen_set.contains_key(address))~-p pms-core --test freeze_identity_test a_freeze_covers_every_form_of_the_address"
+  "freezes-at-boot~crates/pms-ledger/src/instance.rs~        store.load_frozen_cache().with_context(|| {
+            format!(
+                \"load_frozen_cache failed for ledger '{}' — refusing to start without its freezes\",
+                def.id
+            )
+        })?;~        let _ = store.load_frozen_cache();~-p pms-ledger --test multi_ledger_test a_ledger_with_unreadable_freezes_refuses_to_start"
+  "restricted-mode-config~crates/pms-core/src/net_adapter/persist.rs~            .map(|c| c.restricted_mode)
+            .map_err(|e| {
+                TxRejection::new(
+                    TxRejectKind::Other,
+                    format!(\"restricted mode: runtime config unreadable — transfer refused: {e}\"),
+                )
+            })?;~            .map(|c| c.restricted_mode)
+            .unwrap_or(false);~-p pms-core --test freeze_identity_test restricted_mode_fails_closed_on_an_unreadable_config"
 )
 
 BACKUP=""
@@ -85,7 +101,7 @@ ONLY="${1:-}"
 HOLLOW=0
 for entry in "${GUARDS[@]}"; do
   # Entries span several lines: read up to NUL, then drop the trailing newline.
-  IFS='|' read -r -d '' name file old new args <<<"$entry" || true
+  IFS='~' read -r -d '' name file old new args <<<"$entry" || true
   args="${args%$'\n'}"
   [[ -n "$ONLY" && "$ONLY" != "$name" ]] && continue
   echo "── $name  ($file)"

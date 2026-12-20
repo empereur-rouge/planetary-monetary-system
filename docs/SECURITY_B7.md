@@ -5,6 +5,8 @@
 > de dev). Branche `feature/security-audit-b7`, version cible **0.38.0**.
 > Base : l'audit `documentation/security/security-audit-2026-06-15.md` et
 > l'inventaire du 2026-12-20 (ci-dessous), fait sur `main` en 0.37.0.
+> Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré) et B7c
+> (gel par identité, gels et mode restreint fail-closed) faits.
 
 ## 1. Objectif
 
