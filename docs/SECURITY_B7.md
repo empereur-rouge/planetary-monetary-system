@@ -7,8 +7,9 @@
 > l'inventaire du 2026-12-20 (ci-dessous), fait sur `main` en 0.37.0.
 > Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré), B7c
 > (gel par identité, gels et mode restreint fail-closed), B7d (plafonds de
-> taille, `Decimal` vérifié, borne des montants demandés) et B7e (bornes du
-> listener P2P) faits.
+> taille, `Decimal` vérifié, borne des montants demandés), B7e (bornes du
+> listener P2P) et B7f (propriétés de conservation, refus high-S épinglé)
+> faits.
 
 ## 1. Objectif
 
@@ -48,7 +49,7 @@ indiscernables. MultiSig/HashLock n'ont aucun test sur le chemin chiffré.
 | F5 | Arithmétique `Decimal` non vérifiée dans `pms-contracts` (`*`, `+=`, `-`) sur un montant choisi par l'utilisateur : panique, rattrapée en `500`. | **ouverte** (audit E3) |
 | F6 | `wallet_send_tx` (et `prepare_tx`) répondent en JSON ad hoc : pas de code, montants et raisons internes renvoyés tels quels (`double-spend: outpoint …`, `encrypt failed: …`). | **ouverte** (audit C2) |
 | F7 | P2P : `GetBlocks` et `GetTips{limit}` servent sans plafond ; le listener TLS ignore `strict_whitelist` ; `max_connections` n'est pas appliqué (TCP : pas de permis pris ; TLS : permis rendu dès les tâches lancées). | **corrigée en B7e** |
-| F8 | Signatures high-S : **refusées** par `k256` (`verify_prehashed` → `s.is_high()`), mais aucun test ne l'épingle. | à épingler |
+| F8 | Signatures high-S : **refusées** par `k256` (`verify_prehashed` → `s.is_high()`), mais aucun test ne l'épingle. | **épinglée en B7f** |
 | — | `BridgeLock` qui détruit le rendu de monnaie | corrigée (0.35.0 A8) |
 | — | Conservation de `Seize` / `Reverse` | corrigée sous `closed_loop` (0.35.0 A8), inerte en `open` par choix (rejeu du testnet) |
 | — | Propriétés | aucune dans le workspace |
@@ -127,6 +128,39 @@ TLS à certificat auto-signé), 7 gardes dans `scripts/prove-guards-red.sh`.
 
 Un test signe, retourne `s` en `n − s` et vérifie que les vérificateurs du
 système refusent : transaction, signature détachée, bloc.
+
+**Fait en B7f.** `pms_testkit::high_s_b64` / `high_s_hex` fabriquent la
+jumelle `(r, n − s)` d'une signature de wallet ; chaque test vérifie d'abord que
+c'est la même signature (la retourner à nouveau rend l'originale, acceptée).
+Refusées : signature détachée, unlock d'une transaction (un input et quatre
+inputs, branche `rayon`) à l'unité et au vrai `persist_block`, signature d'un
+bloc au vrai `persist_block`, liste signée des trésoreries
+(`pms-core/tests/high_s_signatures_test.rs`) ; et aux deux portes HTTP réelles,
+`/wallet/tx/send` (`401/4001`) et `/submit/block` (`401`)
+(`wallet_send_tx_e2e::high_s_signatures_are_refused_at_both_http_doors`). Le
+refus vient de `k256` 0.13.4 (`verify_prehashed`) : aucune garde du code n'est
+à neutraliser, ces tests épinglent la bibliothèque.
+
+### Propriétés de conservation (§1.3) — fait en B7f
+
+- **Chemin clair** (`pms-core/tests/conservation_props.rs`, 256 cas) : sur le
+  vrai `persist_block`, des transactions générées sur PMS natif, `gold`,
+  `silver` (1 à 6 inputs, 8 décimales, brûlé de 0 à 50 %, 1 à 3 sorties par
+  actif), honnêtes ou altérées (sortie gonflée, réduite, retirée, changée
+  d'actif dont `copper` jamais minté, input dupliqué). La règle écrite dans le
+  test (aucune valeur créée : natif `Σout ≤ Σin`, token `Σout = Σin`, pas
+  d'actif sans input, pas d'input dupliqué) décide du verdict ; l'état réel
+  (supply par actif, soldes au 10⁻⁸ près, inputs dépensés ou intacts) doit
+  suivre.
+- **Chemin chiffré** (`wallet_send_tx_e2e::encrypted_path_conserves_value_per_asset`,
+  32 cas) : sur le vrai `/wallet/tx/send`, natif + `gold`, honnête (accepté,
+  état exact) ou altéré (gonflé, `copper`, input dupliqué, aucun frais : refusé
+  `2050` / `3080` / `3083`, rien ne bouge).
+- Graine : tirée et affichée à chaque passe (`PROPTEST_RNG_SEED` la rejoue) ;
+  `prove-guards-red.sh` fixe la sienne.
+- Gardes prouvées : conservation par actif, pas d'actif sans input
+  (`transactions.rs`), inputs dépensés dans le delta chiffré
+  (`build_encrypted_utxo_delta`), plancher de frais du handler chiffré.
 
 ## 4. Découpage
 

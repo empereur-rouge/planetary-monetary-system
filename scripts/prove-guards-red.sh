@@ -21,6 +21,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PMS_CONFIG="${PMS_CONFIG:-$ROOT/etc/config/config.dev.toml}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dag-pms-target}"
+# Property tests (proptest) run on a fixed seed here, so a guard's verdict is
+# reproducible; outside this script they draw (and print) a fresh one.
+export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-20261220}"
+# Only red/green matters here: no shrinking of a failing property.
+export PROPTEST_MAX_SHRINK_ITERS="${PROPTEST_MAX_SHRINK_ITERS:-0}"
 LOG_DIR="$ROOT/target/prove-guards"
 mkdir -p "$LOG_DIR"
 
@@ -92,6 +97,15 @@ GUARDS=(
   "p2p-tls-handshake-timeout~crates/pms-server/src/server/listener.rs~                    Duration::from_millis(TLS_ACCEPT_TIMEOUT_MS),~                    Duration::from_secs(3600),~-p pms-server --test p2p_limits tls_handshake_is_bounded_in_time"
   "p2p-getblocks-cap~crates/pms-server/src/server/peer.rs~                            let ids = bounded_unique_ids(ids, MAX_BLOCKS_BATCH);~                            let _ = bounded_unique_ids;~-p pms-server --test p2p_limits get_blocks_is_capped_and_deduplicated"
   "p2p-gettips-cap~crates/pms-server/src/server/peer.rs~this.all_tips(limit.min(MAX_TIPS_PER_REQUEST))~this.all_tips(limit)~-p pms-server --test p2p_limits get_tips_is_capped"
+  "conservation-per-asset~crates/pms-core/src/validations/transactions.rs~        if violated {~        if false && violated {~-p pms-core --test conservation_props plain_path_conserves_value_per_asset"
+  "no-asset-from-nothing~crates/pms-core/src/validations/transactions.rs~        if !inputs_by_asset.contains_key(asset_id) {~        if false {~-p pms-core --test conservation_props plain_path_conserves_value_per_asset"
+  "encrypted-delta-spends-inputs~crates/pms-interface/src/net_adapter.rs~        let spend = inputs
+            .iter()
+            .map(|inp|~        let spend = inputs
+            .iter()
+            .take(0)
+            .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
+  "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
 )
 
 BACKUP=""
@@ -104,7 +118,12 @@ restore() {
 }
 trap restore EXIT INT TERM
 
-run_test() { # $1 = cargo args ; $2 = log ; returns cargo's exit code
+run_test() { # $1 = cargo args ; $2 = log ; 0 = pass, 3 = does not compile, else = fails
+  # Build first: a failed build is not a failed test (it proves nothing).
+  # shellcheck disable=SC2086
+  if ! cargo test $1 --no-run >"$2" 2>&1; then
+    return 3
+  fi
   # shellcheck disable=SC2086
   cargo test $1 -- --exact --nocapture --test-threads=4 >"$2" 2>&1
   local rc=$?
@@ -140,8 +159,11 @@ PY
   then
     echo "   ✗ could not neutralise the guard (text drifted?)"; restore; HOLLOW=1; continue
   fi
-  if run_test "$args" "$LOG_DIR/$name.red.log"; then
+  run_test "$args" "$LOG_DIR/$name.red.log"; rc=$?
+  if [[ $rc -eq 0 ]]; then
     echo "   ✗ HOLLOW: the test stays green without the guard — see $LOG_DIR/$name.red.log"; HOLLOW=1
+  elif [[ $rc -eq 3 ]]; then
+    echo "   ✗ the neutralised code does not compile — fix the replacement text ($LOG_DIR/$name.red.log)"; HOLLOW=1
   else
     reason=$(grep -m1 -E "panicked at|assertion|error\[" "$LOG_DIR/$name.red.log" | cut -c1-160)
     echo "   ✓ red without the guard: $reason"

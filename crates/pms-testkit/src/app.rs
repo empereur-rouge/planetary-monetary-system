@@ -347,6 +347,27 @@ pub async fn make_test_ctx_with_admin_sharded(
     admin_signer_pubkeys: Vec<String>,
     coord_shard_count: u32,
 ) -> anyhow::Result<TestCtx> {
+    build_admin_ctx(admin_wallet_addresses, admin_signer_pubkeys, coord_shard_count, |_, _| {}).await
+}
+
+/// Comme [`make_test_ctx_with_admin`], avec `tweak` appliqué aux `Settings`
+/// de l'API, la clé du nœud (seed `[7; 32]`) en main (0.38.0 B7f). Ex. :
+/// déclarer le nœud Coordinator (`validation.coordinator_public_key`, requis
+/// par la création de token), relever le limiteur HTTP pour un test de
+/// propriétés. La policy du consensus reste celle de la config chargée.
+pub async fn make_test_ctx_with_settings(
+    admin_signer_pubkeys: Vec<String>,
+    tweak: impl FnOnce(&mut pms_config::Settings, &Wallet),
+) -> anyhow::Result<TestCtx> {
+    build_admin_ctx(vec![], admin_signer_pubkeys, 0, tweak).await
+}
+
+async fn build_admin_ctx(
+    admin_wallet_addresses: Vec<String>,
+    admin_signer_pubkeys: Vec<String>,
+    coord_shard_count: u32,
+    tweak: impl FnOnce(&mut pms_config::Settings, &Wallet),
+) -> anyhow::Result<TestCtx> {
     // 0) charge config (tip_limit, hrp, etc.)
     let mut settings = load_config()?;
 
@@ -389,6 +410,7 @@ pub async fn make_test_ctx_with_admin_sharded(
 
     // 5) Wallet node (en mémoire) - use same seed as make_test_ctx
     let node_wallet = Arc::new(Wallet::from_seed(&[7u8; 32], None).unwrap());
+    tweak(&mut settings, &node_wallet);
     let node_identity = Arc::new(pms_wallet::NodeIdentity::software((*node_wallet).clone())?);
 
     // Coordinator shard wallets from the node secrets, exactly like

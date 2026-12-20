@@ -207,6 +207,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `RawPeer::connect_tls` et `RawPeer::half_close`.
 
   `prove-guards-red.sh` prouve maintenant **21 gardes**.
+- **test(security, B7f)**: **la conservation de la valeur par actif est
+  vérifiée par des tests de propriétés `proptest`**, sur les deux chemins de
+  persistance.
+  - Chemin clair (`pms-core/tests/conservation_props.rs`, 256 cas, vrai
+    `persist_block`) : transactions générées sur PMS natif, `gold` et
+    `silver`, honnêtes ou altérées. Les altérations : sortie gonflée, réduite,
+    retirée ou changée d'actif (dont `copper`, jamais minté), et input
+    dupliqué. Le verdict doit suivre la règle écrite dans le test (aucune
+    valeur créée, natif `Σout ≤ Σin`, token `Σout = Σin`). L'état réel doit
+    suivre aussi : supply par actif, soldes au 10⁻⁸ près, inputs dépensés ou
+    intacts. Avec la graine fixe, 148 acceptées et 108 refusées ; dix sorties
+    gonflées passent à juste titre, couvertes par le frais brûlé.
+  - Chemin chiffré (`wallet_send_tx_e2e::encrypted_path_conserves_value_per_asset`,
+    32 cas, vrai `/wallet/tx/send`) sur PMS natif et `gold`. Une transaction
+    honnête est acceptée et l'état bouge exactement. Une transaction altérée
+    est refusée avec son code (`2050`, `3080` ou `3083`) et rien ne bouge.
+  - La graine est tirée et affichée à chaque passe ; `PROPTEST_RNG_SEED` la
+    rejoue.
+- **test(security, B7f)**: **le refus des signatures high-S est épinglé**
+  (F8). `pms_testkit::high_s_b64` et `high_s_hex` fabriquent la jumelle
+  `(r, n − s)` d'une signature valide, vérifiée comme étant la même
+  signature. Elle est refusée par :
+  - la signature détachée ;
+  - les unlocks d'une transaction (1 et 4 inputs), à l'unité et au vrai
+    `persist_block` ;
+  - la signature d'un bloc au vrai `persist_block` ;
+  - la liste signée des trésoreries ;
+  - `/wallet/tx/send` (`401/4001`) et `/submit/block` (`401`).
+
+  La forme basse est acceptée à chaque fois. Le refus vient de `k256` 0.13.4 :
+  ces tests épinglent la bibliothèque.
+- **infra(test, B7f)**:
+  - `pms_testkit::props_config` et `props_config_with` : graine reproductible,
+    nombre de cas, réduction bornée à 64 pas.
+  - `pms_testkit::run_props` : lanceur partagé des deux propriétés.
+  - `high_s_twin_b64` : jumelle high-S vérifiée.
+  - `make_test_ctx_with_settings` : réglage des `Settings` de l'API par
+    l'appelant (nœud Coordinator, limiteur HTTP).
+  - Dépendance de test `proptest` 1.12, déclarée dans
+    `[workspace.dependencies]`.
+  - `prove-guards-red.sh` compile d'abord (`cargo test --no-run`). Une
+    neutralisation qui ne compile pas est signalée « non prouvée » au lieu de
+    compter comme rouge ; la première version de la garde du delta chiffré
+    tombait dans ce cas. Le script fixe aussi la graine `proptest` et
+    désactive la réduction.
+  - Quatre gardes nouvelles : conservation par actif, pas d'actif sans input,
+    inputs dépensés dans le delta chiffré, plancher de frais du handler
+    chiffré. Le script prouve maintenant **25 gardes**.
 - **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
   dans la copie de travail, exige que son test échoue, puis restaure le
   fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du

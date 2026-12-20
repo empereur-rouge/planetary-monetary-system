@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
-use pms_testkit::{make_test_ctx_with_admin, make_test_ctx_with_admin_sharded, sign_tx_inputs};
+use pms_testkit::{make_test_ctx_with_admin, make_test_ctx_with_admin_sharded, make_test_ctx_with_settings, sign_tx_inputs};
 use pms_types::{OutputId, Transaction, TxInput, TxOutput, Unlock};
 use pms_wallet::{SignerBackend, Wallet, decode_address};
 use reqwest::{Client, StatusCode};
@@ -33,15 +33,7 @@ use tokio::time::sleep;
 
 /// Read the native-PMS balance of `addr` via `POST /v1/balance`.
 async fn get_balance(http: &Client, base: &str, addr: &str) -> Decimal {
-    let resp = http
-        .post(format!("{base}/v1/balance"))
-        .json(&json!({ "address": addr }))
-        .send()
-        .await
-        .expect("balance request");
-    let body: serde_json::Value = resp.json().await.expect("balance json");
-    let s = body["balance"].as_str().unwrap_or("0");
-    Decimal::from_str(s).unwrap_or(Decimal::ZERO)
+    asset_balance(http, base, addr, None).await
 }
 
 /// Poll `addr`'s balance until it equals `want` (persistence is async) or a
@@ -49,12 +41,12 @@ async fn get_balance(http: &Client, base: &str, addr: &str) -> Decimal {
 /// caller's assertion prints the real number on mismatch.
 async fn poll_balance(http: &Client, base: &str, addr: &str, want: Decimal) -> Decimal {
     let mut last = Decimal::ZERO;
-    for _ in 0..60 {
+    for _ in 0..300 {
         last = get_balance(http, base, addr).await;
         if last == want {
             return last;
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(20)).await;
     }
     last
 }
@@ -433,15 +425,32 @@ const TEST_ADMIN_TOKEN: &str = "audit-test-admin-token";
 /// Spin up the real engine on an ephemeral port; node_wallet (seed [7]) is
 /// authorised as minter so the faucet works. Returns (base_url, http, hrp, network_id).
 async fn spawn_engine() -> (String, Client, String, String) {
+    spawn_engine_with(false).await
+}
+
+/// [`spawn_engine`] ; `for_props` : moteur des tests de propriétés (nœud
+/// déclaré Coordinator, limiteur HTTP relevé).
+async fn spawn_engine_with(for_props: bool) -> (String, Client, String, String) {
     let node_wallet = Wallet::from_seed(&[7u8; 32], None).expect("node_wallet");
     let node_pk = node_wallet.encoded_public_key();
     unsafe {
         std::env::set_var("PMS_TEST_ADMIN_PUBKEY", &node_pk);
         std::env::set_var("PMS_ADMIN_TOKEN_DEV", TEST_ADMIN_TOKEN);
     }
-    let ctx = make_test_ctx_with_admin(vec![], vec![node_pk])
+    let ctx = if for_props {
+        make_test_ctx_with_settings(vec![node_pk], |s, node| {
+            // Le nœud est déclaré Coordinator (requis par la création de token) …
+            s.validation.coordinator_public_key = Some(node.encoded_public_key());
+            // … et le limiteur par IP relevé : une propriété enchaîne des
+            // centaines d'appels depuis 127.0.0.1 ; elle mesure la conservation.
+            s.limits.rate_limit_rps = 10_000;
+            s.limits.burst = 20_000;
+        })
         .await
-        .expect("ctx");
+    } else {
+        make_test_ctx_with_admin(vec![], vec![node_pk]).await
+    }
+    .expect("ctx");
     let hrp = ctx.settings.address.hrp.clone();
     let network_id = ctx.settings.network.network_id.clone();
     let app = ctx.app.clone();
@@ -1135,4 +1144,373 @@ async fn absurd_amounts_are_refused_not_overflowed() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
         assert_eq!(body["code"], json!(2020), "{path}: {body}");
     }
+}
+
+/// **Signatures high-S (0.38.0 B7f, F8)** aux deux portes HTTP réelles.
+/// La jumelle `(r, n − s)` d'une signature valide vérifie mathématiquement le
+/// même message ; le système ne prend que la forme basse.
+/// - `/wallet/tx/send` : un unlock en forme haute → `401/4001`, rien ne bouge ;
+///   la même transaction en forme basse passe et paie Bob.
+/// - `/submit/block` : un bloc du Coordinator signé en forme haute → `401
+///   Signature verification failed` ; le même bloc en forme basse est accepté.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_s_signatures_are_refused_at_both_http_doors() {
+    let (base, http, hrp, network_id) = spawn_engine().await;
+    let alice = Wallet::from_seed(&[77u8; 32], None).unwrap();
+    let bob = Wallet::from_seed(&[78u8; 32], None).unwrap();
+    let (alice_addr, bob_addr) = (alice.get_address(&hrp), bob.get_address(&hrp));
+    let faucet_id = faucet(&http, &base, &alice_addr, "100", None).await;
+    assert_eq!(poll_balance(&http, &base, &alice_addr, Decimal::from(100u32)).await, Decimal::from(100u32));
+
+    // 95 to Bob, 5 burned (above the 2.85 fee): only the signature can refuse it.
+    let utxo = OutputId { txid: faucet_id, index: 0 };
+    let tx = spend(&alice, &utxo, &bob_addr, "95", &network_id);
+    let mut forged = tx.clone();
+    forged.unlocks[0].signature_b64 = pms_testkit::high_s_twin_b64(&tx.unlocks[0].signature_b64);
+    let (_h, bob_xpk) = decode_address(&bob_addr).unwrap();
+    let xpks = [alice.x25519_pub_hex.clone(), bob_xpk];
+
+    let (status, body) = submit_body(&http, &base, &forged, &xpks).await;
+    assert_refused("HIGH-S UNLOCK", status, &body, StatusCode::UNAUTHORIZED, 4001, &[&alice_addr, &utxo.txid]);
+    assert_eq!(get_balance(&http, &base, &bob_addr).await, Decimal::ZERO, "Bob is not paid");
+    assert_eq!(get_balance(&http, &base, &alice_addr).await, Decimal::from(100u32), "Alice untouched");
+
+    let (status, body) = submit_body(&http, &base, &tx, &xpks).await;
+    println!("[LOW-S UNLOCK] same tx → {status} {body}");
+    assert!(status.is_success(), "the low-S original is accepted: {body}");
+    assert_eq!(poll_balance(&http, &base, &bob_addr, Decimal::from(95u32)).await, Decimal::from(95u32), "Bob paid 95");
+
+    // /submit/block: a Coordinator block (node key, seed 7) on the current tips.
+    let settings = pms_config::load_config().unwrap();
+    let meta = pms_wire::WireMeta::from(&settings);
+    let tips: Vec<String> = http
+        .post(format!("{base}/v1/dag/tips"))
+        .json(&json!({ "limit": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node = Wallet::from_seed(&[7u8; 32], None).unwrap();
+    let wb = pms_testkit::forge_signed_wire_block_for_test(
+        tips,
+        &meta,
+        &node,
+        4242,
+        Some(pms_types::PayloadEnvelope::Plain(pms_types::PlainPayload::ChainDay { day: 1 })),
+    );
+    let mut forged_block = wb.clone();
+    forged_block.signature_hex = pms_testkit::high_s_twin_b64(&wb.signature_hex);
+    for (label, block, want) in [
+        ("HIGH-S BLOCK", &forged_block, StatusCode::UNAUTHORIZED),
+        ("LOW-S BLOCK", &wb, StatusCode::ACCEPTED),
+    ] {
+        let r = http.post(format!("{base}/submit/block")).json(block).send().await.unwrap();
+        let status = r.status();
+        let text = r.text().await.unwrap_or_default();
+        println!("[{label}] /submit/block {}… → {status} {text:?}", &wb.id[..12]);
+        assert_eq!(status, want, "{label}: {text}");
+        if want == StatusCode::UNAUTHORIZED {
+            assert_eq!(text, "Signature verification failed", "{label}: refused by the signature check");
+        }
+    }
+}
+
+// ── Conservation par actif sur le chemin chiffré, en propriétés (0.38.0 B7f) ──
+
+/// Solde de `addr` pour `asset` (`None` = PMS natif), `POST /v1/balance`.
+async fn asset_balance(http: &Client, base: &str, addr: &str, asset: Option<&str>) -> Decimal {
+    let body: serde_json::Value = http
+        .post(format!("{base}/v1/balance"))
+        .json(&json!({ "address": addr, "asset_id": asset }))
+        .send()
+        .await
+        .expect("balance")
+        .json()
+        .await
+        .expect("balance json");
+    Decimal::from_str(body["balance"].as_str().unwrap_or("0")).unwrap_or_default()
+}
+
+/// Supply en circulation de `asset`, `GET /v1/supply`.
+async fn asset_supply(http: &Client, base: &str, asset: Option<&str>) -> Decimal {
+    let url = match asset {
+        Some(a) => format!("{base}/v1/supply?asset_id={a}"),
+        None => format!("{base}/v1/supply"),
+    };
+    let body: serde_json::Value = http.get(url).send().await.expect("supply").json().await.expect("supply json");
+    Decimal::from_str(body["circulating_supply"].as_str().unwrap_or("0")).unwrap_or_default()
+}
+
+/// UTXOs de `addr` (`GET /v1/wallet/{addr}/utxos`) : (outpoint, montant, actif).
+async fn utxos_of(http: &Client, base: &str, addr: &str) -> Vec<(OutputId, Decimal, Option<String>)> {
+    let body: serde_json::Value =
+        http.get(format!("{base}/v1/wallet/{addr}/utxos")).send().await.expect("utxos").json().await.expect("utxos json");
+    body["utxos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|u| {
+            (
+                OutputId { txid: u["txId"].as_str().unwrap().to_string(), index: u["outIdx"].as_u64().unwrap() as u32 },
+                Decimal::from_str(u["amount"].as_str().unwrap()).unwrap(),
+                u["asset_id"].as_str().map(String::from),
+            )
+        })
+        .collect()
+}
+
+/// Altération d'une transaction chiffrée honnête : chacune viole une règle,
+/// sans ambiguïté de frontière.
+#[derive(Clone, Debug)]
+enum EncPerturb {
+    None,
+    /// Une sortie native gonflée au-delà de tout le brûlé.
+    InflateNative { idx: usize, extra_units: u64 },
+    /// Une sortie `gold` gonflée (un token est à l'égalité stricte).
+    InflateGold { extra_units: u64 },
+    /// Une sortie `gold` déplacée vers `copper`, jamais minté.
+    RelabelGoldToCopper,
+    /// Le premier input référencé deux fois.
+    DuplicateInput,
+    /// Tout le brûlé rendu en monnaie : rien ne paie le frais protocolaire.
+    NoFee,
+}
+
+#[derive(Clone, Debug)]
+struct EncCase {
+    native_units: Vec<u64>,
+    gold_units: Vec<u64>,
+    /// Part du natif versée aux destinataires, en millionièmes (≤ 80 %).
+    pay_ppm: u64,
+    /// Part du reste (après frais) rendue à l'émetteur, en millionièmes.
+    change_ppm: u64,
+    /// Destinataire (0..3) de la sortie native et de la sortie `gold`.
+    to: (usize, usize),
+    perturb: EncPerturb,
+}
+
+fn enc_case() -> impl proptest::strategy::Strategy<Value = EncCase> {
+    use proptest::prelude::*;
+    let perturb = prop_oneof![
+        3 => Just(EncPerturb::None),
+        1 => (any::<usize>(), 1u64..=100_000_000).prop_map(|(idx, extra_units)| EncPerturb::InflateNative { idx, extra_units }),
+        1 => (1u64..=100_000_000).prop_map(|extra_units| EncPerturb::InflateGold { extra_units }),
+        1 => Just(EncPerturb::RelabelGoldToCopper),
+        1 => Just(EncPerturb::DuplicateInput),
+        1 => Just(EncPerturb::NoFee),
+    ];
+    (
+        prop::collection::vec(1_000_000_000u64..=1_000_000_000_000, 1..=3),
+        prop::collection::vec(1u64..=100_000_000_000, 1..=2),
+        100_000u64..=800_000,
+        0u64..=1_000_000,
+        (0usize..3, 0usize..3),
+        perturb,
+    )
+        .prop_map(|(native_units, gold_units, pay_ppm, change_ppm, to, perturb)| EncCase {
+            native_units,
+            gold_units,
+            pay_ppm,
+            change_ppm,
+            to,
+            perturb,
+        })
+}
+
+fn units(u: u64) -> Decimal {
+    Decimal::new(u as i64, 8)
+}
+
+/// Un cas sur le vrai `/wallet/tx/send`. Rend (code attendu, code obtenu).
+async fn run_enc_case(
+    http: &Client,
+    base: &str,
+    hrp: &str,
+    network_id: &str,
+    c: &EncCase,
+    n: u64,
+) -> Result<&'static str, String> {
+    let w = |role: u8| {
+        let mut s = [role; 32];
+        s[..8].copy_from_slice(&n.to_le_bytes());
+        Wallet::from_seed(&s, None).unwrap()
+    };
+    let sender = w(0xC0);
+    let sender_addr = sender.get_address(hrp);
+    let recips: Vec<Wallet> = (0..3).map(|i| w(0xD0 + i)).collect();
+    let recip_addrs: Vec<String> = recips.iter().map(|r| r.get_address(hrp)).collect();
+
+    // Inputs : faucet natif + mint `gold` vers l'émetteur.
+    for u in &c.native_units {
+        faucet(http, base, &sender_addr, &units(*u).normalize().to_string(), None).await;
+    }
+    for u in &c.gold_units {
+        let r = http
+            .post(format!("{base}/admin/tokens/mint"))
+            .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .json(&json!({ "asset_id": "gold", "to": sender_addr, "amount": units(*u).normalize().to_string() }))
+            .send()
+            .await
+            .unwrap();
+        if !r.status().is_success() {
+            return Err(format!("gold mint fixture: {}", r.status()));
+        }
+    }
+    let want = c.native_units.len() + c.gold_units.len();
+    let mut inputs = Vec::new();
+    for _ in 0..300 {
+        inputs = utxos_of(http, base, &sender_addr).await;
+        if inputs.len() == want {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    if inputs.len() != want {
+        return Err(format!("fixture: {} UTXOs visible, {want} expected", inputs.len()));
+    }
+    let native_in: Decimal = inputs.iter().filter(|i| i.2.is_none()).map(|i| i.1).sum();
+    let gold_in: Decimal = inputs.iter().filter(|i| i.2.as_deref() == Some("gold")).map(|i| i.1).sum();
+
+    // Sorties honnêtes : `pay` au destinataire, un brûlé ≥ 4 % + 0,01 (le
+    // frais protocolaire de la config de test est 3 % + 10⁻⁷), le rendu.
+    let ppm = |x: Decimal, p: u64| (x * Decimal::new(p as i64, 6)).round_dp(8);
+    let pay = ppm(native_in, c.pay_ppm);
+    let min_burn = (pay * Decimal::new(4, 2) + Decimal::new(1, 2)).round_dp(8);
+    let rest = native_in - pay - min_burn;
+    let change = if rest > Decimal::ZERO { ppm(rest, c.change_ppm) } else { Decimal::ZERO };
+    let mut outs: Vec<(String, Decimal, Option<String>)> = vec![(recip_addrs[c.to.0].clone(), pay, None)];
+    if change > Decimal::ZERO {
+        outs.push((sender_addr.clone(), change, None));
+    }
+    outs.push((recip_addrs[c.to.1].clone(), gold_in, Some("gold".into())));
+    let burn = native_in - pay - change;
+
+    let mut tx_inputs: Vec<TxInput> = inputs.iter().map(|i| TxInput { out: i.0.clone() }).collect();
+    let (expect_status, expect_code, kind) = match &c.perturb {
+        EncPerturb::None => (StatusCode::CREATED, 0, "none"),
+        EncPerturb::InflateNative { idx, extra_units } => {
+            let native: Vec<usize> = (0..outs.len()).filter(|i| outs[*i].2.is_none()).collect();
+            outs[native[idx % native.len()]].1 += burn + units(*extra_units);
+            (StatusCode::BAD_REQUEST, 2050, "inflate-native")
+        }
+        EncPerturb::InflateGold { extra_units } => {
+            outs.last_mut().unwrap().1 += units(*extra_units);
+            (StatusCode::BAD_REQUEST, 2050, "inflate-gold")
+        }
+        EncPerturb::RelabelGoldToCopper => {
+            outs.last_mut().unwrap().2 = Some("copper".into());
+            (StatusCode::BAD_REQUEST, 2050, "relabel-copper")
+        }
+        EncPerturb::DuplicateInput => {
+            tx_inputs.push(tx_inputs[0].clone());
+            (StatusCode::CONFLICT, 3080, "duplicate-input")
+        }
+        EncPerturb::NoFee => {
+            match outs.iter_mut().find(|o| o.0 == sender_addr && o.2.is_none()) {
+                Some(o) => o.1 += burn,
+                None => outs.push((sender_addr.clone(), burn, None)),
+            }
+            (StatusCode::BAD_REQUEST, 3083, "no-fee")
+        }
+    };
+    // Brûlé réel de la transaction soumise (négatif si une sortie native crée de la valeur).
+    let burned: Decimal = native_in - outs.iter().filter(|o| o.2.is_none()).map(|o| o.1).sum::<Decimal>();
+    let tx = Transaction {
+        inputs: tx_inputs,
+        outputs: outs.iter().map(|(a, v, s)| TxOutput::new(a.clone(), v.normalize().to_string(), s.clone())).collect(),
+        fee: "0".into(),
+        unlocks: vec![],
+    };
+    let tx = sign_tx_inputs(&sender, &tx, network_id);
+    let mut xpks = vec![sender.x25519_pub_hex.clone()];
+    xpks.extend(recips.iter().map(|r| r.x25519_pub_hex.clone()));
+
+    let assets = [None, Some("gold"), Some("copper")];
+    let mut supply_before = Vec::new();
+    for a in assets {
+        supply_before.push(asset_supply(http, base, a).await);
+    }
+    let (status, body) = submit_body(http, base, &tx, &xpks).await;
+    println!(
+        "case {n:>2} [{kind:<15}] in pms {native_in} gold {gold_in} · out {:?} · burned {burned} → {status} {}",
+        outs.iter().map(|(a, v, s)| format!("{}:{}→{}", s.as_deref().unwrap_or("pms"), v.normalize(), if *a == sender_addr { "change".to_string() } else { format!("r{}", recip_addrs.iter().position(|r| r == a).unwrap()) })).collect::<Vec<_>>(),
+        body["code"].as_u64().map(|c| c.to_string()).unwrap_or_else(|| body["status"].to_string()),
+    );
+    if status != expect_status || (expect_code != 0 && body["code"] != json!(expect_code)) {
+        return Err(format!("{kind}: expected {expect_status}/{expect_code}, got {status} {body}"));
+    }
+    let accepted = status.is_success();
+
+    // L'état réel, par actif, lu par l'API.
+    let paid = |addr: &str, asset: Option<&str>| -> Decimal {
+        outs.iter().filter(|(a, _, s)| a == addr && s.as_deref() == asset).map(|(_, v, _)| *v).sum()
+    };
+    if accepted {
+        // Persistance asynchrone : attendre que le destinataire du natif soit payé.
+        poll_balance(http, base, &recip_addrs[c.to.0], paid(&recip_addrs[c.to.0], None)).await;
+    }
+    for (i, a) in assets.iter().enumerate() {
+        let after = asset_supply(http, base, *a).await;
+        let delta = if accepted && a.is_none() { burned } else { Decimal::ZERO };
+        if after != supply_before[i] - delta {
+            return Err(format!("supply of {a:?}: {} → {after}, expected −{delta}", supply_before[i]));
+        }
+        for addr in &recip_addrs {
+            let held = asset_balance(http, base, addr, *a).await;
+            let want = if accepted { paid(addr, *a) } else { Decimal::ZERO };
+            if held != want {
+                return Err(format!("{addr} holds {held} of {a:?}, expected {want}"));
+            }
+        }
+        let held = asset_balance(http, base, &sender_addr, *a).await;
+        let want = match (accepted, *a) {
+            (true, _) => paid(&sender_addr, *a),
+            (false, None) => native_in,
+            (false, Some("gold")) => gold_in,
+            (false, _) => Decimal::ZERO,
+        };
+        if held != want {
+            return Err(format!("sender holds {held} of {a:?}, expected {want}"));
+        }
+    }
+    Ok(kind)
+}
+
+/// **Conservation par actif sur le chemin chiffré** (`/wallet/tx/send`), en
+/// propriétés : transactions générées sur PMS natif + `gold` (1 à 3 inputs
+/// natifs, 1 à 2 inputs `gold`, montants à 8 décimales, paiement de 10 à 80 %,
+/// rendu, frais brûlé au-dessus du minimum), honnêtes ou altérées. L'honnête
+/// est acceptée et l'état bouge EXACTEMENT comme la transaction le dit (supply
+/// native −brûlé, `gold` et `copper` inchangés, chaque solde au centime) ;
+/// l'altérée est refusée avec son code stable (2050, 3080, 3083) et rien ne
+/// bouge. Le chemin chiffré n'est pas revalidé par le consensus : seul le
+/// handler (et son delta) tient cette propriété.
+#[test]
+fn encrypted_path_conserves_value_per_asset() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let (base, http, hrp, network_id) = rt.block_on(spawn_engine_with(true));
+    let created = rt.block_on(async {
+        http.post(format!("{base}/admin/tokens/create"))
+            .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .json(&json!({ "asset_id": "gold", "symbol": "GLD", "name": "Gold", "decimals": 8 }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert!(created.is_success(), "token gold created: {created}");
+
+    // Chaque cas = ~15 appels HTTP et 3 à 6 blocs : 32 cas par défaut.
+    let kinds = std::cell::RefCell::new(std::collections::BTreeMap::<&'static str, u32>::new());
+    let cases = pms_testkit::run_props("encrypted-path conservation", pms_testkit::props_config_with(32), &enc_case(), |c, n| {
+        let kind = rt.block_on(run_enc_case(&http, &base, &hrp, &network_id, &c, n))?;
+        *kinds.borrow_mut().entry(kind).or_default() += 1;
+        Ok(())
+    });
+    let k = kinds.borrow();
+    println!("\n{cases} cases on /wallet/tx/send: {k:?}");
+    assert!(k.get("none").copied().unwrap_or(0) >= cases / 8, "honest transfers exercised");
+    assert!(k.len() >= 4, "most perturbations exercised: {k:?}");
 }

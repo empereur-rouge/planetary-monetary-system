@@ -30,3 +30,9 @@ ipnetwork = "0.20" # CIDR parsing for IP-allowlist test helpers
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# Signatures high-S des tests (0.38.0 B7f) : `high_s.rs`.
+k256 = "0.13.4"
+base64 = "0.22.1"
+hex = "0.4.3"
+# Config partagée des tests de propriétés (0.38.0 B7f) : `props.rs`.
+proptest = { workspace = true }

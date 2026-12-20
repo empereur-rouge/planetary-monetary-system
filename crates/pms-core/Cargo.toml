@@ -45,6 +45,8 @@ pms-event = { path = "../pms-event" }
 pms-types-contract = { path = "../pms-types-contract" }
 
 [dev-dependencies]
+# Tests de propriétés de la conservation (0.38.0 B7f).
+proptest = { workspace = true }
 hex = "0.4.3"
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 pms-testkit = { path = "../pms-testkit" }

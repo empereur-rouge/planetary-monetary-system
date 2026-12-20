@@ -92,6 +92,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 
 
 [dev-dependencies]
+# Tests de propriétés du chemin chiffré (0.38.0 B7f).
+proptest = { workspace = true }
 tempfile = "3.23.0"
 pms-utils = { path = "../pms-utils" }
 pms-testkit = { path = "../pms-testkit" }
