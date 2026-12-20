@@ -931,28 +931,28 @@
             {
               "id": "game-mint-cube",
               "title": "Gets a cube",
-              "doing": "The game mints a cube NFT on /l/eden/v1/nft/mint with obfuscated attributes.",
+              "doing": "The game client asks edenite-pms for cubes (POST /v1/players/{addr}/cubes); the service draws the attributes and mints the NFT on /l/eden/v1/nft/mint, signed with its key (owner of the eden ledger).",
               "thinking": "[Assumption] Is it rare?",
               "feeling": 4,
               "pain": "[Assumption] Rarity is cosmetic only; players may expect it to pay more.",
               "opportunity": "[Assumption] Show what drives the EDN amount (weight x size x density).",
               "evidence": "",
               "frontstage": "Cube in the game UI.",
-              "backstage": "mint_nft writes a signed NFT block on the eden ledger.",
-              "support": "pms-ledger LedgerInstance (eden), simulator game engine."
+              "backstage": "edenite-pms stores the cube (owner, attributes, reward) in Postgres; mint_nft writes the signed NFT block on the eden ledger.",
+              "support": "edenite-pms (api.rs mint_cubes, rules.rs), pms-ledger LedgerInstance (eden); load: tools/simulator/src/game.rs + edenite.rs."
             },
             {
               "id": "game-burn-cube",
               "title": "Burns the cube for EDN",
-              "doing": "Burns the cube (POST /l/eden/v1/nft/burn-simple).",
+              "doing": "Burns the cubes with their own key on the engine (POST /l/eden/v1/nft/burn-batch-simple), then the game client declares the burn block to edenite-pms (POST /v1/players/{addr}/burns).",
               "thinking": "[Assumption] How much EDN will I get, and when?",
               "feeling": 1,
-              "pain": "[Assumption] Since 0.36.0 B1c the burn pays nothing: the engine no longer evaluates contracts on NFT burns (AccumulateRefund retired, refused with 400) and the payout service is not wired yet, so a player burns a cube for no EDN until B1e.",
-              "opportunity": "[Assumption] Ship edenite-pms (B1d) and rewire the simulator (B1e): the game service records the gain after the burn and settles it in a signed GameSettle batch under the daily budget (see settle-game-payouts).",
+              "pain": "[Assumption] EDN arrives a little later, not with the burn: the gain is credited at once but paid in the next settlement batch (every 30 s on testnet), and not at all while game_settlement waits out its 15-day notice or once the day's budget is spent.",
+              "opportunity": "[Assumption] Show the player's pending / settled EDN (GET /v1/players/{addr}) next to the burn confirmation.",
               "evidence": "",
-              "frontstage": "Burn confirmation; no EDN credited.",
-              "backstage": "burn-simple writes a signed NFT burn block on eden; nothing else runs (no contract listener, no refund in the fee pool).",
-              "support": "pms-server api_fn/nft.rs burn handlers."
+              "frontstage": "Burn confirmation, then the credited amount; EDN lands in the wallet with the next batch.",
+              "backstage": "edenite-pms rereads the burn block (ledger_read), checks the burner and the cubes, credits the gain once (3003 on a second claim), and its worker settles a signed GameSettle batch under the governed daily budget.",
+              "support": "pms-server api_fn/nft.rs burn handlers, game settle routes; edenite-pms api.rs claim_burn, worker.rs."
             }
           ]
         },

@@ -4346,6 +4346,12 @@ where
         // 10-100 KB for encrypted blocks). The pre-extracted `block_id` above
         // covers everything that still needs a stable string reference below.
         let payload_json_for_event = sb.payload_json.clone().unwrap_or_default();
+        // Taille du delta (inputs dépensés + outputs créés) pour
+        // `pms_tx_total` / `pms_balance_updates_total`, comptés au succès.
+        let balance_updates = delta
+            .as_ref()
+            .map(|d| (d.spend.len() + d.create.len()) as u64)
+            .unwrap_or(0);
         let job = PersistJob {
             transfer_limit_writes: (!transfer_limit_writes.is_empty())
                 .then_some(transfer_limit_writes),
@@ -4484,6 +4490,14 @@ where
             if let Err(e) = self.store.increment_node_block_count(&wb.signer_pk_hex) {
                 tracing::warn!("Failed to increment node block count: {}", e);
             }
+        }
+
+        if balance_updates > 0 {
+            let ledger = self.ledger_label();
+            crate::metrics::TX_TOTAL.with_label_values(&[ledger]).inc();
+            crate::metrics::BALANCE_UPDATES_TOTAL
+                .with_label_values(&[ledger])
+                .inc_by(balance_updates);
         }
 
         // ============================================================

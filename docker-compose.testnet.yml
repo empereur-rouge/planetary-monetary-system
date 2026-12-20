@@ -369,11 +369,16 @@ services:
     depends_on:
       pms-gateway:
         condition: service_healthy
+      # 0.36.0 B1e : les agents jouent par le service de jeu.
+      edenite-pms:
+        condition: service_healthy
     environment:
       PMS_ADMIN_TOKEN: "${PMS_ADMIN_TOKEN}"
       PMS_API_KEY: "${PMS_API_KEY}"
       PMS_COORDINATOR_KEY: "${PMS_COORDINATOR_KEY}"
       PMS_COORDINATOR_ADDR: "${PMS_COORDINATOR_ADDR}"
+      # Token « jeu » d'edenite-pms (même valeur que etc/edenite/game-token).
+      EDENITE_GAME_TOKEN: "${EDENITE_GAME_TOKEN}"
       RUST_LOG: info,pms_simulator=info
     volumes:
       - ./tools/simulator/simulator.testnet.toml:/app/config/simulator.toml:ro
@@ -392,6 +397,70 @@ services:
     # after exhausting 10 startup attempts (missing credentials), so Docker won't
     # restart it endlessly. Operational crashes (exit 1) still get restarted.
     restart: on-failure
+
+  # -------------------------------------------------------------------------
+  # Service de jeu Edenite (0.36.0 B1e) — dépôt séparé global-pms/edenite-pms.
+  # Règles des cubes, gains en attente, règlement par lots GameSettle signés
+  # de sa clé. Secrets : fichiers de /opt/pms/etc/edenite/ (jamais dans git),
+  # cf. documentation/runbooks/edenite-deploy.md.
+  # -------------------------------------------------------------------------
+  edenite-postgres:
+    image: postgres:16-alpine
+    container_name: edenite-postgres-testnet
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: edenite
+      POSTGRES_DB: edenite
+      POSTGRES_PASSWORD_FILE: /run/edenite/postgres-password
+    volumes:
+      - edenite_pg_testnet_data:/var/lib/postgresql/data
+      - ./etc/edenite/postgres-password:/run/edenite/postgres-password:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edenite -d edenite"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - pms-testnet-internal
+    restart: unless-stopped
+
+  edenite-pms:
+    image: edenite-pms:testnet
+    container_name: edenite-pms-testnet
+    # Uid de l'hôte : les secrets de etc/edenite/ sont en 0600 au nom de
+    # l'utilisateur du VPS (exporté par scripts/upgrade-testnet.sh).
+    user: "${PMS_HOST_UID:-1000}:${PMS_HOST_GID:-1000}"
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    depends_on:
+      edenite-postgres:
+        condition: service_healthy
+      pms-engine:
+        condition: service_healthy
+    environment:
+      EDENITE_SERVICE_KEY_FILE: /run/edenite/service.key
+      EDENITE_ENGINE_API_KEY_FILE: /run/edenite/engine-api-key
+      EDENITE_GAME_TOKEN_FILE: /run/edenite/game-token
+      EDENITE_ADMIN_TOKEN_FILE: /run/edenite/admin-token
+      EDENITE_DATABASE_URL_FILE: /run/edenite/database-url
+      RUST_LOG: info,edenite_pms=info,settlement=info
+    volumes:
+      - ./etc/edenite/edenite.testnet.toml:/app/config/edenite.toml:ro
+      - ./etc/edenite/service.key:/run/edenite/service.key:ro
+      - ./etc/edenite/engine-api-key:/run/edenite/engine-api-key:ro
+      - ./etc/edenite/game-token:/run/edenite/game-token:ro
+      - ./etc/edenite/admin-token:/run/edenite/admin-token:ro
+      - ./etc/edenite/database-url:/run/edenite/database-url:ro
+    # Interne (moteur, Postgres) + public (le simulateur le joint). Pas de
+    # port publié sur l'hôte.
+    networks:
+      - pms-testnet-internal
+      - pms-testnet-public
+    restart: unless-stopped
 
 # ---------------------------------------------------------------------------
 # Networks
@@ -412,3 +481,4 @@ volumes:
   caddy_testnet_config:
   prometheus_testnet_data:
   alertmanager_testnet_data:
+  edenite_pg_testnet_data:

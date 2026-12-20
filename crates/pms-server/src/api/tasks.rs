@@ -779,12 +779,13 @@ async fn sample_ledger(
 /// exceeds `auto_consolidate_min_utxos` (default `200`). Below the
 /// threshold the loop iteration is a no-op.
 ///
-/// The task does NOT consolidate sub-address shards — `coord_shard_count`
-/// already bounds per-shard accumulation by routing fees round-robin
-/// across N addresses. If a deployment runs without sharding (count=0)
-/// AND with sustained heavy fee traffic, this task is the safety net.
+/// Since 0.36.0 B1e it also consolidates every Coordinator sub-address
+/// shard (fee outputs land on them round-robin, so each one accumulates too),
+/// pauses while read-only mode is armed (it produces blocks), checks the
+/// threshold with a probe bounded to `min_utxos` instead of cloning the whole
+/// address, and selects inputs with a bounded scan (`consolidate_address`).
 ///
-/// Coordinator-only (skipped on non-coordinator nodes).
+/// Coordinator-only: not spawned on a follower.
 pub fn spawn_consolidation_task(state: AppState) {
     let Some(interval_sec) = state.settings.health.auto_consolidate_interval_secs else {
         return;
@@ -792,7 +793,13 @@ pub fn spawn_consolidation_task(state: AppState) {
     if interval_sec == 0 {
         return;
     }
-    let min_utxos = state.settings.health.auto_consolidate_min_utxos;
+    // Seul le Coordinator forge des blocs (single-writer) : un suiveur qui
+    // lancerait la tâche ne produirait que des refus (0.36.0 B1e).
+    if !state.is_coordinator() {
+        tracing::info!(target = "consolidation", "not the Coordinator: auto-consolidation disabled");
+        return;
+    }
+    let min_utxos = state.settings.health.auto_consolidate_min_utxos.max(2);
 
     tokio::spawn(async move {
         // Initial delay so we don't fight the boot-time activity backfill
@@ -803,10 +810,10 @@ pub fn spawn_consolidation_task(state: AppState) {
         interval.tick().await;
 
         let hrp = state.settings.address.hrp.clone();
-        let addr = state.node_wallet.get_address(&hrp);
         tracing::info!(
             target = "consolidation",
-            address = %addr,
+            address = %state.node_wallet.get_address(&hrp),
+            shards = state.coord_shard_wallets.len(),
             interval_secs = interval_sec,
             min_utxos,
             "auto-consolidation task started"
@@ -814,49 +821,45 @@ pub fn spawn_consolidation_task(state: AppState) {
 
         loop {
             interval.tick().await;
-
-            // Cheap UTXO count check via the adapter. utxos_by_address
-            // clones the OutputId list out of the address index — at
-            // 200+ UTXOs that's still microseconds, not milliseconds.
-            let adapter = state.srv.adapter_arc();
-            let utxos = adapter.utxos_by_address(&addr).await;
-            let count = utxos.len();
-
-            if count < min_utxos {
-                tracing::debug!(
-                    target = "consolidation",
-                    address = %addr,
-                    count,
-                    min_utxos,
-                    "auto-consolidation: below threshold, skipping"
-                );
-                continue;
-            }
-
-            tracing::info!(
-                target = "consolidation",
-                address = %addr,
-                count,
-                "auto-consolidation: triggering self-transfer"
-            );
-
-            // Reuse the public admin handler — it already does the full
-            // forge + sign + persist + fee-pool accumulation cycle.
-            // Calling it directly (rather than over HTTP) avoids needing
-            // the admin token + a self-loopback reqwest client. The
-            // returned `(StatusCode, Json)` tuple is discarded; logs
-            // inside the handler tell the operator what happened.
-            let req = crate::api_fn::consolidation::ConsolidateRequest {
-                asset_id: None,
-                max_inputs: 64,
-            };
-            let _ = crate::api_fn::consolidation::admin_consolidate_utxos(
-                axum::extract::State(state.clone()),
-                axum::Json(req),
-            )
-            .await;
+            consolidation_tick(&state, min_utxos).await;
         }
     });
+}
+
+/// Un passage de la consolidation automatique : le wallet du nœud puis chaque
+/// shard du Coordinator (les frais de transaction tombent sur les shards en
+/// round-robin), en PMS natif. Produit des blocs : en pause tant que le mode
+/// read-only est armé. Le seuil se vérifie par une sonde **bornée** à
+/// `min_utxos` (avant B1e, `utxos_by_address` clonait toute la liste de
+/// l'adresse à chaque passage).
+pub async fn consolidation_tick(state: &AppState, min_utxos: usize) -> Vec<String> {
+    let mut consolidated = Vec::new();
+    if state.read_only.is_armed() {
+        return consolidated;
+    }
+    let hrp = &state.settings.address.hrp;
+    let adapter = state.srv.adapter_arc();
+    let wallets = std::iter::once(&*state.node_wallet).chain(state.coord_shard_wallets.iter());
+    for wallet in wallets {
+        let addr = wallet.get_address(hrp);
+        let (probe, _) = adapter
+            .utxos_for_selection(&addr, &None, rust_decimal::Decimal::ZERO, min_utxos)
+            .await;
+        if probe.len() < min_utxos {
+            tracing::debug!(target = "consolidation", address = %addr, count = probe.len(), min_utxos, "below threshold");
+            continue;
+        }
+        match crate::api_fn::consolidation::consolidate_address(state, wallet, &None, 64).await {
+            Ok(crate::api_fn::consolidation::ConsolidateOutcome::Consolidated(r)) => {
+                consolidated.push(r.block_id);
+            }
+            Ok(crate::api_fn::consolidation::ConsolidateOutcome::Noop { .. }) => {}
+            Err((status, error)) => {
+                tracing::warn!(target = "consolidation", address = %addr, %status, error, "auto-consolidation failed");
+            }
+        }
+    }
+    consolidated
 }
 
 /// Spawns the resource-guard task (v0.7.23) — graceful read-only degradation.

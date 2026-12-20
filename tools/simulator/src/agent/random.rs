@@ -1,16 +1,15 @@
 use crate::agent::{Agent, AgentContext};
 use crate::backoff::{log_throttle, StateBackoff, WARN_THROTTLE_PERIOD};
-use crate::client::DagClient;
 use crate::comms::types::AgentMessage;
 use crate::config::AgentGameConfig;
 use crate::error::SimResult;
-use crate::game::GameEngine;
 use crate::metrics::MetricEvent;
 use crate::sim_metrics::{
     group_of, SIM_BURN_BATCHES, SIM_CUBES_BURNED, SIM_CUBES_MINTED,
     SIM_TX_FAILED, SIM_TX_SENT,
 };
-use crate::types::{SendSimpleRequest, WalletInfo};
+use crate::edenite::{EdeniteClient, claim_is_final, claim_was_already_credited};
+use crate::types::{BurnNftBatchSimpleRequest, SendSimpleRequest, WalletInfo};
 use rand::Rng;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -46,6 +45,11 @@ const REFUEL_AMOUNT: &str = "50.00";
 const REFUEL_BACKOFF_BASE: Duration = Duration::from_secs(30);
 /// Plafond du backoff refuel (double à chaque échec d'état consécutif)
 const REFUEL_BACKOFF_CAP: Duration = Duration::from_secs(15 * 60);
+/// Les 16 premiers caractères d'un id de bloc, pour les journaux.
+fn short_id(id: &str) -> &str {
+    &id[..16.min(id.len())]
+}
+
 /// Minimum EDN balance to attempt a send
 const EDN_SEND_THRESHOLD: f64 = 0.000_000_01;
 
@@ -53,7 +57,8 @@ const EDN_SEND_THRESHOLD: f64 = 0.000_000_01;
 /// Auto-refuels via coordinator wallet when balance drops below threshold.
 ///
 /// Game loop (when game engine is active, every tick):
-///   1. Has cubes → batch burn all (earn EDN via smart contract)
+///   1. Has cubes → batch burn all, declare the burn to the game service
+///      (edenite-pms), which settles the EDN in `GameSettle` batches
 ///   2. Has EDN, no cubes → send EDN to random peer
 ///   3. No cubes, no EDN → re-mint cubes
 pub struct RandomAgent {
@@ -72,10 +77,12 @@ pub struct RandomAgent {
     cube_ids: Vec<String>,
     /// Per-agent game configuration
     game_config: Option<AgentGameConfig>,
-    /// Ticks remaining before reminting is allowed (gives fee_distribution time to deliver EDN)
+    /// Ticks remaining before reminting is allowed (lets the game service settle the EDN)
     burn_cooldown: u32,
-    /// Cached game client + edenite_asset_id (cloned once, never changes after setup)
-    game_client_cache: Option<(DagClient, String)>,
+    /// Burns faits sur le moteur mais pas encore déclarés au service de jeu
+    /// (bloc, essais) — réessayés au tour suivant tant que l'échec est
+    /// transitoire (0.36.0 B1e).
+    pending_claims: Vec<(String, u32)>,
     /// Backoff exponentiel sur les refuels ratés pour cause d'ÉTAT
     /// (coordinator à sec) — évite le hot-loop de retries à chaque tick
     refuel_backoff: StateBackoff,
@@ -105,7 +112,7 @@ impl RandomAgent {
             cube_ids: Vec::new(),
             game_config,
             burn_cooldown: 0,
-            game_client_cache: None,
+            pending_claims: Vec::new(),
             refuel_backoff: StateBackoff::new(REFUEL_BACKOFF_BASE, REFUEL_BACKOFF_CAP),
         }
     }
@@ -155,36 +162,52 @@ impl RandomAgent {
         Ok(())
     }
 
-    /// Ensure game client cache is populated (cloned once, never changes after setup).
-    /// Returns a reference to the cached `(DagClient, edenite_asset_id)`.
-    async fn ensure_game_cache(
-        &mut self,
-        game_engine: &tokio::sync::RwLock<GameEngine>,
-    ) -> &(DagClient, String) {
-        if self.game_client_cache.is_none() {
-            let ge = game_engine.read().await;
-            self.game_client_cache = Some((
-                ge.game_client().clone(),
-                ge.edenite_asset_id().to_string(),
-            ));
+    /// Déclare le bloc de burn `block_id` au service de jeu. Échec définitif
+    /// (déjà déclaré, pas un burn de cubes de cet agent, bloc introuvable
+    /// après 3 essais) : abandon ; transitoire : gardé pour le tour suivant.
+    async fn claim_burn(&mut self, service: &EdeniteClient, block_id: String, attempts: u32) {
+        let group = group_of(&self.name);
+        let declared = match service.claim_burn(&self.wallet.address, &block_id).await {
+            Ok(r) => {
+                tracing::info!(
+                    "[{}] burn {} declared: {} cubes credited {} EDN (settled by the game service)",
+                    self.name,
+                    short_id(&block_id),
+                    r.cubes.len(),
+                    r.credited
+                );
+                true
+            }
+            Err(e) if claim_was_already_credited(&e, attempts) => {
+                tracing::info!(
+                    "[{}] burn {} already credited by an earlier send whose answer was lost",
+                    self.name,
+                    short_id(&block_id)
+                );
+                true
+            }
+            Err(e) if claim_is_final(&e, attempts) => {
+                SIM_TX_FAILED.with_label_values(&[group, "cube_claim", "final"]).inc();
+                tracing::warn!("[{}] burn {} not declarable, dropped: {:#}", self.name, block_id, e);
+                false
+            }
+            Err(e) => {
+                SIM_TX_FAILED.with_label_values(&[group, "cube_claim", "transient"]).inc();
+                tracing::warn!("[{}] burn {} declaration failed (retry {}): {:#}", self.name, block_id, attempts, e);
+                self.pending_claims.push((block_id, attempts));
+                false
+            }
+        };
+        if declared {
+            SIM_TX_SENT.with_label_values(&[group, "cube_claim"]).inc();
         }
-        self.game_client_cache.as_ref().unwrap()
     }
 
-    /// Game tick: burn all cubes (batch) → send EDN → re-mint when depleted.
-    ///
-    /// Lock-free pattern: write locks are held ONLY for quick registry operations
-    /// (HashMap insert/remove), never during HTTP calls. This eliminates the
-    /// serialization bottleneck that was capping Eden TPS at ~60.
-    ///
-    /// Burn cooldown: after burning, waits `burn_cooldown_ticks` ticks before
-    /// reminting, giving `fee_distribution` time to deliver EDN UTXOs so
-    /// Phase 2 (send EDN) can fire.
     /// Apply optional jitter on the burn cooldown so the fleet doesn't
     /// burn in lockstep. Returns the cooldown to set: `base × (1 + U(-j, +j))`,
     /// rounded to a tick. Falls back to base when jitter is zero or
-    /// non-finite. Pinned to at least 1 tick so EDN delivery has a
-    /// chance to land before the next mining wave.
+    /// non-finite. Pinned to at least 1 tick so the game service's
+    /// settlement has a chance to land before the next mining wave.
     fn jittered_cooldown(base: u32, jitter_pct: f64) -> u32 {
         if !jitter_pct.is_finite() || jitter_pct <= 0.0 {
             return base;
@@ -212,6 +235,14 @@ impl RandomAgent {
             None => return Ok(()),
         };
 
+        // Déclarations de burn en attente (service injoignable au tour précédent).
+        if !self.pending_claims.is_empty() {
+            let pending = std::mem::take(&mut self.pending_claims);
+            for (block_id, attempts) in pending {
+                self.claim_burn(&game_engine.service, block_id, attempts + 1).await;
+            }
+        }
+
         // Decrement burn cooldown each tick
         if self.burn_cooldown > 0 {
             self.burn_cooldown -= 1;
@@ -237,33 +268,20 @@ impl RandomAgent {
         };
 
         if should_burn {
-            // ── Phase 1: BATCH BURN all cubes → EDN via smart contract ──
-            // Lock-free: drain registry under brief write lock, HTTP without lock.
+            // ── Phase 1: brûler les cubes sur le moteur (clé de l'agent), puis
+            //    déclarer le bloc au service de jeu, qui crédite les gains et
+            //    les règle en EDN par lots (0.36.0 B1e) ──
             let cubes_to_burn: Vec<String> = self.cube_ids.drain(..).collect();
             let count = cubes_to_burn.len();
-
-            // Brief write lock: drain cubes from registry + get client
-            let (drained, total_edn, client) = {
-                let mut ge = game_engine.write().await;
-                let (drained, total_edn) = ge.drain_cubes(&cubes_to_burn);
-                let client = ge.game_client().clone();
-                (drained, total_edn, client)
-            };
-            // Write lock released — HTTP calls run without any lock
-
-            match GameEngine::execute_burn_batch(
-                &client,
-                &self.wallet.private_key_b64,
-                cubes_to_burn.clone(),
-            )
-            .await
+            match game_engine
+                .game_client
+                .burn_nft_batch_simple(&BurnNftBatchSimpleRequest {
+                    private_key_b64: self.wallet.private_key_b64.clone(),
+                    token_ids: cubes_to_burn.clone(),
+                })
+                .await
             {
-                Ok(()) => {
-                    let edn_str = format!("{:.10}", total_edn);
-                    tracing::info!(
-                        "[{}] Batch burned {} cubes → expected ~{} EDN (via contract, async)",
-                        self.name, count, edn_str,
-                    );
+                Ok(resp) => {
                     SIM_BURN_BATCHES
                         .with_label_values(&[group_of(&self.name)])
                         .inc();
@@ -273,81 +291,61 @@ impl RandomAgent {
                     SIM_TX_SENT
                         .with_label_values(&[group_of(&self.name), "cube_burn"])
                         .inc();
-                    // Start burn cooldown — wait for fee_distribution to deliver EDN.
                     // Jitter spreads the next-burn moment across the fleet so
-                    // 100 agents don't synchronise on the same tick after a
-                    // shared event (e.g. all bootstrapping at once).
+                    // agents don't synchronise on the same tick.
                     self.burn_cooldown = Self::jittered_cooldown(
                         gc.burn_cooldown_ticks,
                         gc.burn_cooldown_jitter_pct,
                     );
-                    let _ = ctx.metrics_tx.try_send(MetricEvent::TransactionSent {
-                        agent_name: self.name.clone(),
-                        block_id: format!("batch-burn:{}", count),
-                        amount: format!("{} EDN (expected)", edn_str),
-                        latency: std::time::Duration::from_millis(0),
-                    });
-                    ctx.comms
-                        .broadcast(
-                            &self.name,
-                            AgentMessage::Info {
-                                from: self.name.clone(),
-                                data: serde_json::json!({
-                                    "action": "batch_burn",
-                                    "cubes": count,
-                                    "edn_expected": edn_str,
-                                }),
-                            },
-                        )
-                        .await;
+                    match resp.block_id {
+                        Some(block_id) => {
+                            tracing::info!(
+                                "[{}] Batch burned {} cubes (block {})",
+                                self.name,
+                                count,
+                                short_id(&block_id)
+                            );
+                            let _ = ctx.metrics_tx.try_send(MetricEvent::TransactionSent {
+                                agent_name: self.name.clone(),
+                                block_id: block_id.clone(),
+                                amount: format!("{count} cubes burned"),
+                                latency: std::time::Duration::from_millis(0),
+                            });
+                            self.claim_burn(&game_engine.service, block_id, 1).await;
+                        }
+                        None => tracing::warn!(
+                            "[{}] burn of {} cubes accepted without a block id: nothing to declare",
+                            self.name,
+                            count
+                        ),
+                    }
                 }
                 Err(e) => {
-                    let err_str = format!("{:#}", e);
                     tracing::warn!(
-                        "[{}] Failed to batch burn {} cubes: {}",
-                        self.name, count, err_str
+                        "[{}] Failed to batch burn {} cubes: {:#}",
+                        self.name, count, e
                     );
                     SIM_TX_FAILED
                         .with_label_values(&[group_of(&self.name), "cube_burn", "other"])
                         .inc();
-                    // Distinguish state-divergence errors from transient ones.
-                    //
-                    // 404 / "not found or already burned" means the cubes are
-                    // GONE on the engine side — restoring them locally puts
-                    // the agent in a perma-loop where every subsequent burn
-                    // attempt 404s again on the same NFT IDs (the simulator
-                    // RAM holds ghost references the engine can't honor).
-                    // Observed 2026-05-01 after an engine restart left 1.35M
-                    // burn 404s accumulated and dropped TPS from ~50 to ~3.
-                    //
-                    // Drop the local cube_ids unconditionally on 404 — the
-                    // agent's `cubes < target_cubes` guard will re-mint
-                    // fresh cubes next tick and progress resumes. We accept
-                    // the loss of the ghost references since they can't be
-                    // burned anyway. For genuinely transient errors
-                    // (network, 5xx), keep restoring so the agent retries
-                    // with the same cubes after the engine recovers.
+                    // State-divergence vs transient (CLAUDE.md, v0.7.22): a
+                    // 404 / "already burned" means the cubes are GONE on the
+                    // engine side — restoring them would loop forever on
+                    // ghost ids. Transient errors keep the cubes for a retry.
                     if e.is_state_error() {
                         tracing::warn!(
-                            "[{}] State-divergence detected: dropping {} ghost cube IDs from local state (engine sees them as gone)",
+                            "[{}] State-divergence detected: dropping {} ghost cube IDs",
                             self.name, count
                         );
-                        // cube_ids stays empty (we already drained), drained
-                        // entries are NOT restored to the registry — they're
-                        // truly gone. Agent will re-mint next tick.
                     } else {
-                        // Transient error: restore both the registry and the
-                        // local list so the agent retries the same batch.
-                        let mut ge = game_engine.write().await;
-                        ge.restore_cubes(drained);
                         self.cube_ids = cubes_to_burn;
                     }
                 }
             }
         } else {
             // No cubes — check real EDN balance from game ledger UTXOs
-            let (client, edenite_asset_id) =
-                self.ensure_game_cache(game_engine).await.clone();
+            let client = &game_engine.game_client;
+            let edenite_asset_id = &game_engine.edenite_asset_id;
 
             let edn_balance = match client
                 .token_balance(&self.wallet.address, &edenite_asset_id)
@@ -520,25 +518,14 @@ impl RandomAgent {
                     cubes_to_mint
                 );
 
-                // Generate specs without any lock (pure RNG)
-                let specs = GameEngine::generate_mint_specs(cubes_to_mint);
-
-                // HTTP calls without any lock
-                let (minted, ok_count, _err_count) = GameEngine::execute_mints_parallel(
-                    &client,
-                    &specs,
-                    &self.wallet.address,
-                    &self.wallet.x25519_pub_hex,
-                )
-                .await;
-
-                // Brief write lock: register minted cubes in registry
-                {
-                    let mut ge = game_engine.write().await;
-                    let ids = ge.register_minted(minted);
-                    self.cube_ids.extend(ids);
+                // Émission par le service de jeu (tire attributs, rareté, id).
+                let (ids, mint_err) =
+                    game_engine.mint_cubes(&self.wallet.address, cubes_to_mint).await;
+                if let Some(e) = &mint_err {
+                    tracing::warn!("[{}] cube mint through the game service: {:#}", self.name, e);
                 }
-                // Write lock released
+                let ok_count = ids.len();
+                self.cube_ids.extend(ids);
 
                 SIM_CUBES_MINTED
                     .with_label_values(&[group_of(&self.name)])
@@ -557,7 +544,7 @@ impl RandomAgent {
                         .inc_by(failed_mints as u64);
                 }
                 tracing::info!(
-                    "[{}] Parallel mint done: {}/{} cubes",
+                    "[{}] Mint done: {}/{} cubes",
                     self.name, ok_count, cubes_to_mint
                 );
                 if ok_count > 0 {
@@ -576,7 +563,7 @@ impl RandomAgent {
                 }
             } else {
                 tracing::debug!(
-                    "[{}] Burn cooldown: {} ticks remaining, waiting for EDN delivery",
+                    "[{}] Burn cooldown: {} ticks remaining, waiting for the game service to settle",
                     self.name, self.burn_cooldown
                 );
             }
@@ -778,6 +765,7 @@ impl Agent for RandomAgent {
 
 #[cfg(test)]
 mod tests {
+    use crate::client::DagClient;
     use super::*;
     use crate::config::ServerTarget;
     use crate::types::WalletInfo;

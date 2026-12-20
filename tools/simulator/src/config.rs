@@ -129,25 +129,34 @@ impl SimulationParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GameConfig {
-    /// Ledger ID for the game ledger (e.g. "eden")
+    /// Ledger du jeu (ex. "eden"), créé par `edenite-pms bootstrap`.
     pub ledger_id: String,
-    /// Network ID for the game ledger
-    pub network_id: String,
-    /// Native token symbol for the game ledger (e.g. "EDN")
+    /// URL de base du service de jeu `edenite-pms` (0.36.0 B1e), ex.
+    /// `http://edenite-pms:8090`.
+    pub service_url: String,
+    /// Token « jeu » des clients du service (`Authorization: Bearer`).
+    /// Syntaxe `env:VAR` acceptée (ex. `env:EDENITE_GAME_TOKEN`).
+    pub service_token: String,
+    /// Actif réglé par le jeu sur ce ledger (défaut `edenite`).
+    #[serde(default = "default_game_asset")]
+    pub asset_id: String,
+    /// PMS à verser dans la réserve de gaz du ledger au démarrage (opération
+    /// d'infrastructure, token admin, non fatale). Absent = aucun versement.
     #[serde(default)]
-    pub symbol: Option<String>,
-    /// Divisor for the edenite reward formula (default: 19_300_000_000)
-    #[serde(default)]
-    pub divisor: Option<f64>,
-    /// PMS amount to deposit into the ledger's gas pool at setup (anti-spam).
-    /// Default: "10000" PMS — enough for ~10M transactions at 0.001 gas/tx.
-    #[serde(default = "default_gas_pool_deposit")]
-    pub gas_pool_deposit: String,
+    pub gas_pool_deposit: Option<String>,
+    /// Cubes par requête au service (son `[game].max_cubes_per_request`).
+    #[serde(default = "default_cubes_per_request")]
+    pub cubes_per_request: usize,
 }
 
-fn default_gas_pool_deposit() -> String {
-    "10000".to_string()
+fn default_game_asset() -> String {
+    "edenite".to_string()
+}
+
+fn default_cubes_per_request() -> usize {
+    50
 }
 
 fn default_faucet_amount() -> String {
@@ -200,7 +209,7 @@ pub struct AgentGameConfig {
     /// Max % of EDN balance to send (default: 50.0)
     #[serde(default = "default_edn_send_max_pct")]
     pub edn_send_max_pct: f64,
-    /// Ticks to wait after burn before reminting (allows fee_distribution to deliver EDN).
+    /// Ticks to wait after burn before reminting (lets the game service settle the EDN).
     /// During cooldown, the agent checks for EDN balance each tick instead of reminting.
     /// Set to 0 to disable (old behavior). Default: 10 ticks.
     #[serde(default = "default_burn_cooldown_ticks")]
@@ -465,6 +474,9 @@ impl SimConfig {
             resolve_env(&mut coord.private_key_hex);
             resolve_env(&mut coord.address);
         }
+        for game in self.simulation.games.iter_mut().chain(self.simulation.game.iter_mut()) {
+            resolve_env(&mut game.service_token);
+        }
     }
 
     /// Load all agent definitions: inline `[[agents]]` + external `agent_files`.
@@ -535,6 +547,16 @@ impl SimConfig {
                     let var = coord.address.strip_prefix("env:").unwrap_or("PMS_COORDINATOR_ADDR");
                     errors.push(format!("coordinator.address: env var {var} is not set or empty"));
                 }
+            }
+        }
+
+        for game in self.simulation.resolved_games() {
+            if game.service_token.is_empty() || game.service_token.starts_with("env:") {
+                let var = game.service_token.strip_prefix("env:").unwrap_or("EDENITE_GAME_TOKEN");
+                errors.push(format!(
+                    "game '{}': service_token env var {var} is not set or empty",
+                    game.ledger_id
+                ));
             }
         }
 

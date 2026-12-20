@@ -44,112 +44,81 @@ pub struct ConsolidateResponse {
     pub fee: String,
 }
 
-/// POST /admin/consolidate-utxos
-///
-/// Consolidates multiple UTXOs for the coordinator address into a single output.
-/// Creates a self-transfer signed by the coordinator node wallet.
-///
-/// Only the coordinator's own address can be consolidated (enforced in handler).
-/// Protected by `require_local_or_admin` middleware layer.
-pub async fn admin_consolidate_utxos(
-    State(state): State<AppState>,
-    Json(req): Json<ConsolidateRequest>,
-) -> impl IntoResponse {
-    // ════════════════════════════════════════════════════════════════════
-    // 1) Validate max_inputs
-    // ════════════════════════════════════════════════════════════════════
-    let max_inputs = req.max_inputs.clamp(2, 256);
+/// Résultat d'une consolidation d'adresse.
+#[derive(Debug)]
+pub(crate) enum ConsolidateOutcome {
+    /// Rien à consolider (0 ou 1 UTXO sélectionnable).
+    Noop {
+        /// UTXOs sélectionnables trouvés.
+        utxo_count: usize,
+    },
+    /// Bloc de self-transfert persisté.
+    Consolidated(ConsolidateResponse),
+}
 
-    // ════════════════════════════════════════════════════════════════════
-    // 2) Get coordinator address (only coordinator can consolidate)
-    // ════════════════════════════════════════════════════════════════════
-    let hrp = &state.settings.address.hrp;
-    let address = state.node_wallet.get_address(hrp);
-
-    // ════════════════════════════════════════════════════════════════════
-    // 3) Select UTXOs — grab as many as possible up to max_inputs
-    // ════════════════════════════════════════════════════════════════════
+/// Consolide jusqu'à `max_inputs` UTXOs de l'adresse de `wallet` (asset
+/// `asset_id`) en un seul, par un self-transfert signé de ce wallet.
+///
+/// Partagée par `POST /admin/consolidate-utxos` (wallet du nœud) et par la
+/// tâche de fond (nœud + shards du Coordinator, 0.36.0 B1e). La sélection est
+/// **bornée** : `utxos_for_selection` ne parcourt qu'au plus `4 × max_inputs`
+/// UTXOs (≥ 256) et écarte les UTXOs verrouillés dans le temps. Avant B1e,
+/// `select_utxos` avec une cible `Decimal::MAX` ratait toujours son chemin
+/// rapide et parcourait TOUTE l'adresse — des millions d'UTXOs pour le
+/// Coordinator.
+pub(crate) async fn consolidate_address(
+    state: &AppState,
+    wallet: &pms_wallet::Wallet,
+    asset_id: &Option<String>,
+    max_inputs: usize,
+) -> Result<ConsolidateOutcome, (StatusCode, String)> {
+    let max_inputs = max_inputs.clamp(2, 256);
+    let address = wallet.get_address(&state.settings.address.hrp);
     let adapter = state.srv.adapter_arc();
 
-    let (mut selected, selected_sum) =
-        match tx_helpers::select_utxos(&adapter, &address, Decimal::MAX, &req.asset_id).await {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": format!("coin selection failed: {e}") })),
-                );
-            }
-        };
-
-    // Cap to max_inputs
+    // Cible nulle : la sélection s'arrête dès `max_inputs` UTXOs retenus (une
+    // cible `MAX` ne déclenchait jamais la sortie anticipée et lisait jusqu'à
+    // `4 × max_inputs` entrées pour en garder `max_inputs`).
+    let (mut selected, _) = adapter
+        .utxos_for_selection(&address, asset_id, Decimal::ZERO, max_inputs)
+        .await;
     selected.truncate(max_inputs);
-
     if selected.len() <= 1 {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "status": "noop",
-                "message": "nothing to consolidate (0 or 1 UTXOs found)",
-                "utxo_count": selected.len()
-            })),
-        );
+        return Ok(ConsolidateOutcome::Noop {
+            utxo_count: selected.len(),
+        });
     }
 
-    // Recalculate actual sum after truncation
     let actual_sum: Decimal = selected.iter().map(|(_, _, amt)| amt).sum();
 
-    // ════════════════════════════════════════════════════════════════════
-    // 4) Compute fee
-    // ════════════════════════════════════════════════════════════════════
     // NOTE : la consolidation paie son frais DANS l'asset consolidé (l'output
-    // de frais ligne ~170 porte `req.asset_id`), pas en PMS natif. C'est une
-    // exception assumée au « le gas se paie en PMS » : la transaction est un
+    // de frais porte `asset_id`), pas en PMS natif. C'est une exception
+    // assumée au « le gas se paie en PMS » : la transaction est un
     // self-transfert du coordinateur, la conservation per-asset tient, et
     // prélever en PMS obligerait à sélectionner des UTXOs PMS pour une
     // opération de maintenance interne. L'assiette est donc bien `actual_sum`
     // dans l'asset consolidé — voir `pms-spec-gas-sponsorship.md` §13.
     let fee_policy = tx_helpers::load_fee_policy(&state.store);
     let fee_dec = tx_helpers::compute_protocol_fee(&fee_policy, actual_sum);
-
     if actual_sum <= fee_dec {
-        return (
+        return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({
-                "error": "total UTXO value is less than or equal to the fee",
-                "total": actual_sum.to_string(),
-                "fee": fee_dec.to_string()
-            })),
-        );
+            format!("total UTXO value {actual_sum} is less than or equal to the fee {fee_dec}"),
+        ));
     }
-
     let consolidation_amount = actual_sum - fee_dec;
 
-    // ════════════════════════════════════════════════════════════════════
-    // 5) Build inputs
-    // ════════════════════════════════════════════════════════════════════
     let tx_inputs: Vec<TxInput> = selected
-        .iter()
-        .map(|(output_id, _, _)| TxInput {
-            out: output_id.clone(),
-        })
+        .into_iter()
+        .map(|(out, _, _)| TxInput { out })
         .collect();
-
     let input_count = tx_inputs.len();
 
-    // ════════════════════════════════════════════════════════════════════
-    // 6) Build outputs — self-transfer + fee
-    // ════════════════════════════════════════════════════════════════════
-    let mut tx_outputs: Vec<TxOutput> = Vec::new();
-
-    // Consolidated output back to coordinator
-    tx_outputs.push(TxOutput::new(
+    let mut tx_outputs = vec![TxOutput::new(
         address.clone(),
         consolidation_amount.to_string(),
-        req.asset_id.clone(),
-    ));
-
-    // Fee output to treasury/admin
+        asset_id.clone(),
+    )];
     if fee_dec > Decimal::ZERO {
         let admin_addr = state
             .settings
@@ -157,142 +126,94 @@ pub async fn admin_consolidate_utxos(
             .wallet_addresses
             .first()
             .cloned()
-            .or_else(|| state.settings.fees.treasury_addresses.first().cloned());
-
-        let admin_addr = match admin_addr {
-            Some(addr) => addr,
-            None => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "no admin wallet configured for fees" })),
-                );
-            }
-        };
-
-        tx_outputs.push(TxOutput::new(
-            admin_addr,
-            fee_dec.to_string(),
-            req.asset_id.clone(),
-        ));
+            .or_else(|| state.settings.fees.treasury_addresses.first().cloned())
+            .ok_or((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no admin wallet configured for fees".to_string(),
+            ))?;
+        tx_outputs.push(TxOutput::new(admin_addr, fee_dec.to_string(), asset_id.clone()));
     }
 
-    // ════════════════════════════════════════════════════════════════════
-    // 7) Build transaction + sign with coordinator wallet
-    // ════════════════════════════════════════════════════════════════════
     let unsigned_tx = Transaction {
         inputs: tx_inputs,
         outputs: tx_outputs,
         fee: fee_dec.to_string(),
         unlocks: vec![],
     };
-
-    let tx_hash = match unsigned_tx.signing_message(&state.settings.network.network_id) {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("tx hash failed: {e}") })),
-            );
-        }
-    };
-
-    let signature_b64 = match state.node_wallet.sign(&tx_hash) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("signing failed: {e:?}") })),
-            );
-        }
-    };
-
+    let tx_hash = unsigned_tx
+        .signing_message(&state.settings.network.network_id)
+        .map_err(|e| internal("tx hash failed", e))?;
+    let signature_b64 = wallet
+        .sign(&tx_hash)
+        .map_err(|e| internal("signing failed", format!("{e:?}")))?;
     let signed_tx = Transaction {
         unlocks: tx_helpers::replicate_unlocks(
-            &state.node_wallet.public_key_hex,
+            &wallet.public_key_hex,
             &signature_b64,
             unsigned_tx.inputs.len(),
         ),
         ..unsigned_tx
     };
 
-    // ════════════════════════════════════════════════════════════════════
-    // 8) Build plain payload (no encryption needed — coordinator self-transfer)
-    // ════════════════════════════════════════════════════════════════════
-    let plain = PlainPayload::TxUtxo(signed_tx.clone());
-    let payload = Some(PayloadEnvelope::Plain(plain.clone()));
-
-    // ════════════════════════════════════════════════════════════════════
-    // 9) Get parents + forge block + PoW + sign
-    // ════════════════════════════════════════════════════════════════════
+    // Self-transfert du coordinateur : payload en clair.
+    let payload = Some(PayloadEnvelope::Plain(PlainPayload::TxUtxo(signed_tx)));
     let settings = &*state.settings;
+    let parents = tx_helpers::get_block_parents(&state.store, settings)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    // Le BLOC est signé par le nœud (single-writer) ; les unlocks par `wallet`.
+    let wb = tx_helpers::forge_and_sign_block(payload, parents, &adapter, &state.node_wallet, settings, None)
+        .await
+        .map_err(|e| internal("block forge failed", e))?;
 
-    let parents = match tx_helpers::get_block_parents(&state.store, settings).await {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })));
-        }
-    };
-
-    let wb = match tx_helpers::forge_and_sign_block(
-        payload,
-        parents,
-        &adapter,
-        &state.node_wallet,
-        settings,
-        None,
-    )
-    .await
-    {
-        Ok(wb) => wb,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("block forge failed: {e}") })),
-            );
-        }
-    };
-
-    // ════════════════════════════════════════════════════════════════════
-    // 10) Persist + broadcast + fee accumulation
-    // ════════════════════════════════════════════════════════════════════
-    match tx_helpers::persist_and_broadcast(&state, &wb).await {
+    match tx_helpers::persist_and_broadcast(state, &wb).await {
         Ok(PutResult::Inserted) => {
             // Plain payload — UTXO delta already applied in persist_block.
             // Do NOT call apply_utxo_delta for plain payloads (v0.6.4 critical pattern).
-
-            // Accumulate fee in pool for periodic consolidated distribution
-            tx_helpers::accumulate_tx_fee(&state, fee_dec).await;
-
+            tx_helpers::accumulate_tx_fee(state, fee_dec).await;
             tracing::info!(
                 ledger = %state.ledger_id,
+                address = %address,
                 block_id = %wb.id,
                 inputs = input_count,
                 amount = %consolidation_amount,
                 fee = %fee_dec,
                 "UTXO consolidation complete"
             );
-
-            (
-                StatusCode::CREATED,
-                Json(json!(ConsolidateResponse {
-                    block_id: wb.id,
-                    consolidated_inputs: input_count,
-                    new_utxo_amount: consolidation_amount.to_string(),
-                    fee: fee_dec.to_string(),
-                })),
-            )
+            Ok(ConsolidateOutcome::Consolidated(ConsolidateResponse {
+                block_id: wb.id,
+                consolidated_inputs: input_count,
+                new_utxo_amount: consolidation_amount.to_string(),
+                fee: fee_dec.to_string(),
+            }))
         }
-        Ok(PutResult::AlreadyExists) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "block already exists" })),
+        Ok(PutResult::AlreadyExists) => Err((StatusCode::CONFLICT, "block already exists".into())),
+        Ok(PutResult::Rejected(reason)) => Err((StatusCode::BAD_REQUEST, format!("rejected: {reason}"))),
+        Err(e) => Err(internal("persist failed", e)),
+    }
+}
+
+/// Erreur interne d'une consolidation : `500` et le contexte.
+fn internal(ctx: &str, e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("{ctx}: {e}"))
+}
+
+/// `POST /admin/consolidate-utxos` — consolide les UTXOs du wallet du nœud
+/// (voir [`consolidate_address`]).
+pub async fn admin_consolidate_utxos(
+    State(state): State<AppState>,
+    Json(req): Json<ConsolidateRequest>,
+) -> impl IntoResponse {
+    match consolidate_address(&state, &state.node_wallet, &req.asset_id, req.max_inputs).await {
+        Ok(ConsolidateOutcome::Noop { utxo_count }) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "noop",
+                "message": "nothing to consolidate (0 or 1 UTXOs found)",
+                "utxo_count": utxo_count
+            })),
         ),
-        Ok(PutResult::Rejected(reason)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("rejected: {reason}") })),
-        ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("persist failed: {e}") })),
-        ),
+        Ok(ConsolidateOutcome::Consolidated(resp)) => (StatusCode::CREATED, Json(json!(resp))),
+        Err((status, error)) => (status, Json(json!({ "error": error }))),
     }
 }

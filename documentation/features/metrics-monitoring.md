@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure]
 created: 2025-12-28
-updated: 2026-03-22
-version: v0.6.2
+updated: 2026-12-20
+version: v0.36.0
 ---
 
 # Metrics & Monitoring (Prometheus)
@@ -26,6 +26,8 @@ La couche interne (`internal_api.rs`) fournit un endpoint `/internal/metrics` ut
 | Nom                           | Type            | Labels       | Description                                                        | Fichier source                          |
 |-------------------------------|-----------------|--------------|--------------------------------------------------------------------|-----------------------------------------|
 | `pms_blocks_persisted_total`  | `IntCounterVec` | `ledger_id`  | Nombre total de blocs valides et persistes (monotone croissant)     | `crates/pms-server/src/metrics.rs:14`   |
+| `pms_tx_total`                | `IntCounterVec` | `ledger`     | (0.36.0 B1e) Blocs persistés qui déplacent de la valeur (delta UTXO non vide), comptés au point unique de `persist_block` (HTTP, P2P, API interne) | `crates/pms-core/src/metrics.rs` |
+| `pms_balance_updates_total`   | `IntCounterVec` | `ledger`     | (0.36.0 B1e) Inputs dépensés + outputs créés par ces blocs : un `GameSettle` de 250 bénéficiaires vaut 1 tx et 250 mises à jour. Les payloads chiffrés arrivent avec leur delta (`persist_block_with_delta`) et sont comptés ; seul un bloc persisté sans aucun delta ne l'est pas | `crates/pms-core/src/metrics.rs` |
 | `pms_blocks_rejected_total`   | `IntCounterVec` | `ledger_id`  | Nombre total de blocs rejetes lors de la persistance                | `crates/pms-server/src/metrics.rs:5`    |
 | `pms_blocks_total`            | `IntGaugeVec`   | `ledger_id`  | Taille actuelle du DAG en memoire (nombre de blocs connus)          | `crates/pms-server/src/metrics.rs:23`   |
 | `pms_api_request_duration_seconds` | `HistogramVec` | `method`, `route` | Latence des requetes API en secondes (buckets: 1ms-5s). Utilise `MatchedPath` d'Axum pour les templates de routes, evitant l'explosion de cardinalite. | `crates/pms-server/src/metrics.rs:32` |

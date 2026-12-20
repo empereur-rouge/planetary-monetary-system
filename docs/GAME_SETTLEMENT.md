@@ -4,6 +4,9 @@
 > service séparé `global-pms/edenite-pms`, mint direct sous budget, budget fixe
 > par jour, ancien chemin supprimé, PostgreSQL). Implémentation sur
 > `feature/game-settlement` (moteur) et dans le dépôt `edenite-pms` (jeu).
+> B1a→B1e faits (2026-12-20) : le simulateur joue par le service, déploiement
+> testnet dans `docker-compose.testnet.yml` (runbook
+> `documentation/runbooks/edenite-deploy.md`).
 
 ## 1. Objectif
 

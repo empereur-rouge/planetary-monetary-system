@@ -235,6 +235,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+### Changed (phase B1e — le simulateur joue par `edenite-pms`)
+
+- **feat(simulator)**: le simulateur n'a plus aucune règle de jeu. Ses agents
+  font émettre leurs cubes par le service (`POST /v1/players/{a}/cubes`, par
+  paquets de `cubes_per_request`), les brûlent sur le moteur avec leur clé
+  (`/l/eden/v1/nft/burn-batch-simple`) et déclarent le bloc de burn au service
+  (`POST /v1/players/{a}/burns`) ; les EDN arrivent par le règlement
+  `GameSettle` du service. Une déclaration échouée de façon transitoire est
+  réessayée au tour suivant (`pending_claims`) ; `3002`/`3003`, ou `3001` après
+  3 essais, l'abandonnent ; un `3003` au réessai d'un envoi sans réponse
+  lisible compte comme déjà crédité (règle état / transitoire). Nouveau
+  `src/edenite.rs` ; `game.rs` réduit à une façade (vérifie le service et
+  l'actif du jeu, verse la réserve de gaz). Retirés : tirage des attributs,
+  rareté, ids, formule de gain, registre local des cubes, création du ledger /
+  du token / du contrat de frais (c'est `edenite-pms bootstrap`), mint admin
+  des cubes. `[[simulation.games]]` : `service_url`, `service_token`
+  (`env:EDENITE_GAME_TOKEN`), `asset_id`, `cubes_per_request`,
+  `gas_pool_deposit` optionnel ; champs inconnus refusés. Simulateur
+  **0.2.1 → 0.3.0** (config incompatible).
+- **fix(simulator)** (trouvé par l'e2e réel) : la réponse de déclaration porte
+  `cubes` comme une liste d'ids ; décodée comme un nombre, chaque déclaration
+  réussie passait pour un échec, puis `3003` au réessai.
+- **feat(metrics)**: `pms_tx_total{ledger}` et `pms_balance_updates_total{ledger}`
+  (`pms-core/src/metrics.rs`), comptés au point unique de `persist_block` au
+  succès : un bloc qui déplace de la valeur vaut 1 tx, chaque input dépensé ou
+  output créé 1 mise à jour de solde (un `GameSettle` de 250 bénéficiaires : 1
+  et 250). Les payloads chiffrés arrivent avec leur delta
+  (`persist_block_with_delta`) et sont comptés ; seul un bloc persisté sans
+  aucun delta ne l'est pas.
+- **fix(consolidation)**: la tâche de fond ne tourne plus que sur le
+  Coordinator, se met en pause en read-only (elle forge des blocs), sonde son
+  seuil par une lecture bornée à `min_utxos` au lieu de cloner toute
+  l'adresse, et consolide aussi chaque **shard** du Coordinator (les frais de
+  transaction y tombent en round-robin). La sélection est bornée
+  (`consolidate_address`, au plus `4 × max_inputs` UTXOs lus, UTXOs
+  verrouillés dans le temps écartés) : avant, une cible `Decimal::MAX` ratait
+  toujours le chemin rapide de `select_utxos` et parcourait toute l'adresse.
+  `POST /admin/consolidate-utxos` utilise la même fonction (réponse
+  inchangée).
+- **infra(deploy)**: `docker-compose.testnet.yml` gagne `edenite-postgres`
+  (interne, volume `edenite_pg_testnet_data`) et `edenite-pms` (interne +
+  public, port 8095 non publié, uid de l'hôte, secrets montés depuis
+  `etc/edenite/`) ; le simulateur reçoit `EDENITE_GAME_TOKEN` et attend le
+  service. `etc/edenite/edenite.testnet.toml` (sans secret) ; `.gitignore`
+  exclut tout le reste de `etc/edenite/`. `scripts/upgrade-testnet.sh` construit
+  `edenite-pms:testnet` depuis `EDENITE_PMS_DIR` (défaut `../edenite-pms`), et
+  ne démarre le service et le simulateur que si les secrets existent sur le
+  VPS. Runbook [[runbooks/edenite-deploy]] : secrets, transfert du ledger `eden`
+  du testnet (possédé par le Coordinator) à la clé du service, amorçage,
+  démarrage.
+- **chore(e2e)**: `e2e.sh` d'`edenite-pms` construit aussi le simulateur
+  (`PMS_SIMULATOR_BIN`).
+- **API_VERSION 64 → 65** (`/admin/consolidate-utxos` : sélection bornée).
+  DAG_VERSION et CURRENT_VER inchangés. Workspace **0.35.0 → 0.36.0**.
+- **test**: `pms-core/tests/tx_metrics_test.rs` (vrai `persist_block` : mint 3
+  outputs → +1 / +3, transfert → +1 / +3, config et bloc refusé → 0) ; sandbox
+  `test_auto_consolidation_covers_shards_and_respects_read_only` (shards
+  dérivés comme en prod, faucet réel : read-only → rien ; shard à 4 UTXOs → 1
+  de 19.3999999 PMS ; shard sous le seuil intact) ; simulateur
+  `edenite::tests` (codes du service, format réel de la réponse) ; **étape 6
+  de l'e2e réel `edenite_e2e.rs`** : le binaire du simulateur joue 25 s contre
+  la sandbox et le service — 10 burns, 10 déclarations, et l'émission du jeu
+  au moteur augmente exactement de la somme créditée vue par le simulateur
+  (0.03483723 EDN).
+- **refactor (revue `/simplify`)** : la consolidation passe une cible nulle à
+  `utxos_for_selection` (arrêt dès `max_inputs` UTXOs : même sélection, sans
+  lire `4 ×` plus d'entrées ; sonde du seuil idem) et déplace ses inputs au
+  lieu de les cloner ; `CoreAdapter::ledger_label()` partagé par le règlement
+  de jeu et les métriques ; simulateur : `GameEngine` immuable partagé en
+  `Arc` (plus de `RwLock` ni de cache client), `SimError::api_code()` seul
+  parseur du `{"code": N}`, une seule incrémentation de `cube_claim` ; garde
+  du script : un secret doit être un FICHIER non vide (un point de montage
+  manquant devient un répertoire root).
+- **connu, non traité** : le funder et le refuel du simulateur envoient en
+  parallèle depuis le même wallet (double-spend au second envoi, non fatal) ;
+  sous `closed_loop`, les lectures d'EDN d'un agent exigent une preuve de
+  propriétaire que le simulateur ne signe pas (testnet en `open`).
+- **docs**: [[simulator]], [[game-settlement]], [[metrics-monitoring]],
+  [[deployment-operations]], `docs/GAME_SETTLEMENT.md`, `CLAUDE.md` (section
+  Edenite), `journey-map.html` (moments `game-mint-cube`, `game-burn-cube`),
+  MOC.
+
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`
 
 > Mergé dans `main` le 2026-12-19 avec 0.33.0 et 0.34.0 (branches empilées). Objectif : un profil de lancement

@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-15
-updated: 2026-12-16
-version: v0.30.1
+updated: 2026-12-20
+version: v0.36.0
 ---
 
 # Simulator / Game Engine
@@ -15,7 +15,7 @@ Le simulateur existe pour :
 - **Stress-tester** le moteur PMS en conditions proches de la production (250+ agents, centaines de TX/s).
 - **Valider** la scalabilité du DAG, du système UTXO, de la [[fee-distribution]], et du stockage RocksDB sous charge soutenue.
 - **Simuler** des profils utilisateurs réalistes (traders rapides, whales, mineurs de cubes, observateurs passifs, agent coordinateur).
-- **Fournir un game engine** Edenite qui exerce les APIs [[nft-system|NFT]] (mint, burn, burn-batch) et [[multi-ledger]] (création de ledger secondaire, création et mint de token custom).
+- **Jouer au jeu Edenite par son service** (0.36.0 B1e) : les règles des cubes vivent dans le dépôt frère `edenite-pms` ; les agents y font émettre leurs cubes, les brûlent sur le moteur avec leur clé (`/l/eden/v1/nft/burn-batch-simple`), déclarent le bloc au service, qui règle les EDN par lots `GameSettle` sous le budget gouverné. Le simulateur ne crée plus ni ledger, ni token, ni contrat (c'est `edenite-pms bootstrap`) et n'a plus besoin du token admin pour jouer.
 - **Offrir une visibilité** en temps réel via un TUI ratatui et/ou un dashboard web WebSocket.
 
 Le simulateur est un binaire Rust indépendant (pas un workspace member du DAG-PMS principal) qui communique exclusivement via les APIs HTTP du gateway.
@@ -245,7 +245,8 @@ Le simulateur est un crate standalone dans `tools/simulator/` (pas un workspace 
 | `pms-simulator` | `tools/simulator/src/main.rs` | Point d'entrée : CLI, orchestration du lifecycle complet (chargement config, création wallets, spawn agents, TUI/headless, shutdown) |
 | `pms-simulator` | `tools/simulator/src/config.rs` | Structures de configuration TOML (`SimConfig`, `AgentDef`, `AgentBehavior`, `GameConfig`, `AgentGameConfig`, `CoordinatorConfig`) + résolution des secrets `env:VAR` |
 | `pms-simulator` | `tools/simulator/src/client.rs` | Client HTTP typé (`DagClient`) : wallet, send, faucet, balance, tips, supply, ledger/token admin, NFT mint/burn. Retry automatique sur 429 avec backoff exponentiel. |
-| `pms-simulator` | `tools/simulator/src/game.rs` | Game engine Edenite : `GameEngine` struct, `CubeAttributes`, formule de reward, mint/burn de cubes [[nft-system|NFT]], `cube_registry` (HashMap local) |
+| `pms-simulator` | `tools/simulator/src/game.rs` | (0.36.0 B1e) Façade du jeu : client moteur du ledger `eden` + client du service, `setup` (service sain, actif présent sur le ledger, réserve de gaz), `mint_cubes` par paquets. Aucune règle de jeu. |
+| `pms-simulator` | `tools/simulator/src/edenite.rs` | (0.36.0 B1e) Client HTTP d'`edenite-pms` (`mint_cubes`, `claim_burn`, `healthz`) ; `claim_is_final` / `claim_was_already_credited` : discrimination état / transitoire des déclarations de burn. |
 | `pms-simulator` | `tools/simulator/src/agent/mod.rs` | Trait `Agent` (name, wallet, tick), `AgentContext` (shared state), `AgentHandle`, `spawn_agent()` avec jitter anti-thundering-herd |
 | `pms-simulator` | `tools/simulator/src/agent/random.rs` | `RandomAgent` : transactions PMS aléatoires + game loop (burn cubes, send EDN, re-mint). Auto-refuel via wallet coordinator quand PMS < 10, avec backoff exponentiel sur coordinator à sec (v0.2.1). |
 | `pms-simulator` | `tools/simulator/src/backoff.rs` | (v0.2.1) `StateBackoff` (backoff exponentiel par agent sur erreurs d'état, 30s → 15min, jitter ±20%) + `log_throttle` (throttle global de logs par clé : volume indépendant du nombre d'agents). |
@@ -368,23 +369,30 @@ Agent qui utilise le wallet du nœud coordinateur (configuré via `[coordinator]
 | `SmartAgent::diagnose_error()` | `tools/simulator/src/agent/smart.rs` | Auto-diagnostic en cas d'erreur : construit une explication avec solde, dernière directive, messages en attente |
 | `Funder::fund_all_with_cubes()` | `tools/simulator/src/agent/funder.rs` | Bootstrap : faucet PMS en parallèle (sem 30), puis mint cubes [[nft-system|NFT]] en parallèle (sem 30). Retourne `HashMap<agent_name, Vec<cube_token_id>>`. |
 
-### Game Engine (`game.rs`)
+### Jeu (`game.rs`, `edenite.rs`) — depuis 0.36.0 B1e
 
 | Fonction | Fichier | Description |
 |----------|---------|-------------|
-| `GameEngine::setup()` | `tools/simulator/src/game.rs` | Crée le [[multi-ledger|ledger]] `eden` + token `edenite` via API admin. Idempotent (ignore 409 CONFLICT). |
-| `GameEngine::mint_cube()` | `tools/simulator/src/game.rs` | Mint un cube [[nft-system|NFT]] avec attributs aléatoires (weight, size, density) via `POST /v1/nft/mint`. Enregistre dans `cube_registry`. |
-| `GameEngine::burn_cube_for_edenite()` | `tools/simulator/src/game.rs` | Burn un cube [[nft-system|NFT]] via `POST /v1/nft/burn-simple`, calcule le reward, mint EDN via `POST /admin/tokens/mint`. Retire du `cube_registry`. |
-| `GameEngine::burn_cubes_for_edenite()` | `tools/simulator/src/game.rs` | Batch burn de N cubes en un seul appel (`POST /v1/nft/burn-batch-simple`), mint le total EDN. |
-| `GameEngine::send_edenite()` | `tools/simulator/src/game.rs` | Envoie de l'EDN à une adresse via `POST /v1/wallet/send-simple` (UTXO transfer avec asset_id). Diagnostic logging v0.5.17 : pre-send (montant, destinataire, asset) + post-send (block_id, gas_fee, transfer_fee). |
-| `GameEngine::register_cube()` | `tools/simulator/src/game.rs` | Enregistre un cube pré-mint dans le registre local (utilisé par le `Funder` en bootstrap). |
-| `GameEngine::drain_cubes()` | `tools/simulator/src/game.rs` | (v0.5.17) Lock-free helper : retire les cubes du registre et retourne leurs attributs + total EDN attendu. Appeler sous write lock, puis drop lock avant HTTP. |
-| `GameEngine::restore_cubes()` | `tools/simulator/src/game.rs` | (v0.5.17) Lock-free helper : remet les cubes dans le registre en cas d'échec du burn. |
-| `GameEngine::execute_burn_batch()` | `tools/simulator/src/game.rs` | (v0.5.17) Static : exécute le batch burn HTTP sans lock. |
-| `GameEngine::generate_mint_specs()` | `tools/simulator/src/game.rs` | (v0.5.17) Static : génère les specs de cubes (pure RNG, pas de lock). |
-| `GameEngine::execute_mints_parallel()` | `tools/simulator/src/game.rs` | (v0.5.17) Static : exécute les mints HTTP en parallèle (semaphore 30) sans lock. Retourne `(minted, ok, err)`. |
-| `GameEngine::register_minted()` | `tools/simulator/src/game.rs` | (v0.5.17) Lock-free helper : enregistre les cubes mintés dans le registre. Appeler sous write lock bref. |
-| `CubeAttributes::edenite_reward()` | `tools/simulator/src/game.rs` | Calcule le reward : `(weight * size * density) / divisor`. Diviseur par défaut : `19,300,000,000`. |
+| `GameEngine::setup()` | `tools/simulator/src/game.rs` | Vérifie que le service répond (`/healthz`) et que l'actif du jeu existe sur son ledger (sinon : « run `edenite-pms bootstrap` first »), puis verse `gas_pool_deposit` dans la réserve de gaz (non fatal). |
+| `GameEngine::mint_cubes()` | `tools/simulator/src/game.rs` | Émet N cubes pour un joueur par le service, en requêtes d'au plus `cubes_per_request`. S'arrête au premier refus et le rend. |
+| `EdeniteClient::claim_burn()` | `tools/simulator/src/edenite.rs` | Déclare le bloc de burn au service (`POST /v1/players/{a}/burns`). |
+| `claim_is_final()` | `tools/simulator/src/edenite.rs` | Abandon définitif : `3002`, `3003`, `3001` après 3 essais ; réseau / `5002` / `5xx` : réessai au tour suivant (`RandomAgent::pending_claims`). |
+| `claim_was_already_credited()` | `tools/simulator/src/edenite.rs` | `3003` reçu au réessai d'un envoi sans réponse lisible : le premier envoi avait crédité. |
+| `RandomAgent::claim_burn()` | `tools/simulator/src/agent/random.rs` | Applique ces règles et compte `cube_claim` dans `SIM_TX_SENT` / `SIM_TX_FAILED{reason=final|transient}`. |
+
+Config `[[simulation.games]]` : `ledger_id`, `service_url`, `service_token`
+(`env:EDENITE_GAME_TOKEN`), `asset_id` (défaut `edenite`), `cubes_per_request`
+(défaut 50), `gas_pool_deposit` (optionnel). Champs inconnus refusés.
+
+Preuve sur le vrai chemin : étape 6 de `crates/pms-server/tests/edenite_e2e.rs`
+(`../edenite-pms/scripts/e2e.sh`) — le binaire du simulateur joue contre la
+sandbox et le service ; l'émission du jeu au moteur augmente exactement de la
+somme créditée vue par le simulateur.
+
+> Connu (antérieur) : le funder et le refuel envoient en parallèle depuis le même
+> wallet ; deux envois peuvent choisir le même UTXO (`double-spend` au second,
+> non fatal). Et sous `closed_loop`, les lectures d'EDN d'un agent exigent une
+> preuve de propriétaire que le simulateur ne signe pas encore (testnet : `open`).
 
 ### Client HTTP (`client.rs`)
 

@@ -1,0 +1,30 @@
+# edenite-pms — configuration de déploiement testnet (0.36.0 B1e).
+# Montée en lecture seule dans le conteneur `edenite-pms-testnet`
+# (docker-compose.testnet.yml). AUCUN secret ici : ils viennent des fichiers
+# montés depuis /opt/pms/etc/edenite/ (voir documentation/runbooks/edenite-deploy.md).
+
+[server]
+bind_addr = "0.0.0.0:8095"
+
+[engine]
+# Port public de l'engine sur le réseau interne Docker (TLS auto-signé).
+base_url = "https://pms-engine:8080"
+# `network_id` du MOTEUR (il entre dans les messages signés).
+network_id = "pms-testnet-v1"
+ledger_id = "eden"
+asset_id = "edenite"
+address_hrp = "8e"
+timeout_secs = 15
+accept_invalid_certs = true
+
+[game]
+divisor = 13700
+max_cubes_per_request = 50
+max_cubes_per_player_per_day = 10000
+
+[settlement]
+interval_secs = 30
+min_payout = "0.00000001"
+
+[database]
+max_connections = 10

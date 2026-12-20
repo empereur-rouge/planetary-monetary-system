@@ -114,6 +114,13 @@ impl Edenite {
     }
 }
 
+/// Crée une clé API par la vraie route admin et rend la clé en clair.
+async fn create_api_key(sb: &Sandbox, body: Value) -> Result<String> {
+    let (st, resp) = sb.admin_post("/admin/api-keys", body).await;
+    anyhow::ensure!(st == StatusCode::CREATED, "api key: {st} {resp}");
+    Ok(resp["key"].as_str().context("key")?.to_string())
+}
+
 async fn asset_balance(sb: &Sandbox, addr: &str) -> Result<Decimal> {
     sb.get_asset_balance("eden", addr, Some("edenite")).await
 }
@@ -192,9 +199,8 @@ max_per_wallet_per_day = "40"
 
     // ── 2. Politique appliquée (préavis antidaté) + jour du DAG ──────────
     // Des clés API existent désormais : les blocs bruts portent une clé d'opérateur.
-    let (st, body) = sb.admin_post("/admin/api-keys", json!({ "label": "e2e-operator", "scopes": ["*"] })).await;
-    anyhow::ensure!(st == StatusCode::CREATED, "operator api key: {st} {body}");
-    sb.use_api_key(body["key"].as_str().context("key")?)?;
+    let operator_key = create_api_key(&sb, json!({ "label": "e2e-operator", "scopes": ["*"] })).await?;
+    sb.use_api_key(&operator_key)?;
     govern_on(&sb, "eden", "e2e-switch", ConfigUpdate::SetFeature { feature: Feature::GameSettlement, enabled: true }).await?;
     govern_on(&sb, "eden", "e2e-policy-1", policy(&service_pk, "100")).await?;
     let today = pms_config::utc_day(pms_utils::ts_ms());
@@ -260,11 +266,7 @@ interval_secs = 3600
     }
 
     // Le joueur brûle avec SA clé, sur le moteur (clé API du client de jeu).
-    let client_key = {
-        let (st, body) = sb.admin_post("/admin/api-keys", json!({ "label": "game-client", "scopes": ["nft"] })).await;
-        anyhow::ensure!(st == StatusCode::CREATED, "client api key: {st} {body}");
-        body["key"].as_str().unwrap().to_string()
-    };
+    let client_key = create_api_key(&sb, json!({ "label": "game-client", "scopes": ["nft"] })).await?;
     let burn_on_engine = |key: String, ids: Vec<String>| {
         sb.client
             .post(format!("{}/l/eden/v1/nft/burn-batch-simple", sb.base_url))
@@ -356,5 +358,113 @@ interval_secs = 3600
     let r = burn_on_engine(svc_key.trim().to_string(), vec!["00".into()]).await?;
     println!("[scope] service key on burn-batch-simple → {}", r.status());
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // ── 6. Le VRAI simulateur joue par le service (0.36.0 B1e) ───────────
+    // Ses agents font émettre leurs cubes par le service, les brûlent sur le
+    // moteur avec leur clé et déclarent les blocs ; le service règle.
+    // Preuve : ce que le moteur a émis pour le jeu augmente EXACTEMENT de la
+    // somme des gains que le simulateur a vu créditer.
+    let sim_bin = env_or_fail("PMS_SIMULATOR_BIN");
+    let sim_key = create_api_key(&sb, json!({ "label": "simulator" })).await?;
+    use base64::Engine as _;
+    let funder_hex = hex::encode(
+        base64::engine::general_purpose::STANDARD.decode(&sb.admin_wallet.private_key_b64)?,
+    );
+    let sim_cfg = tmp.path().join("simulator.toml");
+    std::fs::write(
+        &sim_cfg,
+        format!(
+            r#"[server]
+url = "{url}"
+admin_token = "{admin}"
+api_key = "{key}"
+[simulation]
+duration_secs = 25
+base_tick_ms = 1000
+faucet_amount = "2"
+[simulation.game]
+ledger_id = "eden"
+service_url = "{svc}"
+service_token = "env:EDENITE_GAME_TOKEN"
+[coordinator]
+private_key_hex = "{funder}"
+address = "{funder_addr}"
+[tui]
+enabled = false
+refresh_ms = 250
+[web]
+enabled = false
+port = 0
+[[agents]]
+count = 2
+interval_ms = 1000
+name_prefix = "player"
+[agents.behavior]
+type = "random"
+min_amount = 0.01
+max_amount = 0.01
+send_probability = 0.0
+[agents.game]
+enabled = true
+cubes_per_agent = 3
+cubes_remint_min = 2
+cubes_remint_max = 2
+burn_cooldown_ticks = 2
+"#,
+            url = sb.base_url,
+            admin = sb.admin_token,
+            key = sim_key,
+            svc = edn.url,
+            funder = funder_hex,
+            funder_addr = sb.admin_addr,
+        ),
+    )?;
+    let (_, b0) = sb.admin_get("/l/eden/v1/game/budget?asset_id=edenite").await;
+    let emitted_before = d(b0["emitted"].as_str().unwrap());
+    let out = tokio::process::Command::new(&sim_bin)
+        .args(["--config"])
+        .arg(&sim_cfg)
+        .env("EDENITE_GAME_TOKEN", GAME_TOKEN)
+        .env("RUST_LOG", "pms_simulator=info")
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let declared: Vec<Decimal> = log
+        .lines()
+        .filter(|l| l.contains("declared:") && l.contains("credited"))
+        .filter_map(|l| {
+            let after = l.split("credited ").nth(1)?;
+            let amount = after.split_whitespace().next()?.trim_matches('"');
+            Decimal::from_str(amount).ok()
+        })
+        .collect();
+    let burns = log.lines().filter(|l| l.contains("Batch burned")).count();
+    println!(
+        "[simulator] exit={:?} burns={burns} declared={} credited={:?}",
+        out.status.code(),
+        declared.len(),
+        declared
+    );
+    for l in log
+        .lines()
+        .filter(|l| l.contains("ame service") || l.contains("declar") || l.contains("Batch burned") || l.contains("WARN"))
+        .take(16)
+    {
+        println!("   | {l}");
+    }
+    assert!(out.status.success(), "the simulator exits cleanly:\n{log}");
+    assert!(burns >= 2, "each player burned its cubes at least once");
+    assert!(!declared.is_empty(), "the simulator declared its burns to the service");
+    let credited: Decimal = declared.iter().copied().sum();
+
+    let (st, tick) = edn.call(reqwest::Method::POST, "/admin/settle", SERVICE_ADMIN_TOKEN, Some(json!({}))).await;
+    println!("[settle simulator gains] {st} {tick}");
+    assert!(tick["outcome"].as_str().unwrap_or("").starts_with("Settled"), "{tick}");
+    sleep(Duration::from_millis(300)).await;
+    let (_, b1) = sb.admin_get("/l/eden/v1/game/budget?asset_id=edenite").await;
+    let emitted_after = d(b1["emitted"].as_str().unwrap());
+    println!("[engine] game emission {emitted_before} → {emitted_after} (simulator saw {credited} credited)");
+    assert_eq!(emitted_after - emitted_before, credited, "the engine paid exactly what the simulator was credited");
     Ok(())
 }

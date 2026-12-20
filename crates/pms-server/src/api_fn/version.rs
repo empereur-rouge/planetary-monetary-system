@@ -218,7 +218,11 @@ use crate::api::AppState;
 /// `NftBurn` répond `matched: false`, `GET /v1/fee_pool` ne porte plus
 /// `total_burn_refunds` ni `burn_refund_count`. Gouvernance d'un ledger custom
 /// (B1d) : `POST /l/{id}/admin/governance/{propose,enact/{id},cancel/{id}}`.
-pub const API_VERSION: u32 = 64;
+///
+/// v65 (0.36.0 phase B1e) : `POST /admin/consolidate-utxos` sélectionne au plus
+/// `4 × max_inputs` UTXOs (≥ 256) au lieu de parcourir toute l'adresse ; un
+/// UTXO verrouillé dans le temps n'est plus sélectionné. Réponse inchangée.
+pub const API_VERSION: u32 = 65;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -392,6 +396,7 @@ mod tests {
         //          ledger renvoie `launch_profile`).
         // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
         //          ledger_read, preuve de propriétaire, code 1060).
-        assert_eq!(parsed.api_version, 64);
+        // v0.36.0: 64 → 65 (B1e : consolidation à sélection bornée).
+        assert_eq!(parsed.api_version, 65);
     }
 }

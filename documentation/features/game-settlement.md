@@ -1,7 +1,7 @@
 ---
 tags: [feature]
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 version: v0.36.0
 ---
 
@@ -125,7 +125,14 @@ moteur avec sa propre clé, le service relit le bloc de burn et règle les gains
 par lots dans les bornes de `/v1/game/budget`. Clé API du service : scopes
 `/v1/game`, `/v1/nft/mint`, `/v1/blocks/`, `ledger_read`. Preuve sur le vrai
 chemin : `crates/pms-server/tests/edenite_e2e.rs` (le binaire contre la sandbox
-`closed_loop`), lancé par `../edenite-pms/scripts/e2e.sh`.
+`closed_loop`), lancé par `../edenite-pms/scripts/e2e.sh` — étape 6 : le vrai
+binaire du simulateur joue par le service.
+
+**B1e** : le simulateur joue par le service ([[simulator]]) ; déploiement
+testnet (`edenite-postgres` + `edenite-pms` dans `docker-compose.testnet.yml`,
+image construite par `scripts/upgrade-testnet.sh`) et amorçage unique (dont le
+transfert du ledger `eden` du testnet, possédé par le Coordinator, à la clé du
+service) dans [[runbooks/edenite-deploy]].
 
 ## Interactions
 

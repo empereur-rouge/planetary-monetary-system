@@ -11670,3 +11670,75 @@ async fn test_closed_loop_reads_over_http() -> Result<()> {
     assert_eq!(main_total, Decimal::from(10), "the faucet's 10 on main");
     Ok(())
 }
+
+// ============================================================================
+// 0.36.0 B1e — consolidation automatique : shards, read-only, sélection bornée
+// ============================================================================
+
+/// La vraie passe de consolidation (`consolidation_tick`) sur le vrai moteur :
+/// - read-only armé : rien n'est forgé ;
+/// - un shard du Coordinator au-dessus du seuil est consolidé en UN UTXO
+///   (avant B1e, seuls les UTXOs du nœud l'étaient) ;
+/// - un shard sous le seuil est laissé tel quel.
+///
+/// Les shards sont dérivés comme en prod (`derive_coord_shard_set`) ; les
+/// UTXOs leur arrivent par le faucet réel.
+///
+/// Run: `cargo test --release -p pms-server --test dag_sandbox \
+///   test_auto_consolidation_covers_shards_and_respects_read_only -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn test_auto_consolidation_covers_shards_and_respects_read_only() -> Result<()> {
+    let sandbox = boot_sandbox().await?;
+    let shards = pms_wallet::shard_derivation::derive_coord_shard_set(&sandbox.state.node_wallet, 2)
+        .map_err(|e| anyhow::anyhow!("derive shards: {e}"))?;
+    let hrp = sandbox.state.settings.address.hrp.clone();
+    let busy = shards[0].get_address(&hrp);
+    let quiet = shards[1].get_address(&hrp);
+    for _ in 0..4 {
+        sandbox.faucet_mint(None, &busy, "5").await?;
+    }
+    sandbox.faucet_mint(None, &quiet, "5").await?;
+    sleep(Duration::from_millis(300)).await;
+
+    let mut state = sandbox.state.clone();
+    state.coord_shard_wallets = std::sync::Arc::new(shards);
+    let count = |utxos: &Vec<(Option<String>, Decimal)>| utxos.iter().filter(|(a, _)| a.is_none()).count();
+    let pms = |addr: String| {
+        let sb = &sandbox;
+        async move { sb.get_asset_balance("main", &addr, None).await }
+    };
+
+    let before = sandbox.get_utxos("main", &busy).await?;
+    println!("[before] busy shard: {} UTXOs, {} PMS ; quiet shard: {} UTXO", count(&before), pms(busy.clone()).await?, count(&sandbox.get_utxos("main", &quiet).await?));
+    assert_eq!(count(&before), 4);
+
+    state.read_only.arm(pms_server::read_only::ReadOnlyReason::Manual);
+    let forged = pms_server::api::consolidation_tick(&state, 3).await;
+    state.read_only.disarm();
+    let still = sandbox.get_utxos("main", &busy).await?;
+    println!("[read-only armed] tick forged {} block(s) ; busy shard still {} UTXOs", forged.len(), count(&still));
+    assert!(forged.is_empty(), "no block while read-only is armed");
+    assert_eq!(count(&still), 4);
+
+    let forged = pms_server::api::consolidation_tick(&state, 3).await;
+    sleep(Duration::from_millis(300)).await;
+    let after = sandbox.get_utxos("main", &busy).await?;
+    let quiet_after = sandbox.get_utxos("main", &quiet).await?;
+    println!(
+        "[tick] forged {:?} ; busy shard → {} UTXO, {} PMS ; quiet shard → {} UTXO, {} PMS",
+        forged,
+        count(&after),
+        pms(busy.clone()).await?,
+        count(&quiet_after),
+        pms(quiet.clone()).await?
+    );
+    assert!(!forged.is_empty(), "the busy shard is consolidated");
+    assert_eq!(count(&after), 1, "four UTXOs merged into one");
+    // 20 PMS moins le frais protocolaire de la config de la sandbox
+    // (300 bps + 0.0000001 de base = 0.6000001).
+    assert_eq!(pms(busy.clone()).await?, Decimal::from_str("19.3999999")?, "20 PMS minus the protocol fee");
+    assert_eq!(count(&quiet_after), 1, "below the threshold: untouched");
+    assert_eq!(pms(quiet.clone()).await?, Decimal::from(5));
+    Ok(())
+}

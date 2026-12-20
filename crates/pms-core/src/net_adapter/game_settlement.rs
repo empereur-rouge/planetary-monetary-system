@@ -180,11 +180,7 @@ where
                 .checked_add(amount)
                 .ok_or_else(|| rej("amount overflow"))?;
         }
-        let ledger_id = self
-            .ledger_id
-            .get()
-            .map(String::as_str)
-            .unwrap_or(pms_config::MAIN_LEDGER_ID);
+        let ledger_id = self.ledger_label();
         let msg = pms_types::game_settle_signing_message(
             &self.wire_meta.network_id,
             ledger_id,
