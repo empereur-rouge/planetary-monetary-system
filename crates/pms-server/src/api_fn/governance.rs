@@ -136,6 +136,7 @@ pub async fn do_propose(
             reason,
             announced_at_ms,
             enact_after_ms,
+            authorization: None,
         },
         "GovernanceProposal",
     )

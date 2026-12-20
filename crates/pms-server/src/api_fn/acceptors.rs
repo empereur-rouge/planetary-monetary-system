@@ -60,6 +60,7 @@ pub async fn admin_update_acceptors(
     let payload = PlainPayload::AcceptorUpdate {
         add: req.add,
         remove: req.remove,
+        authorization: None,
     };
     let block_id = forge_persist_plain(&state, payload, "AcceptorUpdate").await?;
 

@@ -188,6 +188,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Hors conteneur : refus d'une config PKCS#11 sur un moteur sans la feature
   (`node_identity_boot`).
+- **feat(consensus, B4e)**: **autorité froide M-of-N au consensus**
+  (`pms-core/src/validations/cold_authority.rs`, `DAG_VERSION` 3.35.0).
+  - Ensemble d'approbateurs par ledger, gouverné : `RuntimeConfig.authority`,
+    modifié par `ConfigUpdate::SetAuthority` (palier Constitution).
+    L'installer resserre (instantané) ; le changer ou le retirer desserre
+    (45 jours). Une installation porte toujours un quorum du **nouvel**
+    ensemble (preuve de possession), et un `SetAuthority` en `ConfigUpdate`
+    brut est refusé.
+  - Les payloads privilégiés portent un champ optionnel `authorization`
+    `{ request_id, not_before_ms, approvals }`, absent du JSON quand il est
+    vide : aucun id de bloc historique ne change, ce que vérifie un test sur
+    des JSON d'avant 0.37.
+  - Quorum exigé :
+    - pour un `GovernanceProposal` qui desserre, et pour toute installation
+      d'ensemble ;
+    - pour `CoordinatorKeyRotate`, `LedgerOwnershipTransfer`, `Seize`,
+      `Reverse` et `BridgeMint` ;
+    - pour un `AcceptorUpdate` qui ajoute.
+  - Le resserrage, le `ConfigUpdate` brut resserrant, l'enact et l'annulation
+    restent à la clé chaude : le frein d'urgence reste instantané.
+  - Message signé : `pms/authority-approval/v1 ‖ network_id ‖ ledger_id ‖
+    {kind, subject, request_id, not_before_ms}`. Le sujet d'une proposition
+    est sa décision (`update`, `tier`, `reason`), et le consensus exige
+    `announced_at_ms >= not_before_ms`, ce qui empêche d'antidater une
+    proposition approuvée.
+  - Chaque approbation doit venir d'un ensemble requis, une seule fois, et
+    être valide ; chaque ensemble doit atteindre son seuil.
+  - Le `request_id` est consommé une fois au commit-point (verrou RAM pour les
+    blocs en vol, plus une écriture permanente dans le batch du bloc, préfixe
+    `r` du CF `transfer_limits`, `CURRENT_VER` inchangé).
+  - **Rotation de récupération** : un `CoordinatorKeyRotate` signé par
+    `new_pk` passe le portail single-writer s'il porte le quorum et une
+    fenêtre de grâce nulle, ce qui révoque immédiatement une clé chaude perdue
+    ou volée.
+- **test(B4e)**: `validations::cold_authority` (7 tests unitaires) et
+  `pms-core/tests/cold_authority_consensus.rs` (4 tests sur le vrai
+  `persist_block`, single-writer actif pour la récupération). Ils couvrent
+  l'installation (avec preuve de possession, et le refus en brut), la saisie
+  (quorum, approbateur étranger, rejeu refusé, registre écrit), le
+  desserrage (refus d'antidater, frein d'urgence instantané) et la rotation
+  de récupération (la clé chaude seule, un intrus ou une rotation avec grâce
+  sont refusés ; ensuite l'ancienne clé est révoquée et la nouvelle écrit).
+  `ConsensusEngine::{with_single_writer, persist_signed_by}` ajoutés au
+  testkit.
 - **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
   (premier déploiement, migration d'une clé claire, exercice de restauration
   trimestriel, rotation par ledger) ; fiches `wallet-encryption`,

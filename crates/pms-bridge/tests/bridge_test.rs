@@ -627,6 +627,7 @@ fn bridge_mint_payload_serialization() {
         outputs: vec![TxOutput::new("8e1dest_addr", "100.00000000", None)],
         lock_block_id: "lock_abc123".into(),
         source_ledger_id: "main".into(),
+        authorization: None,
     });
 
     let json = serde_json::to_string(&payload).unwrap();
@@ -639,6 +640,7 @@ fn bridge_mint_payload_serialization() {
         lock_block_id,
         source_ledger_id,
         outputs,
+        ..
     }) = rt
     {
         assert_eq!(lock_block_id, "lock_abc123");

@@ -1296,6 +1296,7 @@ pub async fn propose_due_on(
             reason: "sandbox".into(),
             announced_at_ms: announced,
             enact_after_ms: announced + 15 * pms_config::DAY_MS,
+            authorization: None,
         },
     )
     .await?;

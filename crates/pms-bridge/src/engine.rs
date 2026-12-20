@@ -422,6 +422,7 @@ impl BridgeEngine {
             )],
             lock_block_id: lock_block_id.to_string(),
             source_ledger_id: from_ledger.to_string(),
+            authorization: None,
         });
         let mint_wb = self.build_and_sign_block(&dest.adapter, mint_payload).await?;
         let mint_block_id = mint_wb.id.clone();

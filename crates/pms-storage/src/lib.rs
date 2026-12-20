@@ -29,6 +29,7 @@ pub mod sponsor_pool_store;
 pub mod store;
 pub mod token_store;
 pub mod traits;
+pub mod authority_request_store;
 pub mod game_settlement_store;
 pub mod transfer_limit_store;
 
@@ -50,6 +51,7 @@ pub use sponsor_pool_store::*;
 pub use store::*;
 pub use token_store::*;
 pub use traits::*;
+pub use authority_request_store::*;
 pub use game_settlement_store::*;
 pub use transfer_limit_store::*;
 pub use utxo::*;

@@ -488,6 +488,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
                 reason: "A8".into(),
                 announced_at_ms: announced,
                 enact_after_ms: announced + 45 * DAY_MS,
+                authorization: None,
             },
         )
         .await?;
@@ -609,6 +610,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: oid.clone() }],
             outputs: vec![TxOutput::new(sb.admin_addr.clone(), inflated.clone(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -622,6 +624,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: oid.clone() }],
             outputs: vec![TxOutput::new(buyer_addr.clone(), inflated.clone(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -636,6 +639,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: ghost }],
             outputs: vec![TxOutput::new(sb.admin_addr.clone(), "1000".to_string(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -1592,6 +1596,7 @@ async fn closed_loop_survives_a_coordinator_key_rotation() -> Result<()> {
         old_pk: signer_pk,
         new_pk: new.encoded_public_key(),
         grace_window_seconds: 0,
+        authorization: None,
     };
     let tighten = || {
         PlainPayload::ConfigUpdate(ConfigUpdate::SetFeature { feature: Feature::GameSettlement, enabled: false })

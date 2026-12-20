@@ -64,6 +64,8 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // 15 jours pour les relever.
         ConfigUpdate::SetTransferLimits { .. } => GovernanceTier::Policy,
         ConfigUpdate::SetGamePolicy { .. } => GovernanceTier::Policy,
+        // L'autorité froide décide de qui peut desserrer : classe inviolable.
+        ConfigUpdate::SetAuthority { .. } => GovernanceTier::Constitution,
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -235,6 +237,9 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
         }
         // Jeu : cf. `GamePolicy::direction` (créer, ajouter une clé ou monter
         // une borne desserre ; retirer ou baisser resserre).
+        ConfigUpdate::SetAuthority { authority } => {
+            crate::AuthoritySet::direction(current.authority.as_ref(), authority.as_ref())
+        }
         ConfigUpdate::SetGamePolicy { asset_id, policy } => crate::GamePolicy::direction(
             current.game_settlement.get(asset_id),
             policy.as_ref(),

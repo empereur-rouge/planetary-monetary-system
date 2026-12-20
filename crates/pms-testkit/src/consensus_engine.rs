@@ -72,16 +72,22 @@ pub struct ConsensusEngine {
 impl ConsensusEngine {
     /// Moteur en config dev : aucune clé Coordinator déclarée dans la policy.
     pub async fn new(tag: &str) -> anyhow::Result<Self> {
-        Self::build(tag, false).await
+        Self::build(tag, false, false).await
     }
 
     /// Variante où la clé Coordinator est déclarée dans la policy, comme en
     /// testnet / mainnet (en dev, aucune clé n'est configurée).
     pub async fn with_declared_coordinator(tag: &str) -> anyhow::Result<Self> {
-        Self::build(tag, true).await
+        Self::build(tag, true, false).await
     }
 
-    async fn build(tag: &str, declare_coordinator: bool) -> anyhow::Result<Self> {
+    /// Coordinator declared AND single-writer enforced: only the current
+    /// Coordinator key (or a key in its rotation grace window) may sign blocks.
+    pub async fn with_single_writer(tag: &str) -> anyhow::Result<Self> {
+        Self::build(tag, true, true).await
+    }
+
+    async fn build(tag: &str, declare_coordinator: bool, single_writer: bool) -> anyhow::Result<Self> {
         let coord = TestCoordinator::with_seed(&CONSENSUS_COORD_SEED);
         // SAFETY: même valeur écrite par tous les moteurs du processus.
         unsafe { std::env::set_var("PMS_TEST_ADMIN_PUBKEY", coord.wallet.encoded_public_key()) };
@@ -107,6 +113,9 @@ impl ConsensusEngine {
         let adapter: Arc<dyn NetDagAdapter> = if declare_coordinator {
             let mut policy = pms_core::ValidatePolicy::from_global_config();
             policy.coordinator_public_key = Some(coord.wallet.encoded_public_key());
+            if single_writer {
+                policy.enforce_single_writer = true;
+            }
             CoreAdapter::new_with_policy(dag, store.clone(), policy, 0, None)
         } else {
             CoreAdapter::new(dag, store.clone(), 0, None)
@@ -137,7 +146,25 @@ impl ConsensusEngine {
     /// Forge et persiste un bloc clair. Le tip n'avance que si le bloc est
     /// inséré. Renvoie le verdict du consensus et l'id du bloc.
     pub async fn persist(&mut self, payload: PlainPayload) -> anyhow::Result<(PutResult, String)> {
-        let wb = self.wire(PayloadEnvelope::Plain(payload));
+        let signer = self.coord.wallet.clone();
+        self.persist_signed_by(&signer, payload).await
+    }
+
+    /// Comme [`Self::persist`], signé par `signer` (une autre clé que le
+    /// Coordinator : intrus, nouvelle clé d'une rotation de récupération).
+    pub async fn persist_signed_by(
+        &mut self,
+        signer: &Wallet,
+        payload: PlainPayload,
+    ) -> anyhow::Result<(PutResult, String)> {
+        self.nonce += 1;
+        let wb = forge_signed_wire_block_for_test(
+            vec![self.tip.clone()],
+            &self.meta,
+            signer,
+            self.nonce,
+            Some(PayloadEnvelope::Plain(payload)),
+        );
         let r = self.adapter.persist_block(&wb).await?;
         if matches!(r, PutResult::Inserted) {
             self.tip = wb.id.clone();
@@ -222,6 +249,7 @@ impl ConsensusEngine {
                 reason: "consensus test".to_string(),
                 announced_at_ms: announced,
                 enact_after_ms: enact_after,
+                authorization: None,
             })
             .await?;
         anyhow::ensure!(matches!(r, PutResult::Inserted), "{proposal_id} proposal: {r:?}");

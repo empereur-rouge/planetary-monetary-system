@@ -682,6 +682,7 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
         old_pk: old_pk.clone(),
         new_pk: new_pk.clone(),
         grace_window_seconds,
+        authorization: None,
     };
     let envelope = PayloadEnvelope::Plain(payload);
 

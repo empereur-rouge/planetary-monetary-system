@@ -624,6 +624,7 @@ async fn bridge_mint_replay_is_rejected() -> Result<()> {
         )],
         lock_block_id: resp.lock_block_id.clone(),
         source_ledger_id: "main".to_string(),
+        authorization: None,
     });
     // nonce 999 ⇒ a different block id than the original mint: this is a genuine
     // replay, not the idempotent same-block dedup path.
@@ -760,6 +761,7 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
             outputs: vec![TxOutput::new(addr.to_string(), amount.to_string(), None)],
             lock_block_id: lock_id.to_string(),
             source_ledger_id: "main".to_string(),
+            authorization: None,
         });
         forge_signed_wire_block(
             nft_parents.clone(),
@@ -833,6 +835,7 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
         )],
         lock_block_id: lock_block_id.clone(),
         source_ledger_id: "main".to_string(),
+        authorization: None,
     });
     let wrong_ledger_wb = forge_signed_wire_block(
         main_parents2,
@@ -989,6 +992,7 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
             outputs,
             lock_block_id: lock_block_id.clone(),
             source_ledger_id: "main".to_string(),
+            authorization: None,
         });
         forge_signed_wire_block(
             nft_parents.clone(),

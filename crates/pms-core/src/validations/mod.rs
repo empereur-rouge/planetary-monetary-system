@@ -2,6 +2,7 @@ pub mod amount;
 pub mod apply;
 pub mod authority; // Autorité coordinator-only par type de payload (audit C-2 extension)
 pub mod check;
+pub mod cold_authority; // Approbations M-of-N de l'autorité froide au consensus (0.37.0 B4e)
 pub mod conditions; // Spend conditions des outputs : MultiSig / HashLock (protocole 2.2)
 pub mod demurrage; // Décote temporelle opt-in par asset (protocole 2.5)
 pub mod fees;

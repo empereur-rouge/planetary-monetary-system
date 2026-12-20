@@ -116,6 +116,7 @@ fn serde_roundtrip_seize() {
         }],
         outputs: vec![TxOutput::new("8e1treasury", "500.0", None)],
         reason: "court order".into(),
+        authorization: None,
     };
     let envelope = PayloadEnvelope::Plain(payload);
     let json = serde_json::to_string(&envelope).unwrap();
@@ -135,6 +136,7 @@ fn serde_roundtrip_reverse() {
         }],
         outputs: vec![TxOutput::new("8e1original_sender", "100.0", None)],
         reason: "fraud detected".into(),
+        authorization: None,
     };
     let envelope = PayloadEnvelope::Plain(payload);
     let json = serde_json::to_string(&envelope).unwrap();
@@ -226,4 +228,35 @@ fn bridge_lock_outputs_are_its_change_only() {
     let created = created.expect("change is a created UTXO");
     assert_eq!((created.len(), created[0].address.as_str(), created[0].amount.as_str()), (1, "8e1alice", "9"));
     assert_eq!(lock(vec![]).outputs(), None, "nothing created without change");
+}
+
+/// B4e — an authorization field absent from historical JSON: parsing and
+/// re-serialising a pre-0.37 privileged payload gives the SAME bytes, so its
+/// commitment and block id do not change. With approvals, the field appears.
+#[test]
+fn historical_privileged_payloads_keep_their_exact_json() {
+    let historical = [
+        r#"{"Seize":{"from_address":"8e1a","inputs":[],"outputs":[],"reason":"court"}}"#,
+        r#"{"CoordinatorKeyRotate":{"old_pk":"04aa","new_pk":"04bb","grace_window_seconds":0}}"#,
+        r#"{"AcceptorUpdate":{"add":["8e1x"]}}"#,
+    ];
+    for json in historical {
+        let p: PlainPayload = serde_json::from_str(json).unwrap();
+        let back = serde_json::to_string(&p).unwrap();
+        println!("{json}\n  → {back}");
+        assert_eq!(back, json, "re-serialisation changed a historical payload");
+        assert!(p.authorization().is_none());
+    }
+    let mut p: PlainPayload = serde_json::from_str(historical[0]).unwrap();
+    *p.authorization_slot().unwrap() = Some(pms_types_payload::AuthorityAuthorization {
+        request_id: "00".repeat(16),
+        not_before_ms: 7,
+        approvals: vec![],
+    });
+    let with = serde_json::to_string(&p).unwrap();
+    println!("with approvals → {with}");
+    assert!(with.contains(r#""authorization":{"request_id":"#), "{with}");
+    let (kind, subject) = p.approval_subject().unwrap();
+    assert_eq!(kind, "Seize");
+    assert!(subject.to_string().find("authorization").is_none(), "the subject never contains the approvals");
 }

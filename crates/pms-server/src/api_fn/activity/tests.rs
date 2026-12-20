@@ -354,6 +354,7 @@ fn classify_seized_from_target() {
         inputs: vec![],
         outputs: vec![out("treasury", "1000")],
         reason: "court order".into(),
+        authorization: None,
     };
     let items = classify_activity_sync(&plain, "alice");
     assert_eq!(items.len(), 1);
@@ -369,6 +370,7 @@ fn classify_seize_received() {
         inputs: vec![],
         outputs: vec![out("treasury", "1000")],
         reason: "court order".into(),
+        authorization: None,
     };
     let items = classify_activity_sync(&plain, "treasury");
     assert_eq!(items.len(), 1);
@@ -385,6 +387,7 @@ fn classify_reverse_received() {
         inputs: vec![],
         outputs: vec![out("alice", "500")],
         reason: "fraud".into(),
+        authorization: None,
     };
     let items = classify_activity_sync(&plain, "alice");
     assert_eq!(items.len(), 1);
@@ -400,6 +403,7 @@ fn classify_reverse_not_involved() {
         inputs: vec![],
         outputs: vec![out("alice", "500")],
         reason: "fraud".into(),
+        authorization: None,
     };
     let items = classify_activity_sync(&plain, "bob");
     assert!(items.is_empty());
@@ -445,6 +449,7 @@ fn classify_bridge_mint() {
         outputs: vec![out("alice", "250")],
         lock_block_id: "lock1".into(),
         source_ledger_id: "main".into(),
+        authorization: None,
     };
     let items = classify_activity_sync(&plain, "alice");
     assert_eq!(items.len(), 1);

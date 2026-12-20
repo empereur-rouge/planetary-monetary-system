@@ -1,3 +1,4 @@
+pub mod authority;
 mod config;
 mod emission_budget;
 mod game_policy;
@@ -9,6 +10,7 @@ mod settings;
 mod transfer_limits;
 pub mod treasury_wallets;
 
+pub use authority::{AuthoritySet, MAX_APPROVERS};
 pub use config::*;
 pub use emission_budget::*;
 pub use game_policy::*;

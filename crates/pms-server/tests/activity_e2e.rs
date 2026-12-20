@@ -1803,6 +1803,7 @@ async fn activity_bridge_mint_appears() -> anyhow::Result<()> {
         outputs: vec![TxOutput::new(addr.clone(), "100.00".to_string(), None)],
         lock_block_id: "fake-lock-blk-for-test".to_string(),
         source_ledger_id: "main".to_string(),
+        authorization: None,
     };
 
     let wb = forge_signed_wire_block_for_test(

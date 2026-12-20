@@ -301,6 +301,7 @@ pub async fn admin_seize(
         inputs,
         outputs: outputs.clone(),
         reason: req.reason.clone(),
+        authorization: None,
     });
 
     let parents = match tx_helpers::get_block_parents(&state.store, &state.settings).await {
@@ -563,6 +564,7 @@ pub async fn admin_reverse(
         inputs: reverse_inputs.clone(),
         outputs: reverse_outputs.clone(),
         reason: req.reason.clone(),
+        authorization: None,
     });
 
     let parents = match tx_helpers::get_block_parents(&state.store, &state.settings).await {

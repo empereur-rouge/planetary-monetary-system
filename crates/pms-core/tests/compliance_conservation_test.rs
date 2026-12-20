@@ -36,6 +36,7 @@ fn seize(from: &str, inputs: &[&OutputId], outputs: Vec<TxOutput>) -> PlainPaylo
         inputs: inputs.iter().map(|o| TxInput { out: (*o).clone() }).collect(),
         outputs,
         reason: "test".into(),
+        authorization: None,
     }
 }
 
@@ -45,6 +46,7 @@ fn reverse(original: &str, inputs: &[&OutputId], outputs: Vec<TxOutput>) -> Plai
         inputs: inputs.iter().map(|o| TxInput { out: (*o).clone() }).collect(),
         outputs,
         reason: "test".into(),
+        authorization: None,
     }
 }
 

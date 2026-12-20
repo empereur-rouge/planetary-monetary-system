@@ -490,6 +490,7 @@ pub async fn transfer_ledger_ownership(
     let payload = PayloadEnvelope::Plain(PlainPayload::LedgerOwnershipTransfer {
         ledger_id: ledger_id.clone(),
         encrypted_transfer,
+        authorization: None,
     });
 
     let parents = match tx_helpers::get_block_parents(&state.store, &state.settings).await {
