@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.38.0] - Unreleased — Sécurité (B7)
+
+### Added
+
+- **docs(security, B7a)**: `docs/SECURITY_B7.md`, note de conception de B7.
+  - Inventaire au 2026-12-20 :
+    - deux des quatre tests du chemin chiffré sont refusés pour une autre
+      raison (`fee: "0"`), et aucun n'affirme de code ;
+    - un gel est contournable par l'autre forme d'une même adresse ;
+    - le cache des gels démarre vide si son chargement échoue, et le mode
+      restreint s'ouvre sur une config illisible ;
+    - les plafonds d'inputs et d'outputs ne sont pas appliqués en production ;
+    - l'arithmétique `Decimal` des contrats n'est pas vérifiée ;
+    - les erreurs de `wallet_send_tx` laissent fuir l'état interne ;
+    - résidus P2P ; refus high-S non épinglé ; aucun test de propriétés.
+  - Décision pour chacun, découpage B7a→B7g, versions touchées.
+
 ## [0.37.0] - 2026-12-20 — Garde des clés : clé chaude + autorité froide (B4)
 
 ### Added

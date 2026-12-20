@@ -1,0 +1,130 @@
+# Sécurité (B7) — note de conception
+
+> Statut : périmètre validé par le propriétaire le 2026-12-20 : **tests + correction
+> de tout ce qui reste ouvert**, tests de propriétés avec `proptest` (dépendance
+> de dev). Branche `feature/security-audit-b7`, version cible **0.38.0**.
+> Base : l'audit `documentation/security/security-audit-2026-06-15.md` et
+> l'inventaire du 2026-12-20 (ci-dessous), fait sur `main` en 0.37.0.
+
+## 1. Objectif
+
+1. Chaque garde de sécurité du chemin chiffré (`POST /v1/wallet/tx/send`) a un
+   test qui **échoue quand on retire la garde**, et qui affirme la **raison**
+   du refus (code stable) et l'état inchangé.
+2. Les failles encore ouvertes sont corrigées, chacune derrière un test rouge
+   avant le correctif.
+3. La conservation de la valeur est vérifiée par des **tests de propriétés** sur
+   les deux chemins de persistance.
+4. Ce qui reste ouvert à la fin est listé (§5).
+
+## 2. Inventaire (2026-12-20, `main` 0.37.0)
+
+### 2.1 Les quatre tests du chemin chiffré (`wallet_send_tx_e2e.rs`)
+
+| Test | Faiblesse | Garde qu'il doit prouver |
+|---|---|---|
+| `duplicate_input_cannot_inflate_via_encrypted_path` | `fee: "0"` et sortie = entrée : le contrôle de frais le refuse déjà ; et la garde de claim du commit-point (`try_mark_spent`) aussi | `validations/transactions.rs` (dédoublonnage des inputs) |
+| `frozen_sender_cannot_spend_via_encrypted_path` | n'affirme que le statut | `persist.rs` (gel de l'émetteur, `validate_plain_txutxo`) |
+| `frozen_recipient_rejected_via_encrypted_path` | idem | `persist.rs` (gel du destinataire) |
+| `timelocked_input_cannot_be_spent_early_via_encrypted_path` | `fee: "0"` : le contrôle de frais le refuse déjà | `check_input_time_locks` |
+
+Communs : le helper `submit()` jette le corps de la réponse, et le handler ne
+renvoie aucun code (`{"error": "transaction validation failed"}`), donc
+« refusé par la garde » et « refusé pour une autre raison » sont
+indiscernables. MultiSig/HashLock n'ont aucun test sur le chemin chiffré.
+
+### 2.2 Failles
+
+| Réf. | Faille | État au 2026-12-20 |
+|---|---|---|
+| F1 | Le gel compare l'**adresse brute** (`frozen_set.contains(address)`), alors que la propriété d'un UTXO se juge par **identité** (`address_identity` : pubkey hex et bech32m donnent le même hash20, depuis 0.32.0). Une adresse gelée reçoit et dépense sous son autre forme. | **ouverte** |
+| F2 | Le chargement du cache des gels au démarrage échoue en silence (avertissement) : le nœud démarre avec un ensemble vide ou partiel. | **ouverte** |
+| F3 | Mode restreint global lu `unwrap_or(false)` sur une config illisible (fail-open), alors que le commentaire en fait le filet de sécurité. | **ouverte** |
+| F4 | `max_inputs` / `max_outputs` / `max_tx_bytes` ne sont appliqués que par le validateur hérité, retiré du chemin chaud. En production, seuls les 64 Kio du payload bornent une tx ; sur le chemin chiffré, la vérification ECDSA par input tourne avant tout plafond, sur un corps jusqu'à 1 Mio. | **ouverte** (audit E2) |
+| F5 | Arithmétique `Decimal` non vérifiée dans `pms-contracts` (`*`, `+=`, `-`) sur un montant choisi par l'utilisateur : panique, rattrapée en `500`. | **ouverte** (audit E3) |
+| F6 | `wallet_send_tx` (et `prepare_tx`) répondent en JSON ad hoc : pas de code, montants et raisons internes renvoyés tels quels (`double-spend: outpoint …`, `encrypt failed: …`). | **ouverte** (audit C2) |
+| F7 | P2P : `GetBlocks` et `GetTips{limit}` servent sans plafond ; le listener TLS ignore `strict_whitelist` ; `max_connections` n'est pas appliqué (TCP : pas de permis pris ; TLS : permis rendu dès les tâches lancées). | **ouverte** (résidus A5) |
+| F8 | Signatures high-S : **refusées** par `k256` (`verify_prehashed` → `s.is_high()`), mais aucun test ne l'épingle. | à épingler |
+| — | `BridgeLock` qui détruit le rendu de monnaie | corrigée (0.35.0 A8) |
+| — | Conservation de `Seize` / `Reverse` | corrigée sous `closed_loop` (0.35.0 A8), inerte en `open` par choix (rejeu du testnet) |
+| — | Propriétés | aucune dans le workspace |
+
+## 3. Décisions
+
+### F1 — gel par identité
+
+Le registre en mémoire devient `identité → formes gelées` (`DashMap<String,
+Vec<String>>`). La CF `compliance_frozen` reste indexée par la forme brute
+gelée, donc pas de changement de schéma.
+
+- `is_frozen(a)` regarde `address_identity(a)` ;
+- geler une forme quand l'identité est déjà gelée est refusé (« already frozen ») ;
+- dégeler n'importe quelle forme dégèle l'identité (toutes ses formes) ;
+- `get_freeze_entry` résout la forme stockée via l'identité.
+
+C'est une règle de consensus : un bloc historique qui aurait dépensé depuis
+l'autre forme d'une identité gelée serait refusé au rejeu. `DAG_VERSION`
+passe en MINOR (3.36.0). Upgrade coordonné, comme pour B4e.
+
+### F2, F3 — échouer fermé
+
+- Le chargement du cache des gels qui échoue **refuse le démarrage du ledger**.
+- Le mode restreint global sur une config illisible est **activé** (refuse le
+  transfert), comme l'autorité froide et la politique par actif.
+
+### F4 — plafonds de taille au consensus et au handler
+
+- `persist_block` applique `max_inputs`, `max_outputs` et `max_tx_bytes` à tout
+  `TxUtxo` en clair, avec les valeurs de `ValidatePolicy` (même source que le
+  validateur hérité).
+- Le handler chiffré les applique **avant** l'appariement et la vérification
+  des signatures, puis le moteur les revérifie.
+- Code d'erreur : `2xxx` (validation de requête).
+
+### F5 — `Decimal` vérifié
+
+`checked_mul` / `checked_add` / `checked_sub` dans `pms-contracts`. Un
+dépassement devient une erreur d'évaluation propre (`400`), pas une panique.
+
+### F6 — `wallet_send_tx` et `prepare_tx` en `ApiError`
+
+Chaque chemin d'erreur passe par un code stable :
+- signature, appariement, ownership : `4xxx` ;
+- gel, time-lock, double dépense, accepteur : `3xxx`, avec un message
+  public vague ;
+- frais insuffisants : code existant ;
+- erreurs internes : `9xxx`, détail uniquement dans les logs.
+
+Un test vérifie qu'aucun détail interne (montant, outpoint) n'apparaît dans le
+message public.
+
+### F7 — P2P
+
+- `GetBlocks` sert au plus `MAX_BLOCKS_PER_REQUEST` ids (512, la même borne
+  que la réception) ; `GetTips{limit}` est plafonné.
+- Le listener TLS applique `strict_whitelist` comme le listener TCP.
+- `max_connections` est un vrai sémaphore, dont le permis est tenu pendant toute
+  la vie de la connexion (TCP et TLS).
+
+### F8 — épingler le refus high-S
+
+Un test signe, retourne `s` en `n − s` et vérifie que les vérificateurs du
+système refusent : transaction, signature détachée, bloc.
+
+## 4. Découpage
+
+| Phase | Contenu | Versions |
+|---|---|---|
+| **B7a** | cette note | — |
+| **B7b** | F6 (`wallet_send_tx` / `prepare_tx` en `ApiError`) ; helper de test qui rend le corps ; les 4 tests réparés (vrai frais, code, état inchangé) ; MultiSig / HashLock sur le chemin chiffré ; chaque test vu rouge garde retirée | API |
+| **B7c** | F1, F2, F3, chacune avec son test rouge d'abord | DAG MINOR |
+| **B7d** | F4, F5 | DAG MINOR (même bump), API |
+| **B7e** | F7, sur le vrai `Server::run` | P2P (si le format change) |
+| **B7f** | Propriétés `proptest` : conservation par actif sur le chemin clair et le chemin chiffré, sur des tx générées (montants, nombre d'inputs/outputs, frais, actifs) ; F8 | — |
+| **B7g** | docs (fiches, error-codes, trust-model, MOC), CHANGELOG, `/simplify`, revue de sécurité, version 0.38.0 | logiciel |
+
+Chaque phase est un commit qui compile et dont les tests passent.
+
+## 5. Ouvert à la fin (mis à jour en B7g)
+
+À compléter.
