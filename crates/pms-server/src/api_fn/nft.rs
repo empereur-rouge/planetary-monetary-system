@@ -277,7 +277,12 @@ pub fn nft_mint_signing_message(
 /// pour farmer un contrat de burn-refund non gaté). Cf. revue sécurité v0.30.1.
 fn is_authorized_nft_issuer(state: &AppState, creator_pk: &str) -> bool {
     let s = &state.settings;
-    if s.validation.coordinator_public_key.as_deref() == Some(creator_pk) {
+    // Clé en vigueur, comparée comme au consensus (insensible à la casse) ;
+    // sans clé configurée (dev), le coordinateur n'est pas un émetteur implicite.
+    if state
+        .coordinator_public_key()
+        .is_some_and(|k| k.eq_ignore_ascii_case(creator_pk))
+    {
         return true;
     }
     if s.admin.signer_pubkeys.iter().any(|p| p == creator_pk) {

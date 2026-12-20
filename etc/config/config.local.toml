@@ -65,7 +65,6 @@ allowed_ips = []
 
 [secrets]
 node_identity_key_path = "./etc/pms/node.key"
-admin_wallet_file = "./etc/pms/admin-wallet.json"
 
 [validation]
 min_pow_leading_zero_bits = 0

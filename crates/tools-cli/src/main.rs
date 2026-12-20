@@ -30,10 +30,13 @@ async fn main() -> Result<()> {
         // Simple manual parsing to support optional flag anywhere
         let mut clean_args: Vec<String> = Vec::new();
         let mut force = false;
+        let mut sealed = false;
 
         for arg in &args {
             if arg == "--force" {
                 force = true;
+            } else if arg == "--sealed" {
+                sealed = true;
             } else {
                 clean_args.push(arg.clone());
             }
@@ -41,18 +44,27 @@ async fn main() -> Result<()> {
 
         if clean_args.len() < 4 || clean_args.len() > 5 {
             eprintln!(
-                "Usage: tools-cli gen-coordinator <key_file> <json_file> [config_file] [--force]"
+                "Usage: tools-cli gen-coordinator <key_file> <json_file> [config_file] [--force] [--sealed]"
             );
             eprintln!(
                 "  config_file: optionnel, met à jour coordinator_public_key automatiquement"
             );
             eprintln!("  --force: écrase les fichiers existants sans confirmation");
+            eprintln!(
+                "  --sealed: key_file devient une enveloppe chiffrée (passphrase via \
+                 PMS_COORDINATOR_KEY_PASSPHRASE_FILE) et json_file ne contient que \
+                 l'information publique — obligatoire pour le mainnet"
+            );
             std::process::exit(1);
         }
         let key_path = &clean_args[2];
         let json_path = &clean_args[3];
         let config_path = clean_args.get(4).map(|s| s.as_str());
-        keygen::generate_and_save(key_path, json_path, config_path, force)?;
+        if sealed {
+            keygen::generate_sealed(key_path, json_path, config_path, force)?;
+        } else {
+            keygen::generate_and_save(key_path, json_path, config_path, force)?;
+        }
         return Ok(());
     }
 
@@ -89,6 +101,10 @@ async fn main() -> Result<()> {
         if args.len() != 4 {
             eprintln!("Usage: tools-cli treasury-sign <coordinator_key_file> <treasury_json_file>");
             eprintln!("  Signs the treasury wallets list with the coordinator's private key");
+            eprintln!(
+                "  coordinator_key_file: 64-hex key or sealed envelope (passphrase via \
+                 PMS_COORDINATOR_KEY_PASSPHRASE_FILE)"
+            );
             eprintln!();
             eprintln!("  The JSON file should have format:");
             eprintln!("  {{");
@@ -102,11 +118,11 @@ async fn main() -> Result<()> {
         let key_path = &args[2];
         let json_path = &args[3];
 
-        // Load coordinator private key
-        let key_hex = std::fs::read_to_string(key_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read key file: {}", e))?
-            .trim()
-            .to_string();
+        // Load coordinator private key — plain hex or sealed envelope.
+        let coord = pms_wallet::node_key::load_coordinator_key_file_from_env(key_path)?;
+        let key_hex = pms_wallet::node_key::Zeroizing::new(hex::encode(
+            *pms_wallet::node_key::private_key_bytes(&coord)?,
+        ));
 
         // Load treasury JSON
         let json_content = std::fs::read_to_string(json_path)
@@ -186,14 +202,11 @@ async fn main() -> Result<()> {
             });
 
             let wallet_path = format!("{}/treasury-{}.json", output_dir, i);
-            std::fs::write(&wallet_path, serde_json::to_string_pretty(&wallet_json)?)?;
-
-            // Secure permissions on Unix
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&wallet_path, std::fs::Permissions::from_mode(0o600)).ok();
-            }
+            // Created 0600 from the start (private key + mnemonic inside).
+            pms_wallet::node_key::write_private_file(
+                &wallet_path,
+                serde_json::to_string_pretty(&wallet_json)?.as_bytes(),
+            )?;
 
             println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
             println!("📍 Treasury Wallet #{}", i);
@@ -468,68 +481,46 @@ async fn main() -> Result<()> {
             );
             eprintln!();
             eprintln!("  Passphrase source, in order:");
-            eprintln!("    1. env var PMS_COORDINATOR_KEY_PASSPHRASE");
-            eprintln!("    2. interactive prompt (stdin, no echo when stdin is a TTY)");
+            eprintln!("    1. file named by PMS_COORDINATOR_KEY_PASSPHRASE_FILE (recommended)");
+            eprintln!("    2. env var PMS_COORDINATOR_KEY_PASSPHRASE (not both)");
+            eprintln!("    3. interactive prompt (stdin, no echo when stdin is a TTY)");
             std::process::exit(1);
         }
         let in_path = &args[2];
         let out_path = &args[3];
 
-        // Read the plain key file — same parsing as Wallet::load_from_node_key_file
-        let raw = std::fs::read(in_path).map_err(|e| anyhow::anyhow!("read {}: {e}", in_path))?;
-        let trimmed = String::from_utf8(raw.clone())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let priv_bytes: [u8; 32] = if trimmed.len() == 64 {
-            let v = hex::decode(&trimmed).map_err(|e| anyhow::anyhow!("parse hex key: {e}"))?;
-            v.as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("decoded key must be 32 bytes"))?
-        } else if raw.len() == 32 {
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&raw);
-            a
-        } else {
-            anyhow::bail!(
-                "unsupported plain key format (expected 64-hex or 32-raw-bytes, got {} bytes)",
-                raw.len()
-            );
-        };
+        // Read the plain key file — same parsing as the engine's plain-text path.
+        let wallet = pms_wallet::Wallet::load_from_node_key_file(in_path)?;
 
-        // Passphrase: env var first, then interactive prompt (double entry for confirm).
-        let mut passphrase = match std::env::var("PMS_COORDINATOR_KEY_PASSPHRASE") {
-            Ok(p) if !p.is_empty() => {
-                eprintln!("[encrypt] using passphrase from PMS_COORDINATOR_KEY_PASSPHRASE");
+        // Passphrase: file (PMS_COORDINATOR_KEY_PASSPHRASE_FILE) or env var,
+        // else an interactive prompt with confirmation. Min 12 chars in all
+        // cases (enforced by `seal_wallet_to_file`).
+        let passphrase = match pms_wallet::node_key::resolve_passphrase_from_env(true)? {
+            Some(p) => {
+                eprintln!("[encrypt] using passphrase from {}", p.source);
                 p
             }
-            _ => {
-                let p1 = rpassword::prompt_password("Passphrase (min 12 chars): ")
-                    .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?;
-                if p1.len() < 12 {
-                    anyhow::bail!("passphrase must be at least 12 chars");
-                }
-                let p2 = rpassword::prompt_password("Confirm passphrase: ")
-                    .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?;
-                if p1 != p2 {
+            None => {
+                let p1 = pms_wallet::node_key::Zeroizing::new(
+                    rpassword::prompt_password("Passphrase (min 12 chars): ")
+                        .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?,
+                );
+                let p2 = pms_wallet::node_key::Zeroizing::new(
+                    rpassword::prompt_password("Confirm passphrase: ")
+                        .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?,
+                );
+                if *p1 != *p2 {
                     anyhow::bail!("passphrases do not match");
                 }
-                p1
+                pms_wallet::node_key::Passphrase {
+                    value: p1,
+                    source: pms_wallet::node_key::PassphraseSource::Prompt,
+                }
             }
         };
 
-        let env = pms_wallet::key_encryption::encrypt_key(&priv_bytes, &mut passphrase)
-            .map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
-
-        let json = serde_json::to_string_pretty(&env)?;
-        std::fs::write(out_path, json).map_err(|e| anyhow::anyhow!("write {}: {e}", out_path))?;
-
-        // 0600 on unix — same hardening as gen-coordinator
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
-        }
+        // Scelle puis rouvre et compare (dans `seal_wallet_to_file`).
+        pms_wallet::node_key::seal_wallet_to_file(&wallet, &passphrase.value, out_path)?;
 
         println!("✅ Wrote encrypted coordinator key to {}", out_path);
         println!();
@@ -539,15 +530,15 @@ async fn main() -> Result<()> {
             in_path
         );
         println!(
-            "  2. On the server, set PMS_COORDINATOR_KEY_PASSPHRASE via systemd EnvironmentFile,"
+            "  2. On the server, put the passphrase in a 0600 file mounted read-only and set"
         );
-        println!("     Docker secret, or a sourced shell script — never inline in config.toml.");
+        println!("     PMS_COORDINATOR_KEY_PASSPHRASE_FILE to its path (mainnet: the only accepted source).");
         println!(
             "  3. Update [secrets].node_identity_key_encrypted_path = \"{}\" in config.",
             out_path
         );
         println!(
-            "  4. When the engine boots, it will prefer the encrypted file over the plain one."
+            "  4. Delete the plain key: on mainnet the engine refuses to boot while it exists."
         );
         return Ok(());
     }
@@ -628,11 +619,9 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
         .unwrap_or(1);
     let out_path = named.get("out").cloned();
 
-    // Helper: read 64-hex plain key file, return a Wallet.
-    let load_wallet = |path: &str| -> Result<pms_wallet::Wallet> {
-        pms_wallet::Wallet::load_from_node_key_file(path)
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", path))
-    };
+    // Helper: plain 64-hex key or sealed envelope (one passphrase source for
+    // both — PMS_COORDINATOR_KEY_PASSPHRASE_FILE — when both are sealed).
+    let load_wallet = pms_wallet::node_key::load_coordinator_key_file_from_env;
 
     let old_wallet = load_wallet(&old_key_path)?;
     let new_wallet = load_wallet(&new_key_path)?;

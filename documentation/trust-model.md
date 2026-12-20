@@ -554,19 +554,16 @@ master au prochain boot. Conséquences opérationnelles :
   que le master courant, donc il ne sait pas signer pour les anciens
   shards.
 
-→ **Procédure recommandée pour une rotation propre** :
-1. Avant rotation : exécuter `/admin/consolidate-utxos` pour vider les
-   shards courants vers l'admin master.
-2. Émettre le bloc `CoordinatorKeyRotate`.
-3. Restart l'engine avec la nouvelle clé.
-4. Les fees post-rotation atterrissent sur les nouveaux shards.
-
-Si l'étape 1 est oubliée, les fees pré-rotation sont **récupérables**
-mais demandent un travail manuel : (a) garder une copie de l'ancien
-`node.key`, (b) écrire un script qui re-dérive les anciens shards,
-(c) signer manuellement les unlocks des anciens shards UTXOs vers le
-nouveau master, (d) soumettre ces blocs au DAG. Pas trivial — d'où la
-recommandation de consolider d'abord.
+→ **Correction (0.37.0)** : la procédure publiée ici recommandait
+`/admin/consolidate-utxos` pour « vider les shards vers l'admin master ».
+C'est faux : la consolidation fusionne les UTXOs d'une adresse **sur
+elle-même**, elle ne déplace pas les fonds d'un shard. Les fees
+pré-rotation restent donc sur les anciens shards et ne sont dépensables
+qu'avec l'ancienne clé : (a) garder l'ancienne enveloppe, (b) re-dériver
+les anciens shards, (c) signer les unlocks vers le nouveau master,
+(d) soumettre ces blocs. Procédure à jour : `documentation/runbooks/key-custody.md`
+§4 ; B4c retire la cause (secrets des shards séparés de la clé,
+`docs/KEY_CUSTODY.md` §7.2).
 
 ---
 

@@ -240,6 +240,7 @@ Identique au testnet **sauf** :
 - [ ] Backup `pms-mainnet-*.json` sauvegardé sur le drive externe (jamais committé)
 - [ ] Test de paging via `amtool alert add` → confirmation Telegram reçue dans le bon channel
 - [ ] 24h stability run sans incidents avant ouverture aux vrais utilisateurs
+- [ ] Clé Coordinator **scellée** (0.37.0 B4b) : `etc/pms/node.key.enc` + `secrets/coordinator-key-passphrase` (0600, uid 1000), aucun `node.key` en clair sur le VPS ; `.passphrase` rapatrié rangé sur un autre support que l'enveloppe ; exercice de restauration fait (`documentation/runbooks/key-custody.md`)
 - [ ] Profil `closed_loop` vérifié au premier démarrage (`GET /v1/config` → `launch_profile`, genèse, `[launch.limits]`, `allowed_node_keys`). L'on-ramp fiat est interdit sous ce profil.
 
 ### Boot-resiliency mainnet

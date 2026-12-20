@@ -123,16 +123,15 @@ pub async fn serve_api(
 
     // 🔹 Load and verify treasury wallets (if configured)
     let treasury_wallets = if let Some(ref path) = settings.admin.treasury_wallets_file {
-        // Get coordinator public key for verification
-        let coord_pk = settings
-            .validation
-            .coordinator_public_key
-            .as_ref()
+        // Clé Coordinator EN VIGUEUR (rotations comprises) : après une
+        // rotation, la liste doit être re-signée par la nouvelle clé — une
+        // ancienne clé, peut-être compromise, ne peut plus en signer une.
+        let coord_pk = crate::api::effective_coordinator_pk(&*srv.adapter_arc(), &settings)
             .ok_or_else(|| {
                 anyhow::anyhow!("coordinator_public_key required to verify treasury wallets")
             })?;
 
-        match load_treasury_wallets(path, coord_pk) {
+        match load_treasury_wallets(path, &coord_pk) {
             Ok(tw) => {
                 tracing::info!(
                     "✅ Treasury wallets loaded: {} addresses, signature verified",

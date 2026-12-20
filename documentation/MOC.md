@@ -115,6 +115,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Fiche | Description |
 |-------|-------------|
+| [[runbooks/key-custody]] | Garde de la clé Coordinator mainnet : clé scellée + passphrase en fichier, refus du clair, migration, exercice de restauration, rotation (0.37.0 B4b) |
 | [[runbooks/edenite-deploy]] | Déployer le service de jeu `edenite-pms` sur le testnet : image, secrets, transfert du ledger `eden`, amorçage, démarrage (0.36.0 B1e) |
 | [[runbooks/alerting]] | Configurer Prometheus + Alertmanager → Better Uptime / PagerDuty / Slack / Discord. Test de bout en bout, coût, fallback en cas de panne du pipeline |
 
@@ -126,7 +127,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
 | DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.34.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `65` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `66` |
 
 > Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
 > `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,

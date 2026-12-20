@@ -1152,6 +1152,37 @@
           ]
         },
         {
+          "title": "Seal the key",
+          "moments": [
+            {
+              "id": "launch-seal-key",
+              "title": "Generates the sealed Coordinator key",
+              "doing": "Runs deploy-mainnet.sh and answers Y to Initialize Coordinator.",
+              "thinking": "[Assumption] Where does the key end up, and what do I have to keep?",
+              "feeling": 3,
+              "pain": "[Assumption] The run brings back two secrets: the sealed key in the backup JSON and the passphrase in a separate .passphrase file. The operator must move the passphrase file to another medium; nothing enforces it.",
+              "opportunity": "[Assumption] Split the passphrase into SLIP-39 shares at this point instead of writing it to a file (docs/KEY_CUSTODY.md §9).",
+              "evidence": "",
+              "frontstage": "deploy-mainnet.sh: treasury keys generated on the operator machine; backup pms-mainnet-<date>.json (sealed key) and pms-mainnet-<date>.passphrase; recap shows address and public key only.",
+              "backstage": "scripts/lib/mainnet-key-init.sh on the VPS: passphrase file 0600 uid 1000, tools-cli gen-coordinator --sealed (node.key.enc + public coordinator.json), treasury-sign with the envelope, removal of node.key / coordinator.key / treasury-keys/. Refuses to replace a key in service without Clean Reset.",
+              "support": "pms-wallet node_key.rs (seal_wallet_to_file, resolve_passphrase); scripts/test-mainnet-key-init.sh replays it with the real CLI and boots the real engine."
+            },
+            {
+              "id": "launch-key-boot-refused",
+              "title": "Boot refused on the key",
+              "doing": "Starts the mainnet engine with a plain node.key, a plain copy next to the envelope, the passphrase in an environment variable, or a group-readable file.",
+              "thinking": "[Assumption] It ran yesterday; what changed?",
+              "feeling": 2,
+              "pain": "[Assumption] The refusal is a log line, and an engine that keeps restarting in a loop looks like a crash. The fix (delete the copy, move the passphrase to a file) is in the runbook, not in the message.",
+              "opportunity": "[Assumption] Add the runbook section to each refusal message.",
+              "evidence": "",
+              "frontstage": "Process exits with 'mainnet refuses a plain-text node key', 'plain-text key file … delete it', 'the passphrase must come from a file' or 'permissive mode 644'. upgrade-mainnet.sh stops before restarting anything when the envelope or passphrase is missing.",
+              "backstage": "pms-server node_identity::load_node_identity (no fallback when the envelope is missing; mainnet: envelope only, file passphrase, 0600/0400 enforced); pms-config settings.rs mainnet check.",
+              "support": "documentation/runbooks/key-custody.md; tests node_identity_boot.rs (8 cases)."
+            }
+          ]
+        },
+        {
           "title": "First boot",
           "moments": [
             {
@@ -1184,6 +1215,34 @@
               "frontstage": "Process exits 1 with the reason in logs.",
               "backstage": "bin/main.rs step 4b runs check_launch_expectations right after RocksDB opens, before P2P, sync or HTTP.",
               "support": "scripts/e2e-launch-profile.sh reproduces each case (24/24)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "restore-the-ledger-from-a-checkpoint",
+      "title": "Restore the ledger from a checkpoint",
+      "actor": "operator",
+      "category": "launch",
+      "scenario": "Before launch and then every quarter, or after a lost disk, the operator restores the latest RocksDB checkpoint and restarts the engine on it with the sealed key.",
+      "goal": "The restored engine has the same state root and balances, is the Coordinator, and writes new blocks.",
+      "stages": [
+        {
+          "title": "Restore",
+          "moments": [
+            {
+              "id": "recovery-drill",
+              "title": "Runs the recovery drill",
+              "doing": "Notes the reserve snapshot and witness balances, stops the engine, copies the latest rocks-* checkpoint into place, restarts.",
+              "thinking": "[Assumption] Will the restored node accept writes with the key from the envelope?",
+              "feeling": 3,
+              "pain": "[Assumption] The VPS procedure is manual (docker compose run + mv/cp). Comparing fingerprints is up to the operator, and nothing records that the drill took place.",
+              "opportunity": "[Assumption] An admin route or tools-cli command that restores a checkpoint and prints the before/after fingerprint.",
+              "evidence": "",
+              "frontstage": "Logs '[node-key] loaded from encrypted envelope'; GET /v1/coordinator/info is_coordinator=true; GET /v1/supply and balances match the checkpoint.",
+              "backstage": "RocksStore::create_checkpoint (scheduled, 3 copies, 1 h); compute_reserves state_root; node_identity boot policy.",
+              "support": "crates/pms-server/tests/recovery_drill.rs (checkpoint into an empty folder, same state_root, new block signed by the reloaded key); runbook key-custody §3."
             }
           ]
         }

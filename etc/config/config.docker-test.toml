@@ -67,7 +67,6 @@ api_keys_file = "/home/pms/config/api-keys.json"
 
 [secrets]
 node_identity_key_path = "/home/pms/config/node-identity.key"
-admin_wallet_file = "/home/pms/config/admin-wallet.json"
 
 [validation]
 min_pow_leading_zero_bits = 0    # Désactivé pour les tests (performance)

@@ -122,6 +122,20 @@ pub trait NetDagAdapter: Send + Sync {
         0
     }
 
+    /// Clé Coordinator qui détient l'autorité **maintenant** sur ce ledger :
+    /// le `new_pk` de la dernière `CoordinatorKeyRotate` appliquée, sinon la
+    /// clé de démarrage (`[validation].coordinator_public_key`). C'est la clé
+    /// que le consensus compare (`require_coordinator`) ; tout contrôle côté
+    /// serveur (« ce nœud est-il le Coordinator ? », signature de trésorerie,
+    /// créateur d'un token) doit lire celle-ci, pas la clé statique du TOML,
+    /// sinon il diverge du consensus après une rotation.
+    ///
+    /// Défaut `None` : les mocks n'ont pas d'historique de rotation, l'appelant
+    /// retombe alors sur la clé du TOML.
+    fn current_coordinator_pk(&self) -> Option<String> {
+        None
+    }
+
     /// Helper: build a `UtxoDelta` from plaintext `inputs` / `outputs` of an
     /// encrypted transaction. Convenience wrapper callers can use instead
     /// of constructing the delta tuples by hand.

@@ -116,18 +116,25 @@ pub async fn get_circulating_supply(
     // Without this, wallet balances show PMS native (0) while supply shows EDN.
     let asset_filter = resolved_asset.as_deref();
 
-    // 1. Admin Wallet Balance (coordinator)
-    if let Some(path) = &settings.secrets.admin_wallet_file {
-        if let Ok(wallet) = pms_wallet::Wallet::load_from_file(path) {
-            let addr = wallet.get_address(&settings.address.hrp);
-            admin_bal = adapter
-                .balance_by_address_and_asset(&addr, asset_filter)
-                .await;
-        }
-    }
-
     // 2. Node Identity Balance (rewards)
     let node_addr = state.node_wallet.get_address(&settings.address.hrp);
+
+    // 1. Admin (Coordinator) balance. On the Coordinator its own address — it
+    //    holds the key in force, rotations included; elsewhere the first
+    //    configured admin address. Before 0.37.0 this deserialized
+    //    `[secrets].admin_wallet_file` (private key and mnemonic included) on
+    //    every request and silently reported 0 (`coordinator.json` does not
+    //    have the `Wallet` field names).
+    let admin_addr = if state.is_coordinator() {
+        Some(node_addr.as_str())
+    } else {
+        settings.admin.wallet_addresses.first().map(String::as_str)
+    };
+    if let Some(addr) = admin_addr {
+        admin_bal = adapter
+            .balance_by_address_and_asset(addr, asset_filter)
+            .await;
+    }
     let node_bal = adapter
         .balance_by_address_and_asset(&node_addr, asset_filter)
         .await;

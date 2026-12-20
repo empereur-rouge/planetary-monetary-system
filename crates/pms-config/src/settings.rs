@@ -123,27 +123,18 @@ impl Settings {
             bail!("TLS: bloc [tls] obligatoire en mainnet");
         }
 
-        // 4) 🔐 Secrets (node_identity_key_path + admin_wallet_file)
-        {
-            let secrets = &self.secrets;
-
-            let node_key = Path::new(&secrets.node_identity_key_path);
-
-            // Check node key
-            if !node_key.exists() && self.network.mode.is_prod() {
-                bail!(
-                    "Secrets manquants en prod : node_identity_key_path='{}'",
-                    secrets.node_identity_key_path
-                );
-            }
-
-            // Check admin wallet ONLY if specified
-            if let Some(path) = &secrets.admin_wallet_file {
-                let admin_file = Path::new(path);
-                if !admin_file.exists() && self.network.mode.is_prod() {
-                    bail!("Secrets manquants en prod : admin_wallet_file='{}'", path);
-                }
-            }
+        // 4) 🔐 Secrets — la règle que la config seule décide a un seul
+        //    propriétaire (`SecretSettings::config_violation`) ; la politique
+        //    complète (existence, permissions, source de passphrase, copie
+        //    claire) est `pms_server::node_identity` (B4b).
+        if let Some(why) = self.secrets.config_violation(&self.network.mode) {
+            bail!(why);
+        }
+        if self.secrets.admin_wallet_file.is_some() {
+            eprintln!(
+                "[config] ⚠ [secrets].admin_wallet_file est ignoré depuis 0.37.0 \
+                 (adresse admin = [admin].wallet_addresses) — retirez la ligne"
+            );
         }
 
         // 5) Mining power validation

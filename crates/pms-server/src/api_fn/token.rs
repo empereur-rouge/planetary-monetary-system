@@ -130,8 +130,8 @@ pub async fn admin_create_token(
 
     // Get coordinator address as creator
     let settings = &*state.settings;
-    let coordinator_pk = match &settings.validation.coordinator_public_key {
-        Some(pk) => pk.clone(),
+    let coordinator_pk = match state.coordinator_public_key() {
+        Some(pk) => pk,
         None => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

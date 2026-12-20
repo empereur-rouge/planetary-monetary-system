@@ -17,7 +17,7 @@
 #   - Treasury wallets/keys
 #   - API keys (sdk-api-key, api-keys.json)
 #   - TLS certificates
-#   - Node identity (node.key)
+#   - Node identity scellée (etc/pms/node.key.enc + secrets/coordinator-key-passphrase)
 #   - Prometheus data + Alertmanager data
 #   - Caddy certificates (Let's Encrypt)
 #
@@ -376,6 +376,25 @@ if [ ! -s secrets/telegram_bot_token ]; then
     printf '%s' 'PLACEHOLDER_PASTE_BOT_TOKEN_FROM_BOTFATHER_HERE' > secrets/telegram_bot_token
 fi
 chmod 644 secrets/telegram_bot_token
+
+# 0.37.0 B4b : le moteur mainnet ne démarre que sur l'enveloppe chiffrée, avec
+# sa passphrase en fichier. Vérifier AVANT d'arrêter quoi que ce soit : sans le
+# fichier, Docker créerait un DOSSIER au point de montage et le moteur
+# bouclerait au démarrage, service coupé.
+case " $SERVICES_TO_RECREATE " in
+    *" pms-engine "*)
+        if [ ! -s etc/pms/node.key.enc ] || [ ! -f secrets/coordinator-key-passphrase ]; then
+            echo -e "\${RED}   Sealed Coordinator key missing (etc/pms/node.key.enc + secrets/coordinator-key-passphrase).\${NC}"
+            echo -e "\${RED}   Seal the key first: documentation/runbooks/key-custody.md. Nothing was restarted.\${NC}"
+            exit 1
+        fi
+        if [ -e etc/pms/node.key ] || [ -e etc/pms/coordinator.key ]; then
+            echo -e "\${RED}   Plain-text Coordinator key still present (etc/pms/node.key or coordinator.key):\${NC}"
+            echo -e "\${RED}   the engine would refuse to boot. Delete it once sealed. Nothing was restarted.\${NC}"
+            exit 1
+        fi
+        ;;
+esac
 
 # Targeted cleanup: stop+rm only services we're about to recreate.
 docker compose -f $COMPOSE_FILE rm -f -s $SERVICES_TO_RECREATE 2>/dev/null || true

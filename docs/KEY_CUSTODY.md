@@ -354,7 +354,7 @@ enveloppe chiffrée + passphrase, un moteur neuf repart avec **le même état**.
   que `ReserveSnapshot`), des soldes, de la supply et des tips ; puis le moteur
   restauré accepte et persiste un nouveau bloc signé par la clé rechargée depuis
   l'enveloppe.
-- **Runbook** `documentation/runbooks/key-recovery.md` : restauration d'un
+- **Runbook** `documentation/runbooks/key-custody.md` : restauration d'un
   checkpoint, rechargement de la clé, rotation de récupération par l'autorité
   froide (§4.4), vérifications après coup. À rejouer avant le lancement mainnet
   puis à chaque trimestre.

@@ -225,6 +225,25 @@ elif [ -z "$LAUNCH_PROFILE" ]; then
 fi
 
 # -----------------------------------------------------------------------------
+# 2b. Treasury keys — generated on THIS machine (0.37.0 B4b)
+# -----------------------------------------------------------------------------
+# The engine only needs the treasury ADDRESSES (signed by the Coordinator).
+# Their private keys never go to the VPS: they are written here, 0600, in the
+# operator's private backup folder, and only treasury-wallets.json is uploaded.
+LOCAL_KEYS_DIR=""
+if [ "$DO_INIT_COORD" = "true" ]; then
+    LOCAL_KEYS_DIR="${PMS_KEY_BACKUP_DIR:-backups/mainnet}/pms-mainnet-keys-$(date +%Y%m%d-%H%M%S)"
+    (umask 077; mkdir -p "$LOCAL_KEYS_DIR")
+    TOOLS_CLI_LOCAL="${PMS_TOOLS_CLI:-cargo run --release -q -p tools-cli --}"
+    echo -e "   Generating treasury keys locally in ${BOLD}$LOCAL_KEYS_DIR${NC}..."
+    # stdout lists the mnemonics: keep it off the terminal (they are in the files).
+    # shellcheck disable=SC2086
+    (umask 077; $TOOLS_CLI_LOCAL treasury-generate 1 "$LOCAL_KEYS_DIR/treasury-keys" "$LOCAL_KEYS_DIR/treasury-wallets.json" > /dev/null)
+    [ -s "$LOCAL_KEYS_DIR/treasury-wallets.json" ] || { echo -e "${RED}   treasury-generate failed${NC}"; exit 1; }
+    echo -e "   ${GREEN}Treasury keys kept on this machine (never uploaded).${NC}"
+fi
+
+# -----------------------------------------------------------------------------
 # 3. Local Build
 # -----------------------------------------------------------------------------
 if [ "$DO_BUILD" = "true" ]; then
@@ -300,6 +319,11 @@ ssh -T $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/etc/config $REMOTE_DI
 
 echo -e "   Uploading config files..."
 scp -q $SSH_OPTS "$COMPOSE_FILE" "$VPS_USER@$VPS_IP:$REMOTE_DIR/$COMPOSE_FILE"
+ssh -T $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/scripts"
+scp -q $SSH_OPTS scripts/lib/mainnet-key-init.sh "$VPS_USER@$VPS_IP:$REMOTE_DIR/scripts/mainnet-key-init.sh"
+if [ "$DO_INIT_COORD" = "true" ]; then
+    scp -q $SSH_OPTS "$LOCAL_KEYS_DIR/treasury-wallets.json" "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/treasury-wallets.json"
+fi
 
 # Preserve VPS-specific config values if not re-initializing coordinator
 if [ "$DO_INIT_COORD" = "false" ]; then
@@ -432,11 +456,8 @@ fi
 # --- Setup secrets ---
 echo -e "\${YELLOW}   Checking secrets...\${NC}"
 
-if [ ! -f etc/pms/node.key ]; then
-    openssl rand -hex 32 > etc/pms/node.key
-    chmod 600 etc/pms/node.key
-    echo -e "   \${GREEN}Generated node.key\${NC}"
-fi
+# Plus de node.key généré ici (0.37.0 B4b) : la clé Coordinator mainnet n'existe
+# que scellée, créée par scripts/mainnet-key-init.sh à l'init.
 
 if [ ! -f etc/pms/api-keys.json ]; then
     echo '{"keys":[]}' > etc/pms/api-keys.json
@@ -503,7 +524,6 @@ check_file() {
 
 check_file "\$COMPOSE_FILE" "true"
 check_file "\$CONFIG_FILE" "true"
-check_file "etc/pms/node.key" "true"
 check_file "etc/pms/api-keys.json" "true"
 check_file "secrets/tls/cert.pem" "true"
 check_file "Caddyfile.mainnet" "true"
@@ -513,10 +533,18 @@ check_file "etc/alertmanager/alertmanager.mainnet.yml" "true"
 
 if [ "\$DO_INIT_COORD" = "true" ]; then
     check_file "etc/pms/coordinator.json" "false"
-    check_file "etc/pms/treasury-wallets.json" "false"
+    check_file "etc/pms/treasury-wallets.json" "true"
 else
+    # 0.37.0 B4b : enveloppe chiffrée + passphrase, plus de node.key en clair.
+    check_file "etc/pms/node.key.enc" "true"
+    check_file "secrets/coordinator-key-passphrase" "true"
     check_file "etc/pms/coordinator.json" "true"
     check_file "etc/pms/treasury-wallets.json" "true"
+    if [ -e etc/pms/node.key ] || [ -e etc/pms/coordinator.key ]; then
+        echo -e "   \${RED}Plain-text Coordinator key present (etc/pms/node.key or coordinator.key):\${NC}"
+        echo -e "   \${RED}the mainnet engine refuses to boot with it. Seal it (runbook key-custody) and delete it.\${NC}"
+        MISSING_CRITICAL=true
+    fi
 fi
 
 echo "   ==================================================="
@@ -548,36 +576,20 @@ if [ "\$DO_BUILD" = "true" ]; then
         chmod 755 etc/pms
         chmod 755 etc/config
 
-        # 1. Gen Coordinator
-        PMS_ADMIN_TOKEN="\$ADMIN_TOKEN" docker compose -f \$COMPOSE_FILE run --rm --entrypoint /bin/bash pms-engine -c \
-            "/usr/local/bin/tools-cli gen-coordinator \
-            /home/pms/config/pms/coordinator.key \
-            /home/pms/config/pms/coordinator.json \
-            /home/pms/config/config.mainnet.toml --force"
-
-        # 2. Gen Treasury
-        echo -e "\${YELLOW}   Generating Treasury...\${NC}"
-        PMS_ADMIN_TOKEN="\$ADMIN_TOKEN" docker compose -f \$COMPOSE_FILE run --rm --entrypoint /bin/bash pms-engine -c \
-            "/usr/local/bin/tools-cli treasury-generate 1 \
-            /home/pms/config/pms/treasury-keys \
-            /home/pms/config/pms/treasury-wallets.json"
-
-        # 3. Sign Treasury
-        PMS_ADMIN_TOKEN="\$ADMIN_TOKEN" docker compose -f \$COMPOSE_FILE run --rm --entrypoint /bin/bash pms-engine -c \
-            "/usr/local/bin/tools-cli treasury-sign \
-            /home/pms/config/pms/coordinator.key \
-            /home/pms/config/pms/treasury-wallets.json"
-
-        # 4. Copy coordinator.key as node.key
-        echo -e "\${YELLOW}   Setting node identity = coordinator key...\${NC}"
-        cp etc/pms/coordinator.key etc/pms/node.key
-        chmod 600 etc/pms/node.key
-        echo -e "\${GREEN}   node.key = coordinator.key\${NC}"
+        # 1-4. Sealed key, signed treasury list, no plain-text copy
+        #      (0.37.0 B4b — scripts/lib/mainnet-key-init.sh).
+        PMS_ADMIN_TOKEN="\$ADMIN_TOKEN" \\
+        TOOLS_CLI="docker compose -f \$COMPOSE_FILE run --rm -T --entrypoint /usr/local/bin/tools-cli pms-engine" \\
+        HOST_PMS_DIR=etc/pms CTR_PMS_DIR=/home/pms/config/pms \\
+        CTR_CONFIG=/home/pms/config/config.mainnet.toml \\
+        PASSPHRASE_FILE=secrets/coordinator-key-passphrase EXPECTED_UID=1000 \\
+        ALLOW_REPLACE_KEY="\$DO_CLEAN_RESET" \\
+            bash scripts/mainnet-key-init.sh
 
         # 5. Inject fee recipient addresses into config
         echo -e "\${YELLOW}   Injecting fee recipient addresses into config...\${NC}"
         COORD_ADDR=\$(python3 -c "import json; print(json.load(open('etc/pms/coordinator.json'))['address'])" 2>/dev/null || echo "")
-        TREASURY_ADDR=\$(python3 -c "import json; d=json.load(open('etc/pms/treasury-wallets.json')); print(d[0]['address'] if isinstance(d,list) and d else d.get('wallets',[])[0]['address'] if 'wallets' in d else '')" 2>/dev/null || echo "")
+        TREASURY_ADDR=\$(python3 -c "import json; print(json.load(open('etc/pms/treasury-wallets.json'))['wallets'][0])" 2>/dev/null || echo "")
         COORD_PUBKEY=\$(python3 -c "import json; print(json.load(open('etc/pms/coordinator.json'))['public_key'])" 2>/dev/null || echo "")
 
         if [ -n "\$COORD_ADDR" ]; then
@@ -753,35 +765,25 @@ if ask_yes_no "   Download Secure Backup (coordinator keys) locally?" "Y"; then
 
     TMP_DIR=$(mktemp -d)
 
+    # 0.37.0 B4b : rien de clair ne vient du VPS. La clé Coordinator est
+    # rapatriée SCELLÉE ; sa passphrase part dans un fichier séparé, à ranger
+    # ailleurs que l'enveloppe ; les clés de trésorerie n'ont jamais quitté
+    # cette machine (LOCAL_KEYS_DIR).
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/coordinator.json" "$TMP_DIR/coordinator.json" 2>/dev/null || echo "{}" > "$TMP_DIR/coordinator.json"
-    scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/coordinator.key" "$TMP_DIR/coordinator.key" 2>/dev/null || touch "$TMP_DIR/coordinator.key"
+    scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/node.key.enc" "$TMP_DIR/node.key.enc" 2>/dev/null || echo "{}" > "$TMP_DIR/node.key.enc"
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/treasury-wallets.json" "$TMP_DIR/treasury-wallets.json" 2>/dev/null || echo "[]" > "$TMP_DIR/treasury-wallets.json"
-
-    mkdir -p "$TMP_DIR/treasury-keys"
-    scp -q $SSH_OPTS -r "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/treasury-keys/*" "$TMP_DIR/treasury-keys/" 2>/dev/null || true
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/sdk-api-key.json" "$TMP_DIR/sdk-api-key.json" 2>/dev/null || echo "{}" > "$TMP_DIR/sdk-api-key.json"
+    PASSPHRASE_BACKUP="${BACKUP_FILE%.json}.passphrase"
+    (umask 077; scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/secrets/coordinator-key-passphrase" "$PASSPHRASE_BACKUP" 2>/dev/null) || PASSPHRASE_BACKUP=""
 
-    python3 -c "
-import json, os, glob
+    (umask 077; python3 -c "
+import json, os
 
 def read_file(path, default):
     if not os.path.exists(path): return default
     with open(path, 'r') as f:
         content = f.read().strip()
         return content if content else default
-
-coord_json = json.loads(read_file('$TMP_DIR/coordinator.json', '{}'))
-coord_key = read_file('$TMP_DIR/coordinator.key', '')
-treasury = json.loads(read_file('$TMP_DIR/treasury-wallets.json', '[]'))
-
-treasury_keys = []
-for kf in glob.glob('$TMP_DIR/treasury-keys/*.json'):
-    try:
-        with open(kf, 'r') as f:
-            treasury_keys.append(json.load(f))
-    except: pass
-
-sdk_api_key = json.loads(read_file('$TMP_DIR/sdk-api-key.json', '{}'))
 
 data = {
     'deployment': {
@@ -793,20 +795,28 @@ data = {
         'user': '$VPS_USER'
     },
     'coordinator': {
-        'wallet': coord_json,
-        'private_key_hex': coord_key
+        'public': json.loads(read_file('$TMP_DIR/coordinator.json', '{}')),
+        'sealed_key': json.loads(read_file('$TMP_DIR/node.key.enc', '{}')),
+        'passphrase_file': os.path.basename('$PASSPHRASE_BACKUP') or None
     },
-    'treasury_public': treasury,
-    'treasury_keys': treasury_keys,
-    'sdk_api_key': sdk_api_key
+    'treasury_public': json.loads(read_file('$TMP_DIR/treasury-wallets.json', '[]')),
+    'treasury_keys_dir': '$LOCAL_KEYS_DIR' or None,
+    'sdk_api_key': json.loads(read_file('$TMP_DIR/sdk-api-key.json', '{}'))
 }
 print(json.dumps(data, indent=2))
-" > "$BACKUP_FILE"
+" > "$BACKUP_FILE")
 
     rm -rf "$TMP_DIR"
 
-    echo -e "   ${GREEN}Backup saved: $BACKUP_FILE${NC}"
-    echo -e "   ${RED}KEEP THIS FILE SECRET — contains MAINNET private keys!${NC}"
+    echo -e "   ${GREEN}Backup saved: $BACKUP_FILE${NC} (sealed Coordinator key, admin token)"
+    if [ -n "$PASSPHRASE_BACKUP" ]; then
+        echo -e "   ${RED}Passphrase saved SEPARATELY: $PASSPHRASE_BACKUP${NC}"
+        echo -e "   ${RED}Move it to a different medium (password manager / SLIP-39 shares) and delete it here:${NC}"
+        echo -e "   ${RED}envelope + passphrase side by side = the key in clear.${NC}"
+    fi
+    if [ -n "$LOCAL_KEYS_DIR" ]; then
+        echo -e "   ${RED}Treasury PRIVATE keys: $LOCAL_KEYS_DIR/treasury-keys/ (never uploaded) — back them up offline.${NC}"
+    fi
 else
     echo -e "${YELLOW}[6/7] Skipping backup.${NC}"
 fi
@@ -886,15 +896,11 @@ fi
 COORD_JSON=$(ssh -q $SSH_OPTS "$VPS_USER@$VPS_IP" "cat $REMOTE_DIR/etc/pms/coordinator.json 2>/dev/null" || echo "{}")
 
 COORD_ADDRESS=""
-COORD_PRIVKEY=""
 COORD_PUBKEY=""
-COORD_MNEMONIC=""
 
 if [ -n "$COORD_JSON" ] && [ "$COORD_JSON" != "{}" ]; then
     COORD_ADDRESS=$(echo "$COORD_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('address',''))" 2>/dev/null || echo "")
-    COORD_PRIVKEY=$(echo "$COORD_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('private_key',''))" 2>/dev/null || echo "")
     COORD_PUBKEY=$(echo "$COORD_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('public_key',''))" 2>/dev/null || echo "")
-    COORD_MNEMONIC=$(echo "$COORD_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('mnemonic','') or '')" 2>/dev/null || echo "")
 fi
 
 echo ""
@@ -917,15 +923,8 @@ echo ""
 if [ -n "$COORD_ADDRESS" ]; then
     echo -e "   ${BOLD}Coordinator Wallet (MAINNET):${NC}"
     echo -e "   - Address:     ${GREEN}$COORD_ADDRESS${NC}"
-    echo -e "   - Private Key: ${RED}$COORD_PRIVKEY${NC}"
     echo -e "   - Public Key:  $COORD_PUBKEY"
-    if [ -n "$COORD_MNEMONIC" ]; then
-        echo -e "   - Mnemonic:    ${RED}$COORD_MNEMONIC${NC}"
-    else
-        echo -e "   - Mnemonic:    ${YELLOW}(not available — generated from raw key)${NC}"
-    fi
-    echo ""
-    echo -e "   ${RED}KEEP PRIVATE KEY & MNEMONIC SECRET — MAINNET MEANS REAL VALUE!${NC}"
+    echo -e "   - Private key: sealed in etc/pms/node.key.enc (never shown, never in clear)"
     echo ""
 fi
 echo "   Useful commands (on VPS):"

@@ -135,6 +135,7 @@ async fn the_game_service_pays_burned_cubes_through_the_real_engine() -> Result<
         config_file: Some(CONFIG_FILE),
         p2p_allowed_node_keys: None,
         treasury_is_admin: true,
+        ..Default::default()
     })
     .await?;
     let tmp = tempfile::tempdir()?;

@@ -107,15 +107,16 @@ allowed_ips = []
 api_keys_file = "/home/pms/config/pms/api-keys.json"
 
 [secrets]
-# Clé d'identité du noeud (ECDSA secp256k1). Sur mainnet, ce path
-# pointe vers le même fichier physique que la coordinator.key — c'est
-# le node identity ET la coordinator key (single-coordinator design).
-# RECOMMANDATION : à terme, chiffrer cette clé via
-# `node_identity_key_encrypted_path` + PMS_COORDINATOR_KEY_PASSPHRASE
-# pour qu'elle ne soit pas en clair sur le disque. Étape suivante :
-# HSM (YubiHSM 2 / AWS KMS) qui retire complètement la key de la VM.
-node_identity_key_path = "/home/pms/config/pms/node.key"
-admin_wallet_file = "/home/pms/config/pms/coordinator.json"
+# Clé d'identité du nœud = clé Coordinator (single-writer). Sur mainnet SEULE
+# l'enveloppe chiffrée est acceptée (0.37.0 B4b, docs/KEY_CUSTODY.md §7.1) :
+# le moteur refuse de démarrer sans elle, ou si une clé en clair traîne à côté.
+# Générée par scripts/lib/mainnet-key-init.sh (`tools-cli gen-coordinator
+# --sealed`). Passphrase : fichier 0600 monté en lecture seule
+# (docker-compose.mainnet.yml → PMS_COORDINATOR_KEY_PASSPHRASE_FILE), jamais
+# une variable d'environnement.
+node_identity_key_encrypted_path = "/home/pms/config/pms/node.key.enc"
+# Imposé de toute façon en mainnet (clé et passphrase en 0600/0400).
+strict_key_permissions = true
 
 # /healthz thresholds — légèrement plus stricts en mainnet pour catcher
 # les dégradations plus tôt (vrais utilisateurs, pas de simulateur).

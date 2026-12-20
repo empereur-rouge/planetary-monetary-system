@@ -288,6 +288,8 @@ const NON_DEPLOYED_CONFIGS: &[&str] = &[
     "config.closed-loop-sandbox.toml",
     // Écrit (git-ignoré) par la sandbox `edenite_e2e` (0.36.0 B1d).
     "config.edenite-e2e-sandbox.toml",
+    // Écrit (git-ignoré) par l'exercice de restauration `recovery_drill` (0.37.0 B4b).
+    "config.recovery-drill-sandbox.toml",
 ];
 
 /// Garde anti re-desserrage (durcissement anti-DoS v0.30.2) : TOUTE config

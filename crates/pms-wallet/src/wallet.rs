@@ -187,13 +187,23 @@ impl Wallet {
     /// The decrypted 32-byte private key is immediately promoted into a
     /// `Wallet` via the same path as [`Self::load_from_node_key_file`]'s
     /// 64-hex branch, so downstream signing code is unchanged.
-    pub fn load_from_encrypted_file(path: &str, mut passphrase: String) -> Result<Self> {
+    pub fn load_from_encrypted_file(path: &str, passphrase: String) -> Result<Self> {
         let p = Path::new(path);
         let raw = fs::read(p)
             .map_err(|e| anyhow::anyhow!("read encrypted key file {}: {e}", p.display()))?;
         let env: crate::key_encryption::EncryptedKeyFile = serde_json::from_slice(&raw)
             .map_err(|e| anyhow::anyhow!("parse encrypted key envelope: {e}"))?;
-        let priv_bytes = crate::key_encryption::decrypt_key(&env, &mut passphrase)?;
+        Self::from_encrypted_envelope(&env, passphrase)
+    }
+
+    /// Decrypts an already-parsed envelope into a `Wallet` (same construction
+    /// as [`Self::load_from_encrypted_file`], which reads and parses the file
+    /// first). The passphrase is zeroized by the crypto helpers.
+    pub fn from_encrypted_envelope(
+        env: &crate::key_encryption::EncryptedKeyFile,
+        mut passphrase: String,
+    ) -> Result<Self> {
+        let priv_bytes = crate::key_encryption::decrypt_key(env, &mut passphrase)?;
 
         // Reuse the same construction as the 64-hex branch below.
         let priv_b64 = STANDARD.encode(priv_bytes);

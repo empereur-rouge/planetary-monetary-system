@@ -235,14 +235,25 @@ impl AppState {
             .unwrap_or_else(|| self.node_wallet.get_address("8e"))
     }
 
+    /// Clé Coordinator en vigueur ([`effective_coordinator_pk`]). `None` en
+    /// dev sans clé configurée.
+    pub fn coordinator_public_key(&self) -> Option<String> {
+        effective_coordinator_pk(&*self.srv.adapter_arc(), &self.settings)
+    }
+
+    /// `pk` est-elle la clé Coordinator en vigueur ? Comparaison insensible à
+    /// la casse, comme le consensus (`require_coordinator`). En dev, sans clé
+    /// configurée, toute clé l'est.
+    pub fn is_coordinator_key(&self, pk: &str) -> bool {
+        self.coordinator_public_key()
+            .is_none_or(|k| k.eq_ignore_ascii_case(pk))
+    }
+
     /// Ce nœud est-il le Coordinator (le seul qui forge les blocs de fond) ?
-    /// En dev, sans clé coordinateur configurée, tout nœud l'est.
+    /// Compare à la clé **en vigueur** : après une rotation, le nœud qui porte
+    /// la nouvelle clé l'est, l'ancien non.
     pub fn is_coordinator(&self) -> bool {
-        use pms_wallet::SignerBackend;
-        match &self.settings.validation.coordinator_public_key {
-            Some(coord_pk) => self.node_wallet.encoded_public_key() == *coord_pk,
-            None => true,
-        }
+        self.is_coordinator_key(&self.node_wallet.public_key_hex)
     }
 
     /// Pick the next coordinator-side address that should receive a
@@ -341,4 +352,19 @@ pub(super) fn sync_all_dag_size_metrics(st: &AppState) {
                 .set(instance.dag.len() as i64);
         }
     }
+}
+
+/// Clé Coordinator **en vigueur** : celle que le consensus du ledger principal
+/// reconnaît après les rotations (`NetDagAdapter::current_coordinator_pk`),
+/// sinon la clé du TOML (adapters de test sans historique). Seul endroit qui
+/// énonce cette règle : `AppState::coordinator_public_key` et la vérification
+/// de la trésorerie au démarrage (`serve.rs`, avant que l'`AppState` existe)
+/// l'appellent.
+pub fn effective_coordinator_pk(
+    adapter: &dyn pms_interface::NetDagAdapter,
+    settings: &Settings,
+) -> Option<String> {
+    adapter
+        .current_coordinator_pk()
+        .or_else(|| settings.validation.coordinator_public_key.clone())
 }

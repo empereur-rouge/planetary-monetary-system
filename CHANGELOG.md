@@ -27,6 +27,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   un backend PKCS#11 et un exercice de restauration. SLIP-39 et le secondaire
   en lecture sont seulement décrits.
 
+- **feat(key-custody, B4b)**: passphrase de l'enveloppe lue dans un **fichier**
+  — `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` (secret Docker monté en lecture seule,
+  permissions vérifiées, seul le saut de ligne final retiré). La variable
+  directe `PMS_COORDINATOR_KEY_PASSPHRASE` reste acceptée hors mainnet ; les
+  deux à la fois sont refusées (`pms-wallet/src/node_key.rs`).
+- **feat(key-custody, B4b)**: politique de démarrage de la clé du nœud
+  (`pms-server/src/node_identity.rs`, appelée par `bin/main.rs`). Une enveloppe
+  configurée mais absente fait refuser le démarrage (il n'y a plus de repli
+  silencieux sur le `node.key` en clair). En **mainnet** : seule l'enveloppe
+  est acceptée, une clé claire posée à côté fait refuser le démarrage, la
+  passphrase doit venir d'un fichier, et les permissions 0600/0400 sont imposées
+  quel que soit `strict_key_permissions`.
+- **feat(tools-cli, B4b)**: `gen-coordinator --sealed` génère la clé
+  directement dans une enveloppe (jamais écrite en clair, relue avant d'écrire
+  la clé publique) et un `coordinator.json` **public** (adresse, clés publiques,
+  ni clé privée ni mnémonique). `treasury-sign` et `rotate-coordinator-key`
+  acceptent une enveloppe ; `encrypt-coordinator-key` lit la passphrase dans un
+  fichier, exige 12 caractères et vérifie que l'enveloppe rouvre.
+- **feat(deploy, B4b)**: `scripts/lib/mainnet-key-init.sh`, lancé sur le VPS
+  par `deploy-mainnet.sh`. Il crée la passphrase une seule fois (0600,
+  propriétaire uid 1000), scelle la clé, signe la trésorerie avec l'enveloppe
+  et supprime les copies claires héritées (`node.key`, `coordinator.key`,
+  `treasury-keys/`). Il refuse de remplacer une clé en service sans Clean
+  Reset.
+- **test(key-custody, B4b)**: `scripts/test-mainnet-key-init.sh` (vrai chemin).
+  Il rejoue l'init avec le vrai `tools-cli` dans une copie de `/opt/pms`,
+  démarre le **vrai binaire en mode mainnet** sur l'enveloppe (moteur
+  Coordinator, signature de trésorerie vérifiée), puis vérifie trois refus :
+  copie claire, passphrase en variable, passphrase 0644.
+  `crates/pms-server/tests/node_identity_boot.rs` contient 8 cas de la
+  politique sur de vrais fichiers ; `pms-wallet` `node_key` contient 7 tests.
+- **test(recovery, B4b)**: exercice de restauration
+  `crates/pms-server/tests/recovery_drill.rs`. Un checkpoint est pris par la
+  fonction de production et recopié dans un dossier vide ; le test vérifie que
+  `state_root` (calcul de `ReserveSnapshot`), totaux, UTXOs et blocs sont
+  identiques. Un moteur neuf démarre dessus avec la clé rechargée depuis son
+  enveloppe par la vraie politique de démarrage ; il sert les mêmes soldes, se
+  reconnaît Coordinator et persiste un nouveau bloc signé par cette clé. La
+  sandbox gagne `SandboxOptions::{rocks_path, node_key_envelope}`.
+- **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
+  (premier déploiement, migration d'une clé claire, exercice de restauration
+  trimestriel, rotation par ledger) ; fiches `wallet-encryption`,
+  `deployment-operations`, MOC, checklist mainnet de `CLAUDE.md`.
+
+### Changed
+
+- **feat(key-custody, B4b)**: la clé Coordinator **en vigueur** (rotations
+  comprises, `NetDagAdapter::current_coordinator_pk`, `AppState::coordinator_public_key`)
+  remplace la clé statique du TOML pour « ce nœud est-il le Coordinator ? »,
+  pour la vérification de la liste de trésorerie au démarrage (après une
+  rotation, il faut la re-signer avec la nouvelle clé), pour le créateur d'un
+  token et l'émetteur NFT autorisé, et pour `GET /v1/coordinator/info`. Avant,
+  le serveur divergeait du consensus après une rotation.
+  `closed_loop_survives_a_coordinator_key_rotation` le vérifie.
+- **ops(mainnet, B4b)**: `config.mainnet.toml` / `config.prod.template.toml`
+  `[secrets]` : `node_identity_key_encrypted_path` + `strict_key_permissions`,
+  plus de chemin clair. `docker-compose.mainnet.yml` monte
+  `secrets/coordinator-key-passphrase` et pose `PMS_COORDINATOR_KEY_PASSPHRASE_FILE`.
+  `deploy-mainnet.sh` génère les clés de trésorerie sur le poste de l'opérateur
+  (seules les adresses partent sur le VPS). Il rapatrie l'enveloppe scellée,
+  mais pas de clé claire, et la passphrase dans un fichier séparé. Son récapitulatif
+  n'affiche plus la clé privée ni la mnémonique. `upgrade-mainnet.sh` refuse de
+  redémarrer le moteur si l'enveloppe ou la passphrase manque, ou si une clé
+  claire traîne.
+- **config(B4b)**: `[secrets].admin_wallet_file` est ignoré (avertissement au
+  chargement) et retiré des configs livrées ; `node_identity_key_path` devient
+  facultatif.
+- **api**: `API_VERSION` 65 → 66.
+- **simplify(B4b)**: corrections issues de la revue `/simplify`, à quatre
+  angles :
+  - le moteur mainnet refuse aussi un `node.key` / `coordinator.key` laissé à
+    côté de l'enveloppe quand aucun chemin clair n'est configuré (cas de la
+    config livrée) ;
+  - la règle de config a un seul propriétaire,
+    `SecretSettings::config_violation`, partagée par `Settings::validate` et
+    la politique de démarrage ;
+  - une seule fonction `effective_coordinator_pk` énonce « clé tournée, sinon
+    TOML », et les comparaisons de clé sont insensibles à la casse comme au
+    consensus (y compris pour l'émetteur NFT) ;
+  - `admin_balance` sur le Coordinator est l'adresse du nœud, donc suit la clé
+    tournée ;
+  - `seal_wallet_to_file` rouvre l'enveloppe et compare lui-même, ce qui
+    supprime les deux copies dans `tools-cli`, et l'enveloppe n'est plus
+    analysée qu'une fois (`Wallet::from_encrypted_envelope`) ;
+  - `deploy-mainnet.sh` ne génère plus de `node.key` clair « au cas où » : sur
+    un VPS scellé, cela aurait fait échouer chaque redéploiement ;
+  - `mainnet-key-init.sh` ne passe `--force` que pour un Clean Reset ;
+  - `treasury-generate` crée ses fichiers directement en 0600.
+
+### Fixed
+
+- **fix(supply, B4b)**: `GET /v1/supply` → `admin_balance` valait toujours 0. Le
+  handler désérialisait `admin_wallet_file` (clé privée et mnémonique comprises)
+  à **chaque requête** dans un `Wallet` dont les noms de champs ne
+  correspondent pas à `coordinator.json`, et l'échec était silencieux. Le
+  solde vient maintenant de `[admin].wallet_addresses[0]`, et aucune clé n'est
+  plus lue.
+- **fix(tools-cli, B4b)**: `encrypt-coordinator-key` scellait un fichier de 32
+  octets bruts comme clé privée, alors que le moteur lit ce même fichier comme
+  une graine (`from_seed`). L'enveloppe contenait donc une autre clé que celle
+  du nœud. Le fichier est maintenant lu exactement comme le fait le moteur.
+- **fix(deploy, B4b)**: l'injection de `fees.treasury_addresses` par
+  `deploy-mainnet.sh` échouait toujours (elle lisait `wallets[0]['address']`
+  sur une liste de chaînes, et l'erreur était avalée).
+- **docs(trust-model)**: la procédure de rotation recommandait
+  `/admin/consolidate-utxos` pour « vider les shards ». C'est faux : la
+  consolidation fusionne les UTXOs d'une adresse sur elle-même. La procédure
+  est corrigée et renvoie au runbook.
+
 ## [0.36.1] - 2026-12-20 — Le simulateur testnet configure à nouveau son jeu
 
 ### Fixed
