@@ -1,7 +1,8 @@
 pub use pms_types_block::{Block, BlockId, BlockMetadata};
 pub use pms_types_mint::Mint;
 pub use pms_types_payload::{
-    APPROVAL_DOMAIN, AuthorityApproval, AuthorityAuthorization, approval_message, new_request_id,
+    APPROVAL_DOMAIN, ApprovedAct, AuthorityApproval, AuthorityAuthorization, AuthorityRequest,
+    ProposalDecision, approval_message, new_request_id,
     EncryptedPayload, GasSponsorMode, MintClaim, OwnershipTransferData, PayloadEnvelope, PlainPayload,
     ResolvedAssetPolicy, SPONSOR_POOL_PREFIX, SftClass, SponsorLimits, TokenMetadata,
     TransferPolicy, asset_transfer_policy_signing_message, custodial_mint_consumed_key,

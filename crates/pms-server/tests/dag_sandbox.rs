@@ -3100,6 +3100,7 @@ async fn boot_one_engine(
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // Only the coordinator runs the fee distributor — followers don't

@@ -120,10 +120,7 @@ pub async fn admin_freeze(
                 "address": req.address,
             })),
         ),
-        Ok(pms_storage::PutResult::Rejected(reason)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": reason})),
-        ),
+        Ok(pms_storage::PutResult::Rejected(reason)) => tx_helpers::rejected_reply(&state, &wb, reason),
         Ok(_) => (
             StatusCode::CONFLICT,
             Json(json!({"error": "block already exists"})),
@@ -194,10 +191,7 @@ pub async fn admin_unfreeze(
                 "address": req.address,
             })),
         ),
-        Ok(pms_storage::PutResult::Rejected(reason)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": reason})),
-        ),
+        Ok(pms_storage::PutResult::Rejected(reason)) => tx_helpers::rejected_reply(&state, &wb, reason),
         Ok(_) => (
             StatusCode::CONFLICT,
             Json(json!({"error": "block already exists"})),
@@ -338,10 +332,7 @@ pub async fn admin_seize(
                 })),
             )
         }
-        Ok(pms_storage::PutResult::Rejected(reason)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": reason})),
-        ),
+        Ok(pms_storage::PutResult::Rejected(reason)) => tx_helpers::rejected_reply(&state, &wb, reason),
         Ok(_) => (
             StatusCode::CONFLICT,
             Json(json!({"error": "block already exists"})),
@@ -601,10 +592,7 @@ pub async fn admin_reverse(
                 })),
             )
         }
-        Ok(pms_storage::PutResult::Rejected(reason)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": reason})),
-        ),
+        Ok(pms_storage::PutResult::Rejected(reason)) => tx_helpers::rejected_reply(&state, &wb, reason),
         Ok(_) => (
             StatusCode::CONFLICT,
             Json(json!({"error": "block already exists"})),

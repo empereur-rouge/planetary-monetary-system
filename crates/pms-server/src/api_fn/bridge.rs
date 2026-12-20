@@ -10,6 +10,7 @@ use pms_bridge::types::{BridgeDisableRequest, BridgeEnableRequest, BridgeTransfe
 use pms_bridge::{RetryOutcome, TransferOutcome};
 use crate::api_error::ApiError;
 use pms_storage::ConfigStorage;
+use pms_types::PlainPayload;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -235,13 +236,10 @@ pub async fn admin_bridge_transfer(
         Ok(TransferOutcome::MintPending {
             lock_block_id,
             reason,
+            refused,
         }) => {
             credit_burned_fee(&state, &req.from_ledger, fee).await;
-            ApiError::BridgeMintPending {
-                lock_block_id,
-                reason,
-            }
-            .into_response()
+            mint_pending_reply(&state, &lock_block_id, reason, refused)
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -343,33 +341,129 @@ pub async fn admin_bridge_retry(
         Ok(engine) => engine,
         Err(resp) => return resp,
     };
-    let native_allowed = native_mint_enabled(&state);
+    retry_reply(&state, &engine, &req.from_ledger, &req.lock_block_id, None).await
+}
+
+/// Relance le mint du lock `lock_block_id` de `from_ledger`, avec les
+/// approbations de l'autorité froide de la destination s'il y en a (0.37.0
+/// B4e), et la réponse HTTP de la relance. Les gardes du bridge sont passées.
+async fn retry_reply(
+    state: &AppState,
+    engine: &BridgeEngine,
+    from_ledger: &str,
+    lock_block_id: &str,
+    authorization: Option<pms_types::AuthorityAuthorization>,
+) -> axum::response::Response {
+    let native_allowed = native_mint_enabled(state);
     match engine
-        .retry_mint(&req.from_ledger, &req.lock_block_id, native_allowed)
+        .retry_mint(from_ledger, lock_block_id, native_allowed, authorization)
         .await
     {
         Ok(RetryOutcome::Minted(resp)) => (StatusCode::CREATED, Json(json!(resp))).into_response(),
         Ok(RetryOutcome::NativeMintDisabled) => native_mint_disabled(),
         Ok(RetryOutcome::AlreadyMinted) => ApiError::AlreadyExists {
             kind: "bridge mint",
-            id: req.lock_block_id,
+            id: lock_block_id.to_string(),
         }
         .into_response(),
         Ok(RetryOutcome::NotALock) => ApiError::NotFound {
             kind: "bridge lock",
-            id: req.lock_block_id,
+            id: lock_block_id.to_string(),
         }
         .into_response(),
-        Ok(RetryOutcome::MintPending { reason }) => ApiError::BridgeMintPending {
-            lock_block_id: req.lock_block_id,
-            reason,
+        Ok(RetryOutcome::MintPending { reason, refused }) => {
+            mint_pending_reply(state, lock_block_id, reason, refused)
         }
-        .into_response(),
         Err(e) => ApiError::Internal {
             reason: format!("bridge retry: {e:#}"),
         }
         .into_response(),
     }
+}
+
+/// `3076` (mint en attente, à relancer), ou `3078` avec une demande
+/// d'approbation quand la destination a refusé ce mint faute des approbations
+/// de son autorité froide (0.37.0 B4e) : `POST /admin/authority/submit` le
+/// livrera.
+fn mint_pending_reply(
+    state: &AppState,
+    lock_block_id: &str,
+    reason: String,
+    refused: Option<pms_bridge::RefusedMint>,
+) -> axum::response::Response {
+    use pms_core::validations::cold_authority::APPROVAL_REQUIRED;
+    if let Some(mint) = refused.filter(|m| m.reason.starts_with(APPROVAL_REQUIRED)) {
+        let opened = state
+            .ledger_state(&mint.dest_ledger_id)
+            .and_then(|dest| crate::api_fn::authority::open_request(&dest, &mint.payload));
+        match opened {
+            Ok(request_id) => {
+                return ApiError::AuthorityApprovalRequired {
+                    request_id,
+                    reason: format!("{} (BridgeMint of lock {lock_block_id})", mint.reason),
+                }
+                .into_response();
+            }
+            Err(e) => tracing::error!(
+                target = "pms_bridge",
+                lock_block_id,
+                "cold authority: could not open an approval request for the mint: {e:?}"
+            ),
+        }
+    }
+    ApiError::BridgeMintPending {
+        lock_block_id: lock_block_id.to_string(),
+        reason,
+    }
+    .into_response()
+}
+
+/// Livre un `BridgeMint` approuvé (`POST /admin/authority/submit`) : le
+/// sujet doit être exactement le mint que le lock donne aujourd'hui, vers
+/// `dest_ledger`. Mêmes gardes que la relance.
+pub(crate) async fn submit_approved_mint(
+    state: &AppState,
+    dest_ledger: &str,
+    mint: &PlainPayload,
+    authorization: pms_types::AuthorityAuthorization,
+) -> Result<axum::response::Response, ApiError> {
+    let PlainPayload::BridgeMint {
+        source_ledger_id,
+        lock_block_id,
+        ..
+    } = mint
+    else {
+        return Err(ApiError::InvalidField {
+            field: "subject",
+            reason: "not a BridgeMint".into(),
+        });
+    };
+    let engine = match bridge_gates(state, false) {
+        Ok(engine) => engine,
+        Err(resp) => return Ok(resp),
+    };
+    let expected = engine
+        .pending_mint(source_ledger_id, lock_block_id)
+        .await
+        .map_err(|e| ApiError::Internal {
+            reason: format!("bridge lock: {e:#}"),
+        })?;
+    match expected {
+        Some((dest, payload)) if dest == dest_ledger && payload == *mint => {}
+        Some(_) => {
+            return Err(ApiError::InvalidField {
+                field: "subject",
+                reason: format!("not the mint lock {lock_block_id} gives on {dest_ledger}"),
+            });
+        }
+        None => {
+            return Err(ApiError::NotFound {
+                kind: "bridge lock",
+                id: lock_block_id.clone(),
+            });
+        }
+    }
+    Ok(retry_reply(state, &engine, source_ledger_id, lock_block_id, Some(authorization)).await)
 }
 
 /// Gardes communes au transfert et à sa relance : mode restreint, multi-ledger

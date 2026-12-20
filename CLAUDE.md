@@ -153,8 +153,8 @@ docker inspect pms-engine-testnet --format='RestartCount: {{.RestartCount}} | OO
 
 **CRITICAL: Toute nouvelle route admin doit être catégorisée writable OU recovery — pas une troisième option.** L'omettre casse soit le read-only mode (route oubliée du gating → on continue à produire des blocs sous pression) soit la récupération (route recovery gated par erreur → l'opérateur ne peut plus sortir du read-only).
 
-- **`admin_writable`** (gated par `require_writable`) — toute route qui produit un bloc DAG : faucet, mint, burn, transfer, distribute_fees, ledger create / transfer-ownership, bridge transfer, compliance freeze/seize/reverse/unfreeze.
-- **`admin_recovery`** (NON gated) — read-only sur la DB, mutations légères CF-only, ou explicitement nécessaire pour sortir du read-only : compact, reindex, rebuild-tips, purge, consolidate-utxos, config **GET** (le POST forge un bloc gouvernance → `admin_writable` depuis v0.16.0), api-keys CRUD, contracts CRUD/toggle (CF writes, pas de blocs), gas-pool deposit/withdraw, rocksdb-stats, read-only/*.
+- **`admin_writable`** (gated par `require_writable`) — toute route qui produit un bloc DAG : faucet, mint, burn, transfer, distribute_fees, ledger create / transfer-ownership, bridge transfer, compliance freeze/seize/reverse/unfreeze, `POST /admin/authority/submit` (acte approuvé par l'autorité froide, 0.37.0).
+- **`admin_recovery`** (NON gated) — read-only sur la DB, mutations légères CF-only, ou explicitement nécessaire pour sortir du read-only : compact, reindex, rebuild-tips, purge, consolidate-utxos, config **GET** (le POST forge un bloc gouvernance → `admin_writable` depuis v0.16.0), api-keys CRUD, contracts CRUD/toggle (CF writes, pas de blocs), gas-pool deposit/withdraw, rocksdb-stats, read-only/*, `GET /admin/authority/requests[/{id}]` (demandes d'approbation, cache RAM).
 - **Test** : si la route appelle `persist_block` / `forge_and_persist` / `append_block` (direct ou indirect via SDK), elle est writable. Sinon recovery.
 - **Fichier** : `crates/pms-server/src/api/routes.rs` → split `admin_writable` / `admin_recovery`.
 

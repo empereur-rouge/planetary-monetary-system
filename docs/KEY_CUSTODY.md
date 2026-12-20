@@ -6,8 +6,10 @@
 > backend PKCS#11, approbations M-of-N au consensus, exercice de restauration).
 > Implémentation sur `feature/key-custody`, version cible **0.37.0**.
 > Avancement : B4a (cette note), B4b (clé scellée, refus du clair, exercice de
-> restauration), B4c (signataire abstrait, secrets du nœud séparés) et B4d
-> (signataire PKCS#11, testé contre SoftHSM2 dans Docker) faits le 2026-12-20.
+> restauration), B4c (signataire abstrait, secrets du nœud séparés), B4d
+> (signataire PKCS#11, testé contre SoftHSM2 dans Docker) et B4e (autorité
+> froide au consensus, cérémonie d'approbation en HTTP et en CLI) faits le
+> 2026-12-20.
 
 ## 1. Objectif
 
@@ -241,27 +243,56 @@ rejeu entre réseaux, entre ledgers, et avec toute autre signature du système.
    clés de l'ensemble ; chaque signature doit être valide (une signature
    invalide **rejette** le bloc, elle n'est pas ignorée) ; il en faut `>= m`.
 3. `request_id` ne doit pas être déjà consommé ; il est inscrit dans le même
-   batch RocksDB que le bloc (registre `authority_requests`, nouveau CF,
-   schéma 19). Le registre est petit (quelques actes par mois) et sans expiration.
+   batch RocksDB que le bloc (clé `r ‖ request_id` du CF `transfer_limits`,
+   sans nouveau CF ni changement de schéma), et un verrou RAM couvre les blocs
+   en vol. Le registre est petit (quelques actes par mois) et sans expiration.
 4. Pas d'expiration temporelle des approbations : comparer à l'horloge du
    validateur casserait le rejeu. Un paquet d'approbations non utilisé vaut
    **exactement l'acte approuvé** ; on le détruit s'il ne sert plus.
 
 ### 5.4 Flux opérateur
 
-1. `POST /admin/authority/prepare` avec l'acte voulu → le moteur renvoie le
-   `subject` canonique, `request_id`, `not_before_ms = now`, et le `digest`.
-2. Chaque approbateur, hors ligne : `tools-cli authority-approve request.json`
-   **recalcule** le digest depuis le `subject` (il ne signe jamais un hash qu'il
-   ne peut pas relire), affiche l'acte en clair, signe (enveloppe chiffrée ou
-   PKCS#11/YubiHSM) et écrit une approbation.
-3. `POST /admin/authority/submit` avec le `subject`, `request_id`,
-   `not_before_ms` et les approbations → le moteur forge le bloc (pour une
-   proposition : `announced_at_ms = now`), le consensus vérifie.
+1. L'opérateur appelle la route admin habituelle de l'acte (`propose`,
+   `compliance/seize`, `ledgers/{id}/transfer-ownership`, `bridge/transfer`…).
+   Le moteur forge le bloc, le consensus le refuse (`cold authority: approval
+   required`), et la route répond `409 {"code": 3078, "request_id": …}`. La
+   route a déjà fait le travail de préparation (sélection des UTXO d'une
+   saisie, chiffrement d'un transfert de ledger, lock du bridge), donc le
+   sujet approuvé est exactement l'acte refusé.
+2. `GET /admin/authority/requests/{id}` sert le **document** : réseau,
+   ledger, `kind`, `subject`, `request_id`, `not_before_ms` (l'heure de la
+   demande), les ensembles requis et le message.
+3. Chaque approbateur, hors ligne : `tools-cli authority-approve request.json
+   --key <fichier> | --pkcs11 <approbateur.toml>`. L'outil **recalcule** le
+   message depuis le sujet (il refuse un fichier dont le `message` diffère :
+   il ne signe jamais ce qu'il ne peut pas relire), affiche l'acte, demande
+   confirmation, signe, vérifie sa signature et l'**ajoute au fichier**. Le
+   fichier passe d'un approbateur à l'autre.
+4. `POST /admin/authority/submit` avec le fichier complété. Le moteur
+   reconstruit l'acte depuis le sujet et forge le bloc avec les approbations,
+   puis le consensus vérifie. Pour une proposition, l'acte est annoncé à la
+   soumission (`announced_at_ms = max(now, not_before_ms)`). Un `BridgeMint`
+   passe par la relance du bridge, qui relit le lock.
 
-Une seule paire de routes pour tous les actes privilégiés, au lieu d'un champ
-de plus dans chaque route admin. Les routes admin existantes de ces actes
-répondent une erreur explicite tant qu'un ensemble est installé.
+La soumission ne dépend d'aucun état du moteur. Le cache RAM des demandes
+(7 jours, 256 au plus) ne sert que le `GET` : un redémarrage pendant la
+cérémonie ne coûte rien si le fichier est déjà sorti. Les codes sont `3078`
+(approbation requise) et `3079` (approbations refusées : quorum, clé
+étrangère, signature invalide, demande déjà utilisée).
+
+**Rotation de récupération** (§4.4) : la clé chaude est perdue ou volée, donc
+le moteur ne peut pas préparer la demande. `tools-cli rotate-coordinator-key
+--old-pk <clé courante> --new-key <fichier> --recovery --request-out r.json`
+l'écrit hors ligne. Les approbateurs la signent, puis `… --approvals r.json
+--parent <tip> --out bloc.json` forge le bloc **signé par la nouvelle clé**,
+qu'on soumet par `/v1/submit/block`.
+
+**Limite assumée (transfert de ledger)** : le nouveau propriétaire est
+chiffré dans le payload (X25519, destinataires : le nouveau propriétaire et le
+Coordinator). Les approbateurs signent donc ce chiffré sans pouvoir le relire.
+Ils confirment le nouveau propriétaire hors bande et le vérifient après coup
+(`GET /admin/ledgers/{id}`). Un transfert vers une mauvaise clé se défait par
+un autre transfert approuvé.
 
 ## 6. Installer et changer l'ensemble d'approbateurs
 
@@ -397,7 +428,7 @@ partage de Shamir, M-of-N, avec groupes, passphrase et sommes de contrôle.
 | **B4b** | passphrase par fichier, refus du clair en mainnet, fin des copies claires (scripts, `supply.rs`), `is_coordinator` sur clé tournée, exercice de restauration (test + runbook) | logiciel |
 | **B4c** | `BlockSigner`, `NodeSecrets` (export v1 sans changement d'adresse), identité de nœud dans `AppState` | logiciel |
 | **B4d** | `Pkcs11Signer` (`cryptoki`), tests SoftHSM2 | logiciel |
-| **B4e** | `AuthorityAuthorization`, `SetAuthority`, vérification au consensus, registre `authority_requests`, rotation de récupération, routes `prepare`/`submit`, CLI `authority-*` | logiciel, `DAG_VERSION` MINOR, `CURRENT_VER` 19, `API_VERSION` |
+| **B4e** | `AuthorityAuthorization`, `SetAuthority`, vérification au consensus, registre des `request_id` (CF `transfer_limits`), rotation de récupération, routes `GET /admin/authority/requests/{id}` / `POST /admin/authority/submit`, CLI `authority-approve` et `rotate-coordinator-key --request-out/--approvals/--recovery` | logiciel, `DAG_VERSION` 3.35.0, `API_VERSION` 67 (`CURRENT_VER` inchangé) |
 | **B4f** | docs (trust-model, fiches, MOC), CHANGELOG, `/simplify`, revue de sécurité, tests sur le vrai chemin | — |
 
 Chaque phase est un commit qui compile et dont les tests passent.

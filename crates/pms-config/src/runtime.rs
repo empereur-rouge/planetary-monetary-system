@@ -312,9 +312,11 @@ pub struct RuntimeConfig {
     /// Autorité froide du ledger (0.37.0 B4e) : l'ensemble M-of-N dont les
     /// approbations sont exigées au consensus pour les actes privilégiés.
     /// `None` = pas d'autorité froide (la clé Coordinator suffit). Changée par
-    /// `ConfigUpdate::SetAuthority` (palier Constitution).
+    /// `ConfigUpdate::SetAuthority` (palier Constitution). En `Arc` : la
+    /// config est clonée de son cache à chaque bloc, l'ensemble (jusqu'à 16
+    /// clés) ne l'est pas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<crate::AuthoritySet>,
+    pub authority: Option<std::sync::Arc<crate::AuthoritySet>>,
 
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
@@ -638,7 +640,7 @@ impl RuntimeConfig {
                 if let Some(a) = authority {
                     a.validate()?;
                 }
-                new_config.authority = authority.clone();
+                new_config.authority = authority.clone().map(std::sync::Arc::new);
             }
             ConfigUpdate::SetGamePolicy { asset_id, policy } => {
                 if asset_id.trim().is_empty() {

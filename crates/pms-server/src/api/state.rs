@@ -96,6 +96,10 @@ pub struct AppState {
     /// mutex inside is the single serialization point that closes the mint
     /// TOCTOU). See `crate::emission`.
     pub emission_gate: Arc<crate::emission::EmissionGate>,
+    /// Open cold-authority approval requests (0.37.0 B4e), every ledger
+    /// together — served by `GET /admin/authority/requests/{id}`. `Arc` so
+    /// every cloned `AppState` (per-ledger included) shares them.
+    pub authority_requests: Arc<crate::api_fn::authority::AuthorityRequests>,
 }
 
 impl AppState {
@@ -115,6 +119,22 @@ impl AppState {
             .get_runtime_config()
             .unwrap_or_default()
             .restricted_mode
+    }
+
+    /// L'état du ledger `ledger_id` : celui-ci, ou (depuis `main`) un ledger
+    /// custom du gestionnaire ; `404/3040` sinon.
+    pub fn ledger_state(&self, ledger_id: &str) -> Result<AppState, crate::api_error::ApiError> {
+        if ledger_id == self.ledger_id {
+            return Ok(self.clone());
+        }
+        self.ledger_mgr
+            .as_ref()
+            .and_then(|m| m.get(ledger_id))
+            .map(|instance| self.for_ledger(&instance))
+            .ok_or(crate::api_error::ApiError::NotFound {
+                kind: "ledger",
+                id: ledger_id.to_string(),
+            })
     }
 
     /// Copie de cet état ciblant le ledger `instance` : adapter, store, id,

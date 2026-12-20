@@ -129,8 +129,9 @@ d'exploitation.
 
 ## 4. Rotation de la clé Coordinator
 
-Planifiée, ou clé chaude suspectée compromise (B4e ajoutera la rotation par
-l'autorité froide sans l'ancienne clé).
+Planifiée, ou clé chaude suspectée compromise. Une fois l'autorité froide
+installée (§6), toute rotation exige ses approbations ; si l'ancienne clé est
+perdue ou volée, c'est la **rotation de récupération** (§6.4).
 
 1. **Vérifier que le nœud a ses secrets à part** (`etc/pms/node-secrets.enc`,
    `[secrets].node_secrets_encrypted_path` — défaut mainnet depuis 0.37.0 B4c).
@@ -148,7 +149,10 @@ l'autorité froide sans l'ancienne clé).
    tools-cli rotate-coordinator-key --old-key node.key.enc --new-key node.key.new.enc \
      --parent <tip> --grace 0 --network-id pms-mainnet-v1 --out rotate.json
    ```
-   et la soumettre à `POST /v1/submit/block`, **puis sur chaque ledger custom**
+   (avec un ensemble d'approbateurs installé : d'abord `--request-out r.json`
+   au lieu de `--parent/--out`, les approbations (§6.2), puis la même commande
+   avec `--approvals r.json`) et la soumettre à `POST /v1/submit/block`,
+   **puis sur chaque ledger custom**
    via `POST /l/<ledger>/v1/submit/block` : chaque ledger garde son propre
    historique de rotation.
 4. Remplacer `node.key.enc` par la nouvelle enveloppe, **re-signer la liste de
@@ -214,6 +218,98 @@ des secrets ; si le scellement échoue, la clé générée est détruite) : la c
 sont **nouveaux** (aucune dérivation possible sans clé brute). C'est une nouvelle
 clé Coordinator : genèse neuve, ou rotation (§4).
 
+## 6. Autorité froide (0.37.0 B4e)
+
+L'ensemble d'approbateurs `{m, clés}` d'un ledger est la seule autorité qui
+desserre, saisit, inverse, transfère un ledger, tourne la clé, ajoute des
+accepteurs et livre un mint de bridge (`docs/KEY_CUSTODY.md` §4.2). Le frein
+d'urgence (resserrer, geler, couper le mint) reste à la clé chaude.
+
+### 6.1 Préparer les approbateurs
+
+Chaque approbateur a **sa** clé, hors du VPS :
+
+- **YubiHSM / token PKCS#11** (recommandé) : un fichier `approbateur.toml`
+  ```toml
+  [pkcs11]
+  module_path = "/usr/lib/<vendor>/libpkcs11.so"
+  token_label = "<token>"
+  key_label = "approver"
+  ```
+  puis `PMS_PKCS11_PIN_FILE=… tools-cli pkcs11-keygen approbateur.toml approbateur-secrets.enc`.
+  L'outil génère la clé dans le token et affiche sa clé publique
+  (`coordinator_public_key = "04…"`). Le fichier de secrets qu'il écrit ne sert
+  pas à un approbateur : le supprimer. Le CLI doit être construit avec
+  `--features pkcs11`.
+- **Enveloppe scellée** sur un poste hors ligne : `tools-cli gen-coordinator
+  --sealed approbateur.key.enc approbateur.json`. La clé publique est dans
+  `approbateur.json`, la passphrase vient de `PMS_COORDINATOR_KEY_PASSPHRASE_FILE`.
+
+Choisir `m ≤ n − 1` : une clé perdue ne doit pas tout bloquer. Au plus 16 clés.
+
+### 6.2 La cérémonie (tout acte privilégié)
+
+1. L'opérateur appelle la route habituelle (exemple : une saisie) :
+   ```bash
+   curl -sk -X POST https://127.0.0.1:8080/admin/compliance/seize \
+     -H "Authorization: Bearer $(cat etc/pms/admin_token)" -H 'content-type: application/json' \
+     -d '{"address":"8e1…","reason":"décision n° …"}'
+   # → 409 {"code":3078,"request_id":"<id>","message":"cold authority approval required: …"}
+   ```
+2. Il récupère le document : `curl … /admin/authority/requests/<id> > request.json`
+   (lisible 7 jours ; `GET /admin/authority/requests` liste les demandes ouvertes).
+3. Le fichier passe à chaque approbateur, qui lance sur son poste :
+   `tools-cli authority-approve request.json --pkcs11 approbateur.toml`
+   (ou `--key approbateur.key.enc`). L'outil affiche réseau, ledger, acte et
+   contenu, et demande confirmation avant de signer. **Relire l'acte** : c'est
+   la seule protection contre une clé chaude compromise qui préparerait un
+   autre acte. Pour un transfert de ledger, le nouveau propriétaire est
+   chiffré : le confirmer hors bande.
+4. Une fois le quorum atteint : `curl -sk -X POST …/admin/authority/submit -H … -d @request.json`.
+   La réponse `200` donne `block_id`, ou `201` pour un mint de bridge. Un
+   `422 {"code":3079}` donne la raison du consensus : quorum non atteint, clé
+   étrangère, signature invalide, demande déjà utilisée.
+
+Un fichier d'approbations non utilisé vaut **exactement** l'acte approuvé : le
+détruire s'il ne sert plus. Un redémarrage du moteur pendant la cérémonie ne
+perd rien : le fichier se soumet tel quel.
+
+### 6.3 Installer l'ensemble (premier acte du lancement mainnet)
+
+```bash
+curl … /admin/governance/propose -d '{"update":{"SetAuthority":{"authority":{"threshold":2,
+  "approvers":["04…","04…","04…"]}}},"tier":"Constitution","reason":"approbateurs mainnet"}'
+# → 409/3078 : l'installation exige un quorum du NOUVEL ensemble (preuve de possession)
+```
+
+Puis la cérémonie (§6.2) avec les nouveaux approbateurs. La soumission
+répond `"instant": true` (installer resserre), puis l'installation prend
+effet avec `POST /admin/governance/enact/<proposal_id>`. Vérifier
+`GET /admin/config` → `authority`. Recommencer pour chaque ledger custom par
+`/l/<ledger>/admin/governance/propose`. La soumission passe toujours par
+`/admin/authority/submit` : le document nomme son ledger.
+
+Changer ou retirer l'ensemble est un **desserrage** : il faut le quorum de
+l'ensemble courant **et** celui du nouveau, et il garde le timelock
+Constitution (45 jours).
+
+### 6.4 Rotation de récupération (clé chaude perdue ou volée)
+
+Le moteur ne peut plus préparer la demande : elle se fait hors ligne.
+
+```bash
+tools-cli rotate-coordinator-key --old-pk <clé en vigueur> --new-key node.key.new.enc \
+  --recovery --network-id pms-mainnet-v1 --request-out rotation.json
+# approbations : tools-cli authority-approve rotation.json … (quorum)
+tools-cli rotate-coordinator-key --old-pk <clé en vigueur> --new-key node.key.new.enc \
+  --recovery --network-id pms-mainnet-v1 --approvals rotation.json --parent <tip> --out rotate.json
+```
+
+Le bloc est signé par la **nouvelle** clé, avec une grâce nulle : l'ancienne clé
+est révoquée au bloc même. Le soumettre par `POST /v1/submit/block` (et par
+ledger custom avec `--ledger-id` et `/l/<ledger>/v1/submit/block`), puis
+installer la nouvelle enveloppe et re-signer la trésorerie (§4, étapes 4–5).
+
 ## Interactions
 
-[[deployment-operations]] · [[wallet-encryption]] · `docs/KEY_CUSTODY.md`
+[[deployment-operations]] · [[wallet-encryption]] · [[cold-authority]] · `docs/KEY_CUSTODY.md`

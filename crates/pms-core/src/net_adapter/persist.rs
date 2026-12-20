@@ -101,6 +101,41 @@ impl<S> CoreAdapter<S>
 where
     S: pms_storage::EngineStorage,
 {
+    /// 1.w') Autorité froide (0.37.0 B4e) d'un payload privilégié (ou d'un
+    /// `ConfigUpdate` brut) : règles de `validations::cold_authority`, puis
+    /// `request_id` pas encore consommé (verrou RAM des blocs en vol, registre
+    /// permanent). `Ok(Some(id))` : à consommer au commit-point. Config
+    /// illisible = refus (fail-closed).
+    fn check_cold_authority<E: std::fmt::Display>(
+        &self,
+        p: &PlainPayload,
+        runtime_cfg: &Result<pms_config::RuntimeConfig, E>,
+        network_id: &str,
+        recovery_rotation: bool,
+    ) -> Result<Option<String>, String> {
+        use crate::validations::cold_authority::{self as cold, COLD_AUTHORITY};
+        let cfg = runtime_cfg
+            .as_ref()
+            .map_err(|e| format!("{COLD_AUTHORITY}: runtime config unreadable: {e}"))?;
+        let request = cold::verify(p, cfg, network_id, self.ledger_label())?;
+        let Some(id) = request else {
+            if recovery_rotation {
+                return Err(format!(
+                    "{COLD_AUTHORITY}: a rotation signed by its new key needs the authority set's approval"
+                ));
+            }
+            return Ok(None);
+        };
+        if self.authority_requests.lock().contains(&id) {
+            return Err(cold::already_used(&id, None));
+        }
+        match self.store.consumed_authority_request(&id) {
+            Ok(None) => Ok(Some(id)),
+            Ok(Some(block)) => Err(cold::already_used(&id, Some(&block))),
+            Err(e) => Err(format!("{COLD_AUTHORITY}: approval registry unreadable: {e}")),
+        }
+    }
+
     /// Résout les métadonnées « asset custom » d'un `asset_id` : un token
     /// (`token_registry`) OU une classe SFT (`sft_classes`, vue `TokenMetadata`
     /// via [`pms_types::SftClass::to_token_metadata`]). Les deux registres sont
@@ -688,9 +723,12 @@ where
                 // signée par sa NOUVELLE clé. Elle ne passe ce portail que pour
                 // être vérifiée plus bas : quorum de l'autorité froide, fenêtre
                 // de grâce nulle, `old_pk` = clé courante.
+                // Filtres bon marché d'abord : un bloc d'un signataire refusé
+                // n'est décodé que s'il peut être une rotation de taille admise.
                 let recovery = wb
                     .payload_json
                     .as_deref()
+                    .filter(|s| s.len() <= policy.max_payload_bytes && s.contains("CoordinatorKeyRotate"))
                     .and_then(|s| serde_json::from_str::<PayloadEnvelope>(s).ok())
                     .is_some_and(|env| match env {
                         PayloadEnvelope::Plain(p) => crate::validations::cold_authority::is_recovery_rotation(
@@ -801,52 +839,12 @@ where
         // `request_id` est consommé au commit-point.
         let mut authority_request: Option<String> = None;
         if let Some(PayloadEnvelope::Plain(p)) = &payload {
-            let concerned = p.approval_subject().is_some()
-                || matches!(p, PlainPayload::ConfigUpdate(_));
-            if concerned {
-                let cfg = match &runtime_cfg {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return Ok(PutResult::Rejected(format!(
-                            "{}: runtime config unreadable: {e}",
-                            crate::validations::cold_authority::COLD_AUTHORITY
-                        )));
-                    }
-                };
-                match crate::validations::cold_authority::verify(p, cfg, &meta.network_id, self.ledger_label()) {
+            if p.approval_kind().is_some() || matches!(p, PlainPayload::ConfigUpdate(_)) {
+                match self.check_cold_authority(p, &runtime_cfg, &meta.network_id, recovery_rotation) {
                     Ok(r) => authority_request = r,
                     Err(e) => {
                         tracing::warn!("🚫 Cold authority refused block {}: {e}", &wb.id[..16.min(wb.id.len())]);
                         return Ok(PutResult::Rejected(e));
-                    }
-                }
-                if recovery_rotation && authority_request.is_none() {
-                    return Ok(PutResult::Rejected(format!(
-                        "{}: a rotation signed by its new key needs the authority set's approval",
-                        crate::validations::cold_authority::COLD_AUTHORITY
-                    )));
-                }
-                if let Some(id) = &authority_request {
-                    if self.authority_requests.lock().contains(id) {
-                        return Ok(PutResult::Rejected(format!(
-                            "{}: approval already used (request {id})",
-                            crate::validations::cold_authority::COLD_AUTHORITY
-                        )));
-                    }
-                    match self.store.consumed_authority_request(id) {
-                        Ok(None) => {}
-                        Ok(Some(block)) => {
-                            return Ok(PutResult::Rejected(format!(
-                                "{}: approval already used (request {id}, block {block})",
-                                crate::validations::cold_authority::COLD_AUTHORITY
-                            )));
-                        }
-                        Err(e) => {
-                            return Ok(PutResult::Rejected(format!(
-                                "{}: approval registry unreadable: {e}",
-                                crate::validations::cold_authority::COLD_AUTHORITY
-                            )));
-                        }
                     }
                 }
             }
@@ -3955,10 +3953,9 @@ where
         let mut authority_request_write: Option<pms_storage::AuthorityRequestWrite> = None;
         if let Some(id) = authority_request.take() {
             if !self.authority_requests.lock().insert(id.clone()) {
-                return Ok(PutResult::Rejected(format!(
-                    "{}: approval already used (request {id})",
-                    crate::validations::cold_authority::COLD_AUTHORITY
-                )));
+                return Ok(PutResult::Rejected(
+                    crate::validations::cold_authority::already_used(&id, None),
+                ));
             }
             authority_request_write = Some(pms_storage::AuthorityRequestWrite {
                 key: pms_storage::authority_request_key(&id),

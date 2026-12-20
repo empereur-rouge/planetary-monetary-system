@@ -72,7 +72,10 @@ async fn forge_governance_block(
         // proposition non-pending, id inconnu…). La raison est non-sensible et
         // l'appelant est un opérateur authentifié → on la remonte verbatim pour
         // qu'il sache POURQUOI (timelock vs statut vs inconnu).
-        Ok(PutResult::Rejected(r)) => Err(ApiError::GovernanceRejected { reason: r }),
+        // Autorité froide (0.37.0 B4e) : demande en attente d'approbations
+        // (3078, avec son `request_id`) ou refus motivé (3079).
+        Ok(PutResult::Rejected(r)) => Err(crate::api_fn::authority::block_refusal_error(state, &wb, &r)
+            .unwrap_or(ApiError::GovernanceRejected { reason: r })),
         Err(e) => Err(ApiError::StorageError { reason: e }),
     }
 }
@@ -97,51 +100,67 @@ pub async fn do_propose(
     tier: GovernanceTier,
     reason: String,
 ) -> Result<ProposeOutcome, ApiError> {
-    // Palier minimum (table §2) — rejet immédiat si trop bas (évite de forger un
-    // bloc voué au rejet par persist).
-    if let Err(reason) = pms_config::validate_tier(&update, tier) {
-        return Err(ApiError::GovernanceRejected { reason });
-    }
     let announced_at_ms = pms_utils::ts_ms();
-    // Asymétrie tighten/loosen : timelock instantané pour un resserrage, plein
-    // sinon. MÊME fonction que la validation persist (un seul point de vérité).
     let current_cfg = state
         .store
         .get_runtime_config()
         .map_err(|e| ApiError::Internal {
             reason: format!("runtime config: {e}"),
         })?;
-    // Profil de lancement (0.35.0 A2) : sous `closed_loop`, une proposition
-    // qui allumerait un interrupteur interdit n'est même pas annoncée (3073).
-    // Le persist applique la même règle ; ceci évite de forger un bloc voué au rejet.
-    if let Some(feature) = current_cfg.feature_forbidden_by(&update) {
+    check_proposal(&current_cfg, &update, tier)?;
+    propose_at(state, &current_cfg, update, tier, reason, announced_at_ms, None).await
+}
+
+/// Refuses up front what `persist` would refuse anyway, without forging a
+/// block doomed to rejection: a tier below the change's minimum (table §2), or,
+/// under `closed_loop` (0.35.0 A2), a switch the launch profile forbids (3073).
+pub(crate) fn check_proposal(
+    current_cfg: &pms_config::RuntimeConfig,
+    update: &ConfigUpdate,
+    tier: GovernanceTier,
+) -> Result<(), ApiError> {
+    pms_config::validate_tier(update, tier)
+        .map_err(|reason| ApiError::GovernanceRejected { reason })?;
+    if let Some(feature) = current_cfg.feature_forbidden_by(update) {
         return Err(ApiError::FeatureForbidden {
             feature: feature.as_str(),
         });
     }
-    let timelock_ms = pms_config::required_timelock_ms(&update, &current_cfg, tier);
-    let enact_after_ms = announced_at_ms.saturating_add(timelock_ms);
+    Ok(())
+}
 
+/// Forges a `GovernanceProposal` announced at `announced_at_ms`, exactly as
+/// the consensus expects it. Shared by [`do_propose`] and by the submission of
+/// an approved proposal (`authority::admin_submit_authority_request`), which
+/// announces it at submission time — the approvals cover `{update, tier,
+/// reason}`, not the time.
+pub(crate) async fn propose_at(
+    state: &AppState,
+    current_cfg: &pms_config::RuntimeConfig,
+    update: ConfigUpdate,
+    tier: GovernanceTier,
+    reason: String,
+    announced_at_ms: u64,
+    authorization: Option<pms_types::AuthorityAuthorization>,
+) -> Result<ProposeOutcome, ApiError> {
+    // Asymétrie tighten/loosen : timelock instantané pour un resserrage, plein
+    // sinon. MÊME fonction que la validation persist (un seul point de vérité).
+    let timelock_ms = pms_config::required_timelock_ms(&update, current_cfg, tier);
+    let enact_after_ms = announced_at_ms.saturating_add(timelock_ms);
     // proposal_id = SHA-256(update + tier + announced_at) — déterministe.
     let id_input =
         serde_json::to_vec(&(&update, tier.as_str(), announced_at_ms)).unwrap_or_default();
     let proposal_id = hex::encode(Sha256::digest(&id_input));
-
-    let block_id = forge_governance_block(
-        state,
-        PlainPayload::GovernanceProposal {
-            proposal_id: proposal_id.clone(),
-            update,
-            tier,
-            reason,
-            announced_at_ms,
-            enact_after_ms,
-            authorization: None,
-        },
-        "GovernanceProposal",
-    )
-    .await?;
-
+    let payload = PlainPayload::GovernanceProposal {
+        proposal_id: proposal_id.clone(),
+        update,
+        tier,
+        reason,
+        announced_at_ms,
+        enact_after_ms,
+        authorization,
+    };
+    let block_id = forge_governance_block(state, payload, "GovernanceProposal").await?;
     Ok(ProposeOutcome {
         proposal_id,
         block_id,

@@ -196,6 +196,7 @@ async fn build_app_state(
         read_only: Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store_for_return)),
+        authority_requests: Default::default(),
     };
 
     Ok((state, store_for_return, meta, settings))
@@ -310,6 +311,7 @@ pub async fn make_test_ctx() -> anyhow::Result<TestCtx> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // 10) Router
@@ -456,6 +458,7 @@ pub async fn make_test_ctx_with_admin_sharded(
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // 10) Router

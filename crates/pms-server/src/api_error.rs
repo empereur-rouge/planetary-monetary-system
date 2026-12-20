@@ -175,6 +175,14 @@ pub enum ApiError {
     /// paiement, plafond par paiement ou par lot, jour du DAG, politique
     /// absente, gel (0.36.0 B1). Public vague ; `reason` porte la cause.
     GameSettleRejected { reason: String },
+    /// L'acte privilégié attend les approbations de l'autorité froide du
+    /// ledger (0.37.0 B4e) : `request_id` désigne la demande gardée par le
+    /// serveur (`GET /admin/authority/requests/{id}`). Route admin uniquement ;
+    /// l'id n'est pas sensible, il est donc dans le message public.
+    AuthorityApprovalRequired { request_id: String, reason: String },
+    /// Refus de l'autorité froide au consensus (quorum, approbateur inconnu,
+    /// signature, rejeu, antidatage). Route admin : raison remontée telle quelle.
+    AuthorityRejected { reason: String },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -280,6 +288,8 @@ impl ApiError {
             ApiError::FaucetUnavailable { .. } => 3075,
             ApiError::BridgeMintPending { .. } => 3076,
             ApiError::GameSettleRejected { .. } => 3077,
+            ApiError::AuthorityApprovalRequired { .. } => 3078,
+            ApiError::AuthorityRejected { .. } => 3079,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -352,6 +362,9 @@ impl ApiError {
                 StatusCode::TOO_MANY_REQUESTS
             }
             ApiError::GameSettleRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            // L'acte attend une action humaine (approbations), pas une erreur client.
+            ApiError::AuthorityApprovalRequired { .. } => StatusCode::CONFLICT,
+            ApiError::AuthorityRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             // Réessayable : le lock est fait, seul le mint reste à livrer.
             ApiError::BridgeMintPending { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::StorageError { .. }
@@ -436,6 +449,11 @@ impl ApiError {
                 "the faucet is not available on mainnet or under closed_loop".into()
             }
             ApiError::GameSettleRejected { .. } => "Game settlement refused".into(),
+            ApiError::AuthorityApprovalRequired { request_id, .. } => format!(
+                "cold authority approval required: request {request_id} \
+                 (GET /admin/authority/requests/{request_id})"
+            ),
+            ApiError::AuthorityRejected { reason } => reason.clone(),
             ApiError::BridgeMintPending { lock_block_id, .. } => format!(
                 "bridge lock {lock_block_id} is recorded but its mint is pending; \
                  retry with POST /admin/bridge/retry"
@@ -529,6 +547,8 @@ impl ApiError {
                 reason,
             } => format!("bridge mint for lock {lock_block_id} failed: {reason}"),
             ApiError::GameSettleRejected { reason } => reason.clone(),
+            ApiError::AuthorityApprovalRequired { reason, .. } => reason.clone(),
+            ApiError::AuthorityRejected { reason } => reason.clone(),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -577,6 +597,10 @@ impl ApiError {
             ApiError::InsufficientScope { required, granted } => json!({
                 "scope_required": required,
                 "your_scopes": granted,
+            }),
+            // The id the operator fetches and the approvers sign (0.37.0 B4e).
+            ApiError::AuthorityApprovalRequired { request_id, .. } => json!({
+                "request_id": request_id,
             }),
             _ => json!({}),
         }
@@ -792,6 +816,12 @@ mod tests {
             }
             .code(),
             ApiError::GameSettleRejected { reason: "x".into() }.code(),
+            ApiError::AuthorityApprovalRequired {
+                request_id: "x".into(),
+                reason: "y".into(),
+            }
+            .code(),
+            ApiError::AuthorityRejected { reason: "x".into() }.code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),

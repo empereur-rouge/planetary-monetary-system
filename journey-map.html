@@ -1249,6 +1249,101 @@
       ]
     },
     {
+      "id": "approve-a-privileged-act",
+      "title": "Approve a privileged act with the cold authority",
+      "actor": "operator",
+      "category": "launch",
+      "scenario": "Once an approver set is installed on a ledger, the operator needs m approvers (each with a YubiHSM or an offline sealed key) to sign a seize, a loosening proposal, a ledger transfer, a key rotation, an acceptor addition or a bridge mint.",
+      "goal": "The act is persisted with a valid quorum; nothing privileged happens without the approvers reading it first.",
+      "stages": [
+        {
+          "title": "Request",
+          "moments": [
+            {
+              "id": "authority-request-opened",
+              "title": "Calls the usual admin route and gets a request",
+              "doing": "POST /admin/compliance/seize (or governance/propose, ledgers/{id}/transfer-ownership, acceptors, bridge/transfer); the route answers 409 {code: 3078, request_id}. GET /admin/authority/requests/{id} > request.json.",
+              "thinking": "[Assumption] Did it fail, or is it waiting for someone?",
+              "feeling": 3,
+              "pain": "[Assumption] A bridge transfer answers 3078 after its lock is recorded: the funds are locked until the mint is approved, and the public message does not say so.",
+              "opportunity": "[Assumption] Add the lock id to the 3078 body of a bridge transfer.",
+              "evidence": "",
+              "frontstage": "409 {code: 3078, request_id, message: 'cold authority approval required: request <id> (GET /admin/authority/requests/<id>)'}; GET returns network_id, ledger_id, kind, subject, not_before_ms, required, message.",
+              "backstage": "persist_block refuses 'cold authority: approval required'; the admin forging path maps the refusal with authority::block_refusal_error, which opens an AuthorityRequest (RAM LRU, 7 days, 256 max) and returns ApiError::AuthorityApprovalRequired (3078); the bridge does the same from the RefusedMint its engine returns.",
+              "support": "crates/pms-server/src/api_fn/authority.rs; pms-core validations/cold_authority.rs; crates/pms-server/tests/cold_authority_e2e.rs."
+            }
+          ]
+        },
+        {
+          "title": "Approve",
+          "moments": [
+            {
+              "id": "authority-approve-offline",
+              "title": "Each approver signs offline",
+              "doing": "tools-cli authority-approve request.json --pkcs11 approver.toml (or --key approver.key.enc); reads the act, confirms, the approval is added to the file; the file goes to the next approver.",
+              "thinking": "[Assumption] Am I signing what I think I am signing?",
+              "feeling": 3,
+              "pain": "[Assumption] A ledger transfer's new owner is encrypted in the subject: approvers cannot read it and must confirm it out of band. The file travels by hand (USB, mail) between approvers.",
+              "opportunity": "[Assumption] Show the new owner in the request with a proof the approvers can check.",
+              "evidence": "",
+              "frontstage": "The CLI prints network, ledger, act, quorum and the full subject; refuses a file whose message differs from the subject's, a key that is not an approver, and a run without a terminal or --yes.",
+              "backstage": "AuthorityRequest::message recomputed from the subject; BlockSigner (SoftwareSigner or Pkcs11Signer) signs; verify_detached_signature before writing.",
+              "support": "crates/tools-cli/src/authority.rs; crates/tools-cli/tests/authority_cli.rs; scripts/test-pkcs11.sh (approval signed in a SoftHSM2 token)."
+            }
+          ]
+        },
+        {
+          "title": "Submit",
+          "moments": [
+            {
+              "id": "authority-submit",
+              "title": "Submits the completed file",
+              "doing": "curl -X POST /admin/authority/submit -d @request.json.",
+              "thinking": "[Assumption] Is the quorum reached?",
+              "feeling": 4,
+              "pain": "[Assumption] A missing approval surfaces only at submission (3079 'quorum not reached (1/2)').",
+              "opportunity": "[Assumption] authority-approve already prints the count; it could also print 'quorum reached' against the required sets.",
+              "evidence": "",
+              "frontstage": "200 {block_id, kind, request_id} (a proposal also returns proposal_id, announced_at_ms, enact_after_ms, instant; a bridge mint answers 201); 422 {code: 3079} with the consensus reason (quorum, foreign key, invalid signature, already used).",
+              "backstage": "AuthorityRequest::act rebuilds the payload and checks the round trip; governance::propose_at announces at max(now, not_before); market::forge_persist_plain (a ledger transfer is then applied by ledger::apply_ownership_transfer, owner pair decrypted from the approved block) or bridge::submit_approved_mint; request_id consumed at the commit point.",
+              "support": "crates/pms-server/tests/cold_authority_e2e.rs (seize 1/3 → 3079, 2/3 → persisted, replay → 3079, tampered → 3079)."
+            },
+            {
+              "id": "authority-install",
+              "title": "Installs the approver set (first mainnet act)",
+              "doing": "POST /admin/governance/propose {SetAuthority{threshold, approvers}, tier Constitution} → 3078; the NEW approvers run the ceremony; submit (instant) then enact.",
+              "thinking": "[Assumption] What if I mistype a key?",
+              "feeling": 3,
+              "pain": "[Assumption] Every custom ledger needs its own installation (/l/<ledger>/admin/governance/propose).",
+              "opportunity": "[Assumption] One command that installs the same set on every ledger.",
+              "evidence": "",
+              "frontstage": "GET /admin/config → authority {threshold, approvers}.",
+              "backstage": "The install needs a quorum of the new set (proof of possession), so a typo cannot lock the ledger; changing or removing it later loosens (45 days, current + new quorum).",
+              "support": "runbook key-custody §6.3; cold_authority_e2e (install on main and on a custom ledger)."
+            }
+          ]
+        },
+        {
+          "title": "Recover",
+          "moments": [
+            {
+              "id": "authority-recovery-rotation",
+              "title": "Replaces a lost or stolen hot key",
+              "doing": "tools-cli rotate-coordinator-key --old-pk <current> --new-key node.key.new.enc --recovery --request-out rotation.json; approvers sign; same command with --approvals rotation.json --parent <tip> --out rotate.json; POST /v1/submit/block.",
+              "thinking": "[Assumption] Can I take the ledger back without the old key?",
+              "feeling": 2,
+              "pain": "[Assumption] The rotation must be submitted on every custom ledger separately, and the treasury list re-signed.",
+              "opportunity": "[Assumption] A guided recovery command covering all ledgers.",
+              "evidence": "",
+              "frontstage": "The block is signed by the new key, grace 0; the old key is revoked at that block.",
+              "backstage": "single_writer gate admits a CoordinatorKeyRotate signed by its new_pk only with a valid quorum and grace 0 (cold_authority::is_recovery_rotation).",
+              "support": "crates/tools-cli/tests/authority_cli.rs (recovery rotation accepted by cold_authority::verify); pms-core/tests/cold_authority_consensus.rs; runbook key-custody §6.4."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "change-a-rule-through-governance",
       "title": "Change a rule through governance",
       "actor": "operator",

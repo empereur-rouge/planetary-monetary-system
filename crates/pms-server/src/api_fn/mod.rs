@@ -1,5 +1,6 @@
 pub mod acceptors;
 pub mod activity;
+pub mod authority;
 pub mod blocks;
 pub mod bridge;
 pub mod compliance;

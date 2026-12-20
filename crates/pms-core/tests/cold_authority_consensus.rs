@@ -108,7 +108,7 @@ async fn install(e: &mut ConsensusEngine, set: &AuthoritySet, pop: &[&Wallet]) {
         .unwrap();
     assert!(matches!(r, PutResult::Inserted), "install enact: {r:?}");
     assert_eq!(
-        e.store.get_runtime_config().unwrap().authority.as_ref(),
+        e.store.get_runtime_config().unwrap().authority.as_deref(),
         Some(set)
     );
 }
@@ -249,10 +249,6 @@ async fn a_seizure_needs_the_quorum_and_an_approval_works_once() -> anyhow::Resu
         rejected_for(&replay, "cold authority: approval already used"),
         "{replay:?}"
     );
-    println!(
-        "registry: {request_id} → {:?}",
-        e.store.consumed_authority_request(&request_id)?
-    );
     // The registry write rides in the block batch (background persist).
     for _ in 0..100 {
         if e.store.consumed_authority_request(&request_id)?.is_some() {
@@ -260,6 +256,10 @@ async fn a_seizure_needs_the_quorum_and_an_approval_works_once() -> anyhow::Resu
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    println!(
+        "registry: {request_id} → {:?} (seize block {block})",
+        e.store.consumed_authority_request(&request_id)?
+    );
     assert_eq!(
         e.store.consumed_authority_request(&request_id)?,
         Some(block)

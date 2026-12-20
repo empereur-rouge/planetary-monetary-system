@@ -789,6 +789,12 @@ pub struct OwnershipTransferData {
     pub new_owner_pubkey: Option<String>,
     /// Raison du transfert (audit trail).
     pub reason: String,
+    /// Clé X25519 du nouveau propriétaire (0.37.0 B4e), absente des blocs
+    /// antérieurs : le transfert approuvé par l'autorité froide est appliqué
+    /// depuis le bloc lui-même (`/admin/authority/submit`), qui doit donc porter
+    /// la paire complète.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_owner_x25519_pubkey: Option<String>,
 }
 
 impl PayloadEnvelope {
@@ -850,21 +856,11 @@ impl PlainPayload {
         }
     }
 
-    /// `(kind, subject)` the approvers sign for a privileged payload
-    /// ([`crate::approval_message`]), `None` for any other payload. The
-    /// subject is the payload without its authorization, except for a
-    /// governance proposal: its decision (`update`, `tier`, `reason`).
-    pub fn approval_subject(&self) -> Option<(&'static str, serde_json::Value)> {
-        let kind = match self {
-            PlainPayload::GovernanceProposal {
-                update,
-                tier,
-                reason,
-                ..
-            } => {
-                let subject = serde_json::json!({ "update": update, "tier": tier, "reason": reason });
-                return Some(("GovernanceProposal", subject));
-            }
+    /// The kind of a privileged payload — the ones that may carry approvals
+    /// (B4e) — or `None`. A pure `match`: cheap enough for every block.
+    pub fn approval_kind(&self) -> Option<&'static str> {
+        Some(match self {
+            PlainPayload::GovernanceProposal { .. } => "GovernanceProposal",
             PlainPayload::AcceptorUpdate { .. } => "AcceptorUpdate",
             PlainPayload::BridgeMint { .. } => "BridgeMint",
             PlainPayload::Seize { .. } => "Seize",
@@ -872,12 +868,36 @@ impl PlainPayload {
             PlainPayload::LedgerOwnershipTransfer { .. } => "LedgerOwnershipTransfer",
             PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
             _ => return None,
-        };
-        let mut bare = self.clone();
-        if let Some(slot) = bare.authorization_slot() {
-            *slot = None;
+        })
+    }
+
+    /// `(kind, subject)` the approvers sign for a privileged payload
+    /// ([`crate::approval_message`]), `None` for any other payload. The
+    /// subject is the payload without its authorization, except for a
+    /// governance proposal: its decision ([`crate::ProposalDecision`]).
+    pub fn approval_subject(&self) -> Option<(&'static str, serde_json::Value)> {
+        let kind = self.approval_kind()?;
+        if let PlainPayload::GovernanceProposal {
+            update,
+            tier,
+            reason,
+            ..
+        } = self
+        {
+            let decision = crate::ProposalDecision {
+                update: update.clone(),
+                tier: *tier,
+                reason: reason.clone(),
+            };
+            return Some((kind, serde_json::to_value(decision).ok()?));
         }
-        Some((kind, serde_json::to_value(&bare).ok()?))
+        // Externally tagged: `{kind: {...}}`; `authorization` is the only field
+        // left out (absent when `None`, the same JSON as a bare payload).
+        let mut subject = serde_json::to_value(self).ok()?;
+        if let Some(fields) = subject.get_mut(kind).and_then(|v| v.as_object_mut()) {
+            fields.remove("authorization");
+        }
+        Some((kind, subject))
     }
 
     /// Classe chaque charge utile selon [`ValueReach`]. Le `match` est

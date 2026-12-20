@@ -283,6 +283,7 @@ async fn local_bench() -> Result<()> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // ── 8. Build router and bind to random port ──────────────────────────

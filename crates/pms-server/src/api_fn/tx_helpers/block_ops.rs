@@ -135,6 +135,23 @@ pub async fn persist_and_broadcast(state: &AppState, wb: &WireBlock) -> Result<P
     Ok(res)
 }
 
+/// `422 {"error": reason}` for the consensus refusal of `wb` — except a
+/// cold-authority one (0.37.0 B4e), answered with its stable code: `3078` with
+/// a freshly opened approval request, or `3079`.
+pub fn rejected_reply(
+    state: &AppState,
+    wb: &WireBlock,
+    reason: String,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    match crate::api_fn::authority::block_refusal_error(state, wb, &reason) {
+        Some(e) => e.into_json_reply(),
+        None => (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(serde_json::json!({ "error": reason })),
+        ),
+    }
+}
+
 /// Persist a block atomically with an externally-provided `UtxoDelta`, then
 /// run the same metrics / broadcast bookkeeping as [`persist_and_broadcast`].
 ///

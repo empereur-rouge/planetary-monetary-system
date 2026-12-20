@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-serde = { version = "1.0.226", features = ["derive"] }
+serde = { version = "1.0.226", features = ["derive", "rc"] }
 serde_json = "1.0"
 anyhow = "1.0.100"
 config = "0.15.16"

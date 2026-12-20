@@ -249,7 +249,7 @@ fn test_settings(db_path: &str, coordinator_pk: &str) -> pms_config::Settings {
 fn minted(o: pms_bridge::TransferOutcome) -> Result<pms_bridge::BridgeTransferResponse> {
     match o {
         pms_bridge::TransferOutcome::Minted(r) => Ok(r),
-        pms_bridge::TransferOutcome::MintPending { lock_block_id, reason } => {
+        pms_bridge::TransferOutcome::MintPending { lock_block_id, reason, .. } => {
             anyhow::bail!("mint pending for lock {lock_block_id}: {reason}")
         }
     }

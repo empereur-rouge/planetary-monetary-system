@@ -12,7 +12,10 @@
 #      existing key, generation in the token, signature verified by k256 and
 #      by the wallet verifier, low-S) and of pms-server (boot policy with a
 #      token signer + node secrets; block signed through the token accepted by
-#      the consensus verifier).
+#      the consensus verifier);
+#   3. drives the real tools-cli: pkcs11-keygen / pkcs11-import, and a
+#      cold-authority approval signed in the token (authority-approve
+#      --pkcs11, 0.37.0 B4e).
 #
 # Usage : bash scripts/test-pkcs11.sh            (needs a running Docker)
 #   PKCS11_TEST_FILTER=<name>  run only matching tests
@@ -61,5 +64,18 @@ docker run --rm \
         grep -q "already holds objects labelled" /tmp/dup \
             || { echo "FAIL: second import refused for the wrong reason:"; cat /tmp/dup; exit 1; }
         echo "  second import under the same label refused"
+        echo "== tools-cli authority-approve --pkcs11 (approver key in the token) =="
+        p11cfg approver
+        APPROVER_PK=$($CLI pkcs11-keygen /softhsm/approver.toml /softhsm/approver-secrets.enc \
+            | sed -n "s/.*coordinator_public_key *= *\"\(04[0-9a-f]*\)\".*/\1/p")
+        test -n "$APPROVER_PK"
+        # An approver file uses [pkcs11] (no engine config on an approver laptop).
+        printf "[pkcs11]\nmodule_path = \"%s\"\ntoken_label = \"pms-test\"\nkey_label = \"approver\"\n" "$PMS_PKCS11_MODULE" > /softhsm/approver-laptop.toml
+        $CLI rotate-coordinator-key --old-pk "04$(printf "a%.0s" $(seq 128))" --new-key /softhsm/node.key.enc \
+            --recovery --network-id pms-test-v1 --request-out /softhsm/rotation.json 2>/dev/null
+        $CLI authority-approve /softhsm/rotation.json --pkcs11 /softhsm/approver-laptop.toml --yes
+        grep -q "\"pubkey_hex\": \"$APPROVER_PK\"" /softhsm/rotation.json \
+            || { echo "FAIL: the token approval is not in the request"; cat /softhsm/rotation.json; exit 1; }
+        echo "  approval signed in the token and verified by the CLI (${APPROVER_PK:0:16}…)"
         echo "PKCS11 TESTS PASSED"
     '

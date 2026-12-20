@@ -232,6 +232,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sont refusés ; ensuite l'ancienne clé est révoquée et la nouvelle écrit).
   `ConsensusEngine::{with_single_writer, persist_signed_by}` ajoutés au
   testkit.
+- **feat(api, B4e)**: **cérémonie d'approbation** de l'autorité froide
+  (`pms-server/src/api_fn/authority.rs`, `API_VERSION` 67).
+  - Un acte privilégié forgé sans approbation alors qu'un ensemble est
+    installé répond `409 {"code": 3078, "request_id": …}`. Cela vaut pour
+    propose (desserrage ou installation), seize, reverse, transfert d'un
+    ledger, ajout d'accepteurs et mint du bridge (transfert ou relance).
+    Les chemins admin qui forgent (`authority::block_refusal_error`, appelé
+    là où chaque route traduit le refus du consensus) ouvrent la demande sur
+    le refus `cold authority: approval required` et renvoient l'erreur typée.
+    Le bridge fait de même à partir du `RefusedMint` que lui rend l'engine.
+    Aucun coût sur le chemin chaud : seul un bloc déjà refusé est relu. Les
+    routes publiques (`/v1/submit/block`…) gardent leurs codes.
+  - `GET /admin/authority/requests[/{id}]` sert le document à approuver :
+    réseau, ledger, acte, sujet, ensembles requis et message. Il est gardé en
+    RAM 7 jours, au plus 256 demandes, en recovery.
+  - `POST /admin/authority/submit` (writable) prend le document complété. Il
+    reconstruit l'acte depuis le sujet, vérifie l'aller-retour (le payload
+    reconstruit redonne le même sujet), puis forge. Une proposition est
+    annoncée à la soumission (`announced_at_ms = max(now, not_before_ms)`), un
+    `BridgeMint` passe par la relance du bridge, qui relit le lock. Un
+    transfert de ledger est persisté **puis appliqué**
+    (`ledger::apply_ownership_transfer`, partagé avec la route), avec la paire
+    de clés du nouveau propriétaire lue dans le bloc approuvé, que le
+    Coordinator déchiffre. `OwnershipTransferData` porte pour cela
+    `new_owner_x25519_pubkey`, un champ optionnel, chiffré, absent des blocs
+    antérieurs. La soumission est **autonome** : un redémarrage du moteur
+    entre la demande et la soumission ne perd rien.
+  - Des approbations refusées répondent `422/3079` avec la raison du
+    consensus : quorum, clé étrangère, signature invalide, demande déjà
+    utilisée.
+  - Partagés par le moteur et la CLI, dans `pms-types` :
+    `AuthorityRequest`, `ApprovedAct`, `ProposalDecision`.
+- **feat(cli, B4e)**: `tools-cli authority-approve <request.json> (--key
+  <fichier> | --pkcs11 <approbateur.toml>) [--yes]`.
+  - L'outil recalcule le message depuis le sujet et refuse un fichier dont le
+    `message` diffère. Il affiche l'acte et demande confirmation ; sans
+    terminal, il exige `--yes`.
+  - Il refuse une clé qui n'est pas approbatrice, signe avec une clé claire,
+    une enveloppe scellée ou un token PKCS#11 (YubiHSM : section `[pkcs11]`
+    ou `[secrets.pkcs11]`), vérifie sa propre signature et l'ajoute au
+    fichier (une approbation par clé).
+  - `rotate-coordinator-key` gagne `--request-out` (écrit la demande d'une
+    rotation), `--approvals` (y joint les approbations, refusées si elles
+    portent sur une autre rotation), `--recovery` (signée par la **nouvelle**
+    clé, grâce 0, `--old-pk` suffit) et `--ledger-id`.
+- **feat(bridge, B4e)**: `BridgeEngine::retry_mint` accepte les approbations
+  de la destination ; `MintPending` porte le `RefusedMint` quand le consensus
+  de la destination a refusé le mint (aucune relecture du lock pour ouvrir la
+  demande) ; `BridgeEngine::pending_mint` renvoie le mint (sujet à approuver)
+  d'un lock.
+- **perf(B4e, simplify)**:
+  - `RuntimeConfig.authority` est en `Arc` : la config est clonée de son
+    cache à chaque bloc, l'ensemble (jusqu'à 16 clés) ne l'est plus.
+  - `PlainPayload::approval_kind`, un simple `match`, sert de liste unique
+    des payloads privilégiés. Le consensus ne sérialise plus le payload pour
+    savoir s'il est concerné, et le sujet est construit sans cloner le
+    payload.
+  - Le portail single-writer ne décode le payload d'un signataire refusé que
+    s'il peut être une rotation de taille admise.
+  - `check_cold_authority` regroupe la règle dans `persist.rs` ;
+    `governance::propose_at` est partagé par propose et la soumission.
+- **test(B4e)**:
+  - `pms-server/tests/cold_authority_e2e.rs` est la cérémonie complète en
+    HTTP sur la sandbox :
+    - installation (preuve de possession, 2/3) puis enact ;
+    - saisie : 1/3 → 3079 quorum ; 2/3 → victime vidée ; même document →
+      « already used » ; sujet modifié après signature → signature invalide ;
+    - retrait de l'ensemble : approuvé, timelock de 45 jours conservé ;
+    - ensemble installé sur un ledger custom par `/l/vault/...`, puis mint du
+      bridge vers ce ledger : 3078, approuvé, livré (201), relivraison → 3050.
+  - `tools-cli/tests/authority_cli.rs` lance le vrai binaire : approbations
+    vérifiées, refus (intrus, `message` falsifié, pas de terminal), rotation
+    de récupération signée par la nouvelle clé et acceptée par la règle du
+    consensus.
+  - `scripts/test-pkcs11.sh` : une approbation signée **dans le token
+    SoftHSM2** (`authority-approve --pkcs11`).
 - **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
   (premier déploiement, migration d'une clé claire, exercice de restauration
   trimestriel, rotation par ledger) ; fiches `wallet-encryption`,

@@ -33,7 +33,7 @@ pub use coin_selection::{select_utxos, select_utxos_multi};
 
 pub use block_ops::{
     apply_utxo_delta, forge_and_sign_block, get_block_parents, persist_and_broadcast,
-    persist_and_broadcast_with_delta, replicate_unlocks,
+    persist_and_broadcast_with_delta, rejected_reply, replicate_unlocks,
 };
 
 pub use fee_accumulation::{accumulate_tx_fee, create_reward_block};

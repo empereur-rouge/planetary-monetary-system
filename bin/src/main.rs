@@ -380,6 +380,7 @@ async fn main() -> Result<()> {
             // main store. `store` is cloned (not moved) above, so borrowing
             // it here is fine.
             emission_gate: std::sync::Arc::new(pms_server::emission::EmissionGate::load(&store)),
+            authority_requests: Default::default(),
         };
 
         eprintln!("🔧 Launching Internal API at {}", addr);

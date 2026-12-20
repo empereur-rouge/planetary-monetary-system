@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use pms_ledger::{LedgerInstance, LedgerManager};
 use pms_storage::PutResult;
-use pms_types_payload::{PayloadEnvelope, PlainPayload};
+use pms_types_payload::{AuthorityAuthorization, PayloadEnvelope, PlainPayload};
 use pms_types_transaction::{SpendCondition, TxInput, TxOutput};
 use pms_utils::{check_pow_leading_zero_bits, compute_block_id};
 use pms_wallet::utils::signing_wire::canonical_wireblock_message;
@@ -298,7 +298,10 @@ impl BridgeEngine {
         // L'anti-rejeu AUTORITATIF est au persist du BridgeMint (claim
         // atomique RAM + CF `bridge_consumed` de la destination), comme la
         // réconciliation montant/asset/destinataire avec le lock.
-        match self.mint_for_lock(&req.from_ledger, &lock_block_id, &locked, &dest).await {
+        match self
+            .mint_for_lock(&req.from_ledger, &lock_block_id, &locked, &dest, None)
+            .await
+        {
             Ok(mint_block_id) => Ok(TransferOutcome::Minted(locked.response(
                 &req.from_ledger,
                 lock_block_id,
@@ -306,14 +309,16 @@ impl BridgeEngine {
                 fee,
             ))),
             Err(e) => {
+                let reason = e.describe();
                 tracing::error!(
                     target = "pms_bridge",
                     lock_block_id = %lock_block_id,
-                    "BridgeMint failed after the lock was persisted (funds locked, mint pending): {e:#}"
+                    "BridgeMint failed after the lock was persisted (funds locked, mint pending): {reason}"
                 );
                 Ok(TransferOutcome::MintPending {
                     lock_block_id,
-                    reason: format!("{e:#}"),
+                    reason,
+                    refused: e.into_refused(),
                 })
             }
         }
@@ -328,11 +333,15 @@ impl BridgeEngine {
     ///
     /// `native_mint_allowed` : le kill-switch d'émission de la gouvernance ; un
     /// lock de PMS natif n'est pas livré quand il est coupé.
+    ///
+    /// `authorization` : les approbations de l'autorité froide du ledger de
+    /// destination (0.37.0 B4e), exigées dès qu'un ensemble y est installé.
     pub async fn retry_mint(
         &self,
         from_ledger: &str,
         lock_block_id: &str,
         native_mint_allowed: bool,
+        authorization: Option<AuthorityAuthorization>,
     ) -> Result<RetryOutcome> {
         let Some(lock) = self.read_lock(from_ledger, lock_block_id).await? else {
             return Ok(RetryOutcome::NotALock);
@@ -353,7 +362,10 @@ impl BridgeEngine {
         {
             return Ok(RetryOutcome::AlreadyMinted);
         }
-        Ok(match self.mint_for_lock(from_ledger, lock_block_id, &lock, &dest).await {
+        Ok(match self
+            .mint_for_lock(from_ledger, lock_block_id, &lock, &dest, authorization)
+            .await
+        {
             Ok(mint_block_id) => RetryOutcome::Minted(lock.response(
                 from_ledger,
                 lock_block_id.to_string(),
@@ -361,9 +373,28 @@ impl BridgeEngine {
                 Decimal::ZERO,
             )),
             Err(e) => RetryOutcome::MintPending {
-                reason: format!("{e:#}"),
+                reason: e.describe(),
+                refused: e.into_refused(),
             },
         })
+    }
+
+    /// Le `BridgeMint` (sans approbations) que [`Self::retry_mint`] forgerait
+    /// pour le lock `lock_block_id` de `from_ledger`, et son ledger de
+    /// destination ; `None` si ce bloc n'est pas un `BridgeLock`. C'est le
+    /// sujet que l'autorité froide de la destination approuve.
+    pub async fn pending_mint(
+        &self,
+        from_ledger: &str,
+        lock_block_id: &str,
+    ) -> Result<Option<(String, PlainPayload)>> {
+        Ok(self
+            .read_lock(from_ledger, lock_block_id)
+            .await?
+            .map(|lock| {
+                let payload = mint_payload(from_ledger, lock_block_id, &lock, None);
+                (lock.dest_ledger_id, payload)
+            }))
     }
 
     /// Le `BridgeLock` `lock_block_id` de `from_ledger`, relu dans son bloc ;
@@ -406,30 +437,33 @@ impl BridgeEngine {
     /// (de contenu `lock`), puis l'inscrit à l'index de statut. La destination
     /// réconcilie le mint avec le lock réel (montant, actif, destinataire) et
     /// refuse un second mint du même lock. Renvoie l'id du mint ; `Err` si le
-    /// mint n'est PAS inscrit au DAG.
+    /// mint n'est PAS inscrit au DAG — avec le mint refusé quand c'est le
+    /// consensus de la destination qui l'a refusé ([`RefusedMint`]).
     async fn mint_for_lock(
         &self,
         from_ledger: &str,
         lock_block_id: &str,
         lock: &LockedTransfer,
         dest: &LedgerInstance,
-    ) -> Result<String> {
-        let mint_payload = PayloadEnvelope::Plain(PlainPayload::BridgeMint {
-            outputs: vec![TxOutput::new(
-                lock.dest_address.clone(),
-                lock.amount.clone(),
-                lock.asset_id.clone(),
-            )],
-            lock_block_id: lock_block_id.to_string(),
-            source_ledger_id: from_ledger.to_string(),
-            authorization: None,
-        });
-        let mint_wb = self.build_and_sign_block(&dest.adapter, mint_payload).await?;
+        authorization: Option<AuthorityAuthorization>,
+    ) -> std::result::Result<String, MintFailure> {
+        let payload = mint_payload(from_ledger, lock_block_id, lock, authorization);
+        let mint_wb = self
+            .build_and_sign_block(&dest.adapter, PayloadEnvelope::Plain(payload.clone()))
+            .await?;
         let mint_block_id = mint_wb.id.clone();
         match dest.adapter.persist_block(&mint_wb).await? {
             PutResult::Inserted => {}
-            PutResult::AlreadyExists => bail!("BridgeMint block already exists (race condition)"),
-            PutResult::Rejected(r) => bail!("BridgeMint rejected: {}", r),
+            PutResult::AlreadyExists => {
+                return Err(anyhow::anyhow!("BridgeMint block already exists (race condition)").into());
+            }
+            PutResult::Rejected(reason) => {
+                return Err(MintFailure::Refused(RefusedMint {
+                    dest_ledger_id: lock.dest_ledger_id.clone(),
+                    payload,
+                    reason,
+                }));
+            }
         }
         tracing::info!(
             mint_block_id = %mint_block_id,
@@ -507,6 +541,25 @@ impl BridgeEngine {
     }
 }
 
+/// Le `BridgeMint` d'un lock : tout est relu dans le lock.
+fn mint_payload(
+    from_ledger: &str,
+    lock_block_id: &str,
+    lock: &LockedTransfer,
+    authorization: Option<AuthorityAuthorization>,
+) -> PlainPayload {
+    PlainPayload::BridgeMint {
+        outputs: vec![TxOutput::new(
+            lock.dest_address.clone(),
+            lock.amount.clone(),
+            lock.asset_id.clone(),
+        )],
+        lock_block_id: lock_block_id.to_string(),
+        source_ledger_id: from_ledger.to_string(),
+        authorization,
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -554,7 +607,49 @@ pub enum TransferOutcome {
         lock_block_id: String,
         /// Pourquoi le mint a été refusé (détail interne).
         reason: String,
+        /// Le mint, si c'est le consensus de la destination qui l'a refusé.
+        refused: Option<RefusedMint>,
     },
+}
+
+/// Un `BridgeMint` refusé par le consensus de sa destination (0.37.0 B4e) :
+/// ce qui a été refusé, où et pourquoi — de quoi ouvrir une demande
+/// d'approbation à l'autorité froide de la destination sans relire le lock.
+#[derive(Debug, Clone)]
+pub struct RefusedMint {
+    /// Ledger de destination.
+    pub dest_ledger_id: String,
+    /// Le `BridgeMint` refusé.
+    pub payload: PlainPayload,
+    /// La raison du consensus.
+    pub reason: String,
+}
+
+/// Échec de [`BridgeEngine::mint_for_lock`].
+enum MintFailure {
+    Refused(RefusedMint),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for MintFailure {
+    fn from(e: anyhow::Error) -> Self {
+        MintFailure::Other(e)
+    }
+}
+
+impl MintFailure {
+    fn describe(&self) -> String {
+        match self {
+            MintFailure::Refused(r) => format!("BridgeMint rejected: {}", r.reason),
+            MintFailure::Other(e) => format!("{e:#}"),
+        }
+    }
+    fn into_refused(self) -> Option<RefusedMint> {
+        match self {
+            MintFailure::Refused(r) => Some(r),
+            MintFailure::Other(_) => None,
+        }
+    }
 }
 
 /// Issue d'un [`BridgeEngine::retry_mint`].
@@ -572,5 +667,7 @@ pub enum RetryOutcome {
     MintPending {
         /// Pourquoi.
         reason: String,
+        /// Le mint, si c'est le consensus de la destination qui l'a refusé.
+        refused: Option<RefusedMint>,
     },
 }

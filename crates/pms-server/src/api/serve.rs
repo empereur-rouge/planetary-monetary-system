@@ -294,6 +294,7 @@ pub async fn serve_api(
         read_only: Arc::new(crate::read_only::ReadOnlyMode::new()),
         webhook_store: crate::api_fn::webhooks::WebhookStore::new(),
         emission_gate,
+        authority_requests: Default::default(),
     };
 
     // Diagnostic fail-closed (v0.30.2) : sur un déploiement networké

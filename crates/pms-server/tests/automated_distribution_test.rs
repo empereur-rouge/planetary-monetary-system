@@ -377,6 +377,7 @@ async fn test_automated_fee_distribution() {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&rocks_store_arc)),
+        authority_requests: Default::default(),
     };
 
     // 8. Spawn Distributor

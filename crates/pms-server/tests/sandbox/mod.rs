@@ -781,6 +781,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // ── 10b. Garde du profil de lancement — même appel, même place que

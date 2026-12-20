@@ -27,21 +27,33 @@ use std::collections::BTreeSet;
 /// Prefix of every refusal of this module (stable for clients and tests).
 pub const COLD_AUTHORITY: &str = "cold authority";
 
+/// Prefix of the refusal of a privileged payload that carries no approval
+/// while some are required — the one the API turns into an approval request.
+pub const APPROVAL_REQUIRED: &str = "cold authority: approval required";
+
 /// Sets an update installs (`SetAuthority { Some(_) }`, batches included).
-pub fn installed_sets(update: &ConfigUpdate) -> Vec<AuthoritySet> {
+pub fn installed_sets(update: &ConfigUpdate) -> Vec<&AuthoritySet> {
     match update {
         ConfigUpdate::SetAuthority {
             authority: Some(set),
-        } => vec![set.clone()],
+        } => vec![set],
         ConfigUpdate::BatchUpdate(updates) => updates.iter().flat_map(installed_sets).collect(),
         _ => Vec::new(),
     }
 }
 
+/// The refusal of a `request_id` already consumed (by `block`, when known).
+pub fn already_used(request_id: &str, block: Option<&str>) -> String {
+    match block {
+        Some(block) => format!("{COLD_AUTHORITY}: approval already used (request {request_id}, block {block})"),
+        None => format!("{COLD_AUTHORITY}: approval already used (request {request_id})"),
+    }
+}
+
 /// The approver sets whose quorum `payload` needs under `cfg` (deduplicated).
 pub fn required_sets(payload: &PlainPayload, cfg: &RuntimeConfig) -> Vec<AuthoritySet> {
-    let current = || cfg.authority.clone().into_iter().collect::<Vec<_>>();
-    let mut sets = match payload {
+    let current = || cfg.authority.as_deref().into_iter().collect::<Vec<_>>();
+    let sets: Vec<&AuthoritySet> = match payload {
         PlainPayload::GovernanceProposal { update, .. } => {
             let mut v = Vec::new();
             if pms_config::direction(update, cfg) == Direction::Loosen {
@@ -58,16 +70,13 @@ pub fn required_sets(payload: &PlainPayload, cfg: &RuntimeConfig) -> Vec<Authori
         | PlainPayload::BridgeMint { .. } => current(),
         _ => Vec::new(),
     };
-    let mut seen = Vec::new();
-    sets.retain(|s| {
-        if seen.contains(s) {
-            false
-        } else {
-            seen.push(s.clone());
-            true
+    let mut out: Vec<AuthoritySet> = Vec::with_capacity(sets.len());
+    for s in sets {
+        if !out.contains(s) {
+            out.push(s.clone());
         }
-    });
-    sets
+    }
+    out
 }
 
 /// Checks the cold-authority rules for `payload` on ledger `ledger_id` of
@@ -95,10 +104,7 @@ pub fn verify(
             return Ok(None);
         }
         let need: Vec<String> = required.iter().map(AuthoritySet::summary).collect();
-        return Err(format!(
-            "{COLD_AUTHORITY}: approval required ({})",
-            need.join(" + ")
-        ));
+        return Err(format!("{APPROVAL_REQUIRED} ({})", need.join(" + ")));
     };
     if required.is_empty() {
         return Err(format!(
@@ -167,10 +173,11 @@ fn check(
         })?;
     }
     for set in required {
+        // `AuthoritySet::validate` keeps the keys lower-case.
         let got = set
             .approvers
             .iter()
-            .filter(|k| signed.contains(&k.to_ascii_lowercase()))
+            .filter(|k| signed.contains(k.as_str()))
             .count();
         if got < set.threshold as usize {
             return Err(format!(
@@ -221,7 +228,7 @@ mod tests {
     }
     fn cfg_with(set: Option<AuthoritySet>) -> RuntimeConfig {
         RuntimeConfig {
-            authority: set,
+            authority: set.map(Into::into),
             ..Default::default()
         }
     }
