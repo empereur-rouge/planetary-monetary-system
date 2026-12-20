@@ -1,8 +1,8 @@
 ---
 tags: [security, governance, trust-model]
 created: 2026-04-25
-updated: 2026-12-18
-version: v0.35.0
+updated: 2026-12-20
+version: v0.37.0
 ---
 
 # Trust Model — PMS Engine
@@ -186,7 +186,36 @@ protocole, pas un mode dégradé.
 ## Ce que le Coordinator **peut** faire
 
 Le Coordinator détient la clé privée ECDSA secp256k1 qui signe tous les blocs du
-DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
+DAG. En conséquence il a **autorité unique** sur les opérations suivantes, **sauf
+celles que borne l'autorité froide** (ci-dessous) une fois installée sur le ledger.
+
+### Ce que borne l'autorité froide (v0.37.0)
+
+Un ledger peut avoir un **ensemble d'approbateurs** `{m, clés}` gouverné
+(`ConfigUpdate::SetAuthority`, palier Constitution). Ces clés sont détenues par
+des personnes, hors du VPS (YubiHSM ou enveloppe hors ligne). Une fois
+l'ensemble installé, **le consensus** (`persist_block`, donc le primaire, chaque
+suiveur et tout rejeu) refuse les actes suivants s'ils ne portent pas les
+signatures de `m` approbateurs, sur le message exact de l'acte (réseau, ledger,
+contenu, identifiant à usage unique) :
+
+| Acte | Quand |
+|---|---|
+| `Seize`, `Reverse` | toujours |
+| `CoordinatorKeyRotate` | toujours |
+| `LedgerOwnershipTransfer` | toujours ; inscrit sur `main` seulement, sous l'ensemble de `main` |
+| `BridgeMint` | toujours |
+| `GovernanceProposal` | s'il desserre ; et l'enact d'un desserrage exige que l'ensemble **en vigueur** l'ait approuvé à l'annonce |
+| `AcceptorUpdate` | s'il ajoute des accepteurs |
+
+La clé chaude garde seule le **frein d'urgence** : resserrer, geler, couper le
+mint, annuler une proposition. Une clé volée peut donc **gêner**, pas
+**prendre**. Avant l'installation de l'ensemble, la clé chaude est l'autorité
+complète. L'installer est donc le premier acte du lancement mainnet. Une
+proposition annoncée avant l'installation ne peut ensuite plus rien desserrer.
+Limite assumée : l'autorité froide est garantie **par le protocole** ; un
+attaquant maître de l'hôte peut remplacer le binaire du primaire, mais pas faire
+accepter ses actes par un suiveur honnête (`docs/KEY_CUSTODY.md` §4.5).
 
 ### Sur la monnaie native (PMS)
 
@@ -202,11 +231,12 @@ DAG. En conséquence il a **autorité unique** sur les opérations suivantes :
   par la gouvernance (préavis 45 j pour toute hausse).
 - **Inverser une transaction** (`PlainPayload::Reverse`) — déplacer rétroactivement
   des UTXOs déjà créés, par exemple en cas de fraude détectée ou d'erreur
-  identifiée.
+  identifiée. Avec un ensemble installé : sur approbation de l'autorité froide.
 - **Geler une adresse** (`PlainPayload::Freeze`) — empêcher cette adresse
   d'envoyer ou de recevoir des fonds. Le freeze peut être levé via `Unfreeze`.
 - **Saisir des fonds** (`PlainPayload::Seize`) — transférer des UTXOs d'une
-  adresse vers une adresse de la trésorerie.
+  adresse vers une adresse de la trésorerie. Avec un ensemble installé : sur
+  approbation de l'autorité froide.
 - **Modifier la politique de frais** (`fee_rate_bps`, `treasury_fee_bps`,
   `coordinator_fee_bps`, le seuil PoW, etc.) — **uniquement par la gouvernance**
   : `GovernanceProposal` annoncée, timelock (7/15/45 j selon le palier), puis
@@ -291,8 +321,8 @@ clés critiques y vivent. Cela définit nos points de rupture :
 |-----------|--------|-------------------------------|--------------------------------|
 | **Crash process** | Service down | < 1 min (Docker restart) | 0 (RocksDB WAL atomique) |
 | **Crash VPS (panne hardware)** | Service down jusqu'au redéploiement | ~30 min **si** une copie hors du VPS existe | Dernière copie hors VPS (aucune n'est automatisée, voir « Backups ») |
-| **Perte de la clé Coordinator** | **Game over**. Plus aucun bloc signé possible. | Jamais — il faut redémarrer un nouveau réseau. | N/A |
-| **Fuite de la clé Coordinator** | **Game over**. L'attaquant peut minter / saisir / geler. | Détection des actes anormaux + annonce publique. | N/A |
+| **Perte de la clé Coordinator** | Plus aucun bloc signé jusqu'à la rotation. | Avec un ensemble installé : **rotation de récupération** — un `CoordinatorKeyRotate` signé par la nouvelle clé et approuvé par le quorum (runbook key-custody §6.4). Sans ensemble : jamais, nouveau réseau. | 0 (l'historique est intact) |
+| **Fuite de la clé Coordinator** | Avec un ensemble installé : l'attaquant peut **gêner** (geler, resserrer, annuler, censurer) et minter dans les bornes du profil (budget de période sous `closed_loop`), pas saisir, inverser, desserrer ni tourner la clé. Sans ensemble : il peut minter / saisir / geler. | Rotation de récupération par l'autorité froide, grâce nulle (l'ancienne clé est révoquée au bloc même). | N/A |
 | **Corruption RocksDB** | Service down | ~1 h (restore d'un checkpoint local + replay) | ≤ intervalle de checkpoint (1 h en testnet/mainnet), si le checkpoint lui-même est sain |
 | **Disque plein** | Persist queue stalle, `/healthz` passe en 503 | < 30 min (extension volume ou purge backups) | 0 (back-pressure préserve les blocs) |
 
@@ -333,23 +363,27 @@ production hardening).
   checkpoint ailleurs. Tant que l'opérateur ne le fait pas, la perte du VPS est
   la perte du ledger (hors suiveurs P2P à jour).
 
-### Clé Coordinator — protection au repos (v0.7.4)
+### Clé Coordinator — protection au repos (v0.37.0)
 
-Depuis **v0.7.4**, la clé peut être stockée **chiffrée** sur disque
-(`node.key.enc`) :
-
-- Format : AES-256-GCM, clé dérivée par Argon2id depuis une passphrase.
-- Passphrase fournie via la variable d'environnement
-  `PMS_COORDINATOR_KEY_PASSPHRASE`.
-- Outil pour chiffrer une clé existante :
-  `tools-cli encrypt-coordinator-key <plain.key> <out.enc>`.
-
-Voir [[features/wallet-encryption#Coordinator key at-rest]] pour les détails
-cryptographiques. **Recommandation opérationnelle** : la passphrase ne doit
-**jamais** être stockée en clair à côté du fichier chiffré. Source acceptable :
-gestionnaire de mots de passe externe (1Password, Bitwarden) lu manuellement par
-l'opérateur au démarrage du process, ou injection via systemd unit avec
-`EnvironmentFile=` pointant sur un fichier `0600` non backupé.
+- **Mainnet : la clé n'existe sur le VPS que scellée** (`node.key.enc`,
+  Argon2id + AES-256-GCM). Le moteur mainnet refuse de démarrer sur une clé en
+  clair, sur une copie claire laissée à côté de l'enveloppe, ou sur une
+  passphrase passée par variable d'environnement.
+- **Passphrase** : lue dans un fichier 0600 (`PMS_COORDINATOR_KEY_PASSPHRASE_FILE`,
+  secret Docker monté en lecture seule). Elle est sauvegardée sur un **autre
+  support** que l'enveloppe. Elle protège l'enveloppe seule (sauvegardes,
+  copies). Un attaquant qui lit tout le disque du VPS lit aussi le fichier : ce
+  qui borne alors la clé, c'est l'autorité froide.
+- **Option HSM** (PKCS#11, feature `pkcs11`) : la clé est générée ou importée
+  dans un token et n'en sort pas. Aucune copie logicielle n'est alors tolérée.
+  Pour la clé chaude, il faut un HSM réseau à fort débit (un YubiHSM 2 ≈ 14 sig/s
+  sert aux approbateurs).
+- **Secrets dérivés à part** : la clé X25519 et les graines des shards sont dans
+  leur propre enveloppe (`node-secrets.enc`), liée à la clé publique du
+  signataire. Une rotation ne change ni les shards ni la clé X25519.
+- Procédures : runbook `documentation/runbooks/key-custody.md` (premier
+  déploiement, migration, exercice de restauration trimestriel, rotation, HSM,
+  cérémonie de l'autorité froide). Conception : `docs/KEY_CUSTODY.md`.
 
 ### Procédure de restauration
 
@@ -362,7 +396,12 @@ En cas de perte du VPS (mais clé Coordinator préservée) :
    ce que les utilisateurs ont vu juste avant la panne. Acceptable : perte des
    tx des dernières secondes (RPO < 1 jour, en pratique < 1 min via WAL).
 
-En cas de perte de la clé Coordinator (catastrophe absolue) :
+En cas de perte de la clé Coordinator, **avec un ensemble d'approbateurs
+installé** : rotation de récupération (runbook key-custody §6.4). Les
+approbateurs approuvent un `CoordinatorKeyRotate` vers une nouvelle clé, qui le
+signe elle-même. Le réseau continue, historique intact.
+
+Sans ensemble installé (catastrophe absolue) :
 
 1. **Annoncer publiquement** que le réseau est arrêté définitivement.
 2. Lancer un nouveau réseau (nouveau `network_id`, nouvelle clé) avec genesis.
@@ -465,8 +504,13 @@ Ces évolutions sont **possibles mais non implémentées** au moment de v0.7.4
   modifie la **nature** du service plutôt que son degré de fiabilité — les autres
   items de cette liste réduisent le risque opérationnel, celui-ci change qui
   détient les fonds.
-- **HSM** (YubiHSM / AWS KMS) : la clé ne quitte jamais le matériel sécurisé,
-  même le process serveur ne la voit pas en clair.
+- ✅ **HSM** (v0.37.0, B4d) : signataire PKCS#11, la clé ne quitte jamais le
+  token. Pour la clé chaude, il faut un HSM réseau à fort débit. Pour les
+  approbateurs de l'autorité froide, un YubiHSM suffit.
+- ✅ **Autorité froide M-of-N** (v0.37.0, B4e) : les actes privilégiés exigent
+  `m` approbations vérifiées au consensus, et une clé chaude perdue ou volée
+  est remplacée sans elle. Ce n'est pas un multi-Coordinator : un seul
+  signataire de blocs, et ce qui peut « prendre » exige le quorum.
 - **Secondaire en lecture** : un VPS qui se synchronise sur le DAG en mode
   read-only, pour permettre les requêtes balance / history même quand le
   primary est down.
@@ -554,19 +598,18 @@ master au prochain boot. Conséquences opérationnelles :
   que le master courant, donc il ne sait pas signer pour les anciens
   shards.
 
-→ **Procédure recommandée pour une rotation propre** :
-1. Avant rotation : exécuter `/admin/consolidate-utxos` pour vider les
-   shards courants vers l'admin master.
-2. Émettre le bloc `CoordinatorKeyRotate`.
-3. Restart l'engine avec la nouvelle clé.
-4. Les fees post-rotation atterrissent sur les nouveaux shards.
-
-Si l'étape 1 est oubliée, les fees pré-rotation sont **récupérables**
-mais demandent un travail manuel : (a) garder une copie de l'ancien
-`node.key`, (b) écrire un script qui re-dérive les anciens shards,
-(c) signer manuellement les unlocks des anciens shards UTXOs vers le
-nouveau master, (d) soumettre ces blocs au DAG. Pas trivial — d'où la
-recommandation de consolider d'abord.
+→ **Correction (0.37.0)** : la procédure publiée ici recommandait
+`/admin/consolidate-utxos` pour « vider les shards vers l'admin master ».
+C'est faux : la consolidation fusionne les UTXOs d'une adresse **sur
+elle-même**, elle ne déplace pas les fonds d'un shard. Les fees
+pré-rotation restent donc sur les anciens shards et ne sont dépensables
+qu'avec l'ancienne clé : (a) garder l'ancienne enveloppe, (b) re-dériver
+les anciens shards, (c) signer les unlocks vers le nouveau master,
+(d) soumettre ces blocs. Procédure à jour : `documentation/runbooks/key-custody.md`
+§4. **Depuis 0.37.0 (B4c)**, un nœud configuré avec
+`[secrets].node_secrets_encrypted_path` (défaut mainnet) lit les graines des
+shards et sa clé X25519 dans ce fichier, pas dans la clé : une rotation ne
+change plus ni les shards ni la clé X25519 (`docs/KEY_CUSTODY.md` §7.2).
 
 ---
 

@@ -91,6 +91,7 @@ mod tests {
 
     fn rec(id: &str, tier: GovernanceTier, status: GovernanceStatus) -> GovernanceProposalRecord {
         GovernanceProposalRecord {
+            approved_under: None,
             proposal_id: id.into(),
             update: ConfigUpdate::SetFeeRate { bps: 300 },
             tier,

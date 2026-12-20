@@ -56,6 +56,13 @@ where
         self.sponsor_quota.used(asset_id, identity, now_ms)
     }
 
+    fn current_coordinator_pk(&self) -> Option<String> {
+        self.key_rotation_state
+            .read()
+            .current_pk()
+            .map(str::to_string)
+    }
+
     async fn persist_block_with_delta(
         &self,
         wb: &WireBlock,

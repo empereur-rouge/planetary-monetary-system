@@ -17,7 +17,7 @@
 #   - Treasury wallets/keys
 #   - API keys (sdk-api-key, api-keys.json)
 #   - TLS certificates
-#   - Node identity (node.key)
+#   - Node identity scellée (etc/pms/node.key.enc + secrets/coordinator-key-passphrase)
 #   - Prometheus data + Alertmanager data
 #   - Caddy certificates (Let's Encrypt)
 #
@@ -376,6 +376,38 @@ if [ ! -s secrets/telegram_bot_token ]; then
     printf '%s' 'PLACEHOLDER_PASTE_BOT_TOKEN_FROM_BOTFATHER_HERE' > secrets/telegram_bot_token
 fi
 chmod 644 secrets/telegram_bot_token
+
+# 0.37.0 B4b : le moteur mainnet ne démarre que sur l'enveloppe chiffrée, avec
+# sa passphrase en fichier. Vérifier AVANT d'arrêter quoi que ce soit : sans le
+# fichier, Docker créerait un DOSSIER au point de montage et le moteur
+# bouclerait au démarrage, service coupé.
+case " $SERVICES_TO_RECREATE " in
+    *" pms-engine "*)
+        # Mêmes règles que le moteur (pms_server::node_identity) selon où vit
+        # la clé : enveloppe scellée, ou token PKCS#11 ([secrets.pkcs11], B4d).
+        if grep -q '^\[secrets\.pkcs11\]' "$CONFIG_FILE"; then
+            KEY_FILES="etc/pms/node-secrets.enc"; FORBIDDEN="etc/pms/node.key etc/pms/coordinator.key etc/pms/node.key.enc"
+        else
+            KEY_FILES="etc/pms/node.key.enc etc/pms/node-secrets.enc"; FORBIDDEN="etc/pms/node.key etc/pms/coordinator.key"
+        fi
+        for _f in \$KEY_FILES; do
+            if [ ! -s "\$_f" ]; then
+                echo -e "\${RED}   \$_f missing (or secrets/coordinator-key-passphrase): see documentation/runbooks/key-custody.md. Nothing was restarted.\${NC}"
+                exit 1
+            fi
+        done
+        if [ ! -f secrets/coordinator-key-passphrase ]; then
+            echo -e "\${RED}   secrets/coordinator-key-passphrase missing. Nothing was restarted.\${NC}"
+            exit 1
+        fi
+        for _f in \$FORBIDDEN; do
+            if [ -e "\$_f" ]; then
+                echo -e "\${RED}   Forbidden copy of the Coordinator key present: \$_f — the engine would refuse to boot. Nothing was restarted.\${NC}"
+                exit 1
+            fi
+        done
+        ;;
+esac
 
 # Targeted cleanup: stop+rm only services we're about to recreate.
 docker compose -f $COMPOSE_FILE rm -f -s $SERVICES_TO_RECREATE 2>/dev/null || true

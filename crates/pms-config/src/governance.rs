@@ -115,6 +115,14 @@ pub struct GovernanceProposalRecord {
     /// Block id du bloc `GovernanceCancel` (présent une fois annulé).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_block_id: Option<String>,
+    /// L'ensemble d'approbateurs du ledger dont le quorum a été vérifié à
+    /// l'annonce (0.37.0 B4e) : présent quand un ensemble était installé et que
+    /// la proposition desserrait. L'enact d'un desserrage exige que ce soit
+    /// l'ensemble **en vigueur** : une proposition annoncée avant l'installation
+    /// (ou sous un autre ensemble) ne peut plus desserrer sans être re-proposée
+    /// avec ses approbations — cf. `cold_authority::enact_authorized`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_under: Option<std::sync::Arc<crate::AuthoritySet>>,
 }
 
 #[cfg(test)]

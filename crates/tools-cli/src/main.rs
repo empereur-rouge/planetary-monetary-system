@@ -12,6 +12,7 @@ extern crate core;
 use anyhow::Result;
 use pms_storage::DagStorage;
 
+mod authority;
 mod block_submission;
 mod helpers;
 mod history_actions;
@@ -30,10 +31,13 @@ async fn main() -> Result<()> {
         // Simple manual parsing to support optional flag anywhere
         let mut clean_args: Vec<String> = Vec::new();
         let mut force = false;
+        let mut sealed = false;
 
         for arg in &args {
             if arg == "--force" {
                 force = true;
+            } else if arg == "--sealed" {
+                sealed = true;
             } else {
                 clean_args.push(arg.clone());
             }
@@ -41,18 +45,27 @@ async fn main() -> Result<()> {
 
         if clean_args.len() < 4 || clean_args.len() > 5 {
             eprintln!(
-                "Usage: tools-cli gen-coordinator <key_file> <json_file> [config_file] [--force]"
+                "Usage: tools-cli gen-coordinator <key_file> <json_file> [config_file] [--force] [--sealed]"
             );
             eprintln!(
                 "  config_file: optionnel, met à jour coordinator_public_key automatiquement"
             );
             eprintln!("  --force: écrase les fichiers existants sans confirmation");
+            eprintln!(
+                "  --sealed: key_file devient une enveloppe chiffrée (passphrase via \
+                 PMS_COORDINATOR_KEY_PASSPHRASE_FILE) et json_file ne contient que \
+                 l'information publique — obligatoire pour le mainnet"
+            );
             std::process::exit(1);
         }
         let key_path = &clean_args[2];
         let json_path = &clean_args[3];
         let config_path = clean_args.get(4).map(|s| s.as_str());
-        keygen::generate_and_save(key_path, json_path, config_path, force)?;
+        if sealed {
+            keygen::generate_sealed(key_path, json_path, config_path, force)?;
+        } else {
+            keygen::generate_and_save(key_path, json_path, config_path, force)?;
+        }
         return Ok(());
     }
 
@@ -89,6 +102,10 @@ async fn main() -> Result<()> {
         if args.len() != 4 {
             eprintln!("Usage: tools-cli treasury-sign <coordinator_key_file> <treasury_json_file>");
             eprintln!("  Signs the treasury wallets list with the coordinator's private key");
+            eprintln!(
+                "  coordinator_key_file: 64-hex key or sealed envelope (passphrase via \
+                 PMS_COORDINATOR_KEY_PASSPHRASE_FILE)"
+            );
             eprintln!();
             eprintln!("  The JSON file should have format:");
             eprintln!("  {{");
@@ -102,11 +119,11 @@ async fn main() -> Result<()> {
         let key_path = &args[2];
         let json_path = &args[3];
 
-        // Load coordinator private key
-        let key_hex = std::fs::read_to_string(key_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read key file: {}", e))?
-            .trim()
-            .to_string();
+        // Load coordinator private key — plain hex or sealed envelope.
+        let coord = pms_wallet::node_key::load_coordinator_key_file_from_env(key_path)?;
+        let key_hex = pms_wallet::node_key::Zeroizing::new(hex::encode(
+            *pms_wallet::node_key::private_key_bytes(&coord)?,
+        ));
 
         // Load treasury JSON
         let json_content = std::fs::read_to_string(json_path)
@@ -186,14 +203,11 @@ async fn main() -> Result<()> {
             });
 
             let wallet_path = format!("{}/treasury-{}.json", output_dir, i);
-            std::fs::write(&wallet_path, serde_json::to_string_pretty(&wallet_json)?)?;
-
-            // Secure permissions on Unix
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&wallet_path, std::fs::Permissions::from_mode(0o600)).ok();
-            }
+            // Created 0600 from the start (private key + mnemonic inside).
+            pms_wallet::node_key::write_private_file(
+                &wallet_path,
+                serde_json::to_string_pretty(&wallet_json)?.as_bytes(),
+            )?;
 
             println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
             println!("📍 Treasury Wallet #{}", i);
@@ -468,68 +482,46 @@ async fn main() -> Result<()> {
             );
             eprintln!();
             eprintln!("  Passphrase source, in order:");
-            eprintln!("    1. env var PMS_COORDINATOR_KEY_PASSPHRASE");
-            eprintln!("    2. interactive prompt (stdin, no echo when stdin is a TTY)");
+            eprintln!("    1. file named by PMS_COORDINATOR_KEY_PASSPHRASE_FILE (recommended)");
+            eprintln!("    2. env var PMS_COORDINATOR_KEY_PASSPHRASE (not both)");
+            eprintln!("    3. interactive prompt (stdin, no echo when stdin is a TTY)");
             std::process::exit(1);
         }
         let in_path = &args[2];
         let out_path = &args[3];
 
-        // Read the plain key file — same parsing as Wallet::load_from_node_key_file
-        let raw = std::fs::read(in_path).map_err(|e| anyhow::anyhow!("read {}: {e}", in_path))?;
-        let trimmed = String::from_utf8(raw.clone())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let priv_bytes: [u8; 32] = if trimmed.len() == 64 {
-            let v = hex::decode(&trimmed).map_err(|e| anyhow::anyhow!("parse hex key: {e}"))?;
-            v.as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("decoded key must be 32 bytes"))?
-        } else if raw.len() == 32 {
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&raw);
-            a
-        } else {
-            anyhow::bail!(
-                "unsupported plain key format (expected 64-hex or 32-raw-bytes, got {} bytes)",
-                raw.len()
-            );
-        };
+        // Read the plain key file — same parsing as the engine's plain-text path.
+        let wallet = pms_wallet::Wallet::load_from_node_key_file(in_path)?;
 
-        // Passphrase: env var first, then interactive prompt (double entry for confirm).
-        let mut passphrase = match std::env::var("PMS_COORDINATOR_KEY_PASSPHRASE") {
-            Ok(p) if !p.is_empty() => {
-                eprintln!("[encrypt] using passphrase from PMS_COORDINATOR_KEY_PASSPHRASE");
+        // Passphrase: file (PMS_COORDINATOR_KEY_PASSPHRASE_FILE) or env var,
+        // else an interactive prompt with confirmation. Min 12 chars in all
+        // cases (enforced by `seal_wallet_to_file`).
+        let passphrase = match pms_wallet::node_key::resolve_passphrase_from_env(true)? {
+            Some(p) => {
+                eprintln!("[encrypt] using passphrase from {}", p.source);
                 p
             }
-            _ => {
-                let p1 = rpassword::prompt_password("Passphrase (min 12 chars): ")
-                    .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?;
-                if p1.len() < 12 {
-                    anyhow::bail!("passphrase must be at least 12 chars");
-                }
-                let p2 = rpassword::prompt_password("Confirm passphrase: ")
-                    .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?;
-                if p1 != p2 {
+            None => {
+                let p1 = pms_wallet::node_key::Zeroizing::new(
+                    rpassword::prompt_password("Passphrase (min 12 chars): ")
+                        .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?,
+                );
+                let p2 = pms_wallet::node_key::Zeroizing::new(
+                    rpassword::prompt_password("Confirm passphrase: ")
+                        .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?,
+                );
+                if *p1 != *p2 {
                     anyhow::bail!("passphrases do not match");
                 }
-                p1
+                pms_wallet::node_key::Passphrase {
+                    value: p1,
+                    source: pms_wallet::node_key::PassphraseSource::Prompt,
+                }
             }
         };
 
-        let env = pms_wallet::key_encryption::encrypt_key(&priv_bytes, &mut passphrase)
-            .map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
-
-        let json = serde_json::to_string_pretty(&env)?;
-        std::fs::write(out_path, json).map_err(|e| anyhow::anyhow!("write {}: {e}", out_path))?;
-
-        // 0600 on unix — same hardening as gen-coordinator
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
-        }
+        // Scelle puis rouvre et compare (dans `seal_wallet_to_file`).
+        pms_wallet::node_key::seal_wallet_to_file(&wallet, &passphrase.value, out_path)?;
 
         println!("✅ Wrote encrypted coordinator key to {}", out_path);
         println!();
@@ -539,16 +531,61 @@ async fn main() -> Result<()> {
             in_path
         );
         println!(
-            "  2. On the server, set PMS_COORDINATOR_KEY_PASSPHRASE via systemd EnvironmentFile,"
+            "  2. On the server, put the passphrase in a 0600 file mounted read-only and set"
         );
-        println!("     Docker secret, or a sourced shell script — never inline in config.toml.");
+        println!("     PMS_COORDINATOR_KEY_PASSPHRASE_FILE to its path (mainnet: the only accepted source).");
         println!(
             "  3. Update [secrets].node_identity_key_encrypted_path = \"{}\" in config.",
             out_path
         );
         println!(
-            "  4. When the engine boots, it will prefer the encrypted file over the plain one."
+            "  4. Delete the plain key: on mainnet the engine refuses to boot while it exists."
         );
+        return Ok(());
+    }
+
+    // B4d : clé du nœud dans un token PKCS#11 (feature `pkcs11`). Le token est
+    // désigné par PMS_PKCS11_MODULE / PMS_PKCS11_TOKEN_LABEL /
+    // PMS_PKCS11_KEY_LABEL, le PIN est lu dans PMS_PKCS11_PIN_FILE.
+    if args.len() > 1 && (args[1] == "pkcs11-import" || args[1] == "pkcs11-keygen") {
+        return run_pkcs11_command(&args);
+    }
+
+    // B4c (docs/KEY_CUSTODY.md §7.2) : exporte les secrets du nœud — clé X25519
+    // et graines des 256 shards — calculés avec les dérivations v1 depuis la clé
+    // existante, scellés à part (même passphrase). Les adresses ne changent pas,
+    // et la clé de signature peut ensuite vivre dans un signataire matériel.
+    if args.len() > 1 && args[1] == "export-node-secrets" {
+        if args.len() != 4 {
+            eprintln!("Usage: tools-cli export-node-secrets <coordinator_key_file> <out_node_secrets_enc>");
+            eprintln!("  coordinator_key_file : 64-hex key or sealed envelope");
+            eprintln!("  passphrase           : PMS_COORDINATOR_KEY_PASSPHRASE_FILE (same as the key's)");
+            eprintln!("  then set [secrets].node_secrets_encrypted_path to the output");
+            std::process::exit(1);
+        }
+        let wallet = pms_wallet::node_key::load_coordinator_key_file_from_env(&args[2])?;
+        let pass = pms_wallet::node_key::resolve_passphrase_from_env(true)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "export-node-secrets needs {}",
+                pms_wallet::node_key::PASSPHRASE_FILE_ENV
+            )
+        })?;
+        let secrets = pms_wallet::NodeSecrets::derive_v1(&wallet)?;
+        // `seal_to_file` rouvre le fichier et compare les octets. Contrôle
+        // indépendant ici : la clé X25519 et le shard 0 sont ceux que la clé
+        // publie déjà (son wallet et la dérivation historique).
+        secrets.seal_to_file(&pass.value, &args[3])?;
+        let shard0 = secrets.coord_shards(1)?.remove(0).get_address("8e");
+        let legacy0 = pms_wallet::shard_derivation::derive_coord_shard_wallet(&wallet, 0)
+            .map_err(anyhow::Error::msg)?
+            .get_address("8e");
+        if secrets.x25519_pub_hex() != wallet.x25519_pub_hex() || shard0 != legacy0 {
+            anyhow::bail!("exported node secrets do not reproduce the key's X25519 key and shards");
+        }
+        println!("✅ Node secrets sealed: {} (passphrase: {})", args[3], pass.source);
+        println!("   x25519_public_key = {}", secrets.x25519_pub_hex());
+        println!("   shard 0           = {shard0}");
+        println!("   Set [secrets].node_secrets_encrypted_path = \"{}\"", args[3]);
         return Ok(());
     }
 
@@ -556,6 +593,9 @@ async fn main() -> Result<()> {
     // WireBlock JSON to stdout (or write it to --out). The operator
     // submits it to the running engine via the existing
     // `POST /v1/submit/block` endpoint. Audit item 8 (v0.7.4).
+    if args.len() > 1 && args[1] == "authority-approve" {
+        return authority::run_authority_approve(&args);
+    }
     if args.len() > 1 && args[1] == "rotate-coordinator-key" {
         return run_rotate_coordinator_key(&args[2..]);
     }
@@ -564,30 +604,47 @@ async fn main() -> Result<()> {
     repl::run().await
 }
 
-/// Forge a `CoordinatorKeyRotate` payload, sign it with the current
-/// coordinator key, and print the resulting `WireBlock` JSON.
+/// Forge a `CoordinatorKeyRotate` payload, sign it, and print the resulting
+/// `WireBlock` JSON — or, with `--request-out`, write the approval request of
+/// that rotation for the cold authority (0.37.0 B4e).
 ///
-/// Args (positional + named, parsed by hand to avoid pulling clap into a
-/// sub-binary that's mostly a REPL):
+/// Args (named, parsed by hand to avoid pulling clap into a sub-binary that's
+/// mostly a REPL):
 ///   tools-cli rotate-coordinator-key
-///       --old-key <path>          plain 64-hex coordinator key (current)
-///       --new-key <path>          plain 64-hex new coordinator key
+///       --old-key <path> | --old-pk <hex>   current coordinator key (file) or public key
+///       --new-key <path> | --new-pk <hex>   new coordinator key (file) or public key
 ///       --parent <block_id>       parent tip to attach the rotation block to
 ///       [--grace <seconds>]       grace window for old_pk; default 60
 ///       [--network-id <id>]       wire network id (default "pms-mainnet-v1")
+///       [--ledger-id <id>]        ledger of the rotation (default "main")
 ///       [--protocol-version <n>]  wire protocol version (default 1)
+///       [--request-out <file>]    write the approval request instead of a block
+///       [--approvals <file>]      embed the approvals of that completed request
+///       [--recovery]              recovery rotation (§4.4): signed by the NEW
+///                                 key, grace 0, approvals required
 ///       [--out <file>]            write JSON here (default: stdout)
+///
+/// A normal rotation is signed by `--old-key`. Once an authority set is
+/// installed, every rotation needs `--approvals`; a recovery rotation (the
+/// current key lost or stolen) is signed by `--new-key` and needs only
+/// `--old-pk`.
 fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
-    use pms_types::{PayloadEnvelope, PlainPayload};
+    use pms_types::{ApprovedAct, AuthorityRequest, PayloadEnvelope, PlainPayload};
     use pms_utils::compute_block_id;
     use pms_wire::WireBlock;
     use std::collections::HashMap;
 
     // Tiny named-arg parser — keeps the dependency surface flat.
+    let mut recovery = false;
     let mut named: HashMap<String, String> = HashMap::new();
     let mut i = 0usize;
     while i < args.len() {
         let key = &args[i];
+        if key == "--recovery" {
+            recovery = true;
+            i += 1;
+            continue;
+        }
         if !key.starts_with("--") {
             anyhow::bail!("expected --flag, got {}", key);
         }
@@ -597,63 +654,115 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
         named.insert(key.trim_start_matches("--").to_string(), value.clone());
         i += 2;
     }
-
-    let old_key_path = named
-        .get("old-key")
-        .ok_or_else(|| anyhow::anyhow!("missing --old-key"))?
-        .clone();
-    let new_key_path = named
-        .get("new-key")
-        .ok_or_else(|| anyhow::anyhow!("missing --new-key"))?
-        .clone();
-    let parent = named
-        .get("parent")
-        .ok_or_else(|| anyhow::anyhow!("missing --parent"))?
-        .clone();
-    let grace_window_seconds: u64 = named
-        .get("grace")
-        .map(|s| s.parse::<u64>())
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("--grace must be u64: {e}"))?
-        .unwrap_or(60);
     let network_id = named
         .get("network-id")
         .cloned()
         .unwrap_or_else(|| "pms-mainnet-v1".into());
+    let ledger_id = named
+        .get("ledger-id")
+        .cloned()
+        .unwrap_or_else(|| pms_config::MAIN_LEDGER_ID.into());
     let protocol_version: u16 = named
         .get("protocol-version")
         .map(|s| s.parse::<u16>())
         .transpose()
         .map_err(|e| anyhow::anyhow!("--protocol-version must be u16: {e}"))?
         .unwrap_or(1);
+    let grace_flag: Option<u64> = named
+        .get("grace")
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--grace must be u64: {e}"))?;
+    let grace_window_seconds = if recovery {
+        if grace_flag.is_some_and(|g| g != 0) {
+            anyhow::bail!("a recovery rotation revokes the old key at once: --grace must be 0");
+        }
+        0
+    } else {
+        grace_flag.unwrap_or(60)
+    };
     let out_path = named.get("out").cloned();
 
-    // Helper: read 64-hex plain key file, return a Wallet.
-    let load_wallet = |path: &str| -> Result<pms_wallet::Wallet> {
-        pms_wallet::Wallet::load_from_node_key_file(path)
-            .map_err(|e| anyhow::anyhow!("read {}: {e}", path))
+    // Helper: plain 64-hex key or sealed envelope (one passphrase source for
+    // both — PMS_COORDINATOR_KEY_PASSPHRASE_FILE — when both are sealed).
+    let load_wallet = pms_wallet::node_key::load_coordinator_key_file_from_env;
+    let old_wallet = named.get("old-key").map(|p| load_wallet(p)).transpose()?;
+    let new_wallet = named.get("new-key").map(|p| load_wallet(p)).transpose()?;
+    let pk_of = |wallet: &Option<pms_wallet::Wallet>, flag: &str| -> Result<String> {
+        match (wallet, named.get(flag)) {
+            (Some(w), _) => Ok(w.encoded_public_key()),
+            (None, Some(pk)) => Ok(pk.trim().to_ascii_lowercase()),
+            (None, None) => anyhow::bail!("missing --{}-key or --{flag}", &flag[..3]),
+        }
     };
-
-    let old_wallet = load_wallet(&old_key_path)?;
-    let new_wallet = load_wallet(&new_key_path)?;
-    let old_pk = old_wallet.encoded_public_key();
-    let new_pk = new_wallet.encoded_public_key();
+    let old_pk = pk_of(&old_wallet, "old-pk")?;
+    let new_pk = pk_of(&new_wallet, "new-pk")?;
     if old_pk.eq_ignore_ascii_case(&new_pk) {
         anyhow::bail!(
             "old and new keys derive the same public key — refusing to forge a no-op rotation"
         );
     }
 
-    let payload = PlainPayload::CoordinatorKeyRotate {
+    let mut payload = PlainPayload::CoordinatorKeyRotate {
         old_pk: old_pk.clone(),
         new_pk: new_pk.clone(),
         grace_window_seconds,
+        authorization: None,
     };
+
+    if let Some(request_out) = named.get("request-out") {
+        let request = AuthorityRequest::for_payload(
+            &payload,
+            &network_id,
+            &ledger_id,
+            pms_utils::ts_ms(),
+            Vec::new(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("a rotation always carries approvals"))?;
+        authority::write_request(request_out, &request)?;
+        eprintln!("✅ Wrote the approval request of this rotation to {request_out}");
+        eprint!("{}", authority::describe(&request)?);
+        eprintln!("Each approver: tools-cli authority-approve {request_out} --key <file> | --pkcs11 <toml>");
+        eprintln!("Then: tools-cli rotate-coordinator-key … --approvals {request_out}");
+        return Ok(());
+    }
+    if let Some(approved) = named.get("approvals") {
+        let request = authority::read_request(approved)?;
+        if request.network_id != network_id || request.ledger_id != ledger_id {
+            anyhow::bail!(
+                "{approved} approves a rotation on {}/{}, not on {network_id}/{ledger_id}",
+                request.network_id,
+                request.ledger_id
+            );
+        }
+        match request.act().map_err(|e| anyhow::anyhow!("{approved}: {e}"))? {
+            ApprovedAct::Payload(p) if p == payload => {}
+            _ => anyhow::bail!("{approved} does not approve this rotation (keys or grace differ)"),
+        }
+        if request.approvals.is_empty() {
+            anyhow::bail!("{approved} carries no approval yet");
+        }
+        payload = request
+            .approved_payload()
+            .map_err(|e| anyhow::anyhow!("{approved}: {e}"))?;
+    } else if recovery {
+        anyhow::bail!("a recovery rotation needs --approvals <completed request>");
+    }
+    let parent = named
+        .get("parent")
+        .ok_or_else(|| anyhow::anyhow!("missing --parent"))?
+        .clone();
+    // The current key signs a normal rotation; the NEW key a recovery one.
+    let (signer, signer_flag) = if recovery {
+        (new_wallet.as_ref(), "--new-key")
+    } else {
+        (old_wallet.as_ref(), "--old-key")
+    };
+    let signer = signer.ok_or_else(|| anyhow::anyhow!("signing this rotation needs {signer_flag}"))?;
     let envelope = PayloadEnvelope::Plain(payload);
 
     // Mirror the block construction the API does for any signed plain
-    // block: parents[parent], nonce 0, payload-then-id, sign with the
-    // OLD key (current coordinator).
+    // block: parents[parent], nonce 0, payload-then-id.
     let parents = vec![parent.clone()];
     let nonce: u64 = 0;
     let id = compute_block_id(&parents, &Some(envelope.clone()), nonce);
@@ -668,13 +777,13 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
         nonce,
         network_id,
         protocol_version,
-        signer_pk_hex: old_pk.clone(),
+        signer_pk_hex: signer.encoded_public_key(),
         signature_hex: String::new(),
         metadata: None,
     };
     let canonical = pms_wallet::signing_wire::canonical_wireblock_message(&wire);
     use pms_wallet::SignerBackend;
-    wire.signature_hex = old_wallet
+    wire.signature_hex = signer
         .sign(&canonical)
         .map_err(|e| anyhow::anyhow!("sign: {e}"))?;
 
@@ -696,5 +805,93 @@ fn run_rotate_coordinator_key(args: &[String]) -> Result<()> {
     eprintln!("Old PK  : {old_pk}");
     eprintln!("New PK  : {new_pk}");
     eprintln!("Grace   : {grace_window_seconds}s");
+    eprintln!("Signer  : {}", if recovery { "new key (recovery)" } else { "current key" });
     Ok(())
 }
+
+/// The token of a TOML file: `[secrets.pkcs11]` of an engine config, or
+/// `[pkcs11]` of an approver's file (module_path, token_label, key_label).
+#[cfg(feature = "pkcs11")]
+fn read_pkcs11_settings(path: &str) -> Result<pms_config::Pkcs11Settings> {
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
+    let root: toml::Value = toml::from_str(&text).map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
+    root.get("secrets")
+        .and_then(|s| s.get("pkcs11"))
+        .or_else(|| root.get("pkcs11"))
+        .ok_or_else(|| anyhow::anyhow!("{path} has no [secrets.pkcs11] or [pkcs11] section"))?
+        .clone()
+        .try_into()
+        .map_err(|e| anyhow::anyhow!("[pkcs11] in {path}: {e}"))
+}
+
+/// The token configuration of `p11`, the PIN read from the file named by
+/// `PMS_PKCS11_PIN_FILE` (strict permissions).
+#[cfg(feature = "pkcs11")]
+fn pkcs11_config(p11: &pms_config::Pkcs11Settings) -> Result<pms_wallet::pkcs11::Pkcs11Config> {
+    use pms_wallet::node_key::PKCS11_PIN_FILE_ENV;
+    let pin_file = std::env::var(PKCS11_PIN_FILE_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{PKCS11_PIN_FILE_ENV} is not set"))?;
+    pms_wallet::pkcs11::Pkcs11Config::with_pin_file(
+        &p11.module_path,
+        &p11.token_label,
+        &p11.key_label,
+        &pin_file,
+        true,
+    )
+}
+
+/// `pkcs11-import <config.toml> <coordinator_key_file>` et
+/// `pkcs11-keygen <config.toml> <out_node_secrets_enc>` : le token est celui de
+/// `[secrets.pkcs11]` de la config du moteur (une seule source de vérité), le
+/// PIN est lu dans le fichier nommé par `PMS_PKCS11_PIN_FILE`.
+#[cfg(feature = "pkcs11")]
+fn run_pkcs11_command(args: &[String]) -> Result<()> {
+    use pms_wallet::BlockSigner;
+    use pms_wallet::node_key;
+    use pms_wallet::pkcs11::{Pkcs11Config, Pkcs11Signer, generate_key, import_key};
+    if args.len() != 4 {
+        eprintln!("Usage: tools-cli pkcs11-import <config.toml> <coordinator_key_file>   (64-hex or sealed envelope)");
+        eprintln!("       tools-cli pkcs11-keygen <config.toml> <out_node_secrets_enc>");
+        eprintln!("  token : [secrets.pkcs11] of the engine config (module_path, token_label, key_label)");
+        eprintln!("  PIN   : {} (0600)", node_key::PKCS11_PIN_FILE_ENV);
+        eprintln!("  pkcs11-import: run `export-node-secrets` FIRST — once the key is in the");
+        eprintln!("                 token, nothing can derive its X25519 key and shard seeds.");
+        eprintln!("  pkcs11-keygen: new key, new X25519 key and shards; the node secrets are");
+        eprintln!("                 sealed with {}.", node_key::PASSPHRASE_FILE_ENV);
+        std::process::exit(1);
+    }
+    let p11 = read_pkcs11_settings(&args[2])?;
+    let cfg = || pkcs11_config(&p11);
+    if args[1] == "pkcs11-import" {
+        let wallet = node_key::load_coordinator_key_file_from_env(&args[3])?;
+        import_key(&cfg()?, &wallet)?;
+        let signer = Pkcs11Signer::open(cfg()?)?;
+        if signer.public_key_hex() != wallet.public_key_hex {
+            anyhow::bail!("the token does not return the imported public key");
+        }
+        println!("✅ Key imported into token {:?} as {:?} (non-extractable)", p11.token_label, p11.key_label);
+        println!("   public key = {}", signer.public_key_hex());
+        println!("   Now delete every software copy of the key (envelope included).");
+    } else {
+        let pass = node_key::resolve_passphrase_from_env(true)?.ok_or_else(|| {
+            anyhow::anyhow!("pkcs11-keygen needs {} to seal the node secrets", node_key::PASSPHRASE_FILE_ENV)
+        })?;
+        let pk = generate_key(&cfg()?, |secrets| secrets.seal_to_file(&pass.value, &args[3]))?;
+        let secrets = pms_wallet::NodeSecrets::unseal_from_file(&args[3], &pass.value)?;
+        let id = pms_wallet::NodeIdentity::new(std::sync::Arc::new(Pkcs11Signer::open(cfg()?)?), secrets)?;
+        println!("✅ Key generated inside token {:?} as {:?}", p11.token_label, p11.key_label);
+        println!("   coordinator_public_key        = \"{pk}\"");
+        println!("   coordinator_x25519_public_key = \"{}\"", id.x25519_pub_hex());
+        println!("   address                       = {}", id.get_address("8e"));
+        println!("   node secrets sealed           : {}", args[3]);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "pkcs11"))]
+fn run_pkcs11_command(_args: &[String]) -> Result<()> {
+    anyhow::bail!("this tools-cli was built without PKCS#11 support — rebuild with `--features pkcs11`")
+}
+

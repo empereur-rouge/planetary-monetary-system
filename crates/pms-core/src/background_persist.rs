@@ -62,6 +62,9 @@ pub struct PersistJob {
     /// Mutations du règlement de jeu de ce bloc (0.36.0 B1), même discipline.
     /// `None` = rien.
     pub game_settlement_writes: Option<pms_storage::GameSettlementWrites>,
+    /// Approbation de l'autorité froide consommée par ce bloc (0.37.0 B4e),
+    /// écrite dans le batch du bloc.
+    pub authority_request_write: Option<pms_storage::AuthorityRequestWrite>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -211,6 +214,7 @@ where
                     sponsor_pools: j.sponsor_pool_updates.as_slice(),
                     transfer_limits: j.transfer_limit_writes.as_ref(),
                     game_settlement: j.game_settlement_writes.as_ref(),
+                    authority_request: j.authority_request_write.as_ref(),
                 })
                 .collect();
 

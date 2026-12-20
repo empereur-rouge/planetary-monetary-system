@@ -122,7 +122,6 @@ api_keys_file = "/home/pms/config/pms/api-keys.json"
 
 [secrets]
 node_identity_key_path = "/home/pms/config/pms/node.key"
-admin_wallet_file = "/home/pms/config/pms/coordinator.json"
 
 # /healthz thresholds (v0.7.4). All fields have defaults; values below
 # are tuned for testnet's mostly-idle baseline + 16 GB VPS profile.

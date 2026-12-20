@@ -908,6 +908,13 @@ impl DagStorage for RocksStore {
                 }
             }
 
+            // Approbation de l'autorité froide consommée (0.37.0 B4e) — même
+            // règle : dans le batch du bloc.
+            if let Some(ar) = w.authority_request {
+                let cf_ar = self.cf(crate::authority_request_store::CF_TRANSFER_LIMITS);
+                batch.put_cf(&cf_ar, &ar.key, ar.block_id.as_bytes());
+            }
+
             // ── DAG indices (inlined from apply_dag_indices, using
             // the pre-resolved CF handles + producer-supplied counts).
             let time_key = key_time_index(now_ts, &b.id);

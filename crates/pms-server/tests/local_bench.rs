@@ -222,7 +222,7 @@ async fn local_bench() -> Result<()> {
 
     // ── 6. Node wallet (used by /wallet/tx/send for block signing) ───────
     let node_wallet =
-        Arc::new(Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail"));
+        Arc::new(pms_wallet::NodeIdentity::software(Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail")).expect("node identity"));
 
     // ── 7. Server + AppState ─────────────────────────────────────────────
     let srv = Server::new(
@@ -283,6 +283,7 @@ async fn local_bench() -> Result<()> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // ── 8. Build router and bind to random port ──────────────────────────

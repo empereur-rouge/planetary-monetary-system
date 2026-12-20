@@ -89,8 +89,13 @@ RUN mkdir -p bin/src && echo 'fn main() {}' > bin/src/main.rs \
     && mkdir -p crates/pms-gateway/src && echo 'fn main() {}' > crates/pms-gateway/src/main.rs \
     && mkdir -p crates/tools-cli/src && echo 'fn main() {}' > crates/tools-cli/src/main.rs
 
+# PKCS#11 signer (0.37.0 B4d) — off by default. An HSM-backed engine image:
+#   docker build --build-arg CARGO_FEATURES="--features bin/pkcs11,tools-cli/pkcs11" .
+# The vendor's PKCS#11 module (.so) is then mounted into the runtime container.
+ARG CARGO_FEATURES=""
+
 # --- Step C: Build dependencies only (cached as long as Cargo.toml/lock don't change) ---
-RUN cargo build --release -p bin -p tools-cli 2>/dev/null || true
+RUN cargo build --release -p bin -p tools-cli $CARGO_FEATURES 2>/dev/null || true
 
 # --- Step D: Copy real source code (only this layer invalidates on code changes) ---
 COPY . .
@@ -98,7 +103,7 @@ COPY . .
 RUN find bin/src crates/*/src -name '*.rs' -exec touch {} +
 
 # --- Step E: Build final binaries (only recompiles our crate code, deps are cached) ---
-RUN cargo build --release -p bin -p tools-cli
+RUN cargo build --release -p bin -p tools-cli $CARGO_FEATURES
 
 # ------------------------------------------------------------------------------
 # 3. RUNTIME: Minimal production image

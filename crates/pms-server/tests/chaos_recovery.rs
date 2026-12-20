@@ -258,6 +258,7 @@ async fn s4_batch_atomicity_across_reopen() {
                 sponsor_pools: &[],
                 transfer_limits: None,
                 game_settlement: None,
+                authority_request: None,
             })
             .collect();
 
@@ -418,6 +419,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
         sponsor_pool_updates: vec![],
         transfer_limit_writes: None,
         game_settlement_writes: None,
+        authority_request_write: None,
     })
     .await
     .expect("first send while task is alive");
@@ -441,6 +443,7 @@ async fn s5_pipeline_failure_surfaces_to_caller() {
             sponsor_pool_updates: vec![],
             transfer_limit_writes: None,
         game_settlement_writes: None,
+        authority_request_write: None,
         })
         .await;
     println!("[S5] post-shutdown send result = {:?}", post_send.is_err());

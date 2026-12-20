@@ -828,6 +828,12 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         .route("/admin/onramp", post(crate::api_fn::onramp::admin_onramp))
         // Gouvernance timelock (plan §4) — propose/enact/cancel produisent des blocs
         .merge(governance_admin_routes())
+        // Autorité froide (0.37.0 B4e) : forge l'acte approuvé d'une demande
+        // complétée par `tools-cli authority-approve` → produit un bloc.
+        .route(
+            "/admin/authority/submit",
+            post(crate::api_fn::authority::admin_submit_authority_request),
+        )
         // Hot-swap config — DÉSORMAIS via gouvernance (forge un GovernanceProposal,
         // + enact instantané si resserrage). Produit un bloc → admin_writable
         // (gated read-only). GET reste en admin_recovery (lecture). Le timelock
@@ -874,6 +880,16 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
             state.clone(),
             reject_when_restricted,
         ))
+        // Autorité froide (0.37.0 B4e) : lecture des demandes d'approbation
+        // ouvertes (cache RAM, aucun bloc).
+        .route(
+            "/admin/authority/requests",
+            get(crate::api_fn::authority::admin_list_authority_requests),
+        )
+        .route(
+            "/admin/authority/requests/{request_id}",
+            get(crate::api_fn::authority::admin_get_authority_request),
+        )
         // Admin Config API - lecture seule (GET). Le POST est passé en
         // admin_writable (rewire gouvernance P2c : il forge un bloc).
         .route("/admin/config", get(admin_get_config))

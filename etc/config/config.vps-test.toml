@@ -55,7 +55,6 @@ allowed_ips = []
 
 [secrets]
 node_identity_key_path = "/home/pms/config/node.key"
-admin_wallet_file = ""
 
 [validation]
 min_pow_leading_zero_bits = 0

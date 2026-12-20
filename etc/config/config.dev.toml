@@ -52,7 +52,6 @@ admin_api_token = "env:PMS_ADMIN_TOKEN_DEV"
 
 [secrets]
 node_identity_key_path = "etc/pms/node-identity.key"
-admin_wallet_file      = "etc/pms/admin-wallet.json"
 
 [validation]
 min_pow_leading_zero_bits = 0   # en dev: pas de contrainte

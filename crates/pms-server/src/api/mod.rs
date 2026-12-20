@@ -23,7 +23,7 @@ mod tasks;
 // as `crate::api::AppState`, `pms_server::api::AppState`, etc.
 pub use routes::build_api_router;
 pub use serve::serve_api;
-pub use state::AppState;
+pub use state::{AppState, effective_coordinator_pk};
 pub use tasks::{
     chain_day_tick, consolidation_tick, distribute_for_ledger, governance_enact_tick, spawn_chain_day_task, spawn_activity_backfill_task,
     spawn_activity_retention_task, spawn_consolidation_task, spawn_fee_distributor_task,

@@ -7,6 +7,10 @@ edition = "2024"
 name = "tools-cli"
 path = "src/main.rs"
 
+[features]
+# Signing key in a PKCS#11 token (0.37.0 B4d). Off by default.
+pkcs11 = ["pms-wallet/pkcs11"]
+
 [dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
@@ -26,6 +30,8 @@ pms-utils = { path = "../pms-utils" }
 pms-types-block = { path = "../pms-types-block" }
 pms-interface = { path = "../pms-interface" }
 pms-config = { path = "../pms-config" }
+# Reads [secrets.pkcs11] for the pkcs11-* commands (0.37.0 B4d).
+toml = "0.8"
 pms-wire = { path = "../pms-wire" }
 pms-wallet = { path = "../pms-wallet" }
 pms-types = { path = "../pms-types" }

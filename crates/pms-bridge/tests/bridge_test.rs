@@ -59,6 +59,8 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             node_identity_key_path: ".".into(),
             admin_wallet_file: None,
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
+            pkcs11: None,
             strict_key_permissions: false,
         },
         validation: pms_config::ValidationSettings {
@@ -625,6 +627,7 @@ fn bridge_mint_payload_serialization() {
         outputs: vec![TxOutput::new("8e1dest_addr", "100.00000000", None)],
         lock_block_id: "lock_abc123".into(),
         source_ledger_id: "main".into(),
+        authorization: None,
     });
 
     let json = serde_json::to_string(&payload).unwrap();
@@ -637,6 +640,7 @@ fn bridge_mint_payload_serialization() {
         lock_block_id,
         source_ledger_id,
         outputs,
+        ..
     }) = rt
     {
         assert_eq!(lock_block_id, "lock_abc123");

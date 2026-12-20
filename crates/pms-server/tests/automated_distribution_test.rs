@@ -149,7 +149,7 @@ async fn test_automated_fee_distribution() {
     });
 
     // 3. Setup Wallet (Coordinator)
-    let node_wallet = Arc::new(Wallet::generate());
+    let node_wallet = Arc::new(pms_wallet::NodeIdentity::software(Wallet::generate()).unwrap());
     let node_pk = node_wallet.encoded_public_key();
 
     // 4. Setup Config with 1s interval
@@ -200,6 +200,8 @@ async fn test_automated_fee_distribution() {
         secrets: SecretSettings {
             node_identity_key_path: ".".into(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
+            pkcs11: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },
@@ -375,6 +377,7 @@ async fn test_automated_fee_distribution() {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&rocks_store_arc)),
+        authority_requests: Default::default(),
     };
 
     // 8. Spawn Distributor

@@ -377,6 +377,35 @@ fn default_transfer_reason() -> String {
 
 /// POST /admin/ledgers/{ledger_id}/transfer-ownership
 ///
+/// Applies a persisted `LedgerOwnershipTransfer` to ledger `ledger_id`: the
+/// owner key pair in RocksDB (`ledger_defs`), then in the `LedgerManager`.
+/// Shared by [`transfer_ledger_ownership`] and the submission of a transfer
+/// approved by the cold authority (`authority::admin_submit_authority_request`).
+pub(crate) fn apply_ownership_transfer(
+    state: &AppState,
+    ledger_id: &str,
+    new_owner_pubkey: Option<String>,
+    new_owner_x25519_pubkey: Option<String>,
+) -> Result<(), String> {
+    use pms_storage::LedgerDefStorage;
+    let mgr = state
+        .ledger_mgr
+        .as_ref()
+        .ok_or("multi-ledger not enabled")?;
+    let instance = mgr
+        .get(ledger_id)
+        .ok_or_else(|| format!("ledger '{ledger_id}' not found"))?;
+    let mut updated_def = instance.def.clone();
+    updated_def.owner_pubkey = new_owner_pubkey;
+    updated_def.owner_x25519_pubkey = new_owner_x25519_pubkey;
+    state
+        .store
+        .put_ledger_def(&updated_def)
+        .map_err(|e| e.to_string())?;
+    mgr.update_def(ledger_id, updated_def);
+    Ok(())
+}
+
 /// Transfère la propriété d'un ledger custom à un nouveau propriétaire.
 ///
 /// # Architecture DAG
@@ -444,6 +473,7 @@ pub async fn transfer_ledger_ownership(
     let transfer_data = OwnershipTransferData {
         new_owner_pubkey: req.new_owner_pubkey.clone(),
         reason: req.reason.clone(),
+        new_owner_x25519_pubkey: req.new_owner_x25519_pubkey.clone(),
     };
     let transfer_json = match serde_json::to_vec(&transfer_data) {
         Ok(j) => j,
@@ -490,6 +520,7 @@ pub async fn transfer_ledger_ownership(
     let payload = PayloadEnvelope::Plain(PlainPayload::LedgerOwnershipTransfer {
         ledger_id: ledger_id.clone(),
         encrypted_transfer,
+        authorization: None,
     });
 
     let parents = match tx_helpers::get_block_parents(&state.store, &state.settings).await {
@@ -531,6 +562,9 @@ pub async fn transfer_ledger_ownership(
     match tx_helpers::persist_and_broadcast(&state, &wb).await {
         Ok(pms_storage::PutResult::Inserted) => {}
         Ok(pms_storage::PutResult::Rejected(reason)) => {
+            if let Some(e) = crate::api_fn::authority::block_refusal_error(&state, &wb, &reason) {
+                return e.into_response();
+            }
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"error": format!("block rejected: {reason}")})),
@@ -555,30 +589,26 @@ pub async fn transfer_ledger_ownership(
 
     // ── 4. Apply state change (RocksDB + RAM) ─────────────────────────
     // The block is now persisted in the DAG. Apply the ownership change.
-    let mut updated_def = instance.def.clone();
-    updated_def.owner_pubkey = req.new_owner_pubkey.clone();
-    updated_def.owner_x25519_pubkey = req.new_owner_x25519_pubkey.clone();
-
-    {
-        use pms_storage::LedgerDefStorage;
-        if let Err(e) = state.store.put_ledger_def(&updated_def) {
-            tracing::error!(
-                "Failed to persist ownership change for '{}' (block {} already in DAG): {e}",
-                ledger_id,
-                wb.id
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": format!("state update failed (block {} persisted): {e}", wb.id),
-                    "block_id": wb.id,
-                })),
-            )
-                .into_response();
-        }
+    if let Err(e) = apply_ownership_transfer(
+        &state,
+        &ledger_id,
+        req.new_owner_pubkey.clone(),
+        req.new_owner_x25519_pubkey.clone(),
+    ) {
+        tracing::error!(
+            "Failed to persist ownership change for '{}' (block {} already in DAG): {e}",
+            ledger_id,
+            wb.id
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": format!("state update failed (block {} persisted): {e}", wb.id),
+                "block_id": wb.id,
+            })),
+        )
+            .into_response();
     }
-
-    mgr.update_def(&ledger_id, updated_def);
 
     tracing::info!(
         "🔑 Ledger '{}' ownership transferred: {:?} → {:?} (block {})",

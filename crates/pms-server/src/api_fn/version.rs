@@ -222,7 +222,27 @@ use crate::api::AppState;
 /// v65 (0.36.0 phase B1e) : `POST /admin/consolidate-utxos` sélectionne au plus
 /// `4 × max_inputs` UTXOs (≥ 256) au lieu de parcourir toute l'adresse ; un
 /// UTXO verrouillé dans le temps n'est plus sélectionné. Réponse inchangée.
-pub const API_VERSION: u32 = 65;
+///
+/// v66 (0.37.0 phase B4b) : `GET /v1/supply` → `admin_balance` est le solde du
+/// Coordinator (sur le Coordinator : sa propre adresse, rotations comprises ;
+/// ailleurs `[admin].wallet_addresses[0]`) — il valait toujours 0, le fichier
+/// `admin_wallet_file` n'étant pas lisible comme `Wallet`. `GET
+/// /v1/coordinator/info` publie la clé Coordinator **en vigueur** (rotations
+/// comprises) : le Coordinator publie ses propres clés ; un suiveur publie la
+/// clé reconnue par son consensus et une `x25519_pubkey` vide quand elle n'est
+/// plus celle du TOML.
+///
+/// v67 (0.37.0 phase B4e) : autorité froide. Une fois un ensemble
+/// d'approbateurs installé sur un ledger, un acte privilégié sans approbation
+/// (`POST /admin/governance/propose` qui desserre ou installe un ensemble,
+/// `/admin/compliance/{seize,reverse}`, `/admin/ledgers/{id}/transfer-ownership`,
+/// `/admin/acceptors` qui ajoute, `/admin/bridge/{transfer,retry}` pour le
+/// mint) répond `409 {"code": 3078, "request_id": …}` ; des approbations
+/// refusées répondent `422 {"code": 3079}`. Nouvelles routes `GET
+/// /admin/authority/requests`, `GET /admin/authority/requests/{id}` (le
+/// document à approuver) et `POST /admin/authority/submit` (le document
+/// complété → l'acte, `200` avec `block_id`).
+pub const API_VERSION: u32 = 67;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -397,6 +417,8 @@ mod tests {
         // v0.35.0: 60 → 61 (A5 : lectures gardées sous closed_loop, scope
         //          ledger_read, preuve de propriétaire, code 1060).
         // v0.36.0: 64 → 65 (B1e : consolidation à sélection bornée).
-        assert_eq!(parsed.api_version, 65);
+        // v0.37.0: 65 → 66 (B4b : admin_balance réel, coordinator/info sur la clé en vigueur).
+        // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
+        assert_eq!(parsed.api_version, 67);
     }
 }

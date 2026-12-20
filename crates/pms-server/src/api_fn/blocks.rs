@@ -204,16 +204,7 @@ fn extract_tx_fee(wb: &WireBlock, st: &AppState) -> Option<Decimal> {
         },
         PayloadEnvelope::Encrypted(enc) => {
             // Try to decrypt with node's private key
-            let x25519_sk = match st.node_wallet.x25519_sk_hex() {
-                Some(k) => k,
-                None => {
-                    eprintln!(
-                        "extract_tx_fee: No x25519 secret key available to decrypt block {}",
-                        wb.id
-                    );
-                    return None;
-                }
-            };
+            let x25519_sk = st.node_wallet.x25519_secret_hex();
 
             match enc.decrypt_with(&x25519_sk) {
                 Ok(plaintext) => {

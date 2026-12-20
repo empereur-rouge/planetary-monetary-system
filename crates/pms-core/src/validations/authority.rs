@@ -132,6 +132,7 @@ pub fn validate_payload_authority(
             outputs,
             lock_block_id,
             source_ledger_id,
+            ..
         } => {
             require_coordinator(signer_pk, policy, "BridgeMint")?;
             if outputs.is_empty() {

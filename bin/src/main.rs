@@ -13,7 +13,6 @@ use pms_config::{ServerConfig, load_config};
 use pms_ledger::LedgerManager;
 use pms_server::Server;
 use pms_storage::DagStorage;
-use pms_wallet::Wallet;
 use rustls::crypto::ring;
 use std::env;
 use std::path::PathBuf;
@@ -69,40 +68,16 @@ async fn main() -> Result<()> {
     // 1) Settings
     let settings = load_config()?;
 
-    // 1.a) Node identity key — prefer the encrypted envelope when one is
-    //      configured, fall back to the plain hex file otherwise. In the
-    //      encrypted case the passphrase must be supplied via the env var
-    //      `PMS_COORDINATOR_KEY_PASSPHRASE` (systemd EnvironmentFile,
-    //      Docker secret, vault-sourced `source` — never embedded in the
-    //      config file itself). Audit finding H-key, v0.7.4.
-    let node_wallet = match settings.secrets.node_identity_key_encrypted_path.as_deref() {
-        Some(enc_path) if std::path::Path::new(enc_path).exists() => {
-            Wallet::check_key_file_permissions(enc_path, settings.secrets.strict_key_permissions)?;
-            let passphrase = env::var("PMS_COORDINATOR_KEY_PASSPHRASE").map_err(|_| {
-                anyhow::anyhow!(
-                    "encrypted coordinator key at {enc_path} requires env var \
-                     PMS_COORDINATOR_KEY_PASSPHRASE to be set (empty strings \
-                     not accepted)"
-                )
-            })?;
-            if passphrase.is_empty() {
-                anyhow::bail!("PMS_COORDINATOR_KEY_PASSPHRASE is set but empty");
-            }
-            eprintln!("[node-key] loading encrypted key from {enc_path}");
-            Wallet::load_from_encrypted_file(enc_path, passphrase)?
-        }
-        _ => {
-            Wallet::check_key_file_permissions(
-                &settings.secrets.node_identity_key_path,
-                settings.secrets.strict_key_permissions,
-            )?;
-            eprintln!(
-                "[node-key] loading plain-text key from {}",
-                settings.secrets.node_identity_key_path
-            );
-            Wallet::load_from_node_key_file(&settings.secrets.node_identity_key_path)?
-        }
-    };
+    // 1.a) Node identity key — boot policy in `pms_server::node_identity`
+    //      (B4b): a configured envelope must exist (no silent plain-text
+    //      fallback); mainnet accepts only the envelope, with its passphrase
+    //      read from the file named by PMS_COORDINATOR_KEY_PASSPHRASE_FILE.
+    let (node_wallet, key_source) = pms_server::node_identity::load_node_identity(&settings)?;
+    eprintln!(
+        "[node-key] loaded from {key_source}; signer={}; node secrets {}",
+        node_wallet.backend_name(),
+        node_wallet.secrets_origin()
+    );
     let node_wallet = Arc::new(node_wallet);
 
     let cwd = env::current_dir()?;
@@ -405,6 +380,7 @@ async fn main() -> Result<()> {
             // main store. `store` is cloned (not moved) above, so borrowing
             // it here is fine.
             emission_gate: std::sync::Arc::new(pms_server::emission::EmissionGate::load(&store)),
+            authority_requests: Default::default(),
         };
 
         eprintln!("🔧 Launching Internal API at {}", addr);

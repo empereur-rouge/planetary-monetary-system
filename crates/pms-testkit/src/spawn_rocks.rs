@@ -123,7 +123,9 @@ pub async fn spawn_node_rocks_with_p2p(
     // Use provided seed or default [1u8; 32]
     let seed = node_seed.unwrap_or([1u8; 32]);
     let node_wallet = Wallet::from_seed(&seed, None).expect("wallet de test ne doit pas échouer");
-    let node_wallet = Arc::new(node_wallet);
+    let node_wallet = Arc::new(
+        pms_wallet::NodeIdentity::software(node_wallet).expect("software node identity"),
+    );
     if net_id.is_empty() {
         net_id = "pms-dev".into();
     }

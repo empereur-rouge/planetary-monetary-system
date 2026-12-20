@@ -3,7 +3,13 @@ name = "pms-wallet"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Hardware/remote key backend through PKCS#11 (`identity::pkcs11::Pkcs11Signer`).
+pkcs11 = ["dep:cryptoki"]
+
 [dependencies]
+# PKCS#11 signer backend (0.37.0 B4d) — optional, behind the `pkcs11` feature.
+cryptoki = { version = "0.12.1", optional = true }
 signature = "3.0.0-rc.2"
 base64 = "0.22.1"
 sha2 = "0.10"

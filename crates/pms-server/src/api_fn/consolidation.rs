@@ -15,7 +15,6 @@ use http::StatusCode;
 use pms_storage::PutResult;
 use pms_types::{Transaction, TxInput, TxOutput};
 use pms_types_payload::{PayloadEnvelope, PlainPayload};
-use pms_wallet::SignerBackend;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -56,8 +55,9 @@ pub(crate) enum ConsolidateOutcome {
     Consolidated(ConsolidateResponse),
 }
 
-/// Consolide jusqu'à `max_inputs` UTXOs de l'adresse de `wallet` (asset
-/// `asset_id`) en un seul, par un self-transfert signé de ce wallet.
+/// Consolide jusqu'à `max_inputs` UTXOs de `address` (asset `asset_id`) en un
+/// seul, par un self-transfert signé par `signer` — la clé qui possède cette
+/// adresse : l'identité du nœud (signataire abstrait, B4c) ou un shard de frais.
 ///
 /// Partagée par `POST /admin/consolidate-utxos` (wallet du nœud) et par la
 /// tâche de fond (nœud + shards du Coordinator, 0.36.0 B1e). La sélection est
@@ -68,19 +68,19 @@ pub(crate) enum ConsolidateOutcome {
 /// Coordinator.
 pub(crate) async fn consolidate_address(
     state: &AppState,
-    wallet: &pms_wallet::Wallet,
+    signer: &dyn pms_wallet::BlockSigner,
+    address: &str,
     asset_id: &Option<String>,
     max_inputs: usize,
 ) -> Result<ConsolidateOutcome, (StatusCode, String)> {
     let max_inputs = max_inputs.clamp(2, 256);
-    let address = wallet.get_address(&state.settings.address.hrp);
     let adapter = state.srv.adapter_arc();
 
     // Cible nulle : la sélection s'arrête dès `max_inputs` UTXOs retenus (une
     // cible `MAX` ne déclenchait jamais la sortie anticipée et lisait jusqu'à
     // `4 × max_inputs` entrées pour en garder `max_inputs`).
     let (mut selected, _) = adapter
-        .utxos_for_selection(&address, asset_id, Decimal::ZERO, max_inputs)
+        .utxos_for_selection(address, asset_id, Decimal::ZERO, max_inputs)
         .await;
     selected.truncate(max_inputs);
     if selected.len() <= 1 {
@@ -115,7 +115,7 @@ pub(crate) async fn consolidate_address(
     let input_count = tx_inputs.len();
 
     let mut tx_outputs = vec![TxOutput::new(
-        address.clone(),
+        address.to_string(),
         consolidation_amount.to_string(),
         asset_id.clone(),
     )];
@@ -143,12 +143,12 @@ pub(crate) async fn consolidate_address(
     let tx_hash = unsigned_tx
         .signing_message(&state.settings.network.network_id)
         .map_err(|e| internal("tx hash failed", e))?;
-    let signature_b64 = wallet
+    let signature_b64 = signer
         .sign(&tx_hash)
         .map_err(|e| internal("signing failed", format!("{e:?}")))?;
     let signed_tx = Transaction {
         unlocks: tx_helpers::replicate_unlocks(
-            &wallet.public_key_hex,
+            signer.public_key_hex(),
             &signature_b64,
             unsigned_tx.inputs.len(),
         ),
@@ -204,7 +204,8 @@ pub async fn admin_consolidate_utxos(
     State(state): State<AppState>,
     Json(req): Json<ConsolidateRequest>,
 ) -> impl IntoResponse {
-    match consolidate_address(&state, &state.node_wallet, &req.asset_id, req.max_inputs).await {
+    let address = state.node_wallet.get_address(&state.settings.address.hrp);
+    match consolidate_address(&state, &*state.node_wallet, &address, &req.asset_id, req.max_inputs).await {
         Ok(ConsolidateOutcome::Noop { utxo_count }) => (
             StatusCode::OK,
             Json(json!({

@@ -135,14 +135,14 @@ async fn build_app_state(
     // 5) Wallet de node pour les tests (en mémoire, pas de fichier)
     let node_wallet =
         Wallet::from_seed(&[1u8; 32], None).expect("wallet de test ne doit pas échouer");
-    let node_wallet = Arc::new(node_wallet);
+    let node_identity = Arc::new(pms_wallet::NodeIdentity::software(node_wallet)?);
 
     // 6) Serveur
     let srv = Server::new(
         adapter,
         &settings.network.network_id,
         settings.network.protocol_version,
-        node_wallet.clone(),
+        node_identity.clone(),
         &settings.p2p,
         None, // no multi-ledger in tests
     );
@@ -176,7 +176,7 @@ async fn build_app_state(
         coord_shard_round_robin: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         store,
         admin_token,
-        node_wallet,
+        node_wallet: node_identity,
         settings: Arc::new(settings.clone()),
         allowed_networks,
         treasury_wallets: TreasuryWallets::empty(),
@@ -196,6 +196,7 @@ async fn build_app_state(
         read_only: Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store_for_return)),
+        authority_requests: Default::default(),
     };
 
     Ok((state, store_for_return, meta, settings))
@@ -247,12 +248,13 @@ pub async fn make_test_ctx() -> anyhow::Result<TestCtx> {
 
     // 5) Wallet node (en mémoire)
     let node_wallet = Arc::new(Wallet::from_seed(&[7u8; 32], None).unwrap());
+    let node_identity = Arc::new(pms_wallet::NodeIdentity::software((*node_wallet).clone())?);
     // 6) Serveur
     let srv = Server::new(
         adapter,
         &settings.network.network_id,
         settings.network.protocol_version,
-        node_wallet.clone(),
+        node_identity.clone(),
         &settings.p2p,
         None,
     );
@@ -285,7 +287,7 @@ pub async fn make_test_ctx() -> anyhow::Result<TestCtx> {
         stats,
         store: store.clone(),
         admin_token,
-        node_wallet: node_wallet.clone(), // ✅ pour wallet_send_tx
+        node_wallet: node_identity.clone(), // ✅ pour wallet_send_tx
         settings: Arc::new(settings.clone()),
         allowed_networks: vec![], // Tests: allow all IPs
         treasury_wallets: TreasuryWallets::empty(),
@@ -309,6 +311,7 @@ pub async fn make_test_ctx() -> anyhow::Result<TestCtx> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // 10) Router
@@ -386,25 +389,19 @@ pub async fn make_test_ctx_with_admin_sharded(
 
     // 5) Wallet node (en mémoire) - use same seed as make_test_ctx
     let node_wallet = Arc::new(Wallet::from_seed(&[7u8; 32], None).unwrap());
+    let node_identity = Arc::new(pms_wallet::NodeIdentity::software((*node_wallet).clone())?);
 
-    // Coordinator shard wallets, derived from node_wallet exactly like
-    // production (`serve.rs`) when `[fees].coord_shard_count > 0`.
-    let coord_shard_wallets: Vec<Wallet> = if settings.fees.coord_shard_count > 0 {
-        pms_wallet::shard_derivation::derive_coord_shard_set(
-            &node_wallet,
-            settings.fees.coord_shard_count,
-        )
-        .expect("derive coord shard set")
-    } else {
-        Vec::new()
-    };
+    // Coordinator shard wallets from the node secrets, exactly like
+    // production (`serve.rs`); empty when `[fees].coord_shard_count = 0`.
+    let coord_shard_wallets: Vec<Wallet> =
+        node_identity.coord_shards(settings.fees.coord_shard_count)?;
 
     // 6) Serveur
     let srv = Server::new(
         adapter,
         &settings.network.network_id,
         settings.network.protocol_version,
-        node_wallet.clone(),
+        node_identity.clone(),
         &settings.p2p,
         None,
     );
@@ -437,7 +434,7 @@ pub async fn make_test_ctx_with_admin_sharded(
         stats,
         store: store.clone(),
         admin_token,
-        node_wallet: node_wallet.clone(),
+        node_wallet: node_identity.clone(),
         settings: Arc::new(settings.clone()),
         allowed_networks: vec![], // Tests: allow all IPs
         treasury_wallets: TreasuryWallets::empty(),
@@ -461,6 +458,7 @@ pub async fn make_test_ctx_with_admin_sharded(
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // 10) Router

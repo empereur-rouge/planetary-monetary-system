@@ -18,7 +18,7 @@ pub struct AppState {
     /// Token admin déjà résolu (valeur réelle, pas "env:XXX").
     /// None = pas d'API admin active.
     pub admin_token: Option<String>,
-    pub node_wallet: Arc<Wallet>,
+    pub node_wallet: Arc<pms_wallet::NodeIdentity>,
     /// Settings for API handlers (fees, admin addresses, etc.)
     pub settings: Arc<Settings>,
     /// Parsed IP networks for admin access (from allowed_ips config)
@@ -96,6 +96,10 @@ pub struct AppState {
     /// mutex inside is the single serialization point that closes the mint
     /// TOCTOU). See `crate::emission`.
     pub emission_gate: Arc<crate::emission::EmissionGate>,
+    /// Open cold-authority approval requests (0.37.0 B4e), every ledger
+    /// together — served by `GET /admin/authority/requests/{id}`. `Arc` so
+    /// every cloned `AppState` (per-ledger included) shares them.
+    pub authority_requests: Arc<crate::api_fn::authority::AuthorityRequests>,
 }
 
 impl AppState {
@@ -115,6 +119,22 @@ impl AppState {
             .get_runtime_config()
             .unwrap_or_default()
             .restricted_mode
+    }
+
+    /// L'état du ledger `ledger_id` : celui-ci, ou (depuis `main`) un ledger
+    /// custom du gestionnaire ; `404/3040` sinon.
+    pub fn ledger_state(&self, ledger_id: &str) -> Result<AppState, crate::api_error::ApiError> {
+        if ledger_id == self.ledger_id {
+            return Ok(self.clone());
+        }
+        self.ledger_mgr
+            .as_ref()
+            .and_then(|m| m.get(ledger_id))
+            .map(|instance| self.for_ledger(&instance))
+            .ok_or(crate::api_error::ApiError::NotFound {
+                kind: "ledger",
+                id: ledger_id.to_string(),
+            })
     }
 
     /// Copie de cet état ciblant le ledger `instance` : adapter, store, id,
@@ -235,14 +255,25 @@ impl AppState {
             .unwrap_or_else(|| self.node_wallet.get_address("8e"))
     }
 
+    /// Clé Coordinator en vigueur ([`effective_coordinator_pk`]). `None` en
+    /// dev sans clé configurée.
+    pub fn coordinator_public_key(&self) -> Option<String> {
+        effective_coordinator_pk(&*self.srv.adapter_arc(), &self.settings)
+    }
+
+    /// `pk` est-elle la clé Coordinator en vigueur ? Comparaison insensible à
+    /// la casse, comme le consensus (`require_coordinator`). En dev, sans clé
+    /// configurée, toute clé l'est.
+    pub fn is_coordinator_key(&self, pk: &str) -> bool {
+        self.coordinator_public_key()
+            .is_none_or(|k| k.eq_ignore_ascii_case(pk))
+    }
+
     /// Ce nœud est-il le Coordinator (le seul qui forge les blocs de fond) ?
-    /// En dev, sans clé coordinateur configurée, tout nœud l'est.
+    /// Compare à la clé **en vigueur** : après une rotation, le nœud qui porte
+    /// la nouvelle clé l'est, l'ancien non.
     pub fn is_coordinator(&self) -> bool {
-        use pms_wallet::SignerBackend;
-        match &self.settings.validation.coordinator_public_key {
-            Some(coord_pk) => self.node_wallet.encoded_public_key() == *coord_pk,
-            None => true,
-        }
+        self.is_coordinator_key(self.node_wallet.public_key_hex())
     }
 
     /// Pick the next coordinator-side address that should receive a
@@ -341,4 +372,19 @@ pub(super) fn sync_all_dag_size_metrics(st: &AppState) {
                 .set(instance.dag.len() as i64);
         }
     }
+}
+
+/// Clé Coordinator **en vigueur** : celle que le consensus du ledger principal
+/// reconnaît après les rotations (`NetDagAdapter::current_coordinator_pk`),
+/// sinon la clé du TOML (adapters de test sans historique). Seul endroit qui
+/// énonce cette règle : `AppState::coordinator_public_key` et la vérification
+/// de la trésorerie au démarrage (`serve.rs`, avant que l'`AppState` existe)
+/// l'appellent.
+pub fn effective_coordinator_pk(
+    adapter: &dyn pms_interface::NetDagAdapter,
+    settings: &Settings,
+) -> Option<String> {
+    adapter
+        .current_coordinator_pk()
+        .or_else(|| settings.validation.coordinator_public_key.clone())
 }

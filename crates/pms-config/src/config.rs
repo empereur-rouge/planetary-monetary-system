@@ -589,24 +589,108 @@ fn default_persist_queue_critical_pct() -> f64 {
     0.8
 }
 
-#[derive(Deserialize, Clone, Debug)]
+/// `[secrets]` — where the node identity (Coordinator) key lives.
+///
+/// The boot policy that reads these fields is `pms_server::node_identity`
+/// (B4b, `docs/KEY_CUSTODY.md` §7.1). Every field defaults to empty/`false`,
+/// exactly what serde gives an absent field, so the derived `Default` agrees
+/// with deserialization.
+#[derive(Deserialize, Clone, Debug, Default)]
 pub struct SecretSettings {
+    /// Plain-text key (64 hex chars or 32 raw bytes). Empty = none. Refused on
+    /// mainnet, where only the encrypted envelope is accepted.
+    #[serde(default)]
     pub node_identity_key_path: String,
+    /// **Ignored since 0.37.0.** Used to point at `coordinator.json`, which
+    /// `/v1/supply` deserialized (private key included) on every request to
+    /// read an address. The admin address now comes from
+    /// `[admin].wallet_addresses`. Kept so existing configs still parse.
+    #[serde(default)]
     pub admin_wallet_file: Option<String>,
-    /// Optional AES-256-GCM encrypted coordinator key envelope produced by
-    /// `tools-cli encrypt-coordinator-key`. When set AND the file exists,
-    /// the server loads the node identity from it and reads the passphrase
-    /// from the `PMS_COORDINATOR_KEY_PASSPHRASE` environment variable.
-    /// Falls back to `node_identity_key_path` (plain hex) if absent —
-    /// keeps existing dev/testnet deployments working without changes.
-    /// See audit finding H-key and `pms-wallet::key_encryption`.
+    /// AES-256-GCM + Argon2id envelope produced by `tools-cli
+    /// encrypt-coordinator-key` / `gen-coordinator --sealed`. When set it MUST
+    /// exist (no fallback to the plain-text key). Its passphrase comes from the
+    /// file named by `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` (mainnet: the only
+    /// accepted source) or, outside mainnet, from `PMS_COORDINATOR_KEY_PASSPHRASE`.
     #[serde(default)]
     pub node_identity_key_encrypted_path: Option<String>,
-    /// If true, boot aborts when the key file has group/world permissions
-    /// (`mode & 0o077 != 0`). Default: `false` (warning-only) so existing
-    /// dev setups don't break. Flip to `true` in production.
+    /// If true, boot aborts when a key or passphrase file has group/world
+    /// permissions (`mode & 0o077 != 0`). Always enforced on mainnet; outside
+    /// mainnet `false` only warns.
     #[serde(default)]
     pub strict_key_permissions: bool,
+    /// Node secrets envelope (B4c, `tools-cli export-node-secrets`): the X25519
+    /// key and the coordinator shard seeds, sealed apart from the signing key
+    /// with the same passphrase. Empty = derived from the software key (v1).
+    #[serde(default)]
+    pub node_secrets_encrypted_path: Option<String>,
+    /// Signing key held in a PKCS#11 token (B4d) instead of an envelope. The
+    /// user PIN is read from the file named by `PMS_PKCS11_PIN_FILE`; the node
+    /// secrets file is then mandatory (nothing can derive them from a token).
+    /// Needs an engine built with `--features pkcs11`.
+    #[serde(default)]
+    pub pkcs11: Option<Pkcs11Settings>,
+}
+
+/// `[secrets.pkcs11]` — where the node's PKCS#11 key lives.
+#[derive(Deserialize, Clone, Debug)]
+pub struct Pkcs11Settings {
+    /// PKCS#11 module (`.so`) path, e.g. `/usr/lib/softhsm/libsofthsm2.so`.
+    pub module_path: String,
+    /// Label of the token.
+    pub token_label: String,
+    /// Label of the key pair (private + public objects).
+    pub key_label: String,
+}
+
+impl SecretSettings {
+    /// Configured plain-text key path; an empty string means none.
+    pub fn plain_key_path(&self) -> Option<&str> {
+        Some(self.node_identity_key_path.as_str()).filter(|p| !p.is_empty())
+    }
+
+    /// Configured node-secrets envelope path; empty means none.
+    pub fn node_secrets_path(&self) -> Option<&str> {
+        self.node_secrets_encrypted_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Configured encrypted envelope path; empty means none.
+    pub fn encrypted_key_path(&self) -> Option<&str> {
+        self.node_identity_key_encrypted_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+    }
+
+    /// The part of the key policy the config alone decides (B4b,
+    /// `docs/KEY_CUSTODY.md` §7.1): on mainnet an envelope must be configured.
+    /// Single owner of the rule, called by `Settings::validate` and by the
+    /// boot policy `pms_server::node_identity` (which adds the checks that
+    /// need the filesystem and the environment).
+    pub fn config_violation(&self, mode: &NetworkMode) -> Option<String> {
+        if self.pkcs11.is_some() && (self.encrypted_key_path().is_some() || self.plain_key_path().is_some()) {
+            return Some(
+                "[secrets]: configure exactly one signing key — [secrets.pkcs11] OR a key file, not both"
+                    .to_string(),
+            );
+        }
+        if self.pkcs11.is_some() && self.node_secrets_path().is_none() {
+            return Some(
+                "[secrets.pkcs11] needs [secrets].node_secrets_encrypted_path: nothing can derive \
+                 the X25519 key and shard seeds from a token (tools-cli export-node-secrets \
+                 before pkcs11-import, or pkcs11-keygen)"
+                    .to_string(),
+            );
+        }
+        (mode.is_prod() && self.encrypted_key_path().is_none() && self.pkcs11.is_none()).then(|| {
+            "mainnet refuses a plain-text node key: set \
+             [secrets].node_identity_key_encrypted_path (tools-cli \
+             encrypt-coordinator-key / gen-coordinator --sealed) and \
+             PMS_COORDINATOR_KEY_PASSPHRASE_FILE, or [secrets.pkcs11]"
+                .to_string()
+        })
+    }
 }
 
 /// Runtime configuration passed to the P2P server and API server.

@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, ops]
 created: 2026-03-14
-updated: 2026-12-16
-version: v0.35.0
+updated: 2026-12-20
+version: v0.37.0
 ---
 
 # Deployment & Operations
@@ -139,6 +139,9 @@ Le binaire `tools-cli` est inclus dans l'image Engine pour permettre l'initialis
 | `scripts/deploy.sh` | `./deploy.sh <VPS_IP> [USER]` | Deploiement interactif complet production (git pull, build, init coordinateur, backup cles) |
 | `scripts/deploy-testnet.sh` | `./deploy-testnet.sh [--yes] <VPS_IP> [USER] [SSH_KEY]` | Deploiement testnet avec build local cross-compile + transfert SCP. `--yes`/`-y` : mode non-interactif (CI/CD, AI-driven). |
 | `scripts/upgrade-testnet.sh` | `./upgrade-testnet.sh <VPS_IP> [USER] [SSH_KEY]` | Upgrade testnet sans toucher aux donnees (rebuild + restart selectif) |
+| `scripts/deploy-mainnet.sh` | `IMAGE_VERSION=vX scripts/deploy-mainnet.sh [--yes] <VPS_IP>` | Déploiement mainnet ; l'init Coordinator scelle la clé (`scripts/lib/mainnet-key-init.sh`), génère la trésorerie sur le poste de l'opérateur, ne rapatrie rien en clair (0.37.0 B4b) |
+| `scripts/lib/mainnet-key-init.sh` | lancé par `deploy-mainnet.sh` sur le VPS | Passphrase en fichier, `gen-coordinator --sealed`, signature de la trésorerie avec l'enveloppe, suppression des copies claires héritées ; refuse de remplacer une clé en service sans Clean Reset |
+| `scripts/test-mainnet-key-init.sh` | `bash scripts/test-mainnet-key-init.sh` | Vrai chemin : rejoue l'init avec le vrai `tools-cli`, démarre le vrai moteur en mode mainnet sur l'enveloppe, vérifie les refus |
 | `scripts/setup_production.sh` | `./setup_production.sh <DOMAIN>` | Setup initial production : genere token admin, cles, Caddyfile, docker-compose.prod.yml |
 
 ### Scripts de test et debug
@@ -214,6 +217,24 @@ Le deploiement testnet differe en utilisant le **build local cross-compile** :
 4. **Remote** : `docker load`, setup secrets, Caddyfile.testnet, coordinator init, start services
 5. Creation cle API SDK + restart simulator avec les credentials
 6. Backup securise + verification connectivite + data integrity check (block_count, utxo_count)
+
+### Mainnet (`deploy-mainnet.sh`) — clé scellée (0.37.0 B4b)
+
+1. Avec « Initialize Coordinator », les clés de trésorerie sont générées **sur le
+   poste de l'opérateur** (`$PMS_KEY_BACKUP_DIR/pms-mainnet-keys-<date>/`) ; seule
+   la liste d'adresses part sur le VPS.
+2. Sur le VPS, `scripts/lib/mainnet-key-init.sh` crée la passphrase
+   (`secrets/coordinator-key-passphrase`, 0600, uid 1000), scelle la clé
+   (`etc/pms/node.key.enc`), écrit `coordinator.json` public, signe la trésorerie
+   avec l'enveloppe et supprime toute copie claire héritée.
+3. `docker-compose.mainnet.yml` monte la passphrase en lecture seule et pose
+   `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` ; le moteur refuse toute autre source.
+4. La sauvegarde locale contient l'enveloppe scellée ; la passphrase est
+   rapatriée dans un fichier séparé, à déplacer sur un autre support.
+5. `upgrade-mainnet.sh` refuse de redémarrer le moteur si l'enveloppe ou la
+   passphrase manque, ou si une clé claire traîne.
+
+Procédures (migration, exercice de restauration, rotation) : [[runbooks/key-custody]].
 
 ### Upgrade Testnet (`upgrade-testnet.sh`)
 

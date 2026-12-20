@@ -70,16 +70,42 @@ fn shard_info(idx: u32) -> Vec<u8> {
 /// order (~2^-128 probability per index) — caller can advance to the
 /// next index in that vanishingly rare case.
 pub fn derive_coord_shard_wallet(master: &Wallet, idx: u32) -> Result<Wallet, String> {
-    let master_priv_bytes = general_purpose::STANDARD
-        .decode(&master.private_key_b64)
-        .map_err(|e| format!("master private key b64 decode: {e}"))?;
+    let master_priv_bytes = zeroize::Zeroizing::new(
+        general_purpose::STANDARD
+            .decode(&master.private_key_b64)
+            .map_err(|e| format!("master private key b64 decode: {e}"))?,
+    );
+    let shard_seed = zeroize::Zeroizing::new(shard_seed_v1(&master_priv_bytes, idx)?);
+    shard_wallet_from_seed(&shard_seed)
+}
 
-    let hk = Hkdf::<Sha256>::new(Some(SHARD_HKDF_SALT), &master_priv_bytes);
+/// The v1 seed of shard `idx`: `HKDF-SHA256(salt = SHARD_HKDF_SALT,
+/// ikm = master private key bytes, info = "pms/coord-shard/v1/" ‖ idx_be)`.
+/// Exposed so the seeds can be exported once into the node-secrets file
+/// (B4b/B4c, `docs/KEY_CUSTODY.md` §7.2) and the shard addresses survive the
+/// master key moving to a signer that cannot run HKDF on its secret.
+pub fn shard_seed_v1(master_priv_bytes: &[u8], idx: u32) -> Result<[u8; 32], String> {
+    expand_shard_seed(&Hkdf::<Sha256>::new(Some(SHARD_HKDF_SALT), master_priv_bytes), idx)
+}
+
+/// The v1 seeds of shards `0..count`, one HKDF extract for all of them
+/// (same bytes as `count` calls to [`shard_seed_v1`]).
+pub fn shard_seeds_v1(master_priv_bytes: &[u8], count: u32) -> Result<Vec<[u8; 32]>, String> {
+    let hk = Hkdf::<Sha256>::new(Some(SHARD_HKDF_SALT), master_priv_bytes);
+    (0..count).map(|i| expand_shard_seed(&hk, i)).collect()
+}
+
+fn expand_shard_seed(hk: &Hkdf<Sha256>, idx: u32) -> Result<[u8; 32], String> {
     let mut shard_seed = [0u8; 32];
     hk.expand(&shard_info(idx), &mut shard_seed)
         .map_err(|e| format!("HKDF expand failed for shard {idx}: {e}"))?;
+    Ok(shard_seed)
+}
 
-    Wallet::from_seed(&shard_seed, None)
+/// Shard wallet from its 32-byte seed (the same construction for a seed
+/// derived on the fly or read from the node-secrets file).
+pub fn shard_wallet_from_seed(seed: &[u8; 32]) -> Result<Wallet, String> {
+    Wallet::from_seed(seed, None)
 }
 
 /// Derive `count` consecutive shard wallets starting at index 0. The

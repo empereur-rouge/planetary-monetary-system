@@ -24,7 +24,6 @@
 
 use crate::api::AppState;
 use pms_storage::DagStorage;
-use pms_wallet::SignerBackend;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

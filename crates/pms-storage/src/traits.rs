@@ -33,6 +33,9 @@ pub struct BlockWrite<'a> {
     /// réglé, totaux du jour, purge au `ChainDay`. Calculées au commit-point,
     /// écrites en absolu.
     pub game_settlement: Option<&'a crate::GameSettlementWrites>,
+    /// Approbation de l'autorité froide consommée par ce bloc (0.37.0 B4e) :
+    /// anti-rejeu permanent, écrit dans le batch du bloc.
+    pub authority_request: Option<&'a crate::AuthorityRequestWrite>,
 }
 
 #[async_trait]

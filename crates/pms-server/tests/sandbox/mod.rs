@@ -437,6 +437,24 @@ pub struct SandboxOptions {
     /// le wallet de l'opérateur de la sandbox, dont le test détient la clé. Sans
     /// cela, elle est l'adresse fixe de `config.local.toml`.
     pub treasury_is_admin: bool,
+    /// Ouvre CETTE base RocksDB au lieu d'une base neuve en dossier temporaire
+    /// (exercice de restauration, B4b : un checkpoint recopié dans un dossier
+    /// vide). `None` = base neuve.
+    pub rocks_path: Option<PathBuf>,
+    /// Charge la clé du nœud depuis cette enveloppe chiffrée par la VRAIE
+    /// politique de démarrage (`pms_server::node_identity::load_node_identity_with`)
+    /// au lieu de reprendre le wallet admin en mémoire. La clé doit être celle
+    /// de l'admin (Coordinator de la sandbox) : le démarrage le vérifie.
+    pub node_key_envelope: Option<NodeKeyEnvelope>,
+}
+
+/// Enveloppe chiffrée de la clé du nœud et fichier de sa passphrase.
+#[derive(Debug, Clone)]
+pub struct NodeKeyEnvelope {
+    /// Enveloppe `tools-cli encrypt-coordinator-key` / `seal_wallet_to_file`.
+    pub path: PathBuf,
+    /// Fichier lu comme `PMS_COORDINATOR_KEY_PASSPHRASE_FILE`.
+    pub passphrase_file: PathBuf,
 }
 
 /// Retire de `config` la table `[launch]` et ses sous-tables `[launch.*]`,
@@ -629,9 +647,12 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
         None => None,
     };
 
-    // ── 4. Create RocksDB in tempdir ─────────────────────────────────
+    // ── 4. Create RocksDB in tempdir (or reopen a restored one) ──────
     let tmp = tempfile::tempdir()?;
-    let db_path = tmp.path().join("sandbox-rocks");
+    let db_path = opts
+        .rocks_path
+        .clone()
+        .unwrap_or_else(|| tmp.path().join("sandbox-rocks"));
 
     // Override rocks.path BEFORE LedgerManager::bootstrap reads it
     settings.rocks.path = db_path.to_string_lossy().into();
@@ -649,7 +670,30 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
     let adapter = main_instance.adapter.clone();
 
     // ── 6. Node wallet (signs blocks, receives coordinator fees) ─────
-    let node_wallet = Arc::new(admin_wallet.clone());
+    let node_wallet = match &opts.node_key_envelope {
+        None => Arc::new(pms_wallet::NodeIdentity::software(admin_wallet.clone())?),
+        Some(env) => {
+            let secrets = pms_config::SecretSettings {
+                node_identity_key_encrypted_path: Some(env.path.to_string_lossy().into()),
+                strict_key_permissions: true,
+                ..Default::default()
+            };
+            let pass_file = env.passphrase_file.to_string_lossy().to_string();
+            let (wallet, source) = pms_server::node_identity::load_node_identity_with(
+                &secrets,
+                &settings.network.mode,
+                settings.validation.coordinator_public_key.as_deref(),
+                settings.validation.coordinator_x25519_public_key.as_deref(),
+                &|k| (k == pms_wallet::node_key::PASSPHRASE_FILE_ENV).then(|| pass_file.clone()),
+            )?;
+            anyhow::ensure!(
+                wallet.encoded_public_key() == admin_pk,
+                "sealed node key is not the sandbox Coordinator key"
+            );
+            eprintln!("[sandbox] node key loaded from {source}");
+            Arc::new(wallet)
+        }
+    };
 
     // ── 7. Server (with LedgerManager for /l/{id} routes) ────────────
     let mgr = Arc::new(mgr);
@@ -691,20 +735,9 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
     // the in-process sandbox boot path. When [fees].coord_shard_count
     // = 0 (default), the vec stays empty and fee handlers fall back
     // to admin.wallet_addresses[0].
-    let coord_shard_wallets: Vec<pms_wallet::Wallet> = if settings.fees.coord_shard_count > 0 {
-        pms_wallet::shard_derivation::derive_coord_shard_set(
-            &node_wallet,
-            settings.fees.coord_shard_count,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "derive {} coord shards in sandbox: {e}",
-                settings.fees.coord_shard_count
-            )
-        })?
-    } else {
-        Vec::new()
-    };
+    // Comme serve.rs (B4c) : depuis les secrets du nœud ; vide si le compte vaut 0.
+    let coord_shard_wallets: Vec<pms_wallet::Wallet> =
+        node_wallet.coord_shards(settings.fees.coord_shard_count)?;
 
     let cfg = Arc::new(ServerConfig {
         bind_addr: "127.0.0.1:0".into(),
@@ -748,6 +781,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
         read_only: std::sync::Arc::new(pms_server::read_only::ReadOnlyMode::new()),
         webhook_store: pms_server::api_fn::webhooks::WebhookStore::new(),
         emission_gate: Arc::new(pms_server::emission::EmissionGate::load(&store)),
+        authority_requests: Default::default(),
     };
 
     // ── 10b. Garde du profil de lancement — même appel, même place que
@@ -1263,6 +1297,7 @@ pub async fn propose_due_on(
             reason: "sandbox".into(),
             announced_at_ms: announced,
             enact_after_ms: announced + 15 * pms_config::DAY_MS,
+            authorization: None,
         },
     )
     .await?;

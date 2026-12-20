@@ -5,8 +5,6 @@ use pms_storage::{DagStorage, PutResult};
 use pms_types::{Block, OutputId, TxInput, TxOutput, Unlock};
 use pms_types_payload::PayloadEnvelope;
 use pms_utils::{check_pow_leading_zero_bits, compute_block_id};
-use pms_wallet::SignerBackend;
-use pms_wallet::Wallet;
 use pms_wallet::signing_wire::canonical_wireblock_message;
 use pms_wire::{WireBlock, WireMeta};
 use std::sync::Arc;
@@ -54,7 +52,7 @@ pub async fn forge_and_sign_block(
     payload: Option<PayloadEnvelope>,
     parents: Vec<String>,
     adapter: &Arc<dyn NetDagAdapter>,
-    node_wallet: &Arc<Wallet>,
+    node_wallet: &Arc<pms_wallet::NodeIdentity>,
     settings: &Settings,
     description: Option<&str>,
 ) -> Result<WireBlock, String> {
@@ -135,6 +133,23 @@ pub async fn persist_and_broadcast(state: &AppState, wb: &WireBlock) -> Result<P
     after_persist_bookkeeping(state, wb, &res).await;
 
     Ok(res)
+}
+
+/// `422 {"error": reason}` for the consensus refusal of `wb` — except a
+/// cold-authority one (0.37.0 B4e), answered with its stable code: `3078` with
+/// a freshly opened approval request, or `3079`.
+pub fn rejected_reply(
+    state: &AppState,
+    wb: &WireBlock,
+    reason: String,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    match crate::api_fn::authority::block_refusal_error(state, wb, &reason) {
+        Some(e) => e.into_json_reply(),
+        None => (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(serde_json::json!({ "error": reason })),
+        ),
+    }
 }
 
 /// Persist a block atomically with an externally-provided `UtxoDelta`, then

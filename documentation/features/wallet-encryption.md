@@ -1,8 +1,8 @@
 ---
 tags: [feature, crypto, security]
 created: 2025-12-28
-updated: 2026-03-11
-version: v0.3.0
+updated: 2026-12-20
+version: v0.37.0
 ---
 
 # Wallet & Encryption
@@ -125,6 +125,28 @@ La verification de signature de blocs (`verify_block_signature`) assure :
 
 Le message canonique est construit via `canonical_wireblock_message()` qui serialise une vue deterministe du `WireBlock` en JSON, garantissant que le meme bloc produit toujours le meme message a signer.
 
+## Clé du nœud scellée (0.37.0 B4b)
+
+La clé Coordinator (= clé du nœud) se garde dans une **enveloppe** Argon2id
+(m=19 MiB, t=2, p=1) + AES-256-GCM (AAD `pms/coordinator-key/v1`,
+`key_encryption.rs`). Depuis 0.37.0 :
+
+- **Passphrase en fichier** : `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` nomme un
+  fichier 0600 (secret Docker monté en lecture seule) ; seul le saut de ligne
+  final est retiré. `PMS_COORDINATOR_KEY_PASSPHRASE` reste accepté hors
+  mainnet ; les deux à la fois = refus.
+- **Politique de démarrage** (`pms_server::node_identity`) : une enveloppe
+  configurée doit exister (plus de repli silencieux sur la clé claire) ; en
+  mainnet seule l'enveloppe est acceptée, une clé claire présente à côté fait
+  refuser le démarrage, la passphrase doit venir d'un fichier, et les
+  permissions 0600/0400 sont imposées.
+- **Outils hors ligne** : `gen-coordinator --sealed` (aucune écriture en clair,
+  `coordinator.json` public), `encrypt-coordinator-key` (lit la clé comme le
+  moteur, vérifie que l'enveloppe rouvre), `treasury-sign` et
+  `rotate-coordinator-key` acceptent une enveloppe.
+
+Exploitation : [[runbooks/key-custody]] ; conception : `docs/KEY_CUSTODY.md`.
+
 ## Crates et Fichiers
 
 | Crate | Fichier | Role |
@@ -138,6 +160,11 @@ Le message canonique est construit via `canonical_wireblock_message()` qui seria
 | `pms-wallet` | `crates/pms-wallet/src/history.rs` | `HistoryEntry`, `try_decrypt_encrypted_reward()` - historique avec dechiffrement |
 | `pms-core` | `crates/pms-core/src/crypto/crypto.rs` | `verify_block_signature()` - verification ECDSA secp256k1 des blocs |
 | `pms-types-payload` | `crates/pms-types-payload/src/encrypted_payload.rs` | `EncryptedPayload` : chiffrement hybride X25519 + AES-256-GCM multi-destinataires |
+| `pms-wallet` | `crates/pms-wallet/src/key_encryption.rs` | Enveloppe chiffrée de la clé du nœud : `encrypt_key`, `decrypt_key` (Argon2id + AES-256-GCM) |
+| `pms-wallet` | `crates/pms-wallet/src/node_key.rs` | Passphrase (fichier ou variable), scellement/ouverture, lecture d'une clé claire ou scellée pour les outils (0.37.0 B4b) |
+| `pms-server` | `crates/pms-server/src/node_identity.rs` | Politique de démarrage de la clé du nœud (refus du clair en mainnet, pas de repli, secrets du nœud, contrôle X25519) |
+| `pms-wallet` | `crates/pms-wallet/src/pkcs11.rs` | Feature `pkcs11` : `Pkcs11Signer` (clé dans un token, SHA-256 local + `CKM_ECDSA`, low-S, auto-test), `import_key`, `generate_key` (0.37.0 B4d) |
+| `pms-wallet` | `crates/pms-wallet/src/identity.rs` | `BlockSigner` (signataire sans accès à la clé brute), `SoftwareSigner`, `NodeSecrets` (clé X25519 + 256 graines de shards, enveloppe `pms/node-secrets/v1`), `NodeIdentity` (0.37.0 B4c) |
 | `pms-config` | `crates/pms-config/src/treasury_wallets.rs` | `TreasuryWallets`, `sign_treasury_wallets()`, `load_treasury_wallets()` - gestion signee des wallets treasury |
 
 ## Fonctions Cles
@@ -163,6 +190,16 @@ Le message canonique est construit via `canonical_wireblock_message()` qui seria
 | `EncryptedPayload::encrypt_for_plain(payload, recipients)` | `encrypted_payload.rs` | Chiffre un `PlainPayload` serialise en JSON pour une liste de recipients. |
 | `verify_block_signature(wb)` | `crypto.rs` | Verification ECDSA secp256k1 d'un `WireBlock`. Message canonique -> SHA-256 -> verify. |
 | `canonical_wireblock_message(wb)` | `signing_wire.rs` | Construit le message deterministe a signer (JSON canonique du WireBlock). |
+| `resolve_passphrase(lookup, strict)` | `node_key.rs` | Passphrase depuis `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` (permissions vérifiées) ou `PMS_COORDINATOR_KEY_PASSPHRASE` ; les deux = erreur. |
+| `seal_wallet_to_file(wallet, pass, path)` / `unseal_wallet(path, pass)` | `node_key.rs` | Scelle (≥ 12 caractères, fichier créé en 0600) / ouvre une enveloppe. |
+| `load_coordinator_key_file(path, lookup)` | `node_key.rs` | Clé claire 64-hex ou enveloppe, pour `tools-cli`. |
+| `load_node_identity(settings)` | `node_identity.rs` | Charge l'identité du nœud selon la politique de démarrage ; renvoie la source (logguée). |
+| `NodeIdentity::software(wallet)` / `NodeIdentity::new(signer, secrets)` | `identity.rs` | Identité du nœud : signataire + secrets séparés ; mêmes noms de méthodes que `Wallet` (`sign`, `get_address`, `x25519_sk_hex`…), aucune clé brute exposée. |
+| `NodeSecrets::derive_v1(wallet)` | `identity.rs` | Calcule clé X25519 + graines des shards avec les dérivations v1 : mêmes adresses. `seal_to_file` / `unseal_from_file`. |
+| `NodeIdentity::coord_shards(n)` | `identity.rs` | Les `n` shards de frais depuis les secrets du nœud (plus depuis la clé de signature). |
+| `Pkcs11Signer::open(cfg)` | `pkcs11.rs` | Ouvre le token, trouve la paire par label, vérifie la courbe et une signature d'auto-test. |
+| `import_key(cfg, wallet)` / `generate_key(cfg)` | `pkcs11.rs` | Importe une clé (adresses inchangées) / génère dans le token avec des secrets neufs. |
+| `seal_bytes` / `open_bytes` | `key_encryption.rs` | Enveloppe générique liée à un domaine AAD ; `encrypt_key`/`decrypt_key` (format inchangé) s'appuient dessus. |
 | `sign_treasury_wallets(wallets, priv_key_hex)` | `treasury_wallets.rs` | Signe une liste de wallets treasury. Format : `PMS_TREASURY_v1:<w1>,<w2>,...` |
 | `load_treasury_wallets(file, coordinator_pk)` | `treasury_wallets.rs` | Charge et verifie la signature Coordinator sur la liste treasury. |
 

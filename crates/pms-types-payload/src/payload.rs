@@ -194,6 +194,11 @@ pub enum PlainPayload {
         announced_at_ms: u64,
         /// Effet autorisé à partir de cet instant (ms). **Invariant timelock**.
         enact_after_ms: u64,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// **Applique** une proposition après expiration du timelock — exécute son
     /// `ConfigUpdate`. REJETÉ si `now < enact_after` (timelock non écoulé) ou si
@@ -379,6 +384,11 @@ pub enum PlainPayload {
         /// Adresses à RETIRER, mêmes formes acceptées.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         remove: Vec<String>,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
 
     /// Inscrit ou retire des adresses de l'**allowlist de sponsorisation** d'un
@@ -599,6 +609,11 @@ pub enum PlainPayload {
         lock_block_id: String,
         /// ID du ledger source
         source_ledger_id: String,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// Gèle un compte : bloque toutes les transactions entrantes et sortantes.
     /// Coordinator seulement. Réversible via Unfreeze.
@@ -618,6 +633,11 @@ pub enum PlainPayload {
         inputs: Vec<TxInput>,
         outputs: Vec<TxOutput>,
         reason: String,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// Inverse une transaction si ses outputs n'ont pas été dépensés.
     /// Coordinator seulement.
@@ -626,6 +646,11 @@ pub enum PlainPayload {
         inputs: Vec<TxInput>,
         outputs: Vec<TxOutput>,
         reason: String,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// Enregistrement d'un contrat déclaratif. Coordinator seulement.
     /// Le contrat est stocké dans RocksDB et évalué par le ContractEngine.
@@ -652,6 +677,11 @@ pub enum PlainPayload {
         /// Données de transfert chiffrées : `OwnershipTransferData` sérialisé en JSON.
         /// Recipients: \[owner_x25519 (si connu), coordinator_x25519\]
         encrypted_transfer: EncryptedPayload,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// Rotation de la clé Coordinator (audit item 8, v0.7.4).
     ///
@@ -675,6 +705,11 @@ pub enum PlainPayload {
         /// Fenêtre de tolérance pendant laquelle `old_pk` reste valide.
         /// `0` révoque l'ancienne clé immédiatement après ce bloc.
         grace_window_seconds: u64,
+        /// Approbations de l'autorité froide (0.37.0 B4e) — exigées au consensus
+        /// quand le ledger a un ensemble d'approbateurs. Absent du JSON si `None` :
+        /// les blocs historiques gardent leur id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization: Option<crate::AuthorityAuthorization>,
     },
     /// Preuve de réserves ancrée (protocole 2.6) — snapshot périodique de
     /// l'état agrégé du ledger, signé Coordinator.
@@ -754,6 +789,12 @@ pub struct OwnershipTransferData {
     pub new_owner_pubkey: Option<String>,
     /// Raison du transfert (audit trail).
     pub reason: String,
+    /// Clé X25519 du nouveau propriétaire (0.37.0 B4e), absente des blocs
+    /// antérieurs : le transfert approuvé par l'autorité froide est appliqué
+    /// depuis le bloc lui-même (`/admin/authority/submit`), qui doit donc porter
+    /// la paire complète.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_owner_x25519_pubkey: Option<String>,
 }
 
 impl PayloadEnvelope {
@@ -787,6 +828,78 @@ pub enum ValueReach {
 }
 
 impl PlainPayload {
+    /// The cold-authority approvals of a privileged payload (B4e), if any.
+    pub fn authorization(&self) -> Option<&crate::AuthorityAuthorization> {
+        match self {
+            PlainPayload::GovernanceProposal { authorization, .. }
+            | PlainPayload::AcceptorUpdate { authorization, .. }
+            | PlainPayload::BridgeMint { authorization, .. }
+            | PlainPayload::Seize { authorization, .. }
+            | PlainPayload::Reverse { authorization, .. }
+            | PlainPayload::LedgerOwnershipTransfer { authorization, .. }
+            | PlainPayload::CoordinatorKeyRotate { authorization, .. } => authorization.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Mutable slot of the approvals — `None` for payloads that cannot carry any.
+    pub fn authorization_slot(&mut self) -> Option<&mut Option<crate::AuthorityAuthorization>> {
+        match self {
+            PlainPayload::GovernanceProposal { authorization, .. }
+            | PlainPayload::AcceptorUpdate { authorization, .. }
+            | PlainPayload::BridgeMint { authorization, .. }
+            | PlainPayload::Seize { authorization, .. }
+            | PlainPayload::Reverse { authorization, .. }
+            | PlainPayload::LedgerOwnershipTransfer { authorization, .. }
+            | PlainPayload::CoordinatorKeyRotate { authorization, .. } => Some(authorization),
+            _ => None,
+        }
+    }
+
+    /// The kind of a privileged payload — the ones that may carry approvals
+    /// (B4e) — or `None`. A pure `match`: cheap enough for every block.
+    pub fn approval_kind(&self) -> Option<&'static str> {
+        Some(match self {
+            PlainPayload::GovernanceProposal { .. } => "GovernanceProposal",
+            PlainPayload::AcceptorUpdate { .. } => "AcceptorUpdate",
+            PlainPayload::BridgeMint { .. } => "BridgeMint",
+            PlainPayload::Seize { .. } => "Seize",
+            PlainPayload::Reverse { .. } => "Reverse",
+            PlainPayload::LedgerOwnershipTransfer { .. } => "LedgerOwnershipTransfer",
+            PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
+            _ => return None,
+        })
+    }
+
+    /// `(kind, subject)` the approvers sign for a privileged payload
+    /// ([`crate::approval_message`]), `None` for any other payload. The
+    /// subject is the payload without its authorization, except for a
+    /// governance proposal: its decision ([`crate::ProposalDecision`]).
+    pub fn approval_subject(&self) -> Option<(&'static str, serde_json::Value)> {
+        let kind = self.approval_kind()?;
+        if let PlainPayload::GovernanceProposal {
+            update,
+            tier,
+            reason,
+            ..
+        } = self
+        {
+            let decision = crate::ProposalDecision {
+                update: update.clone(),
+                tier: *tier,
+                reason: reason.clone(),
+            };
+            return Some((kind, serde_json::to_value(decision).ok()?));
+        }
+        // Externally tagged: `{kind: {...}}`; `authorization` is the only field
+        // left out (absent when `None`, the same JSON as a bare payload).
+        let mut subject = serde_json::to_value(self).ok()?;
+        if let Some(fields) = subject.get_mut(kind).and_then(|v| v.as_object_mut()) {
+            fields.remove("authorization");
+        }
+        Some((kind, subject))
+    }
+
     /// Classe chaque charge utile selon [`ValueReach`]. Le `match` est
     /// exhaustif et SANS bras générique : ajouter une variante oblige à la
     /// classer ici, donc à décider explicitement qu'elle ne fait pas sortir de

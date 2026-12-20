@@ -149,7 +149,7 @@ async fn start_server(addr: &str) -> Arc<Server> {
         DummyAdapter::new(),
         meta.network_id,
         meta.protocol_version,
-        Arc::new(wallet),
+        Arc::new(pms_wallet::NodeIdentity::software(wallet).unwrap()),
         &pms_config::P2pConfig::default(),
         None,
     );

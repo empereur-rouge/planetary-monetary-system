@@ -269,7 +269,23 @@ pub const CURRENT_VER: i64 = 18;
 // change de verdict. MINOR,
 // pas de wipe ; un nœud 3.33.x ne désérialise pas `GameSettle` : upgrade
 // coordonné avant d'allumer `game_settlement`.
-pub const DAG_VERSION: &str = "3.34.0";
+//
+// 3.35.0 (0.37.0 phase B4e) : autorité froide au consensus. Champ optionnel
+// `authorization` (approbations M-of-N) sur `GovernanceProposal`,
+// `CoordinatorKeyRotate`, `LedgerOwnershipTransfer`, `Seize`, `Reverse`,
+// `BridgeMint`, `AcceptorUpdate` — absent du JSON s'il est vide, donc aucun id
+// de bloc historique ne change ; `ConfigUpdate::SetAuthority` (palier
+// Constitution, jamais en `ConfigUpdate` brut) ; quorum vérifié dans
+// `persist_block` (`validations::cold_authority`) ; anti-rejeu des
+// `request_id` sous un nouveau préfixe du CF `transfer_limits` (CURRENT_VER
+// inchangé) ; rotation de récupération signée par `new_pk`. Revue de
+// sécurité (B4f) : l'enact d'un desserrage exige que l'ensemble EN VIGUEUR
+// l'ait approuvé à l'annonce (`GovernanceProposalRecord.approved_under`), et un
+// `LedgerOwnershipTransfer` n'est valide que sur `main`. Sans ensemble
+// installé, aucun bloc ne change de verdict (sauf `SetAuthority` brut, refusé).
+// MINOR, pas de wipe ; un nœud 3.34.x ignore les approbations : upgrade
+// coordonné avant d'installer un ensemble.
+pub const DAG_VERSION: &str = "3.35.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

@@ -101,6 +101,41 @@ impl<S> CoreAdapter<S>
 where
     S: pms_storage::EngineStorage,
 {
+    /// 1.w') Autorité froide (0.37.0 B4e) d'un payload privilégié (ou d'un
+    /// `ConfigUpdate` brut) : règles de `validations::cold_authority`, puis
+    /// `request_id` pas encore consommé (verrou RAM des blocs en vol, registre
+    /// permanent). `Ok(Some(id))` : à consommer au commit-point. Config
+    /// illisible = refus (fail-closed).
+    fn check_cold_authority<E: std::fmt::Display>(
+        &self,
+        p: &PlainPayload,
+        runtime_cfg: &Result<pms_config::RuntimeConfig, E>,
+        network_id: &str,
+        recovery_rotation: bool,
+    ) -> Result<Option<String>, String> {
+        use crate::validations::cold_authority::{self as cold, COLD_AUTHORITY};
+        let cfg = runtime_cfg
+            .as_ref()
+            .map_err(|e| format!("{COLD_AUTHORITY}: runtime config unreadable: {e}"))?;
+        let request = cold::verify(p, cfg, network_id, self.ledger_label())?;
+        let Some(id) = request else {
+            if recovery_rotation {
+                return Err(format!(
+                    "{COLD_AUTHORITY}: a rotation signed by its new key needs the authority set's approval"
+                ));
+            }
+            return Ok(None);
+        };
+        if self.authority_requests.lock().contains(&id) {
+            return Err(cold::already_used(&id, None));
+        }
+        match self.store.consumed_authority_request(&id) {
+            Ok(None) => Ok(Some(id)),
+            Ok(Some(block)) => Err(cold::already_used(&id, Some(&block))),
+            Err(e) => Err(format!("{COLD_AUTHORITY}: approval registry unreadable: {e}")),
+        }
+    }
+
     /// Résout les métadonnées « asset custom » d'un `asset_id` : un token
     /// (`token_registry`) OU une classe SFT (`sft_classes`, vue `TokenMetadata`
     /// via [`pms_types::SftClass::to_token_metadata`]). Les deux registres sont
@@ -684,12 +719,32 @@ where
             if let Err(reason) =
                 single_writer_gate(&accepted_signer_keys, &wb.signer_pk_hex, is_dev_mode)
             {
-                tracing::warn!(
-                    "🚫 Single Writer violation: block {} — {}",
-                    &wb.id[..16.min(wb.id.len())],
-                    reason
-                );
-                return Ok(PutResult::Rejected(format!("single_writer: {reason}")));
+                // Seule exception : la rotation de récupération (0.37.0 B4e §4.4),
+                // signée par sa NOUVELLE clé. Elle ne passe ce portail que pour
+                // être vérifiée plus bas : quorum de l'autorité froide, fenêtre
+                // de grâce nulle, `old_pk` = clé courante.
+                // Filtres bon marché d'abord : un bloc d'un signataire refusé
+                // n'est décodé que s'il peut être une rotation de taille admise.
+                let recovery = wb
+                    .payload_json
+                    .as_deref()
+                    .filter(|s| s.len() <= policy.max_payload_bytes && s.contains("CoordinatorKeyRotate"))
+                    .and_then(|s| serde_json::from_str::<PayloadEnvelope>(s).ok())
+                    .is_some_and(|env| match env {
+                        PayloadEnvelope::Plain(p) => crate::validations::cold_authority::is_recovery_rotation(
+                            &p,
+                            &wb.signer_pk_hex,
+                        ),
+                        _ => false,
+                    });
+                if !recovery {
+                    tracing::warn!(
+                        "🚫 Single Writer violation: block {} — {}",
+                        &wb.id[..16.min(wb.id.len())],
+                        reason
+                    );
+                    return Ok(PutResult::Rejected(format!("single_writer: {reason}")));
+                }
             }
         }
 
@@ -755,16 +810,52 @@ where
         // single-writer. On les ré-applique ICI, AVANT tout apply d'état.
         // La policy porte déjà la clé COURANTE (override rotation en tête
         // de fonction).
-        if let Err(e) = crate::validations::authority::validate_payload_authority(
-            Some(wb.signer_pk_hex.as_str()),
-            payload.as_ref(),
-            policy,
-        ) {
-            tracing::warn!(
-                "🚫 Payload authority violation on block {}: {e}",
-                &wb.id[..16.min(wb.id.len())]
-            );
-            return Ok(PutResult::Rejected(format!("payload authority: {e}")));
+        // Une rotation de récupération (signée par `new_pk`) ne passerait pas
+        // `require_coordinator` : ses règles propres sont vérifiées par
+        // l'autorité froide ci-dessous et par l'arm de rotation.
+        let recovery_rotation = matches!(
+            &payload,
+            Some(PayloadEnvelope::Plain(p))
+                if crate::validations::cold_authority::is_recovery_rotation(p, &wb.signer_pk_hex)
+        );
+        if !recovery_rotation {
+            if let Err(e) = crate::validations::authority::validate_payload_authority(
+                Some(wb.signer_pk_hex.as_str()),
+                payload.as_ref(),
+                policy,
+            ) {
+                tracing::warn!(
+                    "🚫 Payload authority violation on block {}: {e}",
+                    &wb.id[..16.min(wb.id.len())]
+                );
+                return Ok(PutResult::Rejected(format!("payload authority: {e}")));
+            }
+        }
+
+        // 1.w') AUTORITÉ FROIDE (0.37.0 B4e) — quorum M-of-N de l'ensemble
+        // d'approbateurs gouverné du ledger pour les actes privilégiés, cf.
+        // `validations::cold_authority`. Avant toute mutation d'état. Config
+        // illisible = refus (fail-closed) pour tout payload concerné. Le
+        // `request_id` est consommé au commit-point.
+        let mut authority_request: Option<String> = None;
+        if let Some(PayloadEnvelope::Plain(p)) = &payload {
+            // La propriété d'un ledger custom est inscrite sur `main`, sous
+            // l'autorité froide de `main` : un ledger ne peut pas transférer un
+            // ledger (ni lui-même) sous son propre ensemble.
+            if matches!(p, PlainPayload::LedgerOwnershipTransfer { .. }) && !self.is_main_ledger() {
+                return Ok(PutResult::Rejected(
+                    "ledger ownership transfer: recorded on the main ledger only".to_string(),
+                ));
+            }
+            if p.approval_kind().is_some() || matches!(p, PlainPayload::ConfigUpdate(_)) {
+                match self.check_cold_authority(p, &runtime_cfg, &meta.network_id, recovery_rotation) {
+                    Ok(r) => authority_request = r,
+                    Err(e) => {
+                        tracing::warn!("🚫 Cold authority refused block {}: {e}", &wb.id[..16.min(wb.id.len())]);
+                        return Ok(PutResult::Rejected(e));
+                    }
+                }
+            }
         }
 
         // ============================================================
@@ -1513,6 +1604,7 @@ where
             reason,
             announced_at_ms,
             enact_after_ms,
+            ..
         })) = &payload
         {
             // Le proposal_id est content-addressed (SHA-256 du changement) — mais
@@ -1594,6 +1686,9 @@ where
                 proposal_block_id: wb.id.clone(),
                 enact_block_id: None,
                 cancel_block_id: None,
+                // Un desserrage sous un ensemble installé a passé son quorum au
+                // 1.w' (même config) : on retient lequel, l'enact l'exige.
+                approved_under: crate::validations::cold_authority::approving_set(update, &current_cfg).cloned(),
             };
             if let Err(e) = self.store.put_governance_proposal(&record) {
                 return Ok(PutResult::Rejected(format!(
@@ -1647,6 +1742,13 @@ where
                     current.transfer_limits.cooldown_days(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                // AUTORITÉ FROIDE (0.37.0 B4e) — un desserrage n'est enacté que
+                // s'il a été approuvé par l'ensemble EN VIGUEUR.
+                crate::validations::cold_authority::enact_authorized(
+                    &record.update,
+                    record.approved_under.as_deref(),
+                    current,
+                )?;
                 pms_config::notice_elapsed(
                     &record.update,
                     current,
@@ -2320,6 +2422,7 @@ where
         if let Some(PayloadEnvelope::Plain(PlainPayload::AcceptorUpdate {
             ref add,
             ref remove,
+            ..
         })) = payload
         {
             // ── Plafond gouverné (2.10 P5) ─────────────────────────────────
@@ -2550,6 +2653,7 @@ where
             ref old_pk,
             ref new_pk,
             grace_window_seconds,
+            ..
         })) = payload
         {
             let current_pk = self
@@ -2568,7 +2672,17 @@ where
                     "CoordinatorKeyRotate: no bootstrap coordinator key configured; rotation requires an initial key".into(),
                 ));
             };
-            if !signer.eq_ignore_ascii_case(&current) {
+            // Rotation ordinaire : signée par la clé courante. Rotation de
+            // récupération (B4e §4.4) : signée par `new_pk`, approuvée par
+            // l'autorité froide (vérifié en 1.w'), et révoque l'ancienne clé
+            // au bloc même.
+            if recovery_rotation {
+                if grace_window_seconds != 0 {
+                    return Ok(PutResult::Rejected(
+                        "CoordinatorKeyRotate: a recovery rotation must revoke the old key at once (grace_window_seconds = 0)".into(),
+                    ));
+                }
+            } else if !signer.eq_ignore_ascii_case(&current) {
                 return Ok(PutResult::Rejected(format!(
                     "CoordinatorKeyRotate: must be signed by the current coordinator key {} (got {})",
                     current, signer
@@ -3408,6 +3522,7 @@ where
             outputs,
             lock_block_id,
             source_ledger_id,
+            ..
         })) = &block.payload
         {
             // Clone the (resolver, ledger_id) pair and drop the lock guard BEFORE
@@ -3848,6 +3963,22 @@ where
                     "custodial mint nonce already consumed (replay): {asset_id}"
                 )));
             }
+        }
+
+        // ── Approbation de l'autorité froide (0.37.0 B4e) — consommée au
+        // commit-point : une copie concurrente portant le même `request_id`
+        // perd ici. L'écriture permanente part dans le batch du bloc.
+        let mut authority_request_write: Option<pms_storage::AuthorityRequestWrite> = None;
+        if let Some(id) = authority_request.take() {
+            if !self.authority_requests.lock().insert(id.clone()) {
+                return Ok(PutResult::Rejected(
+                    crate::validations::cold_authority::already_used(&id, None),
+                ));
+            }
+            authority_request_write = Some(pms_storage::AuthorityRequestWrite {
+                key: pms_storage::authority_request_key(&id),
+                block_id: wb.id.clone(),
+            });
         }
 
         // ── Lot de gains de jeu (0.36.0 B1) — claim atomique au commit-point,
@@ -4356,6 +4487,7 @@ where
             transfer_limit_writes: (!transfer_limit_writes.is_empty())
                 .then_some(transfer_limit_writes),
             game_settlement_writes,
+            authority_request_write,
             sponsor_pool_updates,
             block: sb,
             delta,

@@ -127,6 +127,8 @@ fn test_settings(db_path: &str, coordinator_pk: &str) -> pms_config::Settings {
             node_identity_key_path: ".".into(),
             admin_wallet_file: None,
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
+            pkcs11: None,
             strict_key_permissions: false,
         },
         validation: pms_config::ValidationSettings {
@@ -247,7 +249,7 @@ fn test_settings(db_path: &str, coordinator_pk: &str) -> pms_config::Settings {
 fn minted(o: pms_bridge::TransferOutcome) -> Result<pms_bridge::BridgeTransferResponse> {
     match o {
         pms_bridge::TransferOutcome::Minted(r) => Ok(r),
-        pms_bridge::TransferOutcome::MintPending { lock_block_id, reason } => {
+        pms_bridge::TransferOutcome::MintPending { lock_block_id, reason, .. } => {
             anyhow::bail!("mint pending for lock {lock_block_id}: {reason}")
         }
     }
@@ -271,7 +273,11 @@ async fn setup_e2e() -> Result<(
 
     let default = mgr.default_ledger().expect("default ledger");
     let bridge_store = BridgeStore::new(default.store.clone());
-    let engine = BridgeEngine::new(mgr.clone(), bridge_store, coordinator.clone());
+    let engine = BridgeEngine::new(
+        mgr.clone(),
+        bridge_store,
+        Arc::new(pms_wallet::NodeIdentity::software((*coordinator).clone())?),
+    );
 
     Ok((mgr, engine, coordinator, dir))
 }
@@ -618,6 +624,7 @@ async fn bridge_mint_replay_is_rejected() -> Result<()> {
         )],
         lock_block_id: resp.lock_block_id.clone(),
         source_ledger_id: "main".to_string(),
+        authorization: None,
     });
     // nonce 999 ⇒ a different block id than the original mint: this is a genuine
     // replay, not the idempotent same-block dedup path.
@@ -754,6 +761,7 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
             outputs: vec![TxOutput::new(addr.to_string(), amount.to_string(), None)],
             lock_block_id: lock_id.to_string(),
             source_ledger_id: "main".to_string(),
+            authorization: None,
         });
         forge_signed_wire_block(
             nft_parents.clone(),
@@ -827,6 +835,7 @@ async fn bridge_mint_reconciliation_rejects_mismatches() -> Result<()> {
         )],
         lock_block_id: lock_block_id.clone(),
         source_ledger_id: "main".to_string(),
+        authorization: None,
     });
     let wrong_ledger_wb = forge_signed_wire_block(
         main_parents2,
@@ -983,6 +992,7 @@ async fn bridge_mint_multi_output_split_and_inflation_rejected() -> Result<()> {
             outputs,
             lock_block_id: lock_block_id.clone(),
             source_ledger_id: "main".to_string(),
+            authorization: None,
         });
         forge_signed_wire_block(
             nft_parents.clone(),

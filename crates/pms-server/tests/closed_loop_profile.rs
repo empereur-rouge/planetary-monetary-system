@@ -77,6 +77,7 @@ async fn boot_closed_loop(p2p: Option<Vec<String>>) -> Result<Sandbox> {
         config_file: Some(CONFIG_FILE),
         p2p_allowed_node_keys: p2p,
         treasury_is_admin: true,
+        ..Default::default()
     })
     .await
 }
@@ -487,6 +488,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
                 reason: "A8".into(),
                 announced_at_ms: announced,
                 enact_after_ms: announced + 45 * DAY_MS,
+                authorization: None,
             },
         )
         .await?;
@@ -608,6 +610,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: oid.clone() }],
             outputs: vec![TxOutput::new(sb.admin_addr.clone(), inflated.clone(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -621,6 +624,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: oid.clone() }],
             outputs: vec![TxOutput::new(buyer_addr.clone(), inflated.clone(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -635,6 +639,7 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             inputs: vec![TxInput { out: ghost }],
             outputs: vec![TxOutput::new(sb.admin_addr.clone(), "1000".to_string(), None)],
             reason: "A8 probe".into(),
+            authorization: None,
         },
     )
     .await?;
@@ -1591,6 +1596,7 @@ async fn closed_loop_survives_a_coordinator_key_rotation() -> Result<()> {
         old_pk: signer_pk,
         new_pk: new.encoded_public_key(),
         grace_window_seconds: 0,
+        authorization: None,
     };
     let tighten = || {
         PlainPayload::ConfigUpdate(ConfigUpdate::SetFeature { feature: Feature::GameSettlement, enabled: false })
@@ -1605,6 +1611,20 @@ async fn closed_loop_survives_a_coordinator_key_rotation() -> Result<()> {
     let (st, reason, _) = submit_plain_signed_by(&sb, None, &old, rotate(old.encoded_public_key())).await?;
     println!("[rotate] old → new (grace 0) → {st} {reason:?}");
     assert!(st.is_success(), "{reason}");
+
+    // Le serveur suit la clé EN VIGUEUR (0.37.0 B4b), pas la clé du TOML : son
+    // propre wallet (l'ancienne clé) n'est plus le Coordinator, et il annonce la
+    // nouvelle clé sans republier la clé X25519 périmée du TOML.
+    let current = sb.state.coordinator_public_key();
+    println!("[after] server sees coordinator = {:?}", current.as_deref().map(|k| &k[..20]));
+    assert_eq!(current.as_deref(), Some(new.encoded_public_key().as_str()));
+    assert!(!sb.state.is_coordinator(), "the node still holding the old key is no longer the Coordinator");
+    let (st, info) = sb.admin_get("/v1/coordinator/info").await;
+    println!("[after] /v1/coordinator/info → {st} is_coordinator={} x25519={:?}", info["is_coordinator"], info["x25519_pubkey"]);
+    assert!(st.is_success());
+    assert_eq!(info["is_coordinator"], json!(false));
+    assert_eq!(info["secp256k1_pubkey"], json!(new.encoded_public_key()));
+    assert_eq!(info["x25519_pubkey"], json!(""));
 
     let (st, reason, _) = submit_plain_signed_by(&sb, None, &old, tighten()).await?;
     println!("[after] old key, raw tighten → {st} {reason:?}");

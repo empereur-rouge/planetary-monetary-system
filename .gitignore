@@ -89,3 +89,4 @@ deploy.env
 # Secrets du service de jeu edenite-pms (0.36.0 B1e) : seule la config sans secret est versionnée.
 etc/edenite/*
 !etc/edenite/edenite.testnet.toml
+etc/config/config.recovery-drill-sandbox.toml

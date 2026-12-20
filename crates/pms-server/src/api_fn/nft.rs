@@ -76,7 +76,7 @@ pub async fn decrypt_nft_metadata_from_dag(
     };
 
     // 5. Déchiffrer avec la clé X25519 du coordinateur
-    let x25519_sk = state.node_wallet.x25519_sk_hex()?;
+    let x25519_sk = state.node_wallet.x25519_secret_hex();
     let plaintext = match encrypted.decrypt_with(&x25519_sk) {
         Ok(pt) => pt,
         Err(e) => {
@@ -277,7 +277,12 @@ pub fn nft_mint_signing_message(
 /// pour farmer un contrat de burn-refund non gaté). Cf. revue sécurité v0.30.1.
 fn is_authorized_nft_issuer(state: &AppState, creator_pk: &str) -> bool {
     let s = &state.settings;
-    if s.validation.coordinator_public_key.as_deref() == Some(creator_pk) {
+    // Clé en vigueur, comparée comme au consensus (insensible à la casse) ;
+    // sans clé configurée (dev), le coordinateur n'est pas un émetteur implicite.
+    if state
+        .coordinator_public_key()
+        .is_some_and(|k| k.eq_ignore_ascii_case(creator_pk))
+    {
         return true;
     }
     if s.admin.signer_pubkeys.iter().any(|p| p == creator_pk) {

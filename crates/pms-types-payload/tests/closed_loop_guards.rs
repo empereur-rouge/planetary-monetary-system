@@ -49,6 +49,7 @@ fn only_the_bridge_reaches_another_ledger_and_nothing_leaves_the_engine() {
                 outputs: vec![],
                 lock_block_id: "x".into(),
                 source_ledger_id: "eden".into(),
+                authorization: None,
             },
             ValueReach::OtherInternalLedger,
         ),

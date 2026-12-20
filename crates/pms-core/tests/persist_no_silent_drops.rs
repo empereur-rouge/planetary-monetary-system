@@ -160,6 +160,7 @@ fn make_job(id: &str) -> PersistJob {
         sponsor_pool_updates: vec![],
         transfer_limit_writes: None,
         game_settlement_writes: None,
+        authority_request_write: None,
     }
 }
 

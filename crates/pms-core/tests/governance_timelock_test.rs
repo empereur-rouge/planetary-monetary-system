@@ -99,6 +99,7 @@ async fn governance_tighten_enacts_instantly_and_applies() -> anyhow::Result<()>
         reason: "tighten per-block mint cap (emergency)".to_string(),
         announced_at_ms: now,
         enact_after_ms: now, // tighten ⇒ instantané
+        authorization: None,
     };
     let wb_prop = forge_signed_wire_block_for_test(
         vec![genesis_id],
@@ -189,6 +190,7 @@ async fn governance_loosen_enact_before_timelock_rejected() -> anyhow::Result<()
         reason: "raise fee (loosen, 7d timelock)".to_string(),
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS, // loosen Operator ⇒ 7 j
+        authorization: None,
     };
     let wb_prop = forge_signed_wire_block_for_test(
         vec![genesis_id],
@@ -263,6 +265,7 @@ async fn governance_tier_below_minimum_rejected() -> anyhow::Result<()> {
         reason: "sneak a Policy change through Operator".to_string(),
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS,
+        authorization: None,
     };
     let wb = forge_signed_wire_block_for_test(
         vec![genesis_id],
@@ -304,6 +307,7 @@ async fn governance_duplicate_proposal_id_rejected_no_overwrite() -> anyhow::Res
         reason: "original".to_string(),
         announced_at_ms: now,
         enact_after_ms: now + 7 * DAY_MS,
+        authorization: None,
     };
     let wb1 = forge_signed_wire_block_for_test(
         vec![genesis_id.clone()],
@@ -326,6 +330,7 @@ async fn governance_duplicate_proposal_id_rejected_no_overwrite() -> anyhow::Res
         reason: "attempted overwrite".to_string(),
         announced_at_ms: now2,
         enact_after_ms: now2 + 7 * DAY_MS,
+        authorization: None,
     };
     let wb2 = forge_signed_wire_block_for_test(
         vec![wb1.id.clone()],
@@ -533,6 +538,7 @@ async fn stale_instant_proposal_cannot_loosen_at_enact() -> anyhow::Result<()> {
         reason: "cap the acceptor registry".to_string(),
         announced_at_ms: now,
         enact_after_ms: now, // aucun plafond → 50 : resserrage, instantané
+        authorization: None,
     };
     let wb_prop = forge_signed_wire_block_for_test(
         vec![genesis_id],
@@ -624,6 +630,7 @@ async fn persist_constitution_proposal(
             reason: "test".to_string(),
             announced_at_ms,
             enact_after_ms: announced_at_ms + 45 * DAY_MS,
+            authorization: None,
         })),
     );
     let id = wb.id.clone();

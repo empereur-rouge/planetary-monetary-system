@@ -28,7 +28,7 @@ pub fn sign_tx_inputs(wallet: &Wallet, tx: &Transaction, network_id: &str) -> Tr
 pub fn forge_signed_wire_block_for_test(
     parents: Vec<String>,
     meta: &WireMeta,
-    wallet: &Wallet,
+    wallet: &impl pms_wallet::BlockSigner,
     nonce: u64,
     payload: Option<PayloadEnvelope>,
 ) -> WireBlock {
@@ -43,7 +43,7 @@ pub fn forge_signed_wire_block_for_test(
         nonce,
         network_id: meta.network_id.clone(),
         protocol_version: meta.protocol_version as u16,
-        signer_pk_hex: wallet.encoded_public_key(), // clé publique en hex
+        signer_pk_hex: wallet.public_key_hex().to_string(), // clé publique en hex
         signature_hex: String::new(),               // signature à remplir après
         metadata: None,
     };

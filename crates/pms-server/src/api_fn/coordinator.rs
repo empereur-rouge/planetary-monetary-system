@@ -69,13 +69,20 @@ pub async fn get_coordinator_info(
     // Vérifie si ce nœud est le Coordinateur
     let is_coordinator = st.is_coordinator();
 
-    // Retourne les clés du coordinateur définies dans settings,
-    // ou celles du nœud local en fallback (Dev mode sans config explicite)
-    let (secp256k1, x25519) = match (
-        &settings.validation.coordinator_public_key,
-        &settings.validation.coordinator_x25519_public_key,
-    ) {
-        (Some(secp), Some(x25519)) => (secp.clone(), x25519.clone()),
+    // Clés du Coordinator EN VIGUEUR (rotations comprises). Le Coordinator
+    // publie les siennes. Un suiveur publie la clé que son consensus reconnaît ;
+    // la clé X25519 du TOML ne vaut que tant que la clé secp256k1 est celle du
+    // TOML — après une rotation il ne la connaît pas, et le dit (chaîne vide)
+    // plutôt que de publier une clé de chiffrement périmée.
+    let (secp256k1, x25519) = match st.coordinator_public_key() {
+        Some(secp) if !is_coordinator => {
+            let v = &settings.validation;
+            let x25519 = match (&v.coordinator_public_key, &v.coordinator_x25519_public_key) {
+                (Some(k), Some(x)) if k.eq_ignore_ascii_case(&secp) => x.clone(),
+                _ => String::new(),
+            };
+            (secp, x25519)
+        }
         _ => (
             node_wallet.encoded_public_key(),
             node_wallet.x25519_pub_hex().to_string(),

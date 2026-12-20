@@ -309,6 +309,15 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub game_settlement: std::collections::BTreeMap<String, crate::GamePolicy>,
 
+    /// Autorité froide du ledger (0.37.0 B4e) : l'ensemble M-of-N dont les
+    /// approbations sont exigées au consensus pour les actes privilégiés.
+    /// `None` = pas d'autorité froide (la clé Coordinator suffit). Changée par
+    /// `ConfigUpdate::SetAuthority` (palier Constitution). En `Arc` : la
+    /// config est clonée de son cache à chaque bloc, l'ensemble (jusqu'à 16
+    /// clés) ne l'est pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<std::sync::Arc<crate::AuthoritySet>>,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -397,6 +406,7 @@ impl Default for RuntimeConfig {
             genesis_supply: None,
             transfer_limits: crate::TransferLimits::default(),
             game_settlement: std::collections::BTreeMap::new(),
+            authority: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -626,6 +636,12 @@ impl RuntimeConfig {
                 limits.validate()?;
                 new_config.transfer_limits = limits.clone();
             }
+            ConfigUpdate::SetAuthority { authority } => {
+                if let Some(a) = authority {
+                    a.validate()?;
+                }
+                new_config.authority = authority.clone().map(std::sync::Arc::new);
+            }
             ConfigUpdate::SetGamePolicy { asset_id, policy } => {
                 if asset_id.trim().is_empty() {
                     return Err("game policy: empty asset_id".into());
@@ -821,6 +837,15 @@ pub enum ConfigUpdate {
     /// `Policy`. Retirer, ôter une clé ou baisser une borne = resserrage
     /// (instantané) ; créer, ajouter une clé ou monter une borne = desserrage
     /// (15 jours).
+    /// Installe, remplace ou retire l'autorité froide du ledger (0.37.0 B4e).
+    /// Palier Constitution. Installer resserre (instantané) ; changer ou
+    /// retirer desserre (45 jours + quorum de l'ensemble courant). Toute
+    /// installation porte aussi un quorum du NOUVEL ensemble (preuve de
+    /// possession), vérifié au consensus.
+    SetAuthority {
+        /// Le nouvel ensemble, ou `None` pour retirer l'autorité.
+        authority: Option<crate::AuthoritySet>,
+    },
     SetGamePolicy {
         asset_id: String,
         policy: Option<crate::GamePolicy>,
@@ -903,6 +928,10 @@ impl ConfigUpdate {
             Self::SetTransferLimits { limits } => {
                 format!("SetTransferLimits({})", limits.summary())
             }
+            Self::SetAuthority { authority } => match authority {
+                Some(a) => format!("SetAuthority({})", a.summary()),
+                None => "SetAuthority(removed)".to_string(),
+            },
             Self::SetGamePolicy { asset_id, policy } => match policy {
                 Some(p) => format!("SetGamePolicy({asset_id}: {})", p.summary()),
                 None => format!("SetGamePolicy({asset_id}: removed)"),

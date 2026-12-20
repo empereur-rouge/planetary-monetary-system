@@ -73,7 +73,7 @@ async fn node(tag: &str, seed: u8, closed: bool, allowed: Vec<String>) -> Result
     }
     println!(
         "[{tag}] node_id={}… closed_loop_status={:?}",
-        &server.node_identity_wallet().public_key_hex[..16],
+        &server.node_identity_wallet().public_key_hex()[..16],
         adapter.closed_loop_status()
     );
     wait_for_listen(&addr, 2_000).await?;

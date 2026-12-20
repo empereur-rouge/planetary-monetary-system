@@ -7,6 +7,425 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.37.0] - 2026-12-20 — Garde des clés : clé chaude + autorité froide (B4)
+
+### Added
+
+- **docs(key-custody)**: `docs/KEY_CUSTODY.md`, note de conception de B4. Elle
+  dresse l'inventaire des rôles de la clé Coordinator (signature de tous les
+  blocs, autorité de tous les payloads privilégiés, X25519, racine des shards)
+  et de ses copies en clair (`coordinator.key`, `node.key`, `coordinator.json`
+  avec mnémonique, `treasury-keys/`, sauvegarde locale, lecture de la clé
+  privée par `supply.rs`). Elle justifie avec les chiffres des fournisseurs
+  pourquoi un HSM par bloc est infaisable (YubiHSM 2 ≈ 14 sig/s, AWS KMS
+  1 000 req/s et ≈ 5 000 $/jour à 4 000 tx/s). Elle fixe l'architecture :
+  clé chaude bornée par le protocole et autorité froide M-of-N par ledger,
+  vérifiée au consensus pour les desserrages de gouvernance, rotations,
+  transferts de ledger, saisies et renversements, `BridgeMint` et inscriptions
+  d'accepteurs. Elle prévoit une rotation de récupération signée par la
+  nouvelle clé, la séparation des secrets dérivés sans changement d'adresse,
+  un backend PKCS#11 et un exercice de restauration. SLIP-39 et le secondaire
+  en lecture sont seulement décrits.
+
+- **feat(key-custody, B4b)**: passphrase de l'enveloppe lue dans un **fichier**
+  — `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` (secret Docker monté en lecture seule,
+  permissions vérifiées, seul le saut de ligne final retiré). La variable
+  directe `PMS_COORDINATOR_KEY_PASSPHRASE` reste acceptée hors mainnet ; les
+  deux à la fois sont refusées (`pms-wallet/src/node_key.rs`).
+- **feat(key-custody, B4b)**: politique de démarrage de la clé du nœud
+  (`pms-server/src/node_identity.rs`, appelée par `bin/main.rs`). Une enveloppe
+  configurée mais absente fait refuser le démarrage (il n'y a plus de repli
+  silencieux sur le `node.key` en clair). En **mainnet** : seule l'enveloppe
+  est acceptée, une clé claire posée à côté fait refuser le démarrage, la
+  passphrase doit venir d'un fichier, et les permissions 0600/0400 sont imposées
+  quel que soit `strict_key_permissions`.
+- **feat(tools-cli, B4b)**: `gen-coordinator --sealed` génère la clé
+  directement dans une enveloppe (jamais écrite en clair, relue avant d'écrire
+  la clé publique) et un `coordinator.json` **public** (adresse, clés publiques,
+  ni clé privée ni mnémonique). `treasury-sign` et `rotate-coordinator-key`
+  acceptent une enveloppe ; `encrypt-coordinator-key` lit la passphrase dans un
+  fichier, exige 12 caractères et vérifie que l'enveloppe rouvre.
+- **feat(deploy, B4b)**: `scripts/lib/mainnet-key-init.sh`, lancé sur le VPS
+  par `deploy-mainnet.sh`. Il crée la passphrase une seule fois (0600,
+  propriétaire uid 1000), scelle la clé, signe la trésorerie avec l'enveloppe
+  et supprime les copies claires héritées (`node.key`, `coordinator.key`,
+  `treasury-keys/`). Il refuse de remplacer une clé en service sans Clean
+  Reset.
+- **test(key-custody, B4b)**: `scripts/test-mainnet-key-init.sh` (vrai chemin).
+  Il rejoue l'init avec le vrai `tools-cli` dans une copie de `/opt/pms`,
+  démarre le **vrai binaire en mode mainnet** sur l'enveloppe (moteur
+  Coordinator, signature de trésorerie vérifiée), puis vérifie trois refus :
+  copie claire, passphrase en variable, passphrase 0644.
+  `crates/pms-server/tests/node_identity_boot.rs` contient 8 cas de la
+  politique sur de vrais fichiers ; `pms-wallet` `node_key` contient 7 tests.
+- **test(recovery, B4b)**: exercice de restauration
+  `crates/pms-server/tests/recovery_drill.rs`. Un checkpoint est pris par la
+  fonction de production et recopié dans un dossier vide ; le test vérifie que
+  `state_root` (calcul de `ReserveSnapshot`), totaux, UTXOs et blocs sont
+  identiques. Un moteur neuf démarre dessus avec la clé rechargée depuis son
+  enveloppe par la vraie politique de démarrage ; il sert les mêmes soldes, se
+  reconnaît Coordinator et persiste un nouveau bloc signé par cette clé. La
+  sandbox gagne `SandboxOptions::{rocks_path, node_key_envelope}`.
+- **feat(key-custody, B4c)**: l'identité du nœud ne donne plus accès à la clé
+  de signature brute (`pms-wallet/src/identity.rs`). Le trait
+  [`BlockSigner`] couvre la signature, la clé publique et le nom du backend ;
+  `SoftwareSigner` (k256 en mémoire) est la première implémentation, B4d
+  ajoute PKCS#11. `NodeIdentity` réunit un signataire et `NodeSecrets`, et
+  remplace `Wallet` dans `AppState.node_wallet`, `Server`, `BridgeEngine`,
+  `forge_and_sign_block` et la consolidation, avec les mêmes noms de méthodes.
+  Plus aucun chemin du serveur ne lit `private_key_b64` de la clé du nœud.
+- **feat(key-custody, B4c)**: **secrets du nœud séparés** — `NodeSecrets`
+  contient la clé X25519 et les 256 graines de shards, dans une enveloppe
+  distincte (AAD `pms/node-secrets/v1`, même passphrase, une enveloppe
+  n'ouvre pas l'autre). `[secrets].node_secrets_encrypted_path` est le défaut
+  mainnet ; `tools-cli export-node-secrets` les calcule **avec les
+  dérivations v1** depuis la clé existante et vérifie qu'elles reproduisent
+  sa clé X25519 et ses shards. **Aucune adresse ne change** : le test réel le
+  prouve sur le vrai moteur (clé X25519 et 32 shards identiques avec et sans
+  le fichier). Une rotation ne change donc plus les shards ni la clé X25519.
+  Sans le fichier, le comportement d'avant est conservé : dérivation depuis la
+  clé logicielle. Le moteur refuse au démarrage des secrets dont la clé X25519
+  diffère de `coordinator_x25519_public_key` quand il porte la clé
+  Coordinator configurée. `mainnet-key-init.sh` exporte ces secrets,
+  `upgrade-mainnet.sh` exige leur présence, et la sauvegarde les rapatrie
+  scellés.
+- **refactor(wallet, B4c)**: `key_encryption::{seal_bytes, open_bytes}`
+  (enveloppe générique liée à un domaine AAD) ; `encrypt_key`/`decrypt_key`
+  s'appuient dessus, le format est inchangé et les tests existants passent
+  tels quels. `shard_derivation::{shard_seed_v1, shard_wallet_from_seed}` ;
+  nouvelle variante `SignError::Backend`. Le helper de test
+  `forge_signed_wire_block_for_test` accepte tout `BlockSigner` (`Wallet`,
+  `NodeIdentity`, `Arc<_>`).
+- **simplify(B4c)**: corrections issues de la revue `/simplify` à quatre angles :
+  - `Wallet` et `NodeIdentity` implémentent eux-mêmes `BlockSigner` (avec une
+    implémentation générique pour `Arc<T>`), ce qui supprime l'énumération
+    `ConsolidationKey` et le trait de test `TestBlockSigner` ;
+  - `SoftwareSigner` garde une `SigningKey` analysée une fois, au lieu de
+    décoder le base64 et de reconstruire la clé à chaque bloc ; ses signatures
+    restent identiques octet pour octet à celles du wallet (RFC 6979, testé) ;
+  - les secrets du nœud sont **liés à la clé publique de leur signataire**
+    (dans le texte clair de la v1), et `NodeIdentity::new` refuse des secrets
+    d'une autre clé : la règle devient un invariant de l'identité, et non plus
+    seulement un contrôle de config ;
+  - la politique de démarrage produit un signataire abstrait et une source v1
+    optionnelle ; « ni fichier de secrets ni clé logicielle » devient un refus,
+    prêt pour B4d ;
+  - aides partagées `seal_bytes_to_file` / `open_bytes_from_file`,
+    `x25519_secret_v1` et `shard_seeds_v1` (une seule extraction HKDF pour les
+    256 graines) ;
+  - champs privés et secret X25519 en `Zeroizing` ;
+  - le journal de démarrage indique le backend et l'origine des secrets ;
+  - `coordinator_x25519_public_key = ""` vaut « non configuré ».
+- **test(B4c)**: `identity` (4 tests : adresses et shards inchangés,
+  signature vérifiable comme celle d'un wallet, aller-retour et séparation des
+  domaines, fichier tronqué refusé) ; `node_identity_boot` +2 (secrets du
+  nœud fidèles aux adresses v1 ; secrets d'une autre clé ou absents refusés).
+- **feat(key-custody, B4d)**: **signataire PKCS#11** (`pms-wallet/src/pkcs11.rs`,
+  feature `pkcs11`, désactivée par défaut, dépendance `cryptoki` 0.12.1). La clé
+  du nœud reste dans un token : le moteur ne tient qu'une session et un handle.
+  - Signature : SHA-256 calculé localement, puis `CKM_ECDSA` sur le condensat
+    (`CKM_ECDSA_SHA256` n'est pas offert par SoftHSM 2.6.1). La signature est
+    normalisée en **low-S**, vérifiée contre la clé publique avant d'être
+    émise, puis encodée en DER.
+  - Au démarrage, la courbe est vérifiée (secp256k1, `CKA_EC_PARAMS`) et une
+    signature d'auto-test doit être valide.
+  - `import_key` importe une clé existante, non extractible et sensible, avec
+    les mêmes adresses ; `generate_key` génère la clé dans le token, avec des
+    secrets du nœud neufs (`NodeSecrets::generate`). Un second objet sous le
+    même label est refusé.
+  - Config : `[secrets.pkcs11] { module_path, token_label, key_label }`, PIN
+    lu dans `PMS_PKCS11_PIN_FILE` (0600). Une seule clé de signature est
+    admise : enveloppe **ou** PKCS#11. En mainnet, PKCS#11 suffit à la place
+    de l'enveloppe, et le fichier de secrets du nœud est obligatoire.
+  - Un moteur construit sans la feature refuse une config PKCS#11 en donnant
+    la cause.
+  - `tools-cli pkcs11-import` / `pkcs11-keygen`. Le `Dockerfile` accepte
+    `--build-arg CARGO_FEATURES="--features bin/pkcs11,tools-cli/pkcs11"`.
+- **simplify(B4d)**: corrections issues de la revue `/simplify` à quatre angles :
+  - en mainnet avec PKCS#11, **toute copie logicielle** de la clé est refusée à
+    côté des secrets du nœud, enveloppe `node.key.enc` comprise, puisque sa
+    passphrase est montée pour les secrets ; le message nomme le backend ;
+  - « PKCS#11 sans fichier de secrets » devient une règle de config
+    (`config_violation`), vérifiée avant d'ouvrir le token ;
+  - après `create_object`, la copie de la clé brute contenue dans le gabarit
+    d'import est effacée ;
+  - import et génération « tout ou rien » : un échec ne laisse aucun objet
+    dans le token, le label reste libre ; `generate_key` reçoit la fonction de
+    scellement ;
+  - une session perdue (déconnexion, redémarrage du HSM) est rouverte une fois
+    (testé : déconnexion par une autre session) ;
+  - la vérification se fait sur le condensat signé par le token
+    (`verify_prehash`) ;
+  - un seul lecteur de fichier secret (`node_key::read_secret_file`, pour la
+    passphrase et le PIN) et `PKCS11_PIN_FILE_ENV` dans `pms-wallet` ;
+  - les attributs de garde de la paire de clés sont communs à l'import et à la
+    génération ;
+  - les commandes `tools-cli pkcs11-*` lisent `[secrets.pkcs11]` dans **la
+    config du moteur** (une seule source de vérité) ;
+  - `upgrade-mainnet.sh` connaît le backend de clé, et `deploy-mainnet.sh`
+    refuse une config PKCS#11 (mise en place manuelle, runbook §5) ;
+  - les tests passent par le vrai code de session ; la vérification du double
+    import dans le script échoue désormais vraiment.
+- **fix(key-custody, B4d)**: en mainnet, la passphrase du **fichier de secrets
+  du nœud** doit elle aussi venir d'un fichier ; la règle ne s'appliquait
+  qu'à l'enveloppe de clé (`required_passphrase`, partagée).
+- **test(B4d)**: `scripts/test-pkcs11.sh` lance un conteneur Debian trixie avec
+  SoftHSM2 2.6.1 (rien n'est installé sur l'hôte, dépôt monté en lecture
+  seule). Il exécute :
+  - `pms-wallet/tests/pkcs11_softhsm.rs` (7 tests, dont le retour en arrière
+    d'une génération ratée et la réouverture d'une session perdue) : clé importée, adresses
+    inchangées, 32 signatures valides et low-S ; clé générée dans le token et
+    illisible (`CKA_VALUE` absent, `Extractable(false)`) ; refus (label en
+    double, clé ou token inconnus, mauvais PIN) ; débit mesuré **682 sig/s**
+    (SoftHSM2, une session) ;
+  - `pms-server/tests/node_identity_pkcs11.rs` (2 tests) : démarrage mainnet
+    par la vraie politique avec un signataire PKCS#11, un bloc signé par le
+    token **inséré par le vrai chemin de consensus** (`persist_block`) et la
+    même signature sur un autre bloc rejetée (`invalid signature`) ; refus
+    (sans secrets du nœud, passphrase en variable, sans PIN, deux clés
+    configurées) ;
+  - la vraie CLI : `pkcs11-keygen`, `pkcs11-import`, double import refusé.
+
+  Hors conteneur : refus d'une config PKCS#11 sur un moteur sans la feature
+  (`node_identity_boot`).
+- **feat(consensus, B4e)**: **autorité froide M-of-N au consensus**
+  (`pms-core/src/validations/cold_authority.rs`, `DAG_VERSION` 3.35.0).
+  - Ensemble d'approbateurs par ledger, gouverné : `RuntimeConfig.authority`,
+    modifié par `ConfigUpdate::SetAuthority` (palier Constitution).
+    L'installer resserre (instantané) ; le changer ou le retirer desserre
+    (45 jours). Une installation porte toujours un quorum du **nouvel**
+    ensemble (preuve de possession), et un `SetAuthority` en `ConfigUpdate`
+    brut est refusé.
+  - Les payloads privilégiés portent un champ optionnel `authorization`
+    `{ request_id, not_before_ms, approvals }`, absent du JSON quand il est
+    vide : aucun id de bloc historique ne change, ce que vérifie un test sur
+    des JSON d'avant 0.37.
+  - Quorum exigé :
+    - pour un `GovernanceProposal` qui desserre, et pour toute installation
+      d'ensemble ;
+    - pour `CoordinatorKeyRotate`, `LedgerOwnershipTransfer`, `Seize`,
+      `Reverse` et `BridgeMint` ;
+    - pour un `AcceptorUpdate` qui ajoute.
+  - Le resserrage, le `ConfigUpdate` brut resserrant, l'enact et l'annulation
+    restent à la clé chaude : le frein d'urgence reste instantané.
+  - Message signé : `pms/authority-approval/v1 ‖ network_id ‖ ledger_id ‖
+    {kind, subject, request_id, not_before_ms}`. Le sujet d'une proposition
+    est sa décision (`update`, `tier`, `reason`), et le consensus exige
+    `announced_at_ms >= not_before_ms`, ce qui empêche d'antidater une
+    proposition approuvée.
+  - Chaque approbation doit venir d'un ensemble requis, une seule fois, et
+    être valide ; chaque ensemble doit atteindre son seuil.
+  - Le `request_id` est consommé une fois au commit-point (verrou RAM pour les
+    blocs en vol, plus une écriture permanente dans le batch du bloc, préfixe
+    `r` du CF `transfer_limits`, `CURRENT_VER` inchangé).
+  - **Rotation de récupération** : un `CoordinatorKeyRotate` signé par
+    `new_pk` passe le portail single-writer s'il porte le quorum et une
+    fenêtre de grâce nulle, ce qui révoque immédiatement une clé chaude perdue
+    ou volée.
+- **test(B4e)**: `validations::cold_authority` (7 tests unitaires) et
+  `pms-core/tests/cold_authority_consensus.rs` (4 tests sur le vrai
+  `persist_block`, single-writer actif pour la récupération). Ils couvrent
+  l'installation (avec preuve de possession, et le refus en brut), la saisie
+  (quorum, approbateur étranger, rejeu refusé, registre écrit), le
+  desserrage (refus d'antidater, frein d'urgence instantané) et la rotation
+  de récupération (la clé chaude seule, un intrus ou une rotation avec grâce
+  sont refusés ; ensuite l'ancienne clé est révoquée et la nouvelle écrit).
+  `ConsensusEngine::{with_single_writer, persist_signed_by}` ajoutés au
+  testkit.
+- **feat(api, B4e)**: **cérémonie d'approbation** de l'autorité froide
+  (`pms-server/src/api_fn/authority.rs`, `API_VERSION` 67).
+  - Un acte privilégié forgé sans approbation alors qu'un ensemble est
+    installé répond `409 {"code": 3078, "request_id": …}`. Cela vaut pour
+    propose (desserrage ou installation), seize, reverse, transfert d'un
+    ledger, ajout d'accepteurs et mint du bridge (transfert ou relance).
+    Les chemins admin qui forgent (`authority::block_refusal_error`, appelé
+    là où chaque route traduit le refus du consensus) ouvrent la demande sur
+    le refus `cold authority: approval required` et renvoient l'erreur typée.
+    Le bridge fait de même à partir du `RefusedMint` que lui rend l'engine.
+    Aucun coût sur le chemin chaud : seul un bloc déjà refusé est relu. Les
+    routes publiques (`/v1/submit/block`…) gardent leurs codes.
+  - `GET /admin/authority/requests[/{id}]` sert le document à approuver :
+    réseau, ledger, acte, sujet, ensembles requis et message. Il est gardé en
+    RAM 7 jours, au plus 256 demandes, en recovery.
+  - `POST /admin/authority/submit` (writable) prend le document complété. Il
+    reconstruit l'acte depuis le sujet, vérifie l'aller-retour (le payload
+    reconstruit redonne le même sujet), puis forge. Une proposition est
+    annoncée à la soumission (`announced_at_ms = max(now, not_before_ms)`), un
+    `BridgeMint` passe par la relance du bridge, qui relit le lock. Un
+    transfert de ledger est persisté **puis appliqué**
+    (`ledger::apply_ownership_transfer`, partagé avec la route), avec la paire
+    de clés du nouveau propriétaire lue dans le bloc approuvé, que le
+    Coordinator déchiffre. `OwnershipTransferData` porte pour cela
+    `new_owner_x25519_pubkey`, un champ optionnel, chiffré, absent des blocs
+    antérieurs. La soumission est **autonome** : un redémarrage du moteur
+    entre la demande et la soumission ne perd rien.
+  - Des approbations refusées répondent `422/3079` avec la raison du
+    consensus : quorum, clé étrangère, signature invalide, demande déjà
+    utilisée.
+  - Partagés par le moteur et la CLI, dans `pms-types` :
+    `AuthorityRequest`, `ApprovedAct`, `ProposalDecision`.
+- **feat(cli, B4e)**: `tools-cli authority-approve <request.json> (--key
+  <fichier> | --pkcs11 <approbateur.toml>) [--yes]`.
+  - L'outil recalcule le message depuis le sujet et refuse un fichier dont le
+    `message` diffère. Il affiche l'acte et demande confirmation ; sans
+    terminal, il exige `--yes`.
+  - Il refuse une clé qui n'est pas approbatrice, signe avec une clé claire,
+    une enveloppe scellée ou un token PKCS#11 (YubiHSM : section `[pkcs11]`
+    ou `[secrets.pkcs11]`), vérifie sa propre signature et l'ajoute au
+    fichier (une approbation par clé).
+  - `rotate-coordinator-key` gagne `--request-out` (écrit la demande d'une
+    rotation), `--approvals` (y joint les approbations, refusées si elles
+    portent sur une autre rotation), `--recovery` (signée par la **nouvelle**
+    clé, grâce 0, `--old-pk` suffit) et `--ledger-id`.
+- **feat(bridge, B4e)**: `BridgeEngine::retry_mint` accepte les approbations
+  de la destination ; `MintPending` porte le `RefusedMint` quand le consensus
+  de la destination a refusé le mint (aucune relecture du lock pour ouvrir la
+  demande) ; `BridgeEngine::pending_mint` renvoie le mint (sujet à approuver)
+  d'un lock.
+- **perf(B4e, simplify)**:
+  - `RuntimeConfig.authority` est en `Arc` : la config est clonée de son
+    cache à chaque bloc, l'ensemble (jusqu'à 16 clés) ne l'est plus.
+  - `PlainPayload::approval_kind`, un simple `match`, sert de liste unique
+    des payloads privilégiés. Le consensus ne sérialise plus le payload pour
+    savoir s'il est concerné, et le sujet est construit sans cloner le
+    payload.
+  - Le portail single-writer ne décode le payload d'un signataire refusé que
+    s'il peut être une rotation de taille admise.
+  - `check_cold_authority` regroupe la règle dans `persist.rs` ;
+    `governance::propose_at` est partagé par propose et la soumission.
+- **test(B4e)**:
+  - `pms-server/tests/cold_authority_e2e.rs` est la cérémonie complète en
+    HTTP sur la sandbox :
+    - installation (preuve de possession, 2/3) puis enact ;
+    - saisie : 1/3 → 3079 quorum ; 2/3 → victime vidée ; même document →
+      « already used » ; sujet modifié après signature → signature invalide ;
+    - retrait de l'ensemble : approuvé, timelock de 45 jours conservé ;
+    - ensemble installé sur un ledger custom par `/l/vault/...`, puis mint du
+      bridge vers ce ledger : 3078, approuvé, livré (201), relivraison → 3050.
+  - `tools-cli/tests/authority_cli.rs` lance le vrai binaire : approbations
+    vérifiées, refus (intrus, `message` falsifié, pas de terminal), rotation
+    de récupération signée par la nouvelle clé et acceptée par la règle du
+    consensus.
+  - `scripts/test-pkcs11.sh` : une approbation signée **dans le token
+    SoftHSM2** (`authority-approve --pkcs11`).
+- **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
+  (premier déploiement, migration d'une clé claire, exercice de restauration
+  trimestriel, rotation par ledger) ; fiches `wallet-encryption`,
+  `deployment-operations`, MOC, checklist mainnet de `CLAUDE.md`.
+
+### Changed
+
+- **feat(key-custody, B4b)**: la clé Coordinator **en vigueur** (rotations
+  comprises, `NetDagAdapter::current_coordinator_pk`, `AppState::coordinator_public_key`)
+  remplace la clé statique du TOML pour « ce nœud est-il le Coordinator ? »,
+  pour la vérification de la liste de trésorerie au démarrage (après une
+  rotation, il faut la re-signer avec la nouvelle clé), pour le créateur d'un
+  token et l'émetteur NFT autorisé, et pour `GET /v1/coordinator/info`. Avant,
+  le serveur divergeait du consensus après une rotation.
+  `closed_loop_survives_a_coordinator_key_rotation` le vérifie.
+- **ops(mainnet, B4b)**: `config.mainnet.toml` / `config.prod.template.toml`
+  `[secrets]` : `node_identity_key_encrypted_path` + `strict_key_permissions`,
+  plus de chemin clair. `docker-compose.mainnet.yml` monte
+  `secrets/coordinator-key-passphrase` et pose `PMS_COORDINATOR_KEY_PASSPHRASE_FILE`.
+  `deploy-mainnet.sh` génère les clés de trésorerie sur le poste de l'opérateur
+  (seules les adresses partent sur le VPS). Il rapatrie l'enveloppe scellée,
+  mais pas de clé claire, et la passphrase dans un fichier séparé. Son récapitulatif
+  n'affiche plus la clé privée ni la mnémonique. `upgrade-mainnet.sh` refuse de
+  redémarrer le moteur si l'enveloppe ou la passphrase manque, ou si une clé
+  claire traîne.
+- **config(B4b)**: `[secrets].admin_wallet_file` est ignoré (avertissement au
+  chargement) et retiré des configs livrées ; `node_identity_key_path` devient
+  facultatif.
+- **api**: `API_VERSION` 65 → 66.
+- **simplify(B4b)**: corrections issues de la revue `/simplify`, à quatre
+  angles :
+  - le moteur mainnet refuse aussi un `node.key` / `coordinator.key` laissé à
+    côté de l'enveloppe quand aucun chemin clair n'est configuré (cas de la
+    config livrée) ;
+  - la règle de config a un seul propriétaire,
+    `SecretSettings::config_violation`, partagée par `Settings::validate` et
+    la politique de démarrage ;
+  - une seule fonction `effective_coordinator_pk` énonce « clé tournée, sinon
+    TOML », et les comparaisons de clé sont insensibles à la casse comme au
+    consensus (y compris pour l'émetteur NFT) ;
+  - `admin_balance` sur le Coordinator est l'adresse du nœud, donc suit la clé
+    tournée ;
+  - `seal_wallet_to_file` rouvre l'enveloppe et compare lui-même, ce qui
+    supprime les deux copies dans `tools-cli`, et l'enveloppe n'est plus
+    analysée qu'une fois (`Wallet::from_encrypted_envelope`) ;
+  - `deploy-mainnet.sh` ne génère plus de `node.key` clair « au cas où » : sur
+    un VPS scellé, cela aurait fait échouer chaque redéploiement ;
+  - `mainnet-key-init.sh` ne passe `--force` que pour un Clean Reset ;
+  - `treasury-generate` crée ses fichiers directement en 0600.
+
+### Fixed
+
+- **security(consensus, B4f)**: **une proposition annoncée avant
+  l'installation de l'autorité froide ne desserre plus rien après.**
+  - La faille (revue de sécurité B4f) : l'enact ne vérifiait que le préavis.
+    Une proposition annoncée quand le ledger n'avait pas d'ensemble restait en
+    attente et s'appliquait une fois l'ensemble installé, sans son quorum.
+    Elle pouvait retirer l'ensemble (`SetAuthority{None}` resserre quand aucun
+    ensemble n'existe), le remplacer par celui de l'attaquant (preuve de
+    possession faite avec ses propres clés), ou desserrer n'importe quel
+    paramètre. Les auto-enacts du nœud honnête l'auraient même appliquée
+    après une rotation de récupération.
+  - Correctif : `GovernanceProposalRecord.approved_under` retient l'ensemble
+    dont le quorum a été vérifié à l'annonce. Le champ JSON est optionnel,
+    donc les records existants restent lisibles. L'enact d'un desserrage sur
+    un ledger doté d'un ensemble exige que ce soit l'ensemble **en vigueur**
+    (`cold_authority::enact_authorized`, vérifié sous le verrou d'écriture de
+    la config, au primaire comme au rejeu). Le resserrage reste instantané.
+    L'auto-enact ne retente pas une proposition ainsi bloquée.
+- **security(consensus, api, B4f)**: **un transfert de ledger n'est valide
+  que sur `main`.**
+  - La faille : `/admin/authority/submit` forgeait l'acte sur le ledger que
+    nommait le document, et le consensus de ce ledger ne vérifiait que son
+    propre ensemble. Un opérateur pouvait installer sur un ledger custom (même
+    créé pour l'occasion) un ensemble à lui, puis lui faire approuver le
+    `LedgerOwnershipTransfer` d'un autre ledger. Il en devenait propriétaire
+    (part de frais, droits de propriétaire) sans le quorum de `main`.
+  - Correctif : le consensus d'un ledger custom refuse tout
+    `LedgerOwnershipTransfer` (« recorded on the main ledger only »), et la
+    soumission refuse un document qui n'est pas ancré sur `main` (`400/2030`).
+    Aucun bloc historique n'est concerné : la route forgeait déjà ces blocs
+    sur `main`.
+- **test(B4f)**:
+  - `cold_authority_consensus` (6 tests) reproduit les deux attaques sur le
+    vrai `persist_block` : trois propositions d'avant l'installation refusées
+    à l'enact, l'ensemble installé survit, un desserrage approuvé par
+    l'ensemble en vigueur passe, et un transfert sur un ledger custom est
+    refusé alors qu'il est accepté sur `main`.
+  - `cold_authority_e2e` essaie la prise de contrôle par HTTP (un transfert
+    ancré sur `vault`, approuvé par l'ensemble de `vault`) : `400/2030`, le
+    propriétaire ne change pas. Le payload de l'attaque est celui de la
+    vraie route, réancré sur `vault`.
+- **simplify(B4f)**:
+  - `cold_authority::approving_set` est la seule source de la règle
+    « l'ensemble courant approuve un desserrage ». Il sert au quorum exigé à
+    l'annonce, à `approved_under` et à l'enact.
+  - `tasks::auto_enactable` est partagé par le réveil des ledgers custom et
+    l'auto-enact. Un ledger dont la seule proposition échue est bloquée ne
+    construit plus d'état à chaque tick.
+
+- **fix(supply, B4b)**: `GET /v1/supply` → `admin_balance` valait toujours 0. Le
+  handler désérialisait `admin_wallet_file` (clé privée et mnémonique comprises)
+  à **chaque requête** dans un `Wallet` dont les noms de champs ne
+  correspondent pas à `coordinator.json`, et l'échec était silencieux. Le
+  solde vient maintenant de `[admin].wallet_addresses[0]`, et aucune clé n'est
+  plus lue.
+- **fix(tools-cli, B4b)**: `encrypt-coordinator-key` scellait un fichier de 32
+  octets bruts comme clé privée, alors que le moteur lit ce même fichier comme
+  une graine (`from_seed`). L'enveloppe contenait donc une autre clé que celle
+  du nœud. Le fichier est maintenant lu exactement comme le fait le moteur.
+- **fix(deploy, B4b)**: l'injection de `fees.treasury_addresses` par
+  `deploy-mainnet.sh` échouait toujours (elle lisait `wallets[0]['address']`
+  sur une liste de chaînes, et l'erreur était avalée).
+- **docs(trust-model)**: la procédure de rotation recommandait
+  `/admin/consolidate-utxos` pour « vider les shards ». C'est faux : la
+  consolidation fusionne les UTXOs d'une adresse sur elle-même. La procédure
+  est corrigée et renvoie au runbook.
+
 ## [0.36.1] - 2026-12-20 — Le simulateur testnet configure à nouveau son jeu
 
 ### Fixed
@@ -6353,6 +6772,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |
 | 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |
 | 0.36.0 | 2026-12-20 | Game payouts leave the engine (B1a→B1e): governed `GamePolicy` and signed `GameSettle` batches under a daily budget, old `AccumulateRefund` path retired, per-ledger governance; game service `edenite-pms` (Axum + Postgres) owns the cube rules; simulator plays through it; `pms_tx_total` / `pms_balance_updates_total`; bounded, shard-wide auto-consolidation; testnet deploy of the game service |
 | 0.35.0 | 2026-12-19 | Launch profile `closed_loop` (A0→A8): governed switches and boot guard, consensus-bounded native emission, items-only market, internal-only bridge, gated reads and authenticated P2P, governed transfer limits, public CLOSED_LOOP page, end-to-end matrix; Seize/Reverse conservation; internal bridge repaired (change, retry, burned fee) |

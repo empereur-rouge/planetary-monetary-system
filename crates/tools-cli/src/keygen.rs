@@ -194,11 +194,7 @@ pub fn generate_and_save(
 
     // 2. La clé privée dans le wallet est en base64, on la convertit en hex
     //    Le nœud attend 64 caractères hex (32 bytes en hex)
-    let priv_b64 = wallet.encoded_private_key();
-    let priv_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &priv_b64)
-        .map_err(|e| anyhow::anyhow!("Failed to decode base64: {}", e))?;
-
-    let priv_hex = hex::encode(&priv_bytes);
+    let priv_hex = hex::encode(*pms_wallet::node_key::private_key_bytes(&wallet)?);
     let pub_hex = wallet.encoded_public_key();
     let address = wallet.get_address("8e"); // HRP par défaut
 
@@ -239,6 +235,66 @@ pub fn generate_and_save(
     println!("📋 INFORMATION PUBLIQUE :");
     println!("coordinator_public_key = \"{}\"", pub_hex);
 
+    Ok(())
+}
+
+/// Génère une clé Coordinator **scellée** (B4b, `docs/KEY_CUSTODY.md` §7.1) :
+/// la clé privée n'est jamais écrite en clair.
+///
+/// - `enc_path` : enveloppe Argon2id + AES-256-GCM (0600), passphrase lue par
+///   `pms_wallet::node_key::resolve_passphrase_from_env` (fichier nommé par
+///   `PMS_COORDINATOR_KEY_PASSPHRASE_FILE`, ou la variable directe), au moins
+///   12 caractères.
+/// - `json_path` : informations **publiques** seulement (adresse, clés
+///   publiques) — ni clé privée, ni mnémonique.
+/// - `config_path` : optionnel, met à jour `coordinator_public_key` /
+///   `coordinator_x25519_public_key`.
+///
+/// Refuse d'écraser une enveloppe existante sans `force` : écraser la seule
+/// copie d'une clé en service la détruit.
+pub fn generate_sealed(
+    enc_path: &str,
+    json_path: &str,
+    config_path: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    use pms_wallet::node_key;
+
+    if Path::new(enc_path).exists() && !force {
+        anyhow::bail!("{enc_path} exists — refusing to overwrite a sealed key without --force");
+    }
+    let pass = node_key::resolve_passphrase_from_env(true)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "gen-coordinator --sealed needs a passphrase: set {} (recommended) or {}",
+            node_key::PASSPHRASE_FILE_ENV,
+            node_key::PASSPHRASE_ENV
+        )
+    })?;
+
+    let wallet = Wallet::generate();
+    // `seal_wallet_to_file` rouvre l'enveloppe et compare : on ne publie une
+    // clé publique que si la seule copie de la clé privée s'ouvre vraiment.
+    node_key::seal_wallet_to_file(&wallet, &pass.value, enc_path)?;
+
+    let pub_hex = wallet.encoded_public_key();
+    let x25519_hex = wallet.x25519_pub_hex().to_string();
+    let info = json!({
+        "public_key": pub_hex,
+        "x25519_public_key": x25519_hex,
+        "address": wallet.get_address("8e"),
+        "type": "coordinator",
+        "sealed_key": enc_path,
+        "readme": "Public information only. The private key exists only in the sealed envelope."
+    });
+    fs::write(json_path, serde_json::to_string_pretty(&info)?)?;
+
+    if let Some(cfg_path) = config_path {
+        update_config_coordinator_keys(cfg_path, &pub_hex, &x25519_hex)?;
+        println!("✅ Config mise à jour : {cfg_path}");
+    }
+    println!("✅ Clé scellée : {enc_path} (passphrase : {})", pass.source);
+    println!("✅ Infos publiques : {json_path}");
+    println!("coordinator_public_key = \"{pub_hex}\"");
     Ok(())
 }
 
