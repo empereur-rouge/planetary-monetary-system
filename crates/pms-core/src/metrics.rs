@@ -89,6 +89,33 @@ pub static PERSIST_BLOCKS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
+/// Blocs persistés qui déplacent de la valeur (delta UTXO non vide : au moins
+/// un input dépensé ou un output créé), par ledger (0.36.0 B1e). Une
+/// transaction, quel que soit son nombre de bénéficiaires.
+pub static TX_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_tx_total",
+        "Persisted blocks that move value (non-empty UTXO delta), per ledger",
+        &["ledger"]
+    )
+    .unwrap()
+});
+
+/// Mises à jour de solde appliquées, par ledger (0.36.0 B1e) : un input
+/// dépensé ou un output créé compte pour une. Un `GameSettle` de 250
+/// bénéficiaires vaut 1 au `pms_tx_total` et 250 ici — c'est ce rapport que
+/// mesure B6. Les payloads chiffrés arrivent avec leur delta
+/// (`persist_block_with_delta`) et sont comptés ; seul un bloc persisté sans
+/// aucun delta (ex. chiffré reçu sans delta) ne l'est pas.
+pub static BALANCE_UPDATES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pms_balance_updates_total",
+        "UTXO inputs spent plus outputs created by persisted blocks, per ledger",
+        &["ledger"]
+    )
+    .unwrap()
+});
+
 /// Cumulative microseconds spent inside `store.append_blocks_batch()` in
 /// the background persist consumer. Pair with `pms_persist_consumer_batches_total`
 /// to compute the avg µs/batch and with `pms_persist_blocks_total` to

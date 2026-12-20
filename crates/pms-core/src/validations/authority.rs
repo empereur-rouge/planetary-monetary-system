@@ -214,9 +214,16 @@ pub fn validate_payload_authority(
                     "ContractRegister: at least one action required",
                 ));
             }
-            // 0.35.0 A3 — même règle que `ContractAction::validate` côté HTTP, mais
-            // au consensus : un refund en PMS natif minterait du PMS hors de tout
-            // budget d'émission.
+            // 0.35.0 A3 — un refund en PMS natif minterait du PMS hors de tout
+            // budget d'émission : refusé au consensus.
+            //
+            // 0.36.0 B1c — `AccumulateRefund` est retirée : l'API la refuse pour
+            // tout asset et le moteur ne l'évalue plus. Le consensus garde, lui,
+            // le refus du natif SEUL : le DAG du testnet porte des
+            // `ContractRegister` en asset custom (`edenite-cube-burn`) qu'un
+            // nœud doit pouvoir rejouer depuis la genèse. Accepter un tel bloc
+            // est sans effet (le bloc n'écrit pas le store de contrats et
+            // l'action n'est jamais évaluée).
             if contract.actions.iter().any(|a| {
                 matches!(
                     a,
@@ -272,6 +279,11 @@ pub fn validate_payload_authority(
         // tenue par celui qui opère le réseau. Monotonie et borne d'horloge
         // vérifiées dans le hot path (elles dépendent de l'état du ledger).
         PlainPayload::ChainDay { .. } => require_coordinator(signer_pk, policy, "ChainDay"),
+        // Lot de gains de jeu (0.36.0 B1) : le BLOC est forgé par le
+        // Coordinator (single-writer) ; l'autorité du payload — la signature de
+        // la clé de service enregistrée — est vérifiée dans le hot path, avec la
+        // politique, le budget et les plafonds.
+        PlainPayload::GameSettle { .. } => require_coordinator(signer_pk, policy, "GameSettle"),
         PlainPayload::CoordinatorKeyRotate { old_pk, new_pk, .. } => {
             // Le hot path applique en plus une règle plus stricte (signé par
             // la clé COURANTE + old_pk == courante) dans son handler dédié.

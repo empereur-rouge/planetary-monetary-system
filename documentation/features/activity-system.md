@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-28
-updated: 2026-03-23
-version: v0.6.7
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Activity System (Index, Pré-calcul, Cache)
@@ -292,7 +292,7 @@ Note : `block_id`, `ts_ms`, et `ledger_id` ne sont PAS stockés dans `StoredActi
 | 1 | `Mint` | `mint` | Émission de tokens |
 | 2 | `Transfer` | `transfer_in`, `transfer_out`, `transfer_self` | Transferts de tokens |
 | 3 | `Fee` | `fee_received` | Réception de frais de transaction |
-| 4 | `Reward` | `reward` | Récompenses de bloc |
+| 4 | `Reward` | `reward`, `game_reward` | Récompenses de bloc, gains de jeu ([[game-settlement]]) |
 | 5 | `Nft` | `nft_mint`, `nft_transfer_in`, `nft_transfer_out`, `nft_burn`, `nft_use` | Opérations [[nft-system|NFT]] |
 | 6 | `TokenCreate` | `token_create` | Création de token |
 | 7 | `Bridge` | `bridge_lock_in`, `bridge_mint` | Opérations [[bridge|cross-ledger]] |
@@ -317,6 +317,7 @@ Note : `block_id`, `ts_ms`, et `ledger_id` ne sont PAS stockés dans `StoredActi
 | `token_create` | info | TokenCreate | Token créé par l'adresse |
 | `bridge_lock_in` | in | Bridge | Fonds verrouillés pour bridge (destinataire) |
 | `bridge_mint` | in | Bridge | Fonds bridge reçus |
+| `game_reward` | in | Reward | Gain de jeu réglé par un lot `GameSettle` (v0.36.0) |
 | `freeze` | info | Compliance | Compte gelé |
 | `unfreeze` | info | Compliance | Compte dégelé |
 | `seized` | out | Compliance | Fonds saisis |

@@ -23,11 +23,15 @@ base_tick_ms = 1000
 faucet_amount = "50.00"                 # PMS fauceted to each agent at startup
 
 [simulation.game]
+# 0.36.0 B1e : le jeu est servi par `edenite-pms` (règles des cubes, gains,
+# règlement GameSettle). Le ledger, le token et la politique de jeu viennent
+# de `edenite-pms bootstrap` ; le simulateur ne fait que jouer.
 ledger_id = "eden"
-network_id = "eden-net"
-symbol = "EDN"
-divisor = 13700
-gas_pool_deposit = "10000"             # PMS deposited into Edenite gas pool (anti-spam)
+service_url = "http://edenite-pms:8095"
+service_token = "env:EDENITE_GAME_TOKEN"
+asset_id = "edenite"
+cubes_per_request = 50                  # = [game].max_cubes_per_request du service
+gas_pool_deposit = "10000"             # PMS versés dans la réserve de gaz d'eden (non fatal)
 
 [tui]
 enabled = false                         # No terminal in Docker

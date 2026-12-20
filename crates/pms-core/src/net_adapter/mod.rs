@@ -13,9 +13,16 @@
 //! This file contains only the thin `impl NetDagAdapter for CoreAdapter<S>`
 //! that delegates each method to the corresponding `do_*` helper.
 
+mod asset_supply;
 mod compliance_moves;
 mod helpers;
+mod game_settlement;
 mod native_emission;
+pub use game_settlement::{
+    GAME_BAD_SIGNATURE, GAME_BATCH_REPLAY, GAME_BUDGET_EXHAUSTED, GAME_KEY_UNREGISTERED,
+    GAME_MINT_DISABLED, GAME_SETTLE_REJECTION, GAME_SWITCH_OFF, GAME_WALLET_CAP_REACHED,
+    GameSettlementState,
+};
 pub use native_emission::closed_loop_admit;
 mod persist;
 mod query;
@@ -118,6 +125,10 @@ where
 
     fn chain_day(&self) -> Option<u64> {
         Some(self.transfer_limits.chain_day())
+    }
+
+    fn game_emitted(&self, day: u64, asset_id: &str) -> Result<rust_decimal::Decimal> {
+        CoreAdapter::game_emitted(self, day, asset_id).map_err(anyhow::Error::msg)
     }
 
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {

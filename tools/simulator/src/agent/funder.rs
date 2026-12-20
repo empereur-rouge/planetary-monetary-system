@@ -1,15 +1,14 @@
 use crate::client::DagClient;
 use crate::error::SimResult;
-use crate::game::{CubeAttributes, CubeRarity, GameEngine, generate_token_id};
+use crate::game::GameEngine;
 use crate::metrics::MetricEvent;
 use crate::types::{
-    MintNftRequest, NftMetadataSim, SendSimpleRequest, WalletInfo,
+    SendSimpleRequest, WalletInfo,
 };
-use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 
 /// Default max concurrent API calls during bootstrap. Overridden via
 /// `[simulation].bootstrap_concurrency` — see `Funder::with_concurrency`.
@@ -50,7 +49,7 @@ impl Funder {
         agents: &[(String, WalletInfo, usize)], // (name, wallet, cubes_per_agent)
         faucet_amount: &str,
         metrics_tx: &mpsc::Sender<MetricEvent>,
-        game_engine: Option<&Arc<RwLock<GameEngine>>>,
+        game_engine: Option<&Arc<GameEngine>>,
         coordinator_wallet: &WalletInfo,
     ) -> SimResult<HashMap<String, Vec<String>>> {
         let per_agent: f64 = faucet_amount.parse().unwrap_or(50.0);
@@ -169,144 +168,53 @@ impl Funder {
             tracing::warn!("{} coordinator send errors (continuing with cube minting)", send_errors);
         }
 
-        // ── Phase 2: Parallel cube minting ──
+        // ── Phase 2: cubes émis par le service de jeu (0.36.0 B1e) ──
+        // Le service tire les attributs, la rareté et l'id ; il signe le mint
+        // de sa clé (propriétaire du ledger du jeu). Concurrence bornée par
+        // agent, requêtes d'au plus `cubes_per_request` cubes.
         let cube_map = if let Some(engine) = game_engine {
-            // Pre-generate all cube specs (no async, just rand)
-            let mut cube_specs: Vec<(String, String, String, String, CubeAttributes)> = Vec::new();
-            for (name, wallet, cubes_per_agent) in agents {
-                if *cubes_per_agent == 0 {
-                    continue;
-                }
-                for _ in 0..*cubes_per_agent {
-                    let (token_id, attrs) = {
-                        let mut rng = rand::rng();
-                        let rarity = CubeRarity::roll(&mut rng);
-                        let token_id = generate_token_id(&rarity, &mut rng);
-                        let attrs = CubeAttributes {
-                            weight: crate::game::round2(rng.random_range(1.0..30.0)),
-                            size: crate::game::round2(rng.random_range(0.5..5.0)),
-                            density: crate::game::round2(rng.random_range(0.1..1.0)),
-                            rarity,
-                        };
-                        (token_id, attrs)
-                    };
-                    cube_specs.push((
-                        name.clone(),
-                        wallet.address.clone(),
-                        wallet.x25519_pub_hex.clone(),
-                        token_id,
-                        attrs,
-                    ));
-                }
-            }
-
-            let total_cubes = cube_specs.len();
+            let players: Vec<(String, String, usize)> = agents
+                .iter()
+                .filter(|(_, _, n)| *n > 0)
+                .map(|(name, wallet, n)| (name.clone(), wallet.address.clone(), *n))
+                .collect();
+            let total: usize = players.iter().map(|(_, _, n)| n).sum();
             tracing::info!(
-                "Phase 2/2: Minting {} cubes for {} agents ({}x concurrent)...",
-                total_cubes,
-                agents.iter().filter(|(_, _, c)| *c > 0).count(),
+                "Phase 2/2: minting {} cubes for {} agents through the game service ({}x concurrent)...",
+                total,
+                players.len(),
                 self.concurrency
             );
-
-            // Get the game_client from game engine (admin auth for custom ledger minting)
-            let ge = engine.read().await;
-            let game_client = ge.game_client().clone();
-            let divisor = ge.divisor;
-            drop(ge);
-
-            // Fire concurrent mint_nft calls
             let sem = Arc::new(Semaphore::new(self.concurrency));
-            let mut mint_tasks = Vec::with_capacity(total_cubes);
-            let mint_progress = Arc::new(AtomicUsize::new(0));
-            let mint_log_step = total_cubes.max(100) / 20;
-
-            for (agent_name, owner_addr, owner_x25519, token_id, attrs) in &cube_specs {
-                let client = game_client.clone();
-                let token_id = token_id.clone();
-                let owner_addr = owner_addr.clone();
-                let owner_x25519 = owner_x25519.clone();
-                let attrs = attrs.clone();
-                let agent_name = agent_name.clone();
+            let mut tasks = Vec::with_capacity(players.len());
+            for (name, address, n) in players {
+                let engine = Arc::clone(engine);
                 let sem = sem.clone();
-                let mint_progress = mint_progress.clone();
-
-                mint_tasks.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.unwrap();
-                    let extra = attrs.to_obfuscated_extra();
-                    let rarity_label = attrs.rarity.label().to_string();
-                    client.admin_mint_nft(&MintNftRequest {
-                        token_id: token_id.clone(),
-                        owner_address: owner_addr,
-                        owner_x25519_pubkey: owner_x25519,
-                        metadata: NftMetadataSim {
-                            name: Some(format!(
-                                "[{}] Cube Edenite #{}",
-                                rarity_label,
-                                &token_id[..8]
-                            )),
-                            description: Some(format!("[{}]", rarity_label)),
-                            uri: None,
-                            nft_type: Some("cube".to_string()),
-                            extra: Some(extra),
-                        },
-                    }).await?;
-
-                    let reward = attrs.edenite_reward(divisor);
-                    let done = mint_progress.fetch_add(1, Ordering::Relaxed) + 1;
-                    if total_cubes <= 500 {
-                        tracing::info!(
-                            "[{}] Minted [{}] cube {} → {:.10} EDN",
-                            agent_name,
-                            rarity_label,
-                            &token_id[..16],
-                            reward,
-                        );
-                    } else if done % mint_log_step == 0 || done == total_cubes {
-                        tracing::info!(
-                            "Cube mint progress: {}/{} ({:.0}%)",
-                            done,
-                            total_cubes,
-                            (done as f64 / total_cubes as f64) * 100.0
-                        );
-                    }
-                    Ok::<_, crate::error::SimError>(())
+                tasks.push(tokio::spawn(async move {
+                    let _permit = sem.acquire().await.ok();
+                    let (ids, err) = engine.mint_cubes(&address, n).await;
+                    (name, ids, err)
                 }));
             }
-
-            // Await all mint tasks
-            let mut mint_ok = 0usize;
-            let mut mint_err = 0usize;
-            for task in mint_tasks {
+            let mut result_map: HashMap<String, Vec<String>> = HashMap::new();
+            let (mut ok, mut failed) = (0usize, 0usize);
+            for task in tasks {
                 match task.await {
-                    Ok(Ok(())) => mint_ok += 1,
-                    Ok(Err(e)) => {
-                        tracing::warn!("Cube mint error: {:#}", e);
-                        mint_err += 1;
+                    Ok((name, ids, err)) => {
+                        if let Some(e) = err {
+                            tracing::warn!("[{}] cube mint through the game service stopped: {:#}", name, e);
+                            failed += 1;
+                        }
+                        ok += ids.len();
+                        result_map.entry(name).or_default().extend(ids);
                     }
                     Err(e) => {
                         tracing::warn!("Cube mint task panic: {:#}", e);
-                        mint_err += 1;
+                        failed += 1;
                     }
                 }
             }
-            tracing::info!(
-                "Cube minting done: {} ok, {} errors",
-                mint_ok, mint_err
-            );
-
-            // Bulk insert all successfully minted cubes into the registry
-            let mut ge = engine.write().await;
-            let mut result_map: HashMap<String, Vec<String>> = HashMap::new();
-            for (agent_name, _, _, token_id, attrs) in cube_specs {
-                // Only register cubes that were minted (we trust mint_ok count)
-                ge.register_cube(token_id.clone(), attrs);
-                result_map
-                    .entry(agent_name)
-                    .or_default()
-                    .push(token_id);
-            }
-            drop(ge);
-
+            tracing::info!("Cube minting done: {} cubes, {} agents with an error", ok, failed);
             result_map
         } else {
             HashMap::new()

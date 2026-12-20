@@ -59,12 +59,8 @@ fn make_valid_contract() -> Contract {
         trigger: ContractTrigger::OnNftBurn {
             nft_type: Some("cube".into()),
         },
-        actions: vec![ContractAction::AccumulateRefund {
-            asset_id: Some("edenite".into()),
-            formula: MintFormula::FixedRate {
-                rate_numerator: 1,
-                rate_denominator: 10,
-            },
+        actions: vec![ContractAction::EmitEvent {
+            event_type: "cube_burned".into(),
         }],
         enabled: true,
         version: 1,
@@ -132,6 +128,32 @@ fn test_contract_register_native_refund_rejected_at_consensus() {
         format!("{err}").contains("native PMS refunds are not allowed"),
         "rejected for the native-refund rule, got: {err}"
     );
+}
+
+/// 0.36.0 B1c — `AccumulateRefund` est retirée (refusée par l'API, jamais
+/// évaluée), mais le consensus accepte encore un `ContractRegister` hérité en
+/// asset custom : le DAG du testnet en contient (`edenite-cube-burn`) et un
+/// nœud qui le rejoue depuis la genèse ne doit pas rejeter son historique.
+#[test]
+fn test_legacy_custom_refund_contract_register_still_replays() {
+    let dag = make_dag();
+    let policy = make_policy(Some(COORDINATOR_PK));
+    let mut contract = make_valid_contract();
+    contract.actions = vec![ContractAction::AccumulateRefund {
+        asset_id: Some("edenite".into()),
+        formula: MintFormula::AttributeFormula {
+            attribute_names: vec!["e6c84244b96fe92d".into()],
+            divisor: 13_700,
+        },
+    }];
+    let block = make_block(
+        vec!["genesis".into()],
+        PlainPayload::ContractRegister(contract),
+        Some(COORDINATOR_PK),
+    );
+    let result = validate_block(&dag, &block, &policy);
+    println!("legacy ContractRegister(AccumulateRefund edenite): {:?}", result);
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
@@ -368,11 +390,9 @@ fn test_contract_register_token_burn_trigger_accepted() {
         trigger: ContractTrigger::OnTokenBurn {
             asset_id: "edenite".into(),
         },
-        actions: vec![ContractAction::AccumulateRefund {
-            asset_id: Some("pms".into()),
-            formula: MintFormula::FixedAmount {
-                amount: "100".into(),
-            },
+        actions: vec![ContractAction::MintNative {
+            rate_numerator: 1,
+            rate_denominator: 100,
         }],
         enabled: true,
         version: 1,

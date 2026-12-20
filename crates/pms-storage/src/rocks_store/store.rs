@@ -355,7 +355,8 @@ impl RocksStore {
             // cf. `AcceptorStorage`.
             "acceptors",
             // Limites de transfert (0.35.0 A6) : jour du DAG, compteurs
-            // journaliers, premier crédit — cf. `transfer_limit_store`.
+            // journaliers, premier crédit — cf. `transfer_limit_store` ; et
+            // règlement des gains de jeu (0.36.0 B1) — `game_settlement_store`.
             "transfer_limits",
             "ledger_subscriptions", // Ledger annual subscriptions: ledger_id -> LedgerSubscription (JSON)
             "ledger_defs",          // Persisted ledger definitions: ledger_id -> LedgerDef (JSON)

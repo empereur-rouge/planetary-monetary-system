@@ -37,15 +37,16 @@ max_rss_mb = 1500
 # constant memtable footprint but zero compute. Wipe them only if
 # memory becomes a concern (see the "wipe unused ledger" runbook).
 #
-# To re-enable multi-ledger stress: add additional `[[simulation.games]]`
-# blocks below + bump the agents' `game_index` to 1..N in
-# `agents_testnet.toml`.
-[[simulation.games]]
+# To re-enable multi-ledger stress: add additional `[[simulation.games]]
+# 0.36.0 B1e : le jeu est servi par `edenite-pms` (règles des cubes, gains,
+# règlement GameSettle). Le ledger, le token et la politique de jeu viennent
+# de `edenite-pms bootstrap` ; le simulateur ne fait que jouer.
 ledger_id = "eden"
-network_id = "eden-net"
-symbol = "EDN"
-divisor = 13700
-gas_pool_deposit = "50000"
+service_url = "http://edenite-pms:8095"
+service_token = "env:EDENITE_GAME_TOKEN"
+asset_id = "edenite"
+cubes_per_request = 50                  # = [game].max_cubes_per_request du service
+gas_pool_deposit = "50000"             # PMS versés dans la réserve de gaz d'eden (non fatal)
 
 [coordinator]
 private_key_hex = "env:PMS_COORDINATOR_KEY"

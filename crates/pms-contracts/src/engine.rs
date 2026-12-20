@@ -1,29 +1,39 @@
 //! Contract Engine — évaluation des contrats déclaratifs.
 //!
-//! Évalue les contrats enregistrés lors des événements de trigger (NFT burn, etc.).
-//! Les résultats sont des refunds à accumuler via le trait [`RefundSink`](crate::listener::RefundSink).
+//! Évalue les contrats enregistrés à la demande des handlers : frais de
+//! transfert ([`evaluate_transfer`], à la préparation d'un transfert) et
+//! conversion d'un burn de token en PMS natif ([`evaluate_token_burn`], voie B).
+//! [`simulate_contract`] rejoue ces évaluations à blanc pour l'admin.
+//!
+//! Aucun contrat ne s'exécute plus sur un burn de NFT : l'action
+//! `AccumulateRefund` a été retirée en 0.36.0 (les gains de jeu passent par le
+//! payload `GameSettle`).
 
 use pms_storage::{ContractStorage, InMemoryContractStore};
 use pms_types_contract::{
-    Contract, ContractAction, ContractTrigger, MintFormula, TransferFeeFormula,
+    Contract, ContractAction, ContractTrigger, ON_NFT_BURN_RETIRED, TransferFeeFormula,
 };
 use pms_types_nft::NftMetadata;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-/// Résultat de l'exécution d'un contrat.
+/// Crédit qu'un contrat produirait, tel que [`simulate_contract`] l'affiche
+/// dans `burn_results` (aujourd'hui : le mint de PMS natif d'un `MintNative`).
+///
+/// Les noms de champs `refund_*` sont ceux du format JSON public de la
+/// simulation ; ils datent de l'action retirée `AccumulateRefund`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContractResult {
     /// ID du contrat qui a été déclenché
     pub contract_id: String,
     /// Nom du contrat
     pub contract_name: String,
-    /// Adresse du wallet qui reçoit le refund
+    /// Adresse du wallet crédité
     pub refund_address: String,
-    /// Montant du refund
+    /// Montant crédité
     pub refund_amount: Decimal,
-    /// Asset du refund (None = PMS natif)
+    /// Asset crédité (None = PMS natif)
     pub asset_id: Option<String>,
     /// Détails de l'exécution (pour logging/audit)
     pub details: String,
@@ -142,8 +152,7 @@ pub fn evaluate_transfer(
                         }
                     }
                 }
-                // Les autres actions (AccumulateRefund, EmitEvent) sont ignorées
-                // sur un trigger OnTransfer — seul TransferFee est pertinent.
+                // Seul TransferFee s'applique à un transfert.
                 _ => {}
             }
         }
@@ -176,101 +185,6 @@ fn evaluate_transfer_formula(
     }
 }
 
-/// Évalue les contrats NFT burn pour un burn donné.
-///
-/// Cherche les contrats Global + ceux dont le scope inclut ce `ledger_id`.
-/// Retourne les refunds à accumuler dans le FeePool.
-///
-/// # Arguments
-/// * `contract_store` - Store contenant les contrats enregistrés
-/// * `ledger_id` - ID du ledger où le burn a eu lieu
-/// * `burner_address` - Adresse du wallet qui a burn le NFT
-/// * `nft_type` - Type du NFT (from metadata.nft_type)
-/// * `nft_metadata` - Metadata du NFT burn (pour AttributeFormula)
-/// * `token_count` - Nombre de NFTs burn (1 pour single, N pour batch)
-pub fn evaluate_nft_burn(
-    contract_store: &dyn ContractStorage,
-    ledger_id: &str,
-    burner_address: &str,
-    nft_type: Option<&str>,
-    nft_metadata: Option<&NftMetadata>,
-    token_count: u64,
-) -> Vec<ContractResult> {
-    let contracts = match contract_store.find_nft_burn_contracts(nft_type, ledger_id) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("ContractEngine: failed to find contracts: {e}");
-            return vec![];
-        }
-    };
-
-    if contracts.is_empty() {
-        return vec![];
-    }
-
-    let mut results = Vec::new();
-
-    for contract in &contracts {
-        for action in &contract.actions {
-            match action {
-                ContractAction::AccumulateRefund { asset_id, formula } => {
-                    // 0.35.0 A3 — un refund en PMS natif minterait du PMS hors
-                    // budget. Interdit à l'enregistrement depuis l'audit B2 ; un
-                    // contrat enregistré AVANT ce correctif n'est plus honoré.
-                    if asset_id.is_none() {
-                        tracing::warn!(
-                            "ContractEngine: contract '{}' declares a native PMS refund — skipped",
-                            contract.name
-                        );
-                        continue;
-                    }
-                    match evaluate_formula(formula, token_count, nft_metadata) {
-                        Ok(amount) => {
-                            if amount > Decimal::ZERO {
-                                let details = format!(
-                                    "Contract '{}' v{}: {} NFT(s) burned → {} {} refund",
-                                    contract.name,
-                                    contract.version,
-                                    token_count,
-                                    amount,
-                                    asset_id.as_deref().unwrap_or("PMS"),
-                                );
-                                tracing::info!("ContractEngine: {details}");
-                                results.push(ContractResult {
-                                    contract_id: contract.contract_id.clone(),
-                                    contract_name: contract.name.clone(),
-                                    refund_address: burner_address.to_string(),
-                                    refund_amount: amount,
-                                    asset_id: asset_id.clone(),
-                                    details,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "ContractEngine: formula evaluation failed for contract '{}': {e}",
-                                contract.name
-                            );
-                        }
-                    }
-                }
-                ContractAction::EmitEvent { event_type } => {
-                    tracing::info!(
-                        "ContractEngine: event '{}' from contract '{}'",
-                        event_type,
-                        contract.name
-                    );
-                }
-                // Non applicables aux burns NFT (TransferFee = transferts ;
-                // MintNative = burns de TOKEN fongible, cf. evaluate_token_burn).
-                ContractAction::TransferFee { .. } | ContractAction::MintNative { .. } => {}
-            }
-        }
-    }
-
-    results
-}
-
 /// Résultat de l'évaluation d'un `OnTokenBurn` → mint de PMS natif (voie B).
 ///
 /// Produit par [`evaluate_token_burn`]. Le mint réel n'est PAS fait ici : le
@@ -291,14 +205,14 @@ pub struct MintNativeResult {
 }
 
 /// Évalue les contrats `OnTokenBurn{asset_id}` déclenchés par un burn de token
-/// (voie B, plan §3.1). Miroir de [`evaluate_nft_burn`].
+/// (voie B, plan §3.1).
 ///
 /// Retourne des instructions de **mint de PMS natif** (action [`ContractAction::MintNative`]
 /// → `burn_amount × rate_numerator / rate_denominator`). Le mint réel est exécuté
 /// par l'appelant SOUS le budget d'émission partagé (`EmissionGate`) — le moteur
 /// de contrats ne connaît jamais le mint natif, seulement le taux. `EmitEvent`
-/// est loggé ; `AccumulateRefund` sur un burn de token (refund token→token) et
-/// `TransferFee` ne sont pas traités ici (extensions futures).
+/// est loggé ; `TransferFee` et l'action retirée `AccumulateRefund` sont
+/// ignorées.
 pub fn evaluate_token_burn(
     contract_store: &dyn ContractStorage,
     ledger_id: &str,
@@ -363,90 +277,12 @@ pub fn evaluate_token_burn(
                         contract.name
                     );
                 }
-                // Non applicables / non traités sur un burn de token (voie B).
+                // Non applicables sur un burn de token.
                 ContractAction::AccumulateRefund { .. } | ContractAction::TransferFee { .. } => {}
             }
         }
     }
     results
-}
-
-/// Évalue une formule de calcul de montant.
-fn evaluate_formula(
-    formula: &MintFormula,
-    count: u64,
-    metadata: Option<&NftMetadata>,
-) -> anyhow::Result<Decimal> {
-    match formula {
-        MintFormula::FixedRate {
-            rate_numerator,
-            rate_denominator,
-        } => {
-            if *rate_denominator == 0 {
-                anyhow::bail!("FixedRate: rate_denominator is zero");
-            }
-            let result = Decimal::from(count) * Decimal::from(*rate_numerator)
-                / Decimal::from(*rate_denominator);
-            Ok(result.round_dp(8))
-        }
-
-        MintFormula::AttributeFormula {
-            attribute_names,
-            divisor,
-        } => {
-            if *divisor == 0 {
-                anyhow::bail!("AttributeFormula: divisor is zero");
-            }
-            let extra_json = metadata.and_then(|m| m.extra.as_deref()).unwrap_or("{}");
-
-            let extra: serde_json::Value = serde_json::from_str(extra_json)
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-            // Recherche les attributs. Supporte un niveau de nesting ("attributes.weight")
-            let mut product = Decimal::ONE;
-            for name in attribute_names {
-                let val = find_attribute(&extra, name).ok_or_else(|| {
-                    anyhow::anyhow!("Attribute '{name}' not found in NFT metadata extra")
-                })?;
-                product *= val;
-            }
-
-            let result = product * Decimal::from(count) / Decimal::from(*divisor);
-            Ok(result.round_dp(8))
-        }
-
-        MintFormula::FixedAmount { amount } => {
-            let per_item = Decimal::from_str(amount)
-                .map_err(|e| anyhow::anyhow!("FixedAmount: invalid amount '{amount}': {e}"))?;
-            Ok((per_item * Decimal::from(count)).round_dp(8))
-        }
-    }
-}
-
-/// Cherche un attribut dans un JSON Value.
-/// Supporte le dot-notation : "attributes.weight" cherche extra["attributes"]["weight"].
-fn find_attribute(value: &serde_json::Value, path: &str) -> Option<Decimal> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current = value;
-
-    for part in &parts {
-        current = current.get(part)?;
-    }
-
-    // Convertir en Decimal (supporte int, float, string)
-    match current {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(Decimal::from(i))
-            } else if let Some(f) = n.as_f64() {
-                Decimal::try_from(f).ok()
-            } else {
-                None
-            }
-        }
-        serde_json::Value::String(s) => Decimal::from_str(s).ok(),
-        _ => None,
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -459,7 +295,9 @@ fn find_attribute(value: &serde_json::Value, path: &str) -> Option<Decimal> {
 /// réaliste sans persister quoi que ce soit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SimulationEvent {
-    /// Simule un burn de NFT.
+    /// Simule un burn de NFT. Accepté pour compatibilité du format : aucun
+    /// contrat ne s'exécute plus sur un burn de NFT, la simulation répond
+    /// `matched: false` avec la raison `ON_NFT_BURN_RETIRED`.
     NftBurn {
         /// Ledger où le burn a lieu.
         ledger_id: String,
@@ -467,7 +305,7 @@ pub enum SimulationEvent {
         burner_address: String,
         /// Type de NFT (optionnel — `None` = wildcard).
         nft_type: Option<String>,
-        /// Metadata du NFT (nécessaire pour `AttributeFormula`).
+        /// Metadata du NFT.
         metadata: Option<NftMetadata>,
         /// Nombre de NFTs burnés.
         token_count: u64,
@@ -481,7 +319,7 @@ pub enum SimulationEvent {
         /// Montant du transfert (chaîne décimale pour précision JSON).
         transfer_amount: String,
     },
-    /// Simule un burn de token fungible (pas encore implémenté dans le moteur).
+    /// Simule un burn de token fungible (voie B, `MintNative`).
     TokenBurn {
         /// Ledger où le burn a lieu.
         ledger_id: String,
@@ -514,13 +352,13 @@ pub struct SimulationResult {
     /// Raison du non-match (rempli si `matched == false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_reason: Option<String>,
-    /// Résultats des actions `AccumulateRefund` (NFT burn).
+    /// Crédits produits (mint `MintNative` d'un burn de token).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub burn_results: Vec<ContractResult>,
     /// Résultats des actions `TransferFee`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub transfer_fee_results: Vec<TransferFeeResult>,
-    /// Avertissements (ex: `OnTokenBurn` non implémenté).
+    /// Avertissements.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Contrats existants qui matcheraient le même événement
@@ -578,7 +416,8 @@ pub fn simulate_contract(
 
     // ── 2. Vérifier trigger match ──────────────────────────────────────
     let trigger_mismatch = match (&candidate.trigger, event) {
-        (ContractTrigger::OnNftBurn { .. }, SimulationEvent::NftBurn { .. }) => None,
+        // 0.36.0 B1c — plus rien ne s'exécute sur un burn de NFT.
+        (_, SimulationEvent::NftBurn { .. }) => Some(ON_NFT_BURN_RETIRED.to_string()),
         (ContractTrigger::OnTransfer { .. }, SimulationEvent::Transfer { .. }) => None,
         (ContractTrigger::OnTokenBurn { .. }, SimulationEvent::TokenBurn { .. }) => None,
         (trigger, _) => Some(format!(
@@ -623,28 +462,8 @@ pub fn simulate_contract(
     let warnings = Vec::new();
 
     match event {
-        SimulationEvent::NftBurn {
-            ledger_id,
-            burner_address,
-            nft_type,
-            metadata,
-            token_count,
-        } => {
-            // Évaluer sur le store éphémère (candidat + existants)
-            let all_results = evaluate_nft_burn(
-                &ephemeral,
-                ledger_id,
-                burner_address,
-                nft_type.as_deref(),
-                metadata.as_ref(),
-                *token_count,
-            );
-            // Filtrer les résultats du candidat uniquement
-            burn_results = all_results
-                .into_iter()
-                .filter(|r| r.contract_id == candidate.contract_id)
-                .collect();
-        }
+        // Refusé à l'étape 2.
+        SimulationEvent::NftBurn { .. } => {}
 
         SimulationEvent::Transfer {
             ledger_id,
@@ -692,29 +511,7 @@ pub fn simulate_contract(
 
     // ── 5. Trouver les contrats existants qui matcheraient aussi ────────
     let existing_contract_matches = match event {
-        SimulationEvent::NftBurn {
-            ledger_id,
-            burner_address,
-            nft_type,
-            metadata,
-            token_count,
-        } => {
-            let orig_results = evaluate_nft_burn(
-                existing_store,
-                ledger_id,
-                burner_address,
-                nft_type.as_deref(),
-                metadata.as_ref(),
-                *token_count,
-            );
-            dedup_existing_matches(
-                &orig_results
-                    .iter()
-                    .map(|r| (&r.contract_id, &r.contract_name))
-                    .collect::<Vec<_>>(),
-                &existing_contracts,
-            )
-        }
+        SimulationEvent::NftBurn { .. } => vec![], // refusé à l'étape 2
         SimulationEvent::Transfer {
             ledger_id,
             asset_id,
@@ -797,251 +594,6 @@ mod tests {
     use super::*;
     use pms_storage::InMemoryContractStore;
     use pms_types_contract::*;
-
-    fn make_cube_contract(scope: ContractScope) -> Contract {
-        Contract {
-            contract_id: "cube-burn-pms".into(),
-            name: "cube-burn-to-pms".into(),
-            scope,
-            trigger: ContractTrigger::OnNftBurn {
-                nft_type: Some("cube".into()),
-            },
-            actions: vec![ContractAction::AccumulateRefund {
-                asset_id: Some("edenite".into()),
-                formula: MintFormula::FixedRate {
-                    rate_numerator: 1,
-                    rate_denominator: 10,
-                },
-            }],
-            enabled: true,
-            version: 1,
-        }
-    }
-
-    /// 0.35.0 A3 — un contrat de refund en PMS natif enregistré AVANT le
-    /// correctif B2 (donc présent en base) n'est plus honoré : il minterait du
-    /// PMS hors de tout budget d'émission.
-    #[test]
-    fn legacy_native_refund_contract_is_not_honored() {
-        let store = InMemoryContractStore::new();
-        let mut legacy = make_cube_contract(ContractScope::Global);
-        legacy.actions = vec![ContractAction::AccumulateRefund {
-            asset_id: None,
-            formula: MintFormula::FixedRate {
-                rate_numerator: 1,
-                rate_denominator: 10,
-            },
-        }];
-        store.put_contract(&legacy).unwrap();
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 5);
-        println!("legacy native refund contract → {} result(s)", results.len());
-        assert!(results.is_empty(), "no native refund may be produced, got {results:?}");
-    }
-
-    #[test]
-    fn test_fixed_rate_single_burn() {
-        let store = InMemoryContractStore::new();
-        store
-            .put_contract(&make_cube_contract(ContractScope::Global))
-            .unwrap();
-
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
-
-        println!("Results: {results:?}");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].refund_amount, Decimal::from_str("0.1").unwrap());
-        assert_eq!(results[0].refund_address, "pms1alice");
-        assert_eq!(results[0].asset_id.as_deref(), Some("edenite"));
-        println!(
-            "Single cube burn → {} PMS refund: OK",
-            results[0].refund_amount
-        );
-    }
-
-    #[test]
-    fn test_fixed_rate_batch_burn() {
-        let store = InMemoryContractStore::new();
-        store
-            .put_contract(&make_cube_contract(ContractScope::Global))
-            .unwrap();
-
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 10);
-
-        println!("Results: {results:?}");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].refund_amount, Decimal::from(1));
-        println!(
-            "Batch 10 cubes → {} PMS refund: OK",
-            results[0].refund_amount
-        );
-    }
-
-    #[test]
-    fn test_no_matching_contract() {
-        let store = InMemoryContractStore::new();
-        store
-            .put_contract(&make_cube_contract(ContractScope::Global))
-            .unwrap();
-
-        // NFT type "ticket" → pas de match avec le contrat "cube"
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("ticket"), None, 1);
-
-        println!("Results for 'ticket' type: {results:?}");
-        assert!(results.is_empty());
-        println!("No match for wrong nft_type: OK");
-    }
-
-    #[test]
-    fn test_disabled_contract_ignored() {
-        let store = InMemoryContractStore::new();
-        let mut c = make_cube_contract(ContractScope::Global);
-        c.enabled = false;
-        store.put_contract(&c).unwrap();
-
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
-
-        println!("Results with disabled contract: {results:?}");
-        assert!(results.is_empty());
-        println!("Disabled contract ignored: OK");
-    }
-
-    #[test]
-    fn test_scope_ledger_filter() {
-        let store = InMemoryContractStore::new();
-        store
-            .put_contract(&make_cube_contract(ContractScope::Ledger(vec![
-                "main".into(),
-            ])))
-            .unwrap();
-
-        // Match sur le bon ledger
-        let results = evaluate_nft_burn(&store, "main", "pms1alice", Some("cube"), None, 1);
-        assert_eq!(results.len(), 1);
-        println!("Contract fires on matching ledger: OK");
-
-        // Pas de match sur un autre ledger
-        let results = evaluate_nft_burn(&store, "nft", "pms1alice", Some("cube"), None, 1);
-        assert!(results.is_empty());
-        println!("Contract silent on non-matching ledger: OK");
-    }
-
-    #[test]
-    fn test_attribute_formula() {
-        let store = InMemoryContractStore::new();
-        let contract = Contract {
-            contract_id: "edenite-formula".into(),
-            name: "cube-burn-edenite".into(),
-            scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn {
-                nft_type: Some("cube".into()),
-            },
-            actions: vec![ContractAction::AccumulateRefund {
-                asset_id: Some("edenite".into()),
-                formula: MintFormula::AttributeFormula {
-                    attribute_names: vec![
-                        "attributes.weight".into(),
-                        "attributes.size".into(),
-                        "attributes.density".into(),
-                    ],
-                    divisor: 1_000_000, // Simplified divisor for test
-                },
-            }],
-            enabled: true,
-            version: 1,
-        };
-        store.put_contract(&contract).unwrap();
-
-        let metadata = NftMetadata {
-            name: Some("Cube #1".into()),
-            description: None,
-            uri: None,
-            nft_type: Some("cube".into()),
-            extra: Some(
-                r#"{"attributes":{"weight":1000,"size":50,"density":80},"rarity":"common"}"#.into(),
-            ),
-        };
-
-        let results = evaluate_nft_burn(
-            &store,
-            "main",
-            "pms1alice",
-            Some("cube"),
-            Some(&metadata),
-            1,
-        );
-
-        println!("Attribute formula results: {results:?}");
-        assert_eq!(results.len(), 1);
-        // 1000 * 50 * 80 / 1_000_000 = 4.0
-        assert_eq!(results[0].refund_amount, Decimal::from(4));
-        assert_eq!(results[0].asset_id.as_deref(), Some("edenite"));
-        println!(
-            "Attribute formula: {} edenite: OK",
-            results[0].refund_amount
-        );
-    }
-
-    #[test]
-    fn test_fixed_amount_formula() {
-        let result = evaluate_formula(
-            &MintFormula::FixedAmount {
-                amount: "5.5".into(),
-            },
-            3,
-            None,
-        )
-        .unwrap();
-
-        println!("FixedAmount 5.5 * 3 = {result}");
-        assert_eq!(result, Decimal::from_str("16.5").unwrap());
-        println!("FixedAmount formula: OK");
-    }
-
-    #[test]
-    fn test_zero_denominator_rejected() {
-        let result = evaluate_formula(
-            &MintFormula::FixedRate {
-                rate_numerator: 1,
-                rate_denominator: 0,
-            },
-            1,
-            None,
-        );
-
-        println!("Zero denominator result: {result:?}");
-        assert!(result.is_err());
-        println!("Zero denominator correctly rejected: OK");
-    }
-
-    #[test]
-    fn test_wildcard_nft_type_matches_all() {
-        let store = InMemoryContractStore::new();
-        let contract = Contract {
-            contract_id: "wildcard".into(),
-            name: "all-burns-rebate".into(),
-            scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn { nft_type: None }, // Wildcard
-            actions: vec![ContractAction::AccumulateRefund {
-                asset_id: Some("edenite".into()),
-                formula: MintFormula::FixedAmount {
-                    amount: "0.01".into(),
-                },
-            }],
-            enabled: true,
-            version: 1,
-        };
-        store.put_contract(&contract).unwrap();
-
-        // Should match any nft_type
-        let r1 = evaluate_nft_burn(&store, "main", "pms1a", Some("cube"), None, 1);
-        let r2 = evaluate_nft_burn(&store, "main", "pms1a", Some("ticket"), None, 1);
-        let r3 = evaluate_nft_burn(&store, "main", "pms1a", None, None, 1);
-
-        assert_eq!(r1.len(), 1);
-        assert_eq!(r2.len(), 1);
-        assert_eq!(r3.len(), 1);
-        println!("Wildcard matches all nft_types: OK");
-    }
 
     // ─── Transfer fee tests ─────────────────────────────────────────────
 
@@ -1382,13 +934,16 @@ mod tests {
         );
     }
 
+    /// 0.36.0 B1c — un burn de NFT ne déclenche plus aucun contrat. Même avec
+    /// un contrat `AccumulateRefund` hérité actif en base (cas du testnet) et un
+    /// candidat du même type, la simulation répond « ne se déclenche pas » avec
+    /// la raison du retrait, sans aucun crédit.
     #[test]
-    fn test_simulate_nft_burn() {
-        let store = InMemoryContractStore::new();
-        let candidate = Contract {
-            contract_id: "sim-cube-burn".into(),
-            name: "cube-burn-pms".into(),
-            scope: ContractScope::Global,
+    fn nft_burn_simulation_credits_nothing_even_with_a_legacy_refund_contract() {
+        let legacy = Contract {
+            contract_id: "edenite-cube-burn".into(),
+            name: "edenite-cube-burn".into(),
+            scope: ContractScope::Ledger(vec!["eden".into()]),
             trigger: ContractTrigger::OnNftBurn {
                 nft_type: Some("cube".into()),
             },
@@ -1402,29 +957,25 @@ mod tests {
             enabled: true,
             version: 1,
         };
+        let store = InMemoryContractStore::new();
+        store.put_contract(&legacy).unwrap();
+        let mut candidate = legacy.clone();
+        candidate.contract_id = "candidate".into();
 
         let event = SimulationEvent::NftBurn {
-            ledger_id: "main".into(),
+            ledger_id: "eden".into(),
             burner_address: "pms1alice".into(),
             nft_type: Some("cube".into()),
             metadata: None,
-            token_count: 3,
+            token_count: 5,
         };
-
         let result = simulate_contract(&store, &candidate, &event).unwrap();
-        println!("Simulate NFT burn result: {result:?}");
+        println!("NFT burn simulation (legacy refund contract present): {result:?}");
 
-        assert!(result.matched);
-        assert_eq!(result.burn_results.len(), 1);
-        assert_eq!(
-            result.burn_results[0].refund_amount,
-            Decimal::from_str("0.3").unwrap()
-        );
-        assert_eq!(result.burn_results[0].refund_address, "pms1alice");
-        println!(
-            "Simulate 3 cube burn → {} PMS refund: OK",
-            result.burn_results[0].refund_amount
-        );
+        assert!(!result.matched, "nothing fires on an NFT burn");
+        assert_eq!(result.match_reason.as_deref(), Some(ON_NFT_BURN_RETIRED));
+        assert!(result.burn_results.is_empty(), "no credit may be produced");
+        assert!(result.existing_contract_matches.is_empty());
     }
 
     #[test]
@@ -1534,21 +1085,17 @@ mod tests {
             contract_id: "burn-contract".into(),
             name: "burn-contract".into(),
             scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn {
-                nft_type: Some("cube".into()),
+            trigger: ContractTrigger::OnTokenBurn {
+                asset_id: "usdx".into(),
             },
-            actions: vec![ContractAction::AccumulateRefund {
-                asset_id: Some("edenite".into()),
-                formula: MintFormula::FixedRate {
-                    rate_numerator: 1,
-                    rate_denominator: 10,
-                },
+            actions: vec![ContractAction::EmitEvent {
+                event_type: "cube_burned".into(),
             }],
             enabled: true,
             version: 1,
         };
 
-        // Event is Transfer, not NftBurn
+        // Event is Transfer, not TokenBurn
         let event = SimulationEvent::Transfer {
             ledger_id: "main".into(),
             asset_id: None,
@@ -1617,57 +1164,6 @@ mod tests {
         println!(
             "100 edenite burned → {} PMS (R=3/2): OK",
             result.burn_results[0].refund_amount
-        );
-    }
-
-    #[test]
-    fn test_simulate_attribute_formula_nft_burn() {
-        let store = InMemoryContractStore::new();
-        let candidate = Contract {
-            contract_id: "attr-burn".into(),
-            name: "edenite-formula".into(),
-            scope: ContractScope::Global,
-            trigger: ContractTrigger::OnNftBurn {
-                nft_type: Some("cube".into()),
-            },
-            actions: vec![ContractAction::AccumulateRefund {
-                asset_id: Some("edenite".into()),
-                formula: MintFormula::AttributeFormula {
-                    attribute_names: vec!["attributes.weight".into(), "attributes.size".into()],
-                    divisor: 1_000,
-                },
-            }],
-            enabled: true,
-            version: 1,
-        };
-
-        let metadata = NftMetadata {
-            name: Some("Cube #42".into()),
-            description: None,
-            uri: None,
-            nft_type: Some("cube".into()),
-            extra: Some(r#"{"attributes":{"weight":100,"size":50}}"#.into()),
-        };
-
-        let event = SimulationEvent::NftBurn {
-            ledger_id: "main".into(),
-            burner_address: "pms1bob".into(),
-            nft_type: Some("cube".into()),
-            metadata: Some(metadata),
-            token_count: 2,
-        };
-
-        let result = simulate_contract(&store, &candidate, &event).unwrap();
-        println!("Attribute formula simulation: {result:?}");
-
-        assert!(result.matched);
-        assert_eq!(result.burn_results.len(), 1);
-        // 100 * 50 / 1000 * 2 = 10.0
-        assert_eq!(result.burn_results[0].refund_amount, Decimal::from(10));
-        assert_eq!(result.burn_results[0].asset_id.as_deref(), Some("edenite"));
-        println!(
-            "AttributeFormula: weight=100, size=50, div=1000, count=2 → {} edenite: OK",
-            result.burn_results[0].refund_amount,
         );
     }
 

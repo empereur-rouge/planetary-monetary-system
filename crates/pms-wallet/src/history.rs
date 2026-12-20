@@ -169,7 +169,7 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         }
         PlainPayload::EncryptedReward { .. } => {} // chiffré, pas d'adresses extractibles
         PlainPayload::BridgeLock { dest_address, .. } => addrs.push(dest_address.clone()),
-        PlainPayload::BridgeMint { outputs, .. } => {
+        PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
@@ -223,7 +223,9 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
         // Géré séparément dans history_page_for_address / scan_decrypt_recent_for_address.
         PlainPayload::EncryptedReward { .. } => false,
         PlainPayload::BridgeLock { dest_address, .. } => dest_address == addr,
-        PlainPayload::BridgeMint { outputs, .. } => outputs.iter().any(|o| o.address == addr),
+        PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
+            outputs.iter().any(|o| o.address == addr)
+        }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             address == addr
         }
@@ -361,7 +363,7 @@ pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool
         PlainPayload::BridgeLock { dest_address, .. } => candidates
             .iter()
             .any(|c| dest_address.eq_ignore_ascii_case(c)),
-        PlainPayload::BridgeMint { outputs, .. } => outputs
+        PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => outputs
             .iter()
             .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {

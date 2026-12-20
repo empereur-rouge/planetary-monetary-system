@@ -67,6 +67,7 @@ updated: 2026-12-18
 | [[economics]] | Fee burn, dynamic fees, storage fees, cross-ledger fee (le gas pool per-ledger est **supprimé** — voir [[gas-sponsorship]]) |
 | [[gas-sponsorship]] | Sponsorisation du gaz par l'émetteur : l'utilisateur d'un token custom ne détient jamais de PMS, l'émetteur provisionne une réserve, pool vide = refus (protocole 2.9, v0.33.0) |
 | [[budget-emission]] | Budget d'émission partagé, couloir gouverné, gate anti-double-mint (v0.12.0) |
+| [[game-settlement]] | Gains d'un service de jeu séparé, créés par lots signés sous un budget fixe par jour du DAG (`GameSettle`, v0.36.0) |
 | [[bridge]] | Transferts cross-ledger (lock/mint) |
 | [[activity-system]] | Index par adresse/type, pré-calcul, cache LRU, SSE streaming |
 | [[fee-distribution]] | Distribution automatique des frais, encrypted reward blocks |
@@ -95,6 +96,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 | [Tokens](api/tokens.md) | Registre des tokens |
 | [Supply](api/supply.md) | Offre en circulation |
 | [Bridge](api/bridge.md) | Pont cross-ledger |
+| [Game](api/game.md) | Règlement des gains de jeu par lots (`/v1/game/*`) |
 | [Compliance](api/compliance.md) | Conformité réglementaire |
 | [Ledgers](api/ledgers.md) | Multi-ledger |
 | [Health](api/health.md) | Health checks |
@@ -113,17 +115,18 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Fiche | Description |
 |-------|-------------|
+| [[runbooks/edenite-deploy]] | Déployer le service de jeu `edenite-pms` sur le testnet : image, secrets, transfert du ledger `eden`, amorçage, démarrage (0.36.0 B1e) |
 | [[runbooks/alerting]] | Configurer Prometheus + Alertmanager → Better Uptime / PagerDuty / Slack / Discord. Test de bout en bout, coût, fallback en cas de panne du pipeline |
 
 ## Versions
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.35.0` |
+| Software | `Cargo.toml` (workspace) | `0.36.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
-| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.33.0` |
+| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.34.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `63` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `65` |
 
 > Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
 > `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,

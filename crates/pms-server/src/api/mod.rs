@@ -1,7 +1,7 @@
 // pms-server/src/api — HTTP API module.
 //
 // Split into sub-modules for maintainability:
-// - state:           AppState, FeePoolRefundSink, DAG size metric helpers
+// - state:           AppState, DAG size metric helpers
 // - middleware:      Authentication and authorization middleware
 // - routes:          Router construction (ledger-scoped, admin, full API)
 // - serve:           TLS/HTTP server bootstrap (`serve_api`)
@@ -24,9 +24,8 @@ mod tasks;
 pub use routes::build_api_router;
 pub use serve::serve_api;
 pub use state::AppState;
-pub use state::FeePoolRefundSink;
 pub use tasks::{
-    chain_day_tick, distribute_for_ledger, governance_enact_tick, spawn_chain_day_task, spawn_activity_backfill_task,
+    chain_day_tick, consolidation_tick, distribute_for_ledger, governance_enact_tick, spawn_chain_day_task, spawn_activity_backfill_task,
     spawn_activity_retention_task, spawn_consolidation_task, spawn_fee_distributor_task,
     spawn_governance_enact_task, spawn_inflation_mint_task, spawn_metrics_sampler_task,
     spawn_ledger_profile_sync_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,

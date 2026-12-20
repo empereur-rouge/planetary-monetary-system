@@ -191,7 +191,14 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/tokens/mint/prepare",
             post(crate::api_fn::custodial::custodial_mint_prepare),
-        );
+        )
+        // Règlement de jeu (0.36.0 B1) : message à signer (aucun bloc) et
+        // budget du jour restant.
+        .route(
+            "/v1/game/settle/prepare",
+            post(crate::api_fn::game::settle_prepare),
+        )
+        .route("/v1/game/budget", get(crate::api_fn::game::budget));
 
     // ── Surface CUSTODIALE en lecture (protocole 2.10) ──────────────────────
     // Ces deux routes ne produisent pas de bloc, mais font transiter un secret :
@@ -255,7 +262,10 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/tokens/mint",
             post(crate::api_fn::custodial::custodial_mint),
-        );
+        )
+        // Règlement des gains de jeu (0.36.0 B1) — lot signé par la clé de
+        // service du jeu, vérifiée au consensus. Produit un bloc.
+        .route("/v1/game/settle", post(crate::api_fn::game::settle));
 
     // ── Surface CUSTODIALE en écriture (protocole 2.10) ─────────────────────
     // Chacune de ces routes exige une clé privée dans le corps : le champ est un
@@ -531,16 +541,42 @@ async fn admin_revoke_api_key(
     }
 }
 
-/// Builds per-ledger admin routes (token management, faucet, NFT mint).
+/// Gouvernance timelock (propose / enact / cancel), servie avec l'état du
+/// ledger appelant : `/admin/governance/*` pour `main`,
+/// `/l/{id}/admin/governance/*` pour un ledger custom (0.36.0 B1d). Une seule
+/// définition pour que les deux ne divergent pas.
+fn governance_admin_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/admin/governance/propose",
+            post(crate::api_fn::governance::admin_propose),
+        )
+        .route(
+            "/admin/governance/enact/{proposal_id}",
+            post(crate::api_fn::governance::admin_enact),
+        )
+        .route(
+            "/admin/governance/cancel/{proposal_id}",
+            post(crate::api_fn::governance::admin_cancel),
+        )
+}
+
+/// Builds per-ledger admin routes (token management, faucet, NFT mint,
+/// governance of THIS ledger's runtime config).
 /// Uses admin-token-only middleware (no ConnectInfo needed inside oneshot).
+///
+/// Governance (0.36.0 B1d): a custom ledger's switches and policies (e.g.
+/// `game_settlement`, `SetGamePolicy`) live in ITS runtime config, so its
+/// proposals are forged on ITS DAG — `/l/{id}/admin/governance/*` — with the
+/// same handlers as the main ledger's, served with the ledger's state.
 ///
 /// **Security**: NFT minting on custom ledgers requires admin auth to prevent
 /// unauthorized NFT creation that could exploit smart contracts (e.g. spoofing
 /// nft_type to trigger contract refunds).
 ///
-/// All four routes here produce blocks (token create/mint, faucet, NFT mint),
-/// so the whole router is wrapped with `require_writable` in addition to the
-/// admin-token gate — operators get a clean 503 instead of fighting the
+/// Every route here produces blocks (token create/mint, faucet, NFT mint,
+/// governance propose/enact/cancel), so the whole router is wrapped with
+/// `require_writable` in addition to the admin-token gate — operators get a clean 503 instead of fighting the
 /// resource guard during memory pressure.
 pub(super) fn build_ledger_admin_routes(state: AppState) -> Router {
     Router::new()
@@ -548,6 +584,7 @@ pub(super) fn build_ledger_admin_routes(state: AppState) -> Router {
         .route("/admin/tokens/mint", post(admin_mint_token))
         .route("/admin/faucet", post(faucet_mint))
         .route("/admin/nft/mint", post(mint_nft)) // NFT mint admin-only on custom ledgers
+        .merge(governance_admin_routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_writable,
@@ -790,18 +827,7 @@ pub fn build_api_router(state: AppState, settings: &Settings) -> Router {
         // On-ramp fiat→PMS (voie A, plan §3.1) — mint natif sous budget partagé
         .route("/admin/onramp", post(crate::api_fn::onramp::admin_onramp))
         // Gouvernance timelock (plan §4) — propose/enact/cancel produisent des blocs
-        .route(
-            "/admin/governance/propose",
-            post(crate::api_fn::governance::admin_propose),
-        )
-        .route(
-            "/admin/governance/enact/{proposal_id}",
-            post(crate::api_fn::governance::admin_enact),
-        )
-        .route(
-            "/admin/governance/cancel/{proposal_id}",
-            post(crate::api_fn::governance::admin_cancel),
-        )
+        .merge(governance_admin_routes())
         // Hot-swap config — DÉSORMAIS via gouvernance (forge un GovernanceProposal,
         // + enact instantané si resserrage). Produit un bloc → admin_writable
         // (gated read-only). GET reste en admin_recovery (lecture). Le timelock

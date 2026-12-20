@@ -586,39 +586,6 @@ pub async fn mint_nft(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// CONTRACT ENGINE — Post-burn event emission
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Émet un événement `NftBurnProcessed` sur le **main EventBus** pour déclencher
-/// l'évaluation des contrats déclaratifs par le listener dans `pms-contracts`.
-///
-/// Utilise `state.contract_event_bus` (le bus du main adapter) et NON
-/// `state.srv.adapter_arc().event_bus()` qui retourne le bus per-ledger.
-/// Le `ContractListener` est abonné uniquement au bus main — les burns sur
-/// les custom ledgers (eden, etc.) doivent émettre sur ce même bus.
-///
-/// **IMPORTANT**: Les metadata doivent être récupérées AVANT `apply_action()`
-/// car `apply_action` supprime le `block_id` du NFT, rendant les métadonnées
-/// irrécupérables depuis le DAG.
-fn emit_nft_burn_processed(
-    state: &AppState,
-    block_id: &str,
-    token_ids: &[String],
-    burner_address: &str,
-    pre_fetched_metadata: Option<pms_types_nft::NftMetadata>,
-) {
-    if let Some(bus) = &state.contract_event_bus {
-        bus.emit(pms_event::PmsEvent::nft_burn_processed(
-            block_id.to_string(),
-            state.ledger_id.clone(),
-            burner_address.to_string(),
-            token_ids.to_vec(),
-            pre_fetched_metadata,
-        ));
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // BURN NFT ENDPOINT
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -744,13 +711,6 @@ pub async fn burn_nft(
         }
     }
 
-    // Pre-fetch metadata BEFORE burn for contract evaluation
-    let pre_metadata = if let Some(first_tid) = token_ids_to_process.first() {
-        decrypt_nft_metadata_from_dag(&state, first_tid).await
-    } else {
-        None
-    };
-
     // Persister le bloc dans le DAG
     let block_id = wb.id.clone();
 
@@ -770,15 +730,6 @@ pub async fn burn_nft(
                     burner
                 );
             }
-
-            // Emit NftBurnProcessed event for contract listener
-            emit_nft_burn_processed(
-                &state,
-                &block_id,
-                &token_ids_to_process,
-                &burner,
-                pre_metadata,
-            );
 
             let response_token_id = if token_ids_to_process.len() == 1 {
                 token_ids_to_process[0].clone()
@@ -1035,7 +986,7 @@ pub async fn burn_nft_simple(
     // burner must be bech32 address (same format as stored owner)
     let nft_action = NftAction::Burn {
         token_id: req.token_id.clone(),
-        burner: burner_addr.clone(),
+        burner: burner_addr,
     };
     let payload = Some(PayloadEnvelope::Plain(PlainPayload::Nft(
         nft_action.clone(),
@@ -1076,12 +1027,8 @@ pub async fn burn_nft_simple(
         }
     };
 
-    // 5b. Pre-fetch NFT metadata BEFORE apply_action (which deletes block_id)
-    let pre_metadata = decrypt_nft_metadata_from_dag(&state, &req.token_id).await;
-
     // 6. Persist + broadcast
     let block_id = wb.id.clone();
-    let token_id_for_response = req.token_id.clone();
     match tx_helpers::persist_and_broadcast(&state, &wb).await {
         Ok(pms_storage::PutResult::Inserted) => {
             // Apply NFT action to store
@@ -1096,21 +1043,12 @@ pub async fn burn_nft_simple(
                 );
             }
 
-            // Emit NftBurnProcessed event for contract listener
-            emit_nft_burn_processed(
-                &state,
-                &block_id,
-                &[req.token_id],
-                &burner_addr,
-                pre_metadata,
-            );
-
             (
                 StatusCode::OK,
                 Json(serde_json::json!(BurnNftResponse {
                     status: "burned".to_string(),
                     block_id,
-                    token_id: token_id_for_response,
+                    token_id: req.token_id,
                     token_ids: None,
                 })),
             )
@@ -1251,13 +1189,6 @@ pub async fn burn_nft_batch_simple(
         }
     };
 
-    // 5b. Pre-fetch metadata from first token BEFORE burn (apply_action deletes block_id)
-    let pre_metadata = if let Some(first_id) = req.token_ids.first() {
-        decrypt_nft_metadata_from_dag(&state, first_id).await
-    } else {
-        None
-    };
-
     // 6. Persist + broadcast
     let block_id = wb.id.clone();
     let count = req.token_ids.len();
@@ -1274,15 +1205,6 @@ pub async fn burn_nft_batch_simple(
                     &block_id[..16.min(block_id.len())]
                 );
             }
-
-            // Emit NftBurnProcessed event for contract listener
-            emit_nft_burn_processed(
-                &state,
-                &block_id,
-                &req.token_ids,
-                &burner_addr,
-                pre_metadata,
-            );
 
             (
                 StatusCode::OK,

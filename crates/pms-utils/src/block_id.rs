@@ -73,6 +73,7 @@ pub fn compute_block_id(
                 PlainPayload::CoordinatorKeyRotate { .. } => "CoordinatorKeyRotate",
                 PlainPayload::ReserveSnapshot { .. } => "ReserveSnapshot",
                 PlainPayload::ChainDay { .. } => "ChainDay",
+                PlainPayload::GameSettle { .. } => "GameSettle",
             }
             .to_string();
 

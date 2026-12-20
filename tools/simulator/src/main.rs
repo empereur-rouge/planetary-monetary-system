@@ -4,6 +4,7 @@ mod client;
 mod comms;
 mod config;
 mod error;
+mod edenite;
 mod game;
 mod gemini;
 mod metrics;
@@ -248,11 +249,10 @@ async fn main() -> anyhow::Result<()> {
     // Supports multi-ledger via `[[simulation.games]]` (recommendation #2,
     // v0.7.5). Single-ledger `[simulation.game]` is still honoured —
     // `resolved_games()` flattens both shapes into a uniform Vec.
-    // Pass coordinator private key hex for public key derivation (owner
-    // of each game ledger).
-    let coord_privkey = config.coordinator.as_ref().map(|c| c.private_key_hex.as_str());
+    // Each game is served by `edenite-pms` (0.36.0 B1e): its ledger, token and
+    // policy come from `edenite-pms bootstrap`, not from the simulator.
     let games_to_boot = config.simulation.resolved_games();
-    let mut game_engines: Vec<Arc<RwLock<game::GameEngine>>> =
+    let mut game_engines: Vec<Arc<game::GameEngine>> =
         Vec::with_capacity(games_to_boot.len());
     for (i, game_config) in games_to_boot.iter().enumerate() {
         tracing::info!(
@@ -261,15 +261,15 @@ async fn main() -> anyhow::Result<()> {
             games_to_boot.len(),
             game_config.ledger_id
         );
-        let engine = game::GameEngine::setup(&client, game_config, coord_privkey).await?;
+        let engine = game::GameEngine::setup(&client, game_config).await?;
         tracing::info!(
             "Game engine ready (edenite on ledger '{}')",
             engine.ledger_id
         );
-        game_engines.push(Arc::new(RwLock::new(engine)));
+        game_engines.push(Arc::new(engine));
     }
     // Legacy alias for agents that don't care about multi-game.
-    let game_engine: Option<Arc<RwLock<game::GameEngine>>> =
+    let game_engine: Option<Arc<game::GameEngine>> =
         game_engines.first().cloned();
 
     // 9. Fund all agents via coordinator distribution + optional cube NFT minting

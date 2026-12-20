@@ -70,8 +70,6 @@ pub async fn get_fee_pool_status(State(st): State<AppState>) -> impl IntoRespons
 
     Json(serde_json::json!({
         "total_fees": pool.total_fees.to_string(),
-        "total_burn_refunds": pool.total_burn_refunds().to_string(),
-        "burn_refund_count": pool.burn_refunds.len(),
         "tx_count": pool.tx_count,
         "num_contributors": pool.node_contributions.len(),
     }))

@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-01-10
-updated: 2026-03-21
-version: v0.6.0
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Node Rewards & Distribution
@@ -13,7 +13,7 @@ Le systeme Node Rewards gere la remuneration des noeuds du reseau PMS en fonctio
 
 1. **Distribution via Milestone** (couche Core) : Lorsqu'un bloc `PlainPayload::Milestone { distribute_node_rewards: true }` est persiste, le `CoreAdapter` lit le pool et les compteurs depuis RocksDB, calcule la part proportionnelle de chaque mineur (en satoshis), cree des UTXOs de recompense dans le `ShardedUtxoSet`, puis reinitialise le pool et les compteurs. Chaque distribution emet un evenement `PmsEvent::NodeRewardDistributed`.
 
-2. **Distribution automatique periodique** (couche Server) : Un timer asynchrone (`spawn_fee_distributor_task`) execute `perform_fee_distribution()` a intervalles reguliers (defaut : 600 secondes). Ce mecanisme opere sur le `FeePool` en memoire (RAM), avec un split configurable entre Coordinator, Treasury et noeuds, incluant fee burn et burn refunds. Le resultat est un bloc `PlainPayload::Mint` signe par le Coordinator.
+2. **Distribution automatique periodique** (couche Server) : Un timer asynchrone (`spawn_fee_distributor_task`) execute `perform_fee_distribution()` a intervalles reguliers (defaut : 600 secondes). Ce mecanisme opere sur le `FeePool` en memoire (RAM), avec un split configurable entre Coordinator, Treasury et noeuds, incluant le fee burn. Le pool ne contient que des frais en PMS natif (les burn refunds de contrats ont ete retires en 0.36.0). Le resultat est un bloc `PlainPayload::Mint` signe par le Coordinator.
 
 Les deux systemes coexistent : le premier est le mecanisme historique de distribution bas-niveau (satoshis, RocksDB-only), le second est le systeme de production haut-niveau (Decimal, RAM FeePool, multi-beneficiaires, fee burn).
 
@@ -57,7 +57,8 @@ Le `FeePool` suit :
 - `total_fees` : somme des fees accumulees (`Decimal`)
 - `node_contributions` : `HashMap<String, u64>` -- nombre de blocs par cle publique
 - `tx_count` : nombre total de transactions traitees
-- `burn_refunds` : `HashMap<String, Decimal>` -- remboursements de burn en attente
+
+Le pool ne porte que des frais en PMS natif. Le champ `burn_refunds` (remboursements de burn NFT credites par des contrats `AccumulateRefund`) a ete supprime en 0.36.0 ; les gains de jeu passent par [[game-settlement]].
 
 ### 4. Distribution via Milestone (Core)
 
@@ -81,7 +82,6 @@ Le timer `spawn_fee_distributor_task()` execute `perform_fee_distribution()` qui
 3. Lit le `FeePool` en memoire
 4. Applique le fee burn (`burn_rate_bps`) via `calculate_fee_burn()`
 5. Construit les outputs :
-   - **Burn refunds** : directement vers les wallets utilisateurs
    - **Treasury tax** : `treasury_fee_percent` (defaut 35%) vers un wallet treasury
    - **Node rewards** : montant restant distribue proportionnellement aux noeuds selon `node_contributions`
 6. Cree un bloc `PlainPayload::Mint` avec PoW, signe par le Coordinator
@@ -171,7 +171,7 @@ Les trois CFs sont declares dans les deux listes de `store.rs` (`CF_NAMES` et le
 | `pms-storage` | `src/rocks_store/node_rewards_storage.rs` | Implementation RocksDB de `NodeRewardsStorage` + `increment_total_burned()` / `get_total_burned()` |
 | `pms-storage` | `src/rocks_store/store.rs` | Declaration des CFs `node_block_counts`, `node_fee_pool`, `node_reward_addresses` |
 | `pms-core` | `src/net_adapter/persist.rs` | `persist_block()` -- increment compteur, accumulation fee pool, distribution Milestone |
-| `pms-server` | `src/fee_pool.rs` | Structure `FeePool` -- accumulation RAM des fees, calcul des parts, burn refunds |
+| `pms-server` | `src/fee_pool.rs` | Structure `FeePool` -- accumulation RAM des fees PMS natifs, calcul des parts |
 | `pms-server` | `src/fee_distribution/mod.rs` | Re-exports du module fee_distribution |
 | `pms-server` | `src/fee_distribution/distribute.rs` | `perform_fee_distribution()` |
 | `pms-server` | `src/fee_distribution/inflation.rs` | `perform_daily_inflation_mint()` |
@@ -231,16 +231,16 @@ Les trois CFs sont declares dans les deux listes de `store.rs` (`CF_NAMES` et le
 | Fonction | Description |
 |----------|-------------|
 | `add_fee(fee, node_pk)` | Ajoute une fee au pool avec suivi de contribution |
-| `add_burn_refund(wallet_address, amount)` | Ajoute un remboursement de burn |
 | `calculate_shares()` | Calcule les parts proportionnelles : `Vec<(node_pk, share_pct, amount)>` |
-| `has_fees()` | Retourne `true` si le pool a des fees ou refunds a distribuer |
+| `has_fees()` | Retourne `true` si `total_fees > 0` |
+| `merge_from(other)` | Restaure un snapshot dans le pool apres un echec de persistance (fees, contributions, tx_count) |
 | `reset()` | Remet tout a zero apres distribution |
 
 ## Endpoints API
 
 | Methode | Path | Description | Acces |
 |---------|------|-------------|-------|
-| `GET` | `/v1/fee_pool` | Statut du pool : `total_fees`, `total_burn_refunds`, `tx_count`, `num_contributors` | Public |
+| `GET` | `/v1/fee_pool` | Statut du pool : `total_fees`, `tx_count`, `num_contributors` (`total_burn_refunds` / `burn_refund_count` retires en 0.36.0) | Public |
 | `POST` | `/admin/distribute_fees` | Declenche une distribution manuelle. Body optionnel : `{ "parent_id": "..." }` | Coordinator-only (403 sinon) |
 | `GET` | `/v1/supply` | Supply circulant avec champ `total_burned` | Public |
 
@@ -260,8 +260,6 @@ Les trois CFs sont declares dans les deux listes de `store.rs` (`CF_NAMES` et le
 ```json
 {
   "total_fees": "125.35000000",
-  "total_burn_refunds": "2.50000000",
-  "burn_refund_count": 1,
   "tx_count": 47,
   "num_contributors": 2
 }

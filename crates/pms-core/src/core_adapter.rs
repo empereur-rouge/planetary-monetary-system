@@ -181,15 +181,19 @@ pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// `LedgerInstance::bootstrap` (`set_ledger_id`). Vide = moteur à un seul
     /// ledger (le main). Indépendant du câblage du bridge.
     pub(crate) ledger_id: std::sync::OnceLock<String>,
-    /// Locks async **par asset** sérialisant la fenêtre lecture-cap → apply d'un
-    /// `CustodialMint` (protocole 2.8, anti-TOCTOU d'inflation). Sans ça, deux
-    /// mints custodiaux concurrents du MÊME asset (nonces distincts) liraient la
-    /// même `circulating_supply` obsolète, passeraient tous deux le cap et
-    /// dépasseraient `max_supply`. Le lock étant per-asset, les autres assets et
-    /// les autres types de payload restent pleinement concurrents. Init paresseuse
-    /// par asset ; jamais purgé (un `Arc<Mutex<()>>` vide est négligeable et les
-    /// assets mintés custodialement sont peu nombreux).
-    pub(crate) custodial_mint_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Locks async **par asset** sérialisant la fenêtre lecture-cap → apply des
+    /// voies qui créent un actif custom hors `Mint` classique — `CustodialMint`
+    /// (protocole 2.8) et `GameSettle` (0.36.0 B1) — anti-TOCTOU d'inflation :
+    /// sans ça, deux créations concurrentes du MÊME asset liraient la même
+    /// `circulating_supply` obsolète, passeraient toutes deux le cap et
+    /// dépasseraient `max_supply`. Une seule map pour les deux voies (cf.
+    /// `net_adapter::asset_supply`). Per-asset : les autres assets et payloads
+    /// restent concurrents. Init paresseuse ; jamais purgé (un `Arc<Mutex<()>>`
+    /// vide est négligeable).
+    pub(crate) asset_supply_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Règlement des gains de jeu (0.36.0 B1) : totaux du jour et lots réglés
+    /// en RAM — cf. `net_adapter::game_settlement`.
+    pub(crate) game_settlement: crate::net_adapter::GameSettlementState,
     /// Verrou des mouvements de PMS natif soumis à la règle `closed_loop`
     /// (mints natifs, entrée en boucle, bridge natif), 0.35.0 A3. Tenu de la
     /// règle jusqu'à l'insertion du bloc dans le DAG.
@@ -277,7 +281,8 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             ledger_id: std::sync::OnceLock::new(),
-            custodial_mint_locks: dashmap::DashMap::new(),
+            asset_supply_locks: dashmap::DashMap::new(),
+            game_settlement: Default::default(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
@@ -403,7 +408,8 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             key_rotation_state,
             bridge_resolver: Arc::new(RwLock::new(None)),
             ledger_id: std::sync::OnceLock::new(),
-            custodial_mint_locks: dashmap::DashMap::new(),
+            asset_supply_locks: dashmap::DashMap::new(),
+            game_settlement: Default::default(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),

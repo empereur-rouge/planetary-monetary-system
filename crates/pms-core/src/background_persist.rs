@@ -59,6 +59,9 @@ pub struct PersistJob {
     /// Mutations des limites de transfert de ce bloc (0.35.0 A6), même
     /// discipline (valeurs absolues calculées au commit-point). `None` = rien.
     pub transfer_limit_writes: Option<pms_storage::TransferLimitWrites>,
+    /// Mutations du règlement de jeu de ce bloc (0.36.0 B1), même discipline.
+    /// `None` = rien.
+    pub game_settlement_writes: Option<pms_storage::GameSettlementWrites>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -207,6 +210,7 @@ where
                     parent_counts: j.parent_count_updates.as_slice(),
                     sponsor_pools: j.sponsor_pool_updates.as_slice(),
                     transfer_limits: j.transfer_limit_writes.as_ref(),
+                    game_settlement: j.game_settlement_writes.as_ref(),
                 })
                 .collect();
 

@@ -7,6 +7,316 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.36.0] - 2026-12-20 — Règlement des gains de jeu (B1) et sortie du jeu hors du moteur
+
+> Cible de merge `0.36.0`, branche `feature/game-settlement`. Objectif : le
+> moteur ne contient plus aucune règle de jeu ; le jeu des cubes devient le
+> service séparé `global-pms/edenite-pms`, qui règle les EDN par lots signés
+> sous un budget gouverné. Note de conception : `docs/GAME_SETTLEMENT.md`.
+
+### Added (phase B1a — conception)
+
+- **docs**: `docs/GAME_SETTLEMENT.md` — choix du propriétaire (service séparé
+  Axum + PostgreSQL, mint direct sous budget fixe par jour du DAG, ancien chemin
+  `AccumulateRefund` supprimé), relevé de l'existant (EDN sans aucune borne
+  d'émission, gains en RAM déclenchés par le seul HTTP), primitives moteur
+  (`GamePolicy` gouvernée, payload `GameSettle`, règles de consensus, CF
+  `game_settlement`, routes `/v1/game/*`, codes), service de jeu (règles des
+  cubes, API, worker de règlement, amorçage), phases B1a→B1e.
+
+### Added (phase B1b — primitives du moteur)
+
+- **feat(config)**: `GamePolicy` par actif (`RuntimeConfig.game_settlement`) —
+  clés de service, `daily_budget`, `max_per_output`, `max_outputs_per_batch`
+  (≤ 250), `max_per_wallet_per_day`. `ConfigUpdate::SetGamePolicy`, palier
+  **Policy** : créer une politique ou desserrer une borne attend 15 jours,
+  resserrer ou retirer est immédiat ; un `ConfigUpdate` brut ne peut que
+  resserrer.
+- **feat(payload)**: `PlainPayload::GameSettle { asset_id, batch_id, day,
+  outputs, service_pubkey_hex, service_signature_b64 }` et
+  `game_settle_signing_message` (sha256 du JSON canonique, domaine
+  `pms-game-settle-v1`, lie réseau, ledger, actif, lot, jour et paiements).
+- **feat(consensus)**: admission d'un `GameSettle` dans `persist_block` — bloc
+  signé par le coordinateur, interrupteur `game_settlement` et `mint_enabled`
+  allumés, clé de service enregistrée, signature vérifiée, `day` = jour courant
+  du DAG, taille du lot et plafond par paiement, paiements de l'actif, en clair
+  et non verrouillés, destinataires non gelés (fail-closed), lot jamais réglé
+  (RAM et RocksDB), puis sous un verrou par actif tenu jusqu'à `apply_diff` :
+  budget du jour, plafond par identité, `max_supply`. Compteurs réservés au
+  point de commit, purgés au `ChainDay` suivant.
+- **feat(storage)**: lots réglés, total créé par jour et reçu par identité et
+  par jour, sous trois nouveaux préfixes (`b`, `e`, `w`) du CF existant
+  `transfer_limits` — pas de CF de plus par ledger, pas de migration —, écrits
+  dans le `WriteBatch` du bloc ; le `ChainDay` purge leurs jours révolus avec
+  les compteurs de transferts.
+- **feat(consensus)**: verrou d'émission par actif et contrôle `max_supply` /
+  collatéral extraits (`net_adapter/asset_supply.rs`) et **partagés** par le
+  mint custodial et le règlement de jeu : un lot de jeu et un mint custodial du
+  même actif ne peuvent pas dépasser le plafond ensemble.
+- **feat(api)**: `POST /v1/game/settle/prepare`, `POST /v1/game/settle`,
+  `GET /v1/game/budget` (préfixe `/l/{id}` pour un ledger custom). Sous
+  `closed_loop` : clé API, scope `["/v1/game"]`.
+- **feat(api)**: codes `5041` (budget du jour épuisé, 429), `5042` (plafond
+  d'un joueur, 429), `3077` (lot refusé, 422) ; un refus de lot est aussi
+  rendu en `3050` (rejeu), `1050` (clé inconnue), `4001` (signature), `3074`
+  (interrupteur éteint), `5031` (kill-switch).
+- **feat(activity)**: un gain apparaît chez le joueur comme `game_reward`
+  (`in`, catégorie `reward`) dans l'activité serveur, l'index RocksDB et
+  l'historique / les UTXOs du wallet.
+- **feat(tasks)**: la tâche du jour du DAG forge aussi un `ChainDay` sur un
+  ledger qui a une politique de jeu.
+- **docs**: fiche `documentation/features/game-settlement.md`, référence
+  `documentation/api/game.md`, MOC, profil de lancement, codes d'erreur.
+
+### Fixed (phase B1b)
+
+- **fix(payload)**: `PlainPayload::outputs()` renvoyait `None` pour un
+  `BridgeLock` : la monnaie rendue (`change`, ajoutée en A8) n'apparaissait
+  pas dans l'historique du wallet ni dans l'index d'activité. Le `match` est
+  désormais exhaustif (plus de `_`) : une nouvelle variante doit dire si elle
+  crée des UTXOs.
+- **fix(compliance)**: l'inversion (`/admin/compliance/reverse`) retrouve
+  l'output d'origine d'un input par `PlainPayload::outputs()` au lieu d'une
+  liste de variantes à la main : un input créé par un mint custodial, un gain
+  de jeu, un règlement de marché, un mouvement de sponsorisation, une monnaie
+  rendue de burn ou de bridge n'est plus refusé « cannot resolve original
+  output ».
+- **fix(tests)**: `deployed_configs_keep_tightened_rate_limits` exempte
+  `config.closed-loop-sandbox.toml` (écrit, git-ignoré, par la sandbox A8) :
+  le garde échouait après tout run de `closed_loop_profile`.
+
+### Changed (phase B1b)
+
+- **versions**: DAG `3.34.0` (nouveau payload), API `64` ; schéma inchangé
+  (`18`).
+
+### Tests (phase B1b)
+
+- `pms-core/tests/game_settlement_test.rs` : refus de chaque garde avec sa
+  raison, chaque borne au dernier centime (budget 100 exact, plafond 40 sur
+  deux adresses d'un même joueur), kill-switch / gel / retrait de politique,
+  réouverture au jour suivant et rejeu refusé après redémarrage, 8 lots
+  concurrents de 20 sur un budget de 100 → 5 acceptés, 3 refusés (8 acceptés
+  si l'on retire le verrou de l'actif) ; 4 lots de jeu + 4 mints custodiaux de
+  20 sous `max_supply` 30, cinq manches → 1 création par manche (supply 40,
+  rouge, avec deux verrous distincts).
+- `closed_loop_profile::a_game_service_settles_its_gains_within_the_budget` :
+  parcours HTTP complet sur le ledger `eden` sous `closed_loop` (soldes,
+  activité `game_reward`, `3050`, `3077`, `5042`, `5041`, budget, scope de la
+  clé).
+- `pms-types-payload` : message signé golden, `outputs()` d'un `GameSettle` et
+  d'un `BridgeLock` (avec / sans rendu) ; `api_error` : mapping de chaque refus
+  de lot.
+
+### Removed (phase B1c — retrait de l'ancien chemin du jeu)
+
+- **contracts**: l'action `AccumulateRefund` (remboursement crédité au burner
+  d'un NFT) est retirée. `ContractAction::validate` la refuse pour tout asset
+  (`ACCUMULATE_REFUND_RETIRED`) : `POST /admin/contracts`, `PUT` (si des
+  actions sont fournies) et `POST /admin/contracts/simulate` répondent `400`.
+  Le variant et `MintFormula` restent dans le type, à leur place, pour relire
+  les contrats déjà stockés et rejouer les blocs `ContractRegister` du testnet.
+  Le consensus ne refuse toujours que le remboursement en PMS natif : un nœud
+  qui rejoue le DAG du testnet accepte le `edenite-cube-burn` en `edenite`,
+  sans effet (le bloc n'écrit pas le store de contrats, l'action n'est jamais
+  évaluée).
+- **contracts**: le listener EventBus (`spawn_contract_listener`, trait
+  `RefundSink`), `evaluate_nft_burn` (avec ses formules) et la requête de store
+  `ContractStorage::find_nft_burn_contracts`. Plus aucun contrat ne s'exécute
+  sur un burn de NFT : le trigger `OnNftBurn` est refusé à l'enregistrement et à
+  la simulation (`ContractTrigger::validate`, `400 trigger: OnNftBurn is
+  retired…`, `ON_NFT_BURN_RETIRED`) ; une simulation `NftBurn` répond
+  `matched: false` avec cette raison, sans parcourir le store. `pms-contracts`
+  ne dépend plus de `pms-event`, `tokio` ni `serde_json`.
+- **server**: `FeePoolRefundSink`, `FeePool.burn_refunds` (et
+  `add_burn_refund` / `get_burn_refunds` / `total_burn_refunds`), l'étape
+  « burn refunds » de la distribution des frais (un output par wallet et
+  actif dans le bloc `Reward`). Le pool ne porte plus que des frais en PMS
+  natif ; la série `pms_fees_distributed_total{recipient_type="burn_refund"}`
+  ne croît plus.
+- **api**: `GET /v1/fee_pool` ne renvoie plus `total_burn_refunds` ni
+  `burn_refund_count` (ni le SDK ni le dashboard ne les lisent).
+- **event / nft**: `PmsEvent::ContractFulfilled` (émis par le seul listener) et
+  `ContractFailed` (jamais émis). `PmsEvent::NftBurnProcessed` et son émission par les trois
+  routes de burn NFT, qui déchiffraient pour lui les métadonnées du NFT depuis
+  le DAG à chaque burn (travail sans consommateur une fois le listener retiré).
+- **simulator**: il n'enregistre plus le contrat `edenite-cube-burn` (refusé) ;
+  `CubeAttributes::obfuscated_attr_names` (qui ne servait qu'à ce contrat) est
+  retiré.
+  Jusqu'au branchement d'`edenite-pms` (B1e), un burn de cube ne paie rien.
+
+### Changed (phase B1c)
+
+- **versions**: inchangées par rapport à B1b — DAG `3.34.0` (aucune règle de
+  consensus modifiée), schéma `18`, API `64` (même version non publiée ; la
+  note `v64` de `version.rs` décrit le retrait).
+- **docs**: fiches `smart-contracts`, `event-system`, `fee-distribution`,
+  `node-rewards`, `nft-system`, `budget-emission`, `game-settlement`, API
+  `supply` (`/v1/fee_pool` : la réponse documentée ne correspondait plus au
+  code, corrigée), `docs/GAME_SETTLEMENT.md` §4.6, `CLAUDE.md` (section
+  Edenite), moment `game-burn-cube` de la journey map.
+
+### Tests (phase B1c)
+
+- `pms-types-contract` : `AccumulateRefund` refusée en natif comme en
+  `edenite` (message exact) ; le JSON du contrat `edenite-cube-burn` du testnet
+  se relit à l'identique.
+- `pms-contracts` : une simulation `NftBurn` ne crédite rien, même avec un
+  contrat de remboursement hérité actif en base (`matched: false`, raison
+  exacte).
+- `pms-core/tests/contract_validation` : un `ContractRegister` hérité en
+  `edenite` passe toujours le consensus (rejeu), le natif reste refusé.
+- `pms-types-contract` : trigger `OnNftBurn` refusé (avec et sans filtre),
+  `OnTransfer` / `OnTokenBurn` valides. `pms-storage` : les tests de filtrage du
+  store (asset, scope, désactivé, wildcard) portés sur
+  `find_transfer_contracts`, avec un contrat hérité `OnNftBurn` qui ne remonte
+  jamais. Helper sandbox générique `create_and_mint_token`.
+- `dag_sandbox::test_edn_transfer_fee_flow` réécrit : contrat `OnNftBurn`
+  refusé (`400 trigger: …`), contrat de remboursement hérité injecté actif dans le
+  store, 5 cubes brûlés + deux distributions → `0` EDN (le même test sur B1b
+  donne `1.00` : rouge), puis 0,5 EDN par mint admin, transfert, frais de 5 %
+  et conservation exacts. `test_supply_endpoint_edn_balances` réécrit sur un
+  mint admin (supply EDN `0.5`, solde coordinateur `0.2625` exacts au lieu de
+  `> 0`). `closed_loop_profile` : remboursement refusé en natif et en
+  `edenite`.
+- `fee_pool` / `automated_distribution_test` : tests réécrits sur des frais.
+
+### Added (phase B1d — service `edenite-pms` et gouvernance par ledger)
+
+- **game / edenite-pms**: nouveau service `global-pms/edenite-pms` (dépôt séparé,
+  Axum + PostgreSQL/SQLx, version 0.1.0), sans aucune dépendance de code vers
+  dag-pms. Il possède les règles des cubes, émet les cubes par `/v1/nft/mint`
+  signé de sa clé (propriétaire du ledger `eden`), vérifie chaque burn en
+  relisant son bloc sur le moteur (le service ne voit jamais la clé d'un
+  joueur) et règle les gains par lots `GameSettle` dans les bornes du budget.
+  Détail : son `README.md` et `docs/GAME_SETTLEMENT.md` §5.
+- **governance**: `POST /l/{id}/admin/governance/{propose,enact/{id},cancel/{id}}`
+  : la config d'un ledger custom (interrupteur `game_settlement`,
+  `SetGamePolicy`) se gouverne sur SON DAG. Avant, la gouvernance n'existait
+  que sur `main` : aucun opérateur ne pouvait allumer le jeu sur `eden` par
+  l'API (les tests B1b soumettaient des blocs bruts). Trouvé par l'e2e réel.
+- **governance**: la tâche d'application automatique traite aussi chaque
+  ledger custom (`enact_due_proposals` par ledger).
+
+### Fixed (phase B1d)
+
+- **game/consensus**: l'anti-rejeu d'un lot `GameSettle` est revérifié SOUS le
+  verrou d'émission de l'actif. Avant, une copie du même lot (renvoi d'un
+  service après un envoi sans réponse) qui attendait ce verrou pendant que le
+  premier envoi s'appliquait lisait un total du jour qui l'incluait déjà, et
+  était refusée pour budget (`5041`) ou plafond (`5042`) au lieu de rejeu
+  (`3050`) — un service qui relâche ses gains sur `5041` les aurait payés deux
+  fois. Trouvé par la revue de sécurité d'`edenite-pms`.
+  `game_settlement_test::a_resent_batch_racing_its_first_send_is_refused_as_replay`
+  : 8 copies d'un lot de 60 pour un budget de 100 → 1 insérée, 7 rejeux,
+  supply 60 (rouge 6 fois sur 10 sans le correctif, vert 10 sur 10 avec).
+- **governance**: les routes de gouvernance de `main` et d'un ledger custom
+  partagent une seule définition (`governance_admin_routes`) ; la tâche
+  d'application ne construit l'état d'un ledger que s'il a une proposition
+  échue.
+
+### Tests (phase B1d)
+
+- `edenite_e2e::the_game_service_pays_burned_cubes_through_the_real_engine` :
+  le VRAI binaire `edenite-pms` (processus séparé, Postgres réel) contre la
+  sandbox `closed_loop` — amorçage idempotent (ledger créé à la clé du service,
+  token, clé API `0600`, propositions), cubes émis et signés vérifiés par le
+  moteur, burn par le joueur, déclaration (rejouée → `3003`), solde EDN du
+  joueur = gain annoncé au centime, activité `game_reward` exacte, aucun lot
+  au-delà du budget du jour puis règlement exact une fois le budget relevé,
+  clé du service refusée hors de ses scopes (`403`). Une commande :
+  `../edenite-pms/scripts/e2e.sh`. Config git-ignorée
+  `etc/config/config.edenite-e2e-sandbox.toml` (exemptée du test des configs
+  déployées).
+- `closed_loop_profile::a_custom_ledger_is_governed_on_its_own_dag` :
+  proposition forgée sur `eden` et pas sur `main`, `enact` anticipé `3071`,
+  application par la vraie tâche, config de `main` intacte (rouge vu sans la
+  boucle sur les ledgers : proposition restée `Pending`).
+
+---
+
+### Changed (phase B1e — le simulateur joue par `edenite-pms`)
+
+- **feat(simulator)**: le simulateur n'a plus aucune règle de jeu. Ses agents
+  font émettre leurs cubes par le service (`POST /v1/players/{a}/cubes`, par
+  paquets de `cubes_per_request`), les brûlent sur le moteur avec leur clé
+  (`/l/eden/v1/nft/burn-batch-simple`) et déclarent le bloc de burn au service
+  (`POST /v1/players/{a}/burns`) ; les EDN arrivent par le règlement
+  `GameSettle` du service. Une déclaration échouée de façon transitoire est
+  réessayée au tour suivant (`pending_claims`) ; `3002`/`3003`, ou `3001` après
+  3 essais, l'abandonnent ; un `3003` au réessai d'un envoi sans réponse
+  lisible compte comme déjà crédité (règle état / transitoire). Nouveau
+  `src/edenite.rs` ; `game.rs` réduit à une façade (vérifie le service et
+  l'actif du jeu, verse la réserve de gaz). Retirés : tirage des attributs,
+  rareté, ids, formule de gain, registre local des cubes, création du ledger /
+  du token / du contrat de frais (c'est `edenite-pms bootstrap`), mint admin
+  des cubes. `[[simulation.games]]` : `service_url`, `service_token`
+  (`env:EDENITE_GAME_TOKEN`), `asset_id`, `cubes_per_request`,
+  `gas_pool_deposit` optionnel ; champs inconnus refusés. Simulateur
+  **0.2.1 → 0.3.0** (config incompatible).
+- **fix(simulator)** (trouvé par l'e2e réel) : la réponse de déclaration porte
+  `cubes` comme une liste d'ids ; décodée comme un nombre, chaque déclaration
+  réussie passait pour un échec, puis `3003` au réessai.
+- **feat(metrics)**: `pms_tx_total{ledger}` et `pms_balance_updates_total{ledger}`
+  (`pms-core/src/metrics.rs`), comptés au point unique de `persist_block` au
+  succès : un bloc qui déplace de la valeur vaut 1 tx, chaque input dépensé ou
+  output créé 1 mise à jour de solde (un `GameSettle` de 250 bénéficiaires : 1
+  et 250). Les payloads chiffrés arrivent avec leur delta
+  (`persist_block_with_delta`) et sont comptés ; seul un bloc persisté sans
+  aucun delta ne l'est pas.
+- **fix(consolidation)**: la tâche de fond ne tourne plus que sur le
+  Coordinator, se met en pause en read-only (elle forge des blocs), sonde son
+  seuil par une lecture bornée à `min_utxos` au lieu de cloner toute
+  l'adresse, et consolide aussi chaque **shard** du Coordinator (les frais de
+  transaction y tombent en round-robin). La sélection est bornée
+  (`consolidate_address`, au plus `4 × max_inputs` UTXOs lus, UTXOs
+  verrouillés dans le temps écartés) : avant, une cible `Decimal::MAX` ratait
+  toujours le chemin rapide de `select_utxos` et parcourait toute l'adresse.
+  `POST /admin/consolidate-utxos` utilise la même fonction (réponse
+  inchangée).
+- **infra(deploy)**: `docker-compose.testnet.yml` gagne `edenite-postgres`
+  (interne, volume `edenite_pg_testnet_data`) et `edenite-pms` (interne +
+  public, port 8095 non publié, uid de l'hôte, secrets montés depuis
+  `etc/edenite/`) ; le simulateur reçoit `EDENITE_GAME_TOKEN` et attend le
+  service. `etc/edenite/edenite.testnet.toml` (sans secret) ; `.gitignore`
+  exclut tout le reste de `etc/edenite/`. `scripts/upgrade-testnet.sh` construit
+  `edenite-pms:testnet` depuis `EDENITE_PMS_DIR` (défaut `../edenite-pms`), et
+  ne démarre le service et le simulateur que si les secrets existent sur le
+  VPS. Runbook [[runbooks/edenite-deploy]] : secrets, transfert du ledger `eden`
+  du testnet (possédé par le Coordinator) à la clé du service, amorçage,
+  démarrage.
+- **chore(e2e)**: `e2e.sh` d'`edenite-pms` construit aussi le simulateur
+  (`PMS_SIMULATOR_BIN`).
+- **API_VERSION 64 → 65** (`/admin/consolidate-utxos` : sélection bornée).
+  DAG_VERSION et CURRENT_VER inchangés. Workspace **0.35.0 → 0.36.0**.
+- **test**: `pms-core/tests/tx_metrics_test.rs` (vrai `persist_block` : mint 3
+  outputs → +1 / +3, transfert → +1 / +3, config et bloc refusé → 0) ; sandbox
+  `test_auto_consolidation_covers_shards_and_respects_read_only` (shards
+  dérivés comme en prod, faucet réel : read-only → rien ; shard à 4 UTXOs → 1
+  de 19.3999999 PMS ; shard sous le seuil intact) ; simulateur
+  `edenite::tests` (codes du service, format réel de la réponse) ; **étape 6
+  de l'e2e réel `edenite_e2e.rs`** : le binaire du simulateur joue 25 s contre
+  la sandbox et le service — 10 burns, 10 déclarations, et l'émission du jeu
+  au moteur augmente exactement de la somme créditée vue par le simulateur
+  (0.03483723 EDN).
+- **refactor (revue `/simplify`)** : la consolidation passe une cible nulle à
+  `utxos_for_selection` (arrêt dès `max_inputs` UTXOs : même sélection, sans
+  lire `4 ×` plus d'entrées ; sonde du seuil idem) et déplace ses inputs au
+  lieu de les cloner ; `CoreAdapter::ledger_label()` partagé par le règlement
+  de jeu et les métriques ; simulateur : `GameEngine` immuable partagé en
+  `Arc` (plus de `RwLock` ni de cache client), `SimError::api_code()` seul
+  parseur du `{"code": N}`, une seule incrémentation de `cube_claim` ; garde
+  du script : un secret doit être un FICHIER non vide (un point de montage
+  manquant devient un répertoire root).
+- **connu, non traité** : le funder et le refuel du simulateur envoient en
+  parallèle depuis le même wallet (double-spend au second envoi, non fatal) ;
+  sous `closed_loop`, les lectures d'EDN d'un agent exigent une preuve de
+  propriétaire que le simulateur ne signe pas (testnet en `open`).
+- **docs**: [[simulator]], [[game-settlement]], [[metrics-monitoring]],
+  [[deployment-operations]], `docs/GAME_SETTLEMENT.md`, `CLAUDE.md` (section
+  Edenite), `journey-map.html` (moments `game-mint-cube`, `game-burn-cube`),
+  MOC.
+
 ## [0.35.0] - 2026-12-19 — Profil de lancement `closed_loop`
 
 > Mergé dans `main` le 2026-12-19 avec 0.33.0 et 0.34.0 (branches empilées). Objectif : un profil de lancement
@@ -6022,6 +6332,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.36.0 | 2026-12-20 | Game payouts leave the engine (B1a→B1e): governed `GamePolicy` and signed `GameSettle` batches under a daily budget, old `AccumulateRefund` path retired, per-ledger governance; game service `edenite-pms` (Axum + Postgres) owns the cube rules; simulator plays through it; `pms_tx_total` / `pms_balance_updates_total`; bounded, shard-wide auto-consolidation; testnet deploy of the game service |
 | 0.35.0 | 2026-12-19 | Launch profile `closed_loop` (A0→A8): governed switches and boot guard, consensus-bounded native emission, items-only market, internal-only bridge, gated reads and authenticated P2P, governed transfer limits, public CLOSED_LOOP page, end-to-end matrix; Seize/Reverse conservation; internal bridge repaired (change, retry, burned fee) |
 | 0.34.0 | 2026-12-19 | Restricted mode "boucle fermée" (protocol 2.10): governed parameter, custodial surface closed, acceptor registry at consensus, irreversible per-asset transfer policy |
 | 0.33.0 | 2026-12-19 | Gas sponsorship by token issuers (protocol 2.9): backed per-asset reserves, deferred settlement, per-address quota and allowlist |

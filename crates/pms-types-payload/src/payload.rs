@@ -715,6 +715,32 @@ pub enum PlainPayload {
         /// Jour UTC qui commence (`unix_ms / 86_400_000`).
         day: u64,
     },
+    /// Règlement d'un lot de gains de jeu (0.36.0 B1) : crée `outputs` dans
+    /// l'actif custom `asset_id`, sous la politique gouvernée
+    /// (`RuntimeConfig.game_settlement[asset_id]`).
+    ///
+    /// L'autorité du payload est `service_signature_b64`, signature de
+    /// `service_pubkey_hex` (une clé de service de la politique) sur
+    /// [`game_settle_signing_message`]. Le bloc reste signé par le Coordinator.
+    /// Le consensus vérifie l'interrupteur `game_settlement`, la clé, la
+    /// signature, le jour du DAG, l'unicité de `(service_pubkey_hex,
+    /// batch_id)`, les plafonds par paiement, par lot et par identité et par
+    /// jour, le budget du jour et le `max_supply` de l'actif.
+    GameSettle {
+        /// Actif custom créé (jamais le PMS natif).
+        asset_id: String,
+        /// Identifiant du lot, choisi par le service (≤ 64 caractères).
+        batch_id: String,
+        /// Jour du DAG du lot.
+        day: u64,
+        /// Paiements : actif `asset_id`, montant > 0, sans verrou ni condition.
+        outputs: Vec<TxOutput>,
+        /// Clé publique secp256k1 (hex SEC1) du service signataire.
+        service_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) de `service_pubkey_hex` sur
+        /// [`game_settle_signing_message`].
+        service_signature_b64: String,
+    },
 }
 
 /// Données de transfert d'ownership d'un ledger, sérialisées en JSON
@@ -783,6 +809,7 @@ impl PlainPayload {
             | PlainPayload::CustodialMint { .. }
             | PlainPayload::EncryptedReward { .. }
             | PlainPayload::Freeze { .. }
+            | PlainPayload::GameSettle { .. }
             | PlainPayload::Genesis
             | PlainPayload::GovernanceCancel { .. }
             | PlainPayload::GovernanceEnact { .. }
@@ -840,6 +867,11 @@ impl PlainPayload {
                 Some(all)
             }
             PlainPayload::BridgeMint { outputs, .. } => Some(outputs.clone()),
+            // BridgeLock: `amount` leaves this ledger (nothing created for it),
+            // but the change (0.35.0 A8) IS created here, for the sender.
+            PlainPayload::BridgeLock { change, .. } if !change.is_empty() => Some(change.clone()),
+            // GameSettle (0.36.0 B1): create only, like Mint.
+            PlainPayload::GameSettle { outputs, .. } => Some(outputs.clone()),
             PlainPayload::Seize { outputs, .. } => Some(outputs.clone()),
             PlainPayload::Reverse { outputs, .. } => Some(outputs.clone()),
             // TokenBurn: only the CHANGE outputs are created UTXOs; the burned
@@ -859,10 +891,34 @@ impl PlainPayload {
             // SponsorWithdraw: les fonds rendus au créateur ET le change de la
             // réserve sont des UTXOs créés — l'indexeur doit voir les deux.
             PlainPayload::SponsorWithdraw { outputs, .. } => Some(outputs.clone()),
-            // No UTXO creation: Genesis, Milestone, ConfigUpdate, EncryptedReward,
-            // TokenCreate, BridgeLock, Freeze, Unfreeze, ContractRegister,
-            // ContractUpdate, LedgerOwnershipTransfer, CoordinatorKeyRotate, Nft.
-            _ => None,
+            // Aucune création d'UTXO. Liste exhaustive, sans `_` : une nouvelle
+            // variante qui crée des UTXOs doit être classée ici, sinon l'indexeur
+            // et l'historique ne la verraient pas (le `change` du `BridgeLock`
+            // est resté invisible ainsi, 0.35.0 A8 → corrigé en 0.36.0 B1).
+            PlainPayload::BridgeLock { .. }
+            | PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::EncryptedReward { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::Unfreeze { .. } => None,
         }
     }
 
@@ -1193,6 +1249,54 @@ pub fn custodial_mint_signing_message(
     // pour la royalty : `.expect` plutôt qu'un fail-open vers un hash constant —
     // ne jamais dégrader silencieusement un message de sécurité.
     let bytes = serde_json::to_vec(&canon).expect("canonical custodial mint message is infallible");
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Message signé par la clé de service d'un lot [`PlainPayload::GameSettle`]
+/// (0.36.0 B1) : SHA-256 hex du JSON canonique `{domain:
+/// "pms-game-settle-v1", network_id, ledger_id, asset_id, batch_id, day,
+/// outputs}`.
+///
+/// `ledger_id` lie le lot à SON ledger (un lot d'`eden` ne vaut rien sur
+/// `main`) ; `day` au jour du DAG ; `batch_id` à l'anti-rejeu. Les outputs sont
+/// liés verbatim sauf `created_at` (assigné par le système au persist), comme
+/// pour [`custodial_mint_signing_message`].
+pub fn game_settle_signing_message(
+    network_id: &str,
+    ledger_id: &str,
+    asset_id: &str,
+    batch_id: &str,
+    day: u64,
+    outputs: &[TxOutput],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized: Vec<TxOutput> = outputs
+        .iter()
+        .map(|o| TxOutput {
+            created_at: None,
+            ..o.clone()
+        })
+        .collect();
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        ledger_id: &'a str,
+        asset_id: &'a str,
+        batch_id: &'a str,
+        day: u64,
+        outputs: &'a [TxOutput],
+    }
+    let canon = Canon {
+        domain: "pms-game-settle-v1",
+        network_id,
+        ledger_id,
+        asset_id,
+        batch_id,
+        day,
+        outputs: &normalized,
+    };
+    let bytes = serde_json::to_vec(&canon).expect("canonical game settle message is infallible");
     hex::encode(Sha256::digest(bytes))
 }
 

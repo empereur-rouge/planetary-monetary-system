@@ -36,6 +36,8 @@ COMPOSE_FILE="docker-compose.testnet.yml"
 CONFIG_FILE="etc/config/config.testnet.toml"
 REMOTE_DIR="/opt/pms"
 LOCAL_IMG_DIR="/tmp/pms-images"
+# Dépôt du service de jeu (0.36.0 B1e), dossier frère par défaut.
+EDENITE_PMS_DIR="${EDENITE_PMS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/edenite-pms}"
 
 # Colors
 GREEN='\033[0;32m'
@@ -114,13 +116,19 @@ else
     BUILD_SIMULATOR=false
 fi
 
+if [ -f "$EDENITE_PMS_DIR/Dockerfile" ] && ask_yes_no "   Upgrade game service (edenite-pms, $EDENITE_PMS_DIR)?" "Y"; then
+    BUILD_EDENITE=true
+else
+    BUILD_EDENITE=false
+fi
+
 if ask_yes_no "   Update config files (preserving keys/addresses)?" "Y"; then
     UPDATE_CONFIG=true
 else
     UPDATE_CONFIG=false
 fi
 
-if [ "$BUILD_ENGINE" = "false" ] && [ "$BUILD_GATEWAY" = "false" ] && [ "$BUILD_SIMULATOR" = "false" ] && [ "$UPDATE_CONFIG" = "false" ]; then
+if [ "$BUILD_ENGINE" = "false" ] && [ "$BUILD_GATEWAY" = "false" ] && [ "$BUILD_SIMULATOR" = "false" ] && [ "$BUILD_EDENITE" = "false" ] && [ "$UPDATE_CONFIG" = "false" ]; then
     echo -e "   ${YELLOW}Nothing selected — exiting.${NC}"
     exit 0
 fi
@@ -129,7 +137,7 @@ fi
 # 2. Build selected images locally (cross-compile linux/amd64)
 # -----------------------------------------------------------------------------
 NEED_BUILD=false
-if [ "$BUILD_ENGINE" = "true" ] || [ "$BUILD_GATEWAY" = "true" ] || [ "$BUILD_SIMULATOR" = "true" ]; then
+if [ "$BUILD_ENGINE" = "true" ] || [ "$BUILD_GATEWAY" = "true" ] || [ "$BUILD_SIMULATOR" = "true" ] || [ "$BUILD_EDENITE" = "true" ]; then
     NEED_BUILD=true
 fi
 
@@ -177,6 +185,16 @@ if [ "$NEED_BUILD" = "true" ]; then
             --output "type=docker,dest=$LOCAL_IMG_DIR/pms-simulator.tar" \
             .
         echo -e "   ${GREEN}Simulator built.${NC}"
+    fi
+
+    if [ "$BUILD_EDENITE" = "true" ]; then
+        echo -e "   ${CYAN}Building game service (edenite-pms)...${NC}"
+        docker buildx build \
+            --platform linux/amd64 \
+            -t edenite-pms:testnet \
+            --output "type=docker,dest=$LOCAL_IMG_DIR/edenite-pms.tar" \
+            "$EDENITE_PMS_DIR"
+        echo -e "   ${GREEN}Game service built.${NC}"
     fi
 
     # Compress
@@ -232,6 +250,9 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
     scp -q $SSH_OPTS etc/alertmanager/alertmanager.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/alertmanager/alertmanager.yml"
     scp -q $SSH_OPTS tools/simulator/simulator.testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/simulator.testnet.toml"
     scp -q $SSH_OPTS tools/simulator/agents_testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/agents_testnet.toml"
+    # Config du service de jeu (sans secret ; les secrets restent sur le VPS).
+    ssh -T -q $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/etc/edenite"
+    scp -q $SSH_OPTS etc/edenite/edenite.testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/edenite/edenite.testnet.toml"
 
     # Caddyfile (v0.30.2 XFF overwrite) — l'upgrade DOIT régénérer+scp le Caddyfile
     # comme deploy-testnet.sh, sinon il livre le gateway (qui forwarde XFF) SANS
@@ -332,7 +353,7 @@ if [ "$NEED_BUILD" = "true" ]; then
     echo -e "   Uploading Docker images to VPS..."
     ssh -T $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p /tmp/pms-images"
 
-    for img in pms-node pms-gateway pms-simulator; do
+    for img in pms-node pms-gateway pms-simulator edenite-pms; do
         TARBALL="$LOCAL_IMG_DIR/$img.tar.gz"
         if [ -f "$TARBALL" ]; then
             SIZE=$(du -sh "$TARBALL" | awk '{print $1}')
@@ -393,12 +414,30 @@ fi
 if [ "$BUILD_GATEWAY" = "true" ]; then
     SERVICES_TO_RECREATE="$SERVICES_TO_RECREATE pms-gateway"
 fi
+# Le service de jeu ne démarre que si ses secrets ont été posés sur le VPS
+# (amorçage unique : documentation/runbooks/edenite-deploy.md).
+EDENITE_READY=$(ssh -q $SSH_OPTS "$VPS_USER@$VPS_IP" \
+    "for f in service.key engine-api-key game-token admin-token database-url postgres-password; do { [ -f $REMOTE_DIR/etc/edenite/\$f ] && [ -s $REMOTE_DIR/etc/edenite/\$f ]; } || { echo no; exit 0; }; done; echo yes" || echo "no")
+if [ "$BUILD_EDENITE" = "true" ]; then
+    if [ "$EDENITE_READY" = "yes" ]; then
+        SERVICES_TO_RECREATE="$SERVICES_TO_RECREATE edenite-postgres edenite-pms"
+    else
+        echo -e "   ${YELLOW}edenite-pms secrets missing on the VPS ($REMOTE_DIR/etc/edenite/): image loaded, service NOT started — see documentation/runbooks/edenite-deploy.md.${NC}"
+    fi
+fi
 if [ "$BUILD_SIMULATOR" = "true" ]; then
-    SERVICES_TO_RECREATE="$SERVICES_TO_RECREATE pms-simulator"
+    if [ "$EDENITE_READY" = "yes" ]; then
+        SERVICES_TO_RECREATE="$SERVICES_TO_RECREATE pms-simulator"
+    else
+        echo -e "   ${YELLOW}Simulator NOT restarted: it plays through edenite-pms, whose secrets are missing.${NC}"
+    fi
 fi
 # If config changed, restart everything
 if [ "$UPDATE_CONFIG" = "true" ] && [ -z "$SERVICES_TO_RECREATE" ]; then
-    SERVICES_TO_RECREATE="pms-engine pms-gateway pms-simulator"
+    SERVICES_TO_RECREATE="pms-engine pms-gateway"
+    if [ "$EDENITE_READY" = "yes" ]; then
+        SERVICES_TO_RECREATE="$SERVICES_TO_RECREATE edenite-pms pms-simulator"
+    fi
 fi
 
 ssh -T $SSH_OPTS "$VPS_USER@$VPS_IP" << EOFREMOTE
@@ -432,6 +471,13 @@ export PMS_ADMIN_TOKEN="$ADMIN_TOKEN"
 export PMS_API_KEY="$API_KEY"
 export PMS_COORDINATOR_KEY="$COORD_KEY"
 export PMS_COORDINATOR_ADDR="$COORD_ADDR"
+# edenite-pms tourne avec l'uid de l'hôte (secrets 0600 au nom de cet uid).
+export PMS_HOST_UID="\$(id -u)"
+export PMS_HOST_GID="\$(id -g)"
+# Token « jeu » du service, lu sur le VPS (jamais transporté par ce script).
+if [ -s etc/edenite/game-token ]; then
+    export EDENITE_GAME_TOKEN="\$(cat etc/edenite/game-token)"
+fi
 
 # Refresh the Prometheus admin-token file every upgrade. /metrics/all
 # sits behind require_local_or_admin and Prometheus runs in its own
@@ -475,6 +521,8 @@ for _svc_to_rm in $SERVICES_TO_RECREATE; do
         pms-engine)    _cname_rm="pms-engine-testnet" ;;
         pms-gateway)   _cname_rm="pms-gateway-testnet" ;;
         pms-simulator) _cname_rm="pms-simulator-testnet" ;;
+        edenite-pms)   _cname_rm="edenite-pms-testnet" ;;
+        edenite-postgres) _cname_rm="" ;;  # conteneur laissé à compose (données dans le volume)
         caddy)         _cname_rm="pms-caddy-testnet" ;;
         prometheus)    _cname_rm="pms-prometheus-testnet" ;;
         *) _cname_rm="" ;;
@@ -521,6 +569,8 @@ for _compose_svc in $SERVICES_TO_RECREATE; do
         pms-engine)    _cname="pms-engine-testnet" ;;
         pms-gateway)   _cname="pms-gateway-testnet" ;;
         pms-simulator) _cname="pms-simulator-testnet" ;;
+        edenite-pms)   _cname="edenite-pms-testnet" ;;
+        edenite-postgres) _cname="edenite-postgres-testnet" ;;
         caddy)         _cname="pms-caddy-testnet" ;;
         prometheus)    _cname="pms-prometheus-testnet" ;;
         *) _cname="" ;;

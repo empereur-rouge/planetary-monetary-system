@@ -513,6 +513,16 @@ docker compose start pms-engine
 | Runbook Ops | `runbook_ops.md` |
 | Prometheus Config | `etc/prometheus/prometheus.yml` |
 
+## Service de jeu `edenite-pms` (0.36.0 B1e)
+
+Deux services de plus dans `docker-compose.testnet.yml` : `edenite-postgres`
+(réseau interne, volume `edenite_pg_testnet_data`) et `edenite-pms` (interne +
+public, port 8095 non publié, uid de l'hôte). `scripts/upgrade-testnet.sh`
+construit l'image depuis `EDENITE_PMS_DIR` (défaut `../edenite-pms`), copie
+`etc/edenite/edenite.testnet.toml`, et ne démarre le service et le simulateur
+que si les secrets de `/opt/pms/etc/edenite/` existent. Amorçage unique :
+[[runbooks/edenite-deploy]].
+
 ## Interactions
 
 - [[gateway]] : Le Gateway est le seul point d'entree public. Le deploiement configure `UPSTREAM_URL`, `RATE_LIMIT_RPS`, `ADMIN_TOKEN` et le `DASHBOARD_PATH` pour servir le dashboard React.

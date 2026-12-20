@@ -40,42 +40,6 @@ impl ContractStorage for RocksStore {
         Ok(contracts)
     }
 
-    fn find_nft_burn_contracts(
-        &self,
-        nft_type: Option<&str>,
-        ledger_id: &str,
-    ) -> Result<Vec<Contract>> {
-        let cf = self.cf("contracts");
-        let mut results = Vec::new();
-        for kv in self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start) {
-            let (_k, v) = kv?;
-            let contract: Contract = serde_json::from_slice(&v)?;
-
-            if !contract.enabled {
-                continue;
-            }
-            if !contract.scope.matches(ledger_id) {
-                continue;
-            }
-            match &contract.trigger {
-                pms_types_contract::ContractTrigger::OnNftBurn {
-                    nft_type: filter, ..
-                } => {
-                    match filter {
-                        None => results.push(contract), // wildcard
-                        Some(f) => {
-                            if nft_type.is_some_and(|t| t == f) {
-                                results.push(contract);
-                            }
-                        }
-                    }
-                }
-                _ => continue,
-            }
-        }
-        Ok(results)
-    }
-
     fn find_transfer_contracts(
         &self,
         asset_id: Option<&str>,

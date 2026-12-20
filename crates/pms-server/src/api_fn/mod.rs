@@ -14,6 +14,7 @@ pub mod governance;
 pub mod healthz;
 pub mod history;
 pub mod ledger;
+pub mod game;
 pub mod market;
 pub mod memory_profile;
 pub mod milestone;

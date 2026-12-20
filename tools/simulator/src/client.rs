@@ -319,125 +319,9 @@ impl DagClient {
     // Admin API — Ledger & Token
     // ════════════════════════════════════════════════════════════════
 
-    /// POST /admin/ledgers/create (global admin, no ledger prefix)
-    pub async fn create_ledger(
-        &self,
-        req: &CreateLedgerRequest,
-    ) -> SimResult<CreateLedgerResponse> {
-        let mut builder = self
-            .http
-            .post(self.admin_url("/admin/ledgers/create"))
-            .json(req);
-
-        if let Some(auth) = self.auth_header() {
-            builder = builder.header("Authorization", auth);
-        }
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: CreateLedgerResponse = resp.json().await?;
-        Ok(data)
-    }
-
-    /// POST /admin/tokens/create (uses ledger prefix)
-    pub async fn create_token(
-        &self,
-        req: &CreateTokenRequest,
-    ) -> SimResult<CreateTokenResponse> {
-        let mut builder = self
-            .http
-            .post(self.url("/admin/tokens/create"))
-            .json(req);
-
-        if let Some(auth) = self.auth_header() {
-            builder = builder.header("Authorization", auth);
-        }
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: CreateTokenResponse = resp.json().await?;
-        Ok(data)
-    }
-
-    /// POST /admin/tokens/mint (uses ledger prefix)
-    pub async fn mint_token(
-        &self,
-        req: &MintTokenRequest,
-    ) -> SimResult<MintTokenResponse> {
-        let mut builder = self
-            .http
-            .post(self.url("/admin/tokens/mint"))
-            .json(req);
-
-        if let Some(auth) = self.auth_header() {
-            builder = builder.header("Authorization", auth);
-        }
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: MintTokenResponse = resp.json().await?;
-        Ok(data)
-    }
-
     // ════════════════════════════════════════════════════════════════
     // Admin API — Contracts
     // ════════════════════════════════════════════════════════════════
-
-    /// POST /admin/contracts — Register a smart contract (global admin)
-    pub async fn register_contract(
-        &self,
-        req: &RegisterContractRequest,
-    ) -> SimResult<RegisterContractResponse> {
-        let mut builder = self
-            .http
-            .post(self.admin_url("/admin/contracts"))
-            .json(req);
-
-        if let Some(auth) = self.auth_header() {
-            builder = builder.header("Authorization", auth);
-        }
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: RegisterContractResponse = resp.json().await?;
-        Ok(data)
-    }
 
     // ════════════════════════════════════════════════════════════════
     // Admin API — Gas Pool
@@ -475,63 +359,6 @@ impl DagClient {
     // ════════════════════════════════════════════════════════════════
     // NFT API
     // ════════════════════════════════════════════════════════════════
-
-    /// POST /v1/nft/mint — Mint an NFT on main ledger (API key auth)
-    pub async fn mint_nft(
-        &self,
-        req: &MintNftRequest,
-    ) -> SimResult<MintNftResponse> {
-        let builder = self
-            .http
-            .post(self.url("/v1/nft/mint"))
-            .json(req);
-        let builder = self.with_api_key(builder);
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: MintNftResponse = resp.json().await?;
-        Ok(data)
-    }
-
-    /// POST /admin/nft/mint — Mint an NFT on custom ledger (admin auth required)
-    /// Security: NFT minting on custom ledgers is admin-only to prevent
-    /// unauthorized NFT creation that could exploit smart contracts.
-    pub async fn admin_mint_nft(
-        &self,
-        req: &MintNftRequest,
-    ) -> SimResult<MintNftResponse> {
-        let mut builder = self
-            .http
-            .post(self.url("/admin/nft/mint"))
-            .json(req);
-
-        if let Some(auth) = self.auth_header() {
-            builder = builder.header("Authorization", auth);
-        }
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: MintNftResponse = resp.json().await?;
-        Ok(data)
-    }
 
     // ════════════════════════════════════════════════════════════════
     // UTXO / Token Balance API
@@ -593,29 +420,4 @@ impl DagClient {
         Ok(data)
     }
 
-    /// POST /v1/nft/burn-simple — Burn an NFT (server builds + signs block)
-    pub async fn burn_nft_simple(
-        &self,
-        req: &BurnNftSimpleRequest,
-    ) -> SimResult<BurnNftSimpleResponse> {
-        let builder = self
-            .http
-            .post(self.url("/v1/nft/burn-simple"))
-            .json(req);
-        let builder = self.with_api_key(builder);
-
-        let resp = self.send_with_retry(builder).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SimError::ServerError {
-                status,
-                message: body,
-            });
-        }
-
-        let data: BurnNftSimpleResponse = resp.json().await?;
-        Ok(data)
-    }
 }

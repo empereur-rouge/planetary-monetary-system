@@ -24,6 +24,7 @@ L'API PMS expose des endpoints REST pour interagir avec le **DAG centralise priv
 | [Tokens](./tokens.md) | Registre des tokens custom (creation, mint, listing) |
 | [NFT](./nft.md) | Mint, burn et query des NFTs |
 | [Cube](./cube.md) | Systeme CUBE (claim et burn vers PMS) |
+| [Game](./game.md) | Reglement des gains d'un service de jeu, par lots signes sous budget |
 | [Activity](./activity.md) | Flux d'activite complet d'un wallet (fees, transfers, NFT, compliance, SSE) |
 | [History](./history.md) | Historique des transactions |
 | [Supply](./supply.md) | Statistiques de l'offre en circulation |
@@ -187,6 +188,13 @@ curl -k https://localhost:8443/v1/wallet/{address}/nfts
 |---------|----------|-------------|
 | POST | `/v1/cube/claim` | Claim 1000 CUBE |
 | POST | `/v1/cube/burn` | Burn CUBE -> PMS (10:1) |
+
+### Game
+| Methode | Endpoint | Description |
+|---------|----------|-------------|
+| POST | `/v1/game/settle/prepare` | Message a signer pour un lot de gains |
+| POST | `/v1/game/settle` | Grave un lot signe (bloc `GameSettle`) |
+| GET | `/v1/game/budget?asset_id=` | Politique et reste du budget du jour |
 
 ### Activity
 | Methode | Endpoint | Description |

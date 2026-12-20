@@ -1,22 +1,24 @@
 ---
 tags: [feature]
 created: 2026-01-08
-updated: 2026-03-13
-version: v0.1.0
+updated: 2026-12-19
+version: v0.36.0
 ---
 
-# NFT System (Mint, Burn, Transfer, Refund)
+# NFT System (Mint, Burn, Transfer)
 
 ## Résumé
 
-Le système NFT de PMS permet la création, le transfert, l'utilisation et la destruction de tokens non-fongibles (Non-Fungible Tokens) avec un modèle **Privacy-First** : les métadonnées sont systématiquement chiffrées (X25519 + AES-256-GCM) et ne sont jamais stockées en clair. Seuls le propriétaire actuel et le Coordinateur peuvent déchiffrer les données. Lors d'un transfert, le Coordinateur effectue un re-chiffrement atomique des métadonnées pour le nouveau propriétaire. Le système s'intègre avec le moteur de [[smart-contracts|contrats déclaratifs]] pour permettre des mécanismes de burn-to-refund (remboursement automatique lors de la destruction de NFTs).
+Le système NFT de PMS permet la création, le transfert, l'utilisation et la destruction de tokens non-fongibles (Non-Fungible Tokens) avec un modèle **Privacy-First** : les métadonnées sont systématiquement chiffrées (X25519 + AES-256-GCM) et ne sont jamais stockées en clair. Seuls le propriétaire actuel et le Coordinateur peuvent déchiffrer les données. Lors d'un transfert, le Coordinateur effectue un re-chiffrement atomique des métadonnées pour le nouveau propriétaire.
+
+**Burn sans contrepartie (v0.36.0)** : un burn de NFT détruit le token, rien de plus. Le mécanisme burn-to-refund (contrat `OnNftBurn` + `AccumulateRefund` crédité via le `FeePool`) a été retiré ; les gains de jeu (ex. EDN du jeu des cubes) passent par un payload signé séparé, `GameSettle` — voir [[game-settlement]].
 
 ## Dates
 
 | | Date |
 |---|---|
 | Créée | 2026-01-08 |
-| Dernière mise à jour | 2026-03-13 |
+| Dernière mise à jour | 2026-12-19 |
 | Version d'introduction | v0.1.0 |
 
 ## Configuration
@@ -55,8 +57,6 @@ Le système NFT de PMS permet la création, le transfert, l'utilisation et la de
 | `pms-core` | `crates/pms-core/tests/nft_validation.rs` | Tests de validation NFT (mint success, already exists, unauthorized, etc.) |
 | `pms-server` | `crates/pms-server/src/api_fn/nft.rs` | Endpoints API : mint, burn, burn-simple, burn-batch-simple, get, list, prepare-transfer |
 | `pms-server` | `crates/pms-server/src/api.rs` | Déclaration des routes NFT dans le routeur Axum |
-| `pms-server` | `crates/pms-server/src/contract_engine.rs` | `evaluate_nft_burn()` : évaluation des contrats déclaratifs après burn |
-| `pms-server` | `crates/pms-server/src/fee_pool.rs` | `add_burn_refund()` : accumulation des remboursements de burn |
 | `pms-server` | `crates/pms-server/src/api_fn/tx_helpers.rs` | `load_nft_mint_fee()`, `is_nft_type_fee_exempt()` : calcul des frais NFT |
 | `pms-server` | `crates/pms-server/tests/nft_e2e.rs` | Tests E2E : mint + verify ownership via le DAG complet |
 | `pms-event` | `crates/pms-event/src/events.rs` | `PmsEvent::Nft { block_id, action }` : événements NFT émis après validation |
@@ -73,13 +73,11 @@ Le système NFT de PMS permet la création, le transfert, l'utilisation et la de
 | `set_owner()` | `crates/pms-storage/src/rocks_store/nft_storage.rs` | Dual-write RocksDB : met à jour `nft_ownership` ET `nfts_by_owner` (index inverse). Gère le retrait de l'ancien owner. |
 | `delete()` | `crates/pms-storage/src/rocks_store/nft_storage.rs` | Supprime un NFT de `nft_ownership` et nettoie l'index inverse `nfts_by_owner`. |
 | `mint_nft()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST : chiffre les métadonnées (X25519 pour owner + coordinateur), forge le bloc, persiste, indexe l'activité, distribue les frais. |
-| `burn_nft()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST : accepte un WireBlock pré-signé avec NftAction::Burn ou BatchBurn, persiste, applique, évalue les contrats. |
+| `burn_nft()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST : accepte un WireBlock pré-signé avec NftAction::Burn ou BatchBurn, persiste, applique. Aucune évaluation de contrat (v0.36.0). |
 | `burn_nft_simple()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST simplifié : le serveur construit et signe le bloc à partir de la clé privée fournie (comme send-simple). |
 | `burn_nft_batch_simple()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST : burn de multiples NFTs en un seul bloc. Vérifie l'ownership de chaque token avant la destruction. |
 | `prepare_nft_transfer()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint POST : le Coordinateur déchiffre les métadonnées, re-chiffre pour le nouveau propriétaire, retourne l'action Transfer prête à signer. |
-| `decrypt_nft_metadata_from_dag()` | `crates/pms-server/src/api_fn/nft.rs` | Déchiffre les métadonnées d'un NFT depuis le bloc DAG. Supporte les blocs Mint (Encrypted) et Transfer (encrypted_metadata imbriquée). |
-| `evaluate_contracts_after_burn()` | `crates/pms-server/src/api_fn/nft.rs` | Orchestre l'évaluation des [[smart-contracts|contrats déclaratifs]] après un burn réussi. Pré-fetch metadata AVANT apply_action (qui supprime le block_id). |
-| `evaluate_nft_burn()` | `crates/pms-server/src/contract_engine.rs` | Recherche les contrats matchant le type de burn, évalue les formules (FixedRate, AttributeFormula, FixedAmount), retourne les refunds. |
+| `decrypt_nft_metadata_from_dag()` | `crates/pms-server/src/api_fn/nft.rs` | Déchiffre les métadonnées d'un NFT depuis le bloc DAG. Supporte les blocs Mint (Encrypted) et Transfer (encrypted_metadata imbriquée). Utilisée par `prepare_nft_transfer()` ; les handlers burn ne l'appellent plus depuis 0.36.0. |
 | `get_nft()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint GET : retourne ownership + block_id (pour déchiffrement client). Ne retourne jamais les métadonnées en clair. |
 | `get_nfts_by_owner()` | `crates/pms-server/src/api_fn/nft.rs` | Endpoint GET : liste des token_ids possédés par une adresse. |
 | `load_nft_mint_fee()` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge le frais de mint NFT depuis RuntimeConfig ou EffectiveFees (priorité : RuntimeConfig > per-ledger config). |
@@ -144,13 +142,13 @@ L'enum `NftAction` (défini dans `crates/pms-types-nft/src/action.rs`) comprend 
 - **Champs** : `token_id`, `burner`
 - **Validation** : Le token doit exister. `burner` doit être le owner. Le signataire doit être le burner ou le Coordinateur.
 - **Stockage** : Supprime `block_id` puis supprime l'entrée ownership (et l'index inverse).
-- **Post-burn** : Évaluation des [[smart-contracts|contrats déclaratifs]] via `evaluate_contracts_after_burn()`.
+- **Post-burn** : aucun (pas de contrat, pas de crédit) depuis 0.36.0.
 
 ### `BatchBurn`
 - **Champs** : `token_ids: Vec<String>`, `burner`
 - **Validation** : Vérifie l'ownership de chaque token individuellement. Le signataire doit être le burner ou le Coordinateur.
 - **Stockage** : Supprime chaque token séquentiellement (`delete_block_id` + `delete` pour chacun).
-- **Post-burn** : Évaluation des contrats déclaratifs pour l'ensemble du batch.
+- **Post-burn** : aucun (pas de contrat, pas de crédit) depuis 0.36.0.
 
 ## Métadonnées NFT
 
@@ -166,7 +164,7 @@ La structure `NftMetadata` (définie dans `crates/pms-types-nft/src/nft.rs`) est
 
 Le champ `nft_type` est utilisé par :
 - Le système de frais (`nft_fee_exempt_types`) pour exempter certains types de frais de mint.
-- Le moteur de [[smart-contracts|contrats]] (`ContractTrigger::OnNftBurn { nft_type }`) pour cibler les contrats sur des types spécifiques.
+- Le trigger de [[smart-contracts|contrat]] `ContractTrigger::OnNftBurn { nft_type }` se désérialise toujours (contrats legacy), mais aucune action ne s'exécute plus sur un burn de NFT (v0.36.0).
 - Le [[activity-system|système d'activité]] (`ActivityCategory::Nft`) pour catégoriser les opérations NFT dans le wallet activity feed.
 
 ## Chiffrement des Métadonnées
@@ -204,24 +202,24 @@ Client: decrypt(payload, x25519_private_key) -> NftMetadata JSON
 
 ## Interactions
 
-### [[smart-contracts|Smart Contracts]] (burn-to-refund)
+### [[smart-contracts|Smart Contracts]]
 
-Le système NFT s'intègre avec le moteur de contrats déclaratifs (`crates/pms-server/src/contract_engine.rs`) :
+Depuis 0.36.0, **aucun contrat ne s'exécute sur un burn de NFT**. Les 3 handlers burn (`burn_nft`, `burn_nft_simple`, `burn_nft_batch_simple`) n'émettent plus d'événement dédié et ne pré-chargent plus les métadonnées du NFT depuis le DAG avant le burn (ce pré-chargement ne servait qu'au listener de contrats).
 
-- **Trigger** : `ContractTrigger::OnNftBurn { nft_type: Option<String> }` -- déclenché par les burns NFT
-- **Formules** : `FixedRate` (taux fixe par token), `AttributeFormula` (basée sur les attributs des métadonnées), `FixedAmount` (montant fixe)
-- **Scope** : `ContractScope::Global` ou `ContractScope::Ledger(vec)` pour ciblage par ledger
-- **Flux** :
-  1. Les métadonnées sont pré-fetchées AVANT `apply_action()` (car le burn supprime le `block_id`)
-  2. Après un burn réussi, `evaluate_contracts_after_burn()` recherche les contrats matchant
-  3. Les refunds calculés sont accumulés dans le `FeePool` via `add_burn_refund()`
-  4. Les refunds sont distribués lors du prochain Milestone ([[fee-distribution|distribution de fees]])
+- `ContractTrigger::OnNftBurn` et `ContractAction::AccumulateRefund` restent désérialisables (contrats stockés, anciens blocs `ContractRegister`), mais `AccumulateRefund` est refusée à l'enregistrement, à la mise à jour et à la simulation (400 `action[i]: AccumulateRefund is retired: ...`), et le trigger `OnNftBurn` à l'enregistrement et à la simulation (400 `trigger: OnNftBurn is retired: ...`).
+- Une simulation `NftBurn` (`POST /admin/contracts/simulate`) répond `matched: false` (raison `ON_NFT_BURN_RETIRED`).
+
+> **Historique (retiré en 0.36.0)** : de v0.5.2 à v0.35.x, les handlers burn pré-chargeaient les métadonnées puis émettaient `NftBurnProcessed` ; le `ContractListener` évaluait les contrats `OnNftBurn` (`FixedRate`, `AttributeFormula`, `FixedAmount`) et accumulait des refunds dans le `FeePool`, distribués au cycle suivant de [[fee-distribution]].
+
+### [[game-settlement|Règlement des gains de jeu]]
+
+Les gains du jeu des cubes (EDN) ne dépendent plus du burn d'un cube : le service de jeu calcule les gains et les fait régler par lots signés (payload `GameSettle`), sous un budget quotidien gouverné. Voir [[game-settlement]].
 
 ### [[fee-distribution|Fee Distribution]]
 
 - Les frais de mint NFT (`nft_mint_fee` + `storage_fee`) sont distribués via un reward block créé immédiatement après le mint.
 - Si la création du reward block échoue, les frais sont accumulés dans le `FeePool` en fallback.
-- Les burn refunds (issus des contrats) suivent le mécanisme standard de distribution de fees (treasury/coordinator/parents).
+- Un burn de NFT n'alimente plus le `FeePool` (les burn refunds ont été retirés en 0.36.0).
 
 ### [[activity-system|Activity System]]
 

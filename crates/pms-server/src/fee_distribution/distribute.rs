@@ -106,8 +106,6 @@ pub async fn perform_fee_distribution(
     // We work exclusively on the snapshot below.
     let total_node_fees = snapshot.total_fees;
     let shares = snapshot.calculate_shares();
-    let burn_refunds = snapshot.get_burn_refunds();
-    let _total_burn_refunds = snapshot.total_burn_refunds();
 
     // 1b. FEE BURN -- remove burned portion from distributable fees
     let burn_rate_bps =
@@ -134,33 +132,7 @@ pub async fn perform_fee_distribution(
     let mut all_outputs: Vec<TxOutput> = Vec::new();
     let mut total_distributed = Decimal::ZERO;
 
-    // 2a. BURN REFUNDS (multi-asset: PMS native + custom tokens like Edenite)
-    for (wallet_address, asset_id, amount) in &burn_refunds {
-        if *amount <= Decimal::ZERO {
-            continue;
-        }
-        all_outputs.push(TxOutput::new(
-            wallet_address.clone(),
-            amount.to_string(),
-            asset_id.clone(),
-        ));
-        // Only count PMS-native refunds towards total_distributed (for stats)
-        if asset_id.is_none() {
-            total_distributed += *amount;
-        }
-        crate::metrics::FEES_DISTRIBUTED
-            .with_label_values(&[state.ledger_id.as_str(), "burn_refund"])
-            .inc_by(decimal_to_metric_f64(*amount));
-        let asset_label = asset_id.as_deref().unwrap_or("PMS");
-        tracing::info!(
-            "💰 Burn refund output: {} -> {} {}",
-            &wallet_address[..20.min(wallet_address.len())],
-            amount,
-            asset_label,
-        );
-    }
-
-    // 2b. TREASURY TAX (First cut)
+    // 2a. TREASURY TAX (First cut)
     let treasury_percent = Decimal::from(settings.fees.treasury_fee_percent);
     let mut node_pool_amount = total_node_fees;
 
@@ -210,7 +182,7 @@ pub async fn perform_fee_distribution(
         }
     }
 
-    // 2c. NODE FEES (Remaining amount distributed by share)
+    // 2b. NODE FEES (Remaining amount distributed by share)
     if node_pool_amount > Decimal::ZERO {
         let registry = state.node_registry.read().await;
         let nodes = registry.get_active_nodes();

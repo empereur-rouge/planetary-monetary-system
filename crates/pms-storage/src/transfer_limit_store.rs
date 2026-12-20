@@ -10,6 +10,9 @@
 //! | `b'c' ‖ jour (u64 BE) ‖ identité` | nombre (u32 BE) | transferts émis ce jour-là |
 //! | `b'f' ‖ identité` | jour (u64 BE) | jour où l'identité a été créditée pour la première fois |
 //!
+//! Le règlement des gains de jeu (0.36.0 B1) loge ses espaces `b`, `e`, `w`
+//! dans ce même CF — cf. [`crate::game_settlement_store`].
+//!
 //! L'identité est `ownership::address_identity` (les formes hex et bech32m d'une
 //! même clé collapsent). Les compteurs d'un jour sont triés par jour, ce qui
 //! permet au bloc `ChainDay` de purger tous les jours révolus d'un seul

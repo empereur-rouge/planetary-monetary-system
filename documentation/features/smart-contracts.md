@@ -1,37 +1,44 @@
 ---
 tags: [feature]
 created: 2026-03-13
-updated: 2026-03-23
-version: v0.6.8
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Smart Contracts (Contrats Déclaratifs)
 
 ## Résumé
 
-Le système de Smart Contracts de PMS est un moteur de règles déclaratives, exécuté nativement par le nœud coordinateur. Contrairement aux smart contracts Turing-complets (Solidity/EVM), les contrats PMS sont des règles pré-définies qui réagissent à des événements spécifiques (burn de NFT, burn de tokens) et déclenchent des actions automatiques (refunds, émissions d'événements). Ce design garantit la prévisibilité, la sécurité, et la performance, sans risque d'exécution arbitraire de code. Les contrats sont stockés dans le RocksDB du **main ledger** et évalués en temps réel par le `ContractEngine` dans le crate dédié `pms-contracts`, déclenché via l'[[event-system|EventBus]] lors de chaque burn NFT, y compris sur les custom ledgers.
+Le système de Smart Contracts de PMS est un moteur de règles déclaratives, exécuté nativement par le nœud coordinateur. Contrairement aux smart contracts Turing-complets (Solidity/EVM), les contrats PMS sont des règles pré-définies qui réagissent à des événements spécifiques (transfert, burn de token fungible) et déclenchent des actions automatiques (frais de transfert, conversion en PMS natif, émission d'événements). Ce design garantit la prévisibilité, la sécurité, et la performance, sans risque d'exécution arbitraire de code. Les contrats sont stockés dans le RocksDB du **main ledger** (`AppState.contract_store`, y compris pour les custom ledgers) et évalués **de façon synchrone** par les fonctions pures du crate `pms-contracts`, appelées directement par les handlers de `pms-server`.
 
-### Architecture : EventBus + `pms-contracts` (v0.5.2)
+### Architecture : évaluation synchrone dans les handlers (v0.36.0)
 
-Depuis v0.5.2, l'évaluation des contrats est **découplée** des handlers NFT burn via l'[[event-system|EventBus]] :
+Trois points d'entrée, tous appelés par le handler concerné, sans EventBus :
 
-1. Les handlers burn (`burn_nft`, `burn_nft_simple`, `burn_nft_batch_simple`) émettent un événement `NftBurnProcessed` sur l'EventBus après un burn réussi.
-2. Le `ContractListener` (dans `pms-contracts`) écoute ces événements et évalue les contrats matchants.
-3. Les refunds sont accumulés via le trait `RefundSink`, implémenté côté `pms-server` par `FeePoolRefundSink` qui wrappe le `FeePoolRegistry`.
+| Trigger | Action | Point d'entrée | Appelant |
+|---------|--------|----------------|----------|
+| `OnTransfer` | `TransferFee` | `evaluate_transfer()` | préparation des transferts (`prepare_tx`, `wallet_send_simple`) |
+| `OnTokenBurn` | `MintNative` | `evaluate_token_burn()` | `POST /v1/wallet/token/burn` (voie B, cf. [[budget-emission]]) |
+| tous | — | `simulate_contract()` | `POST /admin/contracts/simulate` (dry-run) |
 
-Ce design :
-- **Isole** la logique contrat dans un crate dédié (`pms-contracts`), sans dépendance sur `pms-server` ou `AppState`.
-- **Résout** le problème cross-ledger (v0.5.1) : le listener reçoit `Arc<dyn ContractStorage>` pointant vers le main RocksDB au démarrage.
-- **Découple** temporellement : les handlers burn n'attendent plus l'évaluation des contrats.
+`pms-contracts` ne dépend plus que de `pms-types-contract`, `pms-types-nft`, `pms-storage`, `rust_decimal`, `serde`, `anyhow` et `tracing` (plus de `pms-event`, `tokio` ni `serde_json`).
 
-**Fix v0.5.3 — EventBus routing** : Les burns sur les custom ledgers (eden, etc.) émettaient sur le bus **per-ledger** (via `state.srv.adapter_arc().event_bus()`), mais le `ContractListener` est abonné au bus **main** uniquement. Fix : `AppState.contract_event_bus` pointe toujours vers le bus du main adapter, et `emit_nft_burn_processed()` utilise ce bus partagé quel que soit le ledger.
+### Burn de NFT : plus aucune action (v0.36.0)
+
+**Aucun contrat ne s'exécute plus sur un burn de NFT.** Les gains de jeu (EDN du jeu des cubes) passent par un payload signé séparé, `GameSettle` — voir [[game-settlement]].
+
+- L'action `ContractAction::AccumulateRefund` (et sa `MintFormula`) reste dans `pms-types-contract`, à la même place et avec les mêmes champs, **uniquement** pour que les contrats déjà stockés (CF `contracts`, JSON) et les anciens blocs `ContractRegister` se désérialisent et se rejouent. `ContractAction::validate()` la refuse **toujours** avec `ACCUMULATE_REFUND_RETIRED` (voir la section « Action retirée : `AccumulateRefund` » plus bas).
+- Le trigger `OnNftBurn` se désérialise toujours (contrats existants), mais `ContractTrigger::validate()` le refuse à l'enregistrement et à la simulation : `400 {"error": "trigger: OnNftBurn is retired: no contract action runs on NFT burns; game payouts go through GameSettle"}` (`ON_NFT_BURN_RETIRED`). Un tel contrat ne ferait jamais rien.
+- La simulation d'un événement `NftBurn` répond `matched: false`, `match_reason` = `ON_NFT_BURN_RETIRED`, sans aucun crédit.
+
+> **Historique (retiré en 0.36.0)** : de v0.5.2 à v0.35.x, les 3 handlers burn NFT émettaient `NftBurnProcessed` sur l'[[event-system|EventBus]] ; un `ContractListener` (`spawn_contract_listener`, `pms-contracts/src/listener.rs`) évaluait les contrats `OnNftBurn` (`evaluate_nft_burn`) et poussait des refunds via le trait `RefundSink` (implémenté par `FeePoolRefundSink`) dans le `FeePool`, distribués au cycle suivant de [[fee-distribution]]. Tout ce chemin (listener, trait, sink, refunds du FeePool, événement) a été supprimé.
 
 ## Dates
 
 | | Date |
 |---|---|
 | Créée | 2026-03-13 |
-| Dernière mise à jour | 2026-03-15 |
+| Dernière mise à jour | 2026-12-19 |
 | Version d'introduction | v0.2.1 |
 
 ## Configuration
@@ -71,20 +78,17 @@ Pour désactiver les frais de déploiement : `{ "SetContractDeploymentFee": { "f
 
 | Crate | Fichier | Rôle |
 |-------|---------|------|
-| `pms-contracts` | `crates/pms-contracts/src/engine.rs` | Moteur d'évaluation des contrats (`evaluate_nft_burn`, `evaluate_formula`, `find_attribute`, `ContractResult`) |
-| `pms-contracts` | `crates/pms-contracts/src/listener.rs` | Subscriber EventBus : écoute `NftBurnProcessed`, évalue les contrats, pousse les refunds via `RefundSink` |
-| `pms-contracts` | `crates/pms-contracts/src/lib.rs` | Re-exports : `evaluate_nft_burn`, `ContractResult`, `RefundSink`, `spawn_contract_listener` |
-| `pms-types-contract` | `crates/pms-types-contract/src/lib.rs` | Types de données : `Contract`, `ContractScope`, `ContractTrigger`, `ContractAction`, `MintFormula` |
+| `pms-contracts` | `crates/pms-contracts/src/engine.rs` | Évaluation pure : `evaluate_transfer`, `evaluate_token_burn`, `simulate_contract` ; types `ContractResult`, `TransferFeeResult`, `MintNativeResult`, `SimulationEvent`, `SimulationResult`, `ExistingContractMatch` |
+| `pms-contracts` | `crates/pms-contracts/src/lib.rs` | Re-exports de l'API publique ci-dessus |
+| `pms-types-contract` | `crates/pms-types-contract/src/lib.rs` | Types de données : `Contract`, `ContractScope`, `ContractTrigger`, `ContractAction`, `MintFormula` (lecture seule), `TransferFeeFormula`, `TransferFeeSplit` ; `ContractAction::validate()` ; const `ACCUMULATE_REFUND_RETIRED` |
 | `pms-types-payload` | `crates/pms-types-payload/src/payload.rs` | Variantes `PlainPayload::ContractRegister` et `PlainPayload::ContractUpdate` |
-| `pms-event` | `crates/pms-event/src/events.rs` | Variant `PmsEvent::NftBurnProcessed` + helper `nft_burn_processed()` |
-| `pms-server` | `crates/pms-server/src/api_fn/contracts.rs` | Endpoints API admin CRUD pour les contrats |
-| `pms-server` | `crates/pms-server/src/api_fn/nft.rs` | Émission `NftBurnProcessed` via `emit_nft_burn_processed()` dans les 3 handlers burn |
-| `pms-server` | `crates/pms-server/src/api.rs` | `FeePoolRefundSink` impl + spawn du `ContractListener` au démarrage |
+| `pms-server` | `crates/pms-server/src/api_fn/contracts.rs` | Endpoints API admin CRUD + simulate (validation des actions → 400 `action[i]: ...`) |
+| `pms-server` | `crates/pms-server/src/api_fn/token_burn.rs` | `POST /v1/wallet/token/burn` : appelle `evaluate_token_burn` (voie B `MintNative`) |
 | `pms-server` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Chargement des frais de déploiement (`load_contract_deployment_fee`) |
-| `pms-server` | `crates/pms-server/src/fee_pool.rs` | Accumulation des refunds de burn dans le `FeePool` (`add_burn_refund`) |
 | `pms-storage` | `crates/pms-storage/src/contract_store.rs` | Trait `ContractStorage` + implémentation in-memory pour les tests |
 | `pms-storage` | `crates/pms-storage/src/rocks_store/contract_storage.rs` | Implémentation RocksDB de `ContractStorage` |
 | `pms-core` | `crates/pms-core/src/validations/check.rs` | Validation des blocs `ContractRegister` et `ContractUpdate` (signature coordinateur, champs obligatoires) |
+| `pms-core` | `crates/pms-core/src/validations/authority.rs` | Consensus `ContractRegister` : refuse un `AccumulateRefund` en PMS natif (`asset_id: null`) ; accepte (sans effet) un asset custom pour le rejeu du DAG testnet |
 | `pms-config` | `crates/pms-config/src/config.rs` | Champ `contract_deployment_fee` dans `Fees` et `LedgerOverrides` |
 | `pms-config` | `crates/pms-config/src/runtime.rs` | `RuntimeConfig.contract_deployment_fee` + `ConfigUpdate::SetContractDeploymentFee` |
 
@@ -94,8 +98,8 @@ Pour désactiver les frais de déploiement : `{ "SetContractDeploymentFee": { "f
 |-------|---------|------------|
 | `pms-core` | `crates/pms-core/tests/contract_validation.rs` | Validation DAG : signature coordinateur, champs vides, scopes, triggers |
 | `pms-storage` | `crates/pms-storage/tests/contract_store_test.rs` | CRUD RocksDB, filtrage par type/scope, toggle enable/disable, wildcard |
-| `pms-contracts` | `crates/pms-contracts/src/engine.rs` (tests inline) | Évaluation des formules, batch burn, scope ledger, contrats désactivés, wildcard |
-| `pms-server` | `crates/pms-server/tests/dag_sandbox.rs` | Test intégration `test_edn_transfer_fee_flow` — lifecycle complet EDN (burn NFT → refund → transfer → fee 5%) (v0.5.17) |
+| `pms-contracts` | `crates/pms-contracts/src/engine.rs` (tests inline) | Transfer fees, `MintNative`, scope ledger, contrats désactivés, wildcard, simulation |
+| `pms-server` | `crates/pms-server/tests/dag_sandbox.rs` | Test intégration `test_edn_transfer_fee_flow` — lifecycle EDN : contrat `AccumulateRefund` refusé (400), contrat legacy `AccumulateRefund` injecté directement dans le store et resté inerte, burn NFT sans crédit, mint → transfer → fee 5% (v0.5.17, réécrit 0.36.0) |
 | `pms-server` | `crates/pms-server/tests/dag_sandbox.rs` | Test intégration `test_contract_simulate_endpoint` — simulate dry-run + sandbox mode lifecycle (v0.6.8) |
 | `pms-server` | `crates/pms-server/tests/dag_sandbox.rs` | Test intégration `test_contract_registration_concurrent` — 10 registrations concurrentes + vérification enabled=false (v0.6.8) |
 | `pms-types-contract` | `crates/pms-types-contract/src/lib.rs` (tests inline) | Sérialisation/désérialisation, scope matching |
@@ -104,13 +108,11 @@ Pour désactiver les frais de déploiement : `{ "SetContractDeploymentFee": { "f
 
 | Fonction | Fichier | Description |
 |----------|---------|-------------|
-| `evaluate_nft_burn()` | `crates/pms-contracts/src/engine.rs` | Point d'entrée principal : recherche les contrats matching et évalue les formules pour un burn NFT donné |
-| `evaluate_formula()` | `crates/pms-contracts/src/engine.rs` | Évalue une `MintFormula` (`FixedRate`, `AttributeFormula`, `FixedAmount`) et retourne un `Decimal` |
-| `find_attribute()` | `crates/pms-contracts/src/engine.rs` | Extrait un attribut du JSON `extra` des metadata NFT, avec support du dot-notation (ex: `"attributes.weight"`) |
-| `spawn_contract_listener()` | `crates/pms-contracts/src/listener.rs` | Spawne la tâche Tokio qui écoute les `NftBurnProcessed` et évalue les contrats |
-| `RefundSink::add_burn_refund()` | `crates/pms-contracts/src/listener.rs` | Trait pour l'accumulation des refunds (implémenté par `FeePoolRefundSink` dans pms-server) |
-| `emit_nft_burn_processed()` | `crates/pms-server/src/api_fn/nft.rs` | Émet un événement `NftBurnProcessed` sur l'EventBus après un burn réussi |
-| `decrypt_nft_metadata_from_dag()` | `crates/pms-server/src/api_fn/nft.rs` | Récupère les metadata NFT AVANT le burn (nécessaire car `apply_action` supprime le block_id) |
+| `evaluate_token_burn()` | `crates/pms-contracts/src/engine.rs` | Évalue les contrats `OnTokenBurn{asset_id}` : retourne des `MintNativeResult` (`burn × num / den`). Le mint réel est fait par l'appelant sous le budget d'émission ([[budget-emission]]). `EmitEvent` est loggé ; `TransferFee` et `AccumulateRefund` sont ignorées. |
+| `ContractAction::validate()` | `crates/pms-types-contract/src/lib.rs` | Valide une action : splits `TransferFee` (somme = 10000), taux `MintNative` non nuls ; refuse **toujours** `AccumulateRefund` (`ACCUMULATE_REFUND_RETIRED`). |
+| `ACCUMULATE_REFUND_RETIRED` | `crates/pms-types-contract/src/lib.rs` | Const : `"AccumulateRefund is retired: burns no longer credit refunds; game payouts go through GameSettle"` (raison du refus, v0.36.0). |
+| `ContractTrigger::validate()` | `crates/pms-types-contract/src/lib.rs` | Valide un trigger à l'enregistrement / la simulation : refuse `OnNftBurn` (`ON_NFT_BURN_RETIRED`, v0.36.0). |
+| `ON_NFT_BURN_RETIRED` | `crates/pms-types-contract/src/lib.rs` | Const : `"OnNftBurn is retired: no contract action runs on NFT burns; game payouts go through GameSettle"` — raison du refus du trigger, et `match_reason` d'une simulation `NftBurn` (v0.36.0). |
 | `register_contract()` | `crates/pms-server/src/api_fn/contracts.rs` | Handler API pour l'enregistrement d'un nouveau contrat (génère l'ID SHA-256, charge les frais de déploiement) |
 | `list_contracts()` | `crates/pms-server/src/api_fn/contracts.rs` | Handler API pour lister tous les contrats enregistrés |
 | `get_contract()` | `crates/pms-server/src/api_fn/contracts.rs` | Handler API pour récupérer les détails d'un contrat par ID |
@@ -118,7 +120,7 @@ Pour désactiver les frais de déploiement : `{ "SetContractDeploymentFee": { "f
 | `toggle_contract()` | `crates/pms-server/src/api_fn/contracts.rs` | Handler API pour activer/désactiver un contrat existant |
 | `evaluate_transfer()` | `crates/pms-contracts/src/engine.rs` | Évalue les contrats `OnTransfer` pour un transfert donné — retourne les `TransferFeeResult` à ajouter comme TxOutput (v0.5.5). Diagnostic logging ajouté v0.5.17 : log quand aucun contrat trouvé et quand évaluation en cours. |
 | `evaluate_transfer_formula()` | `crates/pms-contracts/src/engine.rs` | Évalue une `TransferFeeFormula` (`PercentageBps` ou `FixedAmount`) sur un montant Decimal (v0.5.5) |
-| `find_nft_burn_contracts()` | `crates/pms-storage/src/contract_store.rs` | Recherche les contrats actifs matching un trigger `OnNftBurn` + scope ledger |
+| `find_token_burn_contracts()` | `crates/pms-storage/src/contract_store.rs` | Recherche les contrats actifs matching un trigger `OnTokenBurn{asset_id}` + scope ledger (utilisée par `evaluate_token_burn`) |
 | `find_transfer_contracts()` | `crates/pms-storage/src/contract_store.rs` | Recherche les contrats actifs matching un trigger `OnTransfer` + scope ledger (v0.5.5) |
 | `set_enabled()` | `crates/pms-storage/src/contract_store.rs` | Active ou désactive un contrat dans le store |
 | `load_contract_deployment_fee()` | `crates/pms-server/src/api_fn/tx_helpers.rs` | Charge le montant des frais de déploiement depuis `RuntimeConfig` ou `EffectiveFees` |
@@ -133,55 +135,35 @@ Tous les endpoints de gestion des contrats sont sous le préfixe `/admin/` et ac
 
 | Méthode | Path | Description |
 |---------|------|-------------|
-| `POST` | `/admin/contracts` | Enregistre un nouveau contrat (`enabled: false` par défaut, sandbox mode v0.6.8). Génère un `contract_id` (SHA-256 de name+trigger+actions). Charge les frais de déploiement si configurés. Retourne `201 Created`. |
-| `GET` | `/admin/contracts` | Liste tous les contrats enregistrés (actifs et inactifs). Retourne `{ "contracts": [...] }`. |
+| `POST` | `/admin/contracts` | Enregistre un nouveau contrat (`enabled: false` par défaut, sandbox mode v0.6.8). Génère un `contract_id` (SHA-256 de name+trigger+actions). Valide chaque action (`ContractAction::validate()`, 400 `{"error": "action[i]: ..."}` sinon). Charge les frais de déploiement si configurés. Retourne `201 Created`. |
+| `GET` | `/admin/contracts` | Liste tous les contrats enregistrés (actifs et inactifs, y compris les contrats legacy `AccumulateRefund`). Retourne `{ "contracts": [...] }`. |
 | `GET` | `/admin/contracts/{contract_id}` | Récupère les détails d'un contrat par son ID. Retourne `404` si inexistant. |
-| `PUT` | `/admin/contracts/{contract_id}` | Met à jour un contrat (scope, actions, enabled — partial update). Auto-bumpe la version. Valide les splits TransferFee. (v0.5.6) |
-| `POST` | `/admin/contracts/simulate` | **Dry-run** : simule un contrat candidat contre un événement fictif. Retourne `SimulationResult` sans persister. (v0.6.8) |
+| `PUT` | `/admin/contracts/{contract_id}` | Met à jour un contrat (scope, actions, enabled — partial update). Auto-bumpe la version. Valide les actions fournies (splits TransferFee v0.5.6, refus `AccumulateRefund` v0.36.0). Un `PUT` qui ne change que `enabled` fonctionne sur un contrat legacy. |
+| `POST` | `/admin/contracts/simulate` | **Dry-run** : simule un contrat candidat contre un événement fictif. Retourne `SimulationResult` sans persister. Valide les actions du candidat (400 sur `AccumulateRefund`). (v0.6.8) |
 | `POST` | `/admin/contracts/{contract_id}/toggle` | Active ou désactive un contrat. Body : `{ "enabled": bool, "reason": "..." }`. |
 
-### Exemple : enregistrer un contrat
+### Action retirée : `AccumulateRefund`
 
-**Requête :**
+Depuis v0.36.0, toute requête qui **fournit** une action `AccumulateRefund` (quel que soit `asset_id`) est refusée par `POST /admin/contracts`, `PUT /admin/contracts/{id}` (quand `actions` est fourni) et `POST /admin/contracts/simulate` :
 
 ```json
 POST /admin/contracts
 {
-  "name": "cube-burn-to-pms",
-  "scope": "Global",
-  "trigger": {
-    "OnNftBurn": { "nft_type": "cube" }
-  },
+  "name": "cube-burn-edenite",
+  "scope": { "Ledger": ["eden"] },
+  "trigger": { "OnNftBurn": { "nft_type": "cube" } },
   "actions": [
-    {
-      "AccumulateRefund": {
-        "asset_id": null,
-        "formula": {
-          "FixedRate": {
-            "rate_numerator": 1,
-            "rate_denominator": 10
-          }
-        }
-      }
-    }
-  ],
-  "enabled": true
+    { "AccumulateRefund": { "asset_id": "edenite", "formula": { "FixedAmount": { "amount": "1" } } } }
+  ]
 }
 ```
-
-> **Note (v0.6.8)** : Le champ `enabled` est optionnel et vaut `false` par défaut (sandbox mode). Passer `"enabled": true` pour activer immédiatement.
-
-**Réponse :**
 
 ```json
-{
-  "contract_id": "a1b2c3d4e5f6...",
-  "name": "cube-burn-to-pms",
-  "enabled": true,
-  "fee_charged": "50.0",
-  "fee_block_id": "block_abc123..."
-}
+400 Bad Request
+{ "error": "action[0]: AccumulateRefund is retired: burns no longer credit refunds; game payouts go through GameSettle" }
 ```
+
+Les contrats legacy déjà stockés (ex. `edenite-cube-burn` sur le testnet) restent lisibles et peuvent être désactivés (`PUT` avec seulement `enabled`, ou `toggle`), mais n'ont plus aucun effet même activés. Les gains de jeu passent par [[game-settlement]].
 
 ### Exemple : enregistrer un contrat de frais de transfert avec splits (v0.5.6)
 
@@ -207,7 +189,21 @@ POST /admin/contracts
 }
 ```
 
-**Résultat :** Chaque transfert sur le ledger `eden` prélèvera 5% du montant au sender. 60% du frais ira au créateur (`pms1creator`) et 40% au trésor (`pms1treasury`). Cela s'applique à tous les assets (EDN, PMS, etc.) car `asset_id: null` est un wildcard.
+> **Note (v0.6.8)** : Le champ `enabled` est optionnel et vaut `false` par défaut (sandbox mode). Passer `"enabled": true` pour activer immédiatement.
+
+**Réponse :**
+
+```json
+{
+  "contract_id": "a1b2c3d4e5f6...",
+  "name": "eden-transfer-fee",
+  "enabled": false,
+  "fee_charged": "50.0",
+  "fee_block_id": "block_abc123..."
+}
+```
+
+**Résultat :** Une fois activé, chaque transfert sur le ledger `eden` prélèvera 5% du montant au sender. 60% du frais ira au créateur (`pms1creator`) et 40% au trésor (`pms1treasury`). Cela s'applique à tous les assets (EDN, PMS, etc.) car `asset_id: null` est un wildcard.
 
 ### Exemple : mettre à jour les splits d'un contrat (v0.5.6)
 
@@ -281,8 +277,6 @@ POST /admin/contracts/simulate
 ```json
 {
   "matched": true,
-  "match_reason": "Trigger OnTransfer matches Transfer event, scope matches ledger eden",
-  "burn_results": [],
   "transfer_fee_results": [
     {
       "contract_id": "sim_...",
@@ -290,9 +284,7 @@ POST /admin/contracts/simulate
       "beneficiary_address": "pms1creator...",
       "fee_amount": "5.00000000"
     }
-  ],
-  "warnings": [],
-  "existing_contract_matches": []
+  ]
 }
 ```
 
@@ -327,7 +319,7 @@ Structure principale représentant un contrat déclaratif enregistré.
 ```rust
 pub struct Contract {
     pub contract_id: String,    // ID unique (hash SHA-256 du contenu)
-    pub name: String,           // Nom lisible (ex: "cube-burn-to-pms")
+    pub name: String,           // Nom lisible (ex: "eden-transfer-fee")
     pub scope: ContractScope,   // Portée d'application
     pub trigger: ContractTrigger, // Événement déclencheur
     pub actions: Vec<ContractAction>, // Actions à exécuter
@@ -357,15 +349,14 @@ pub enum ContractScope {
 
 ```rust
 pub enum ContractTrigger {
-    OnNftBurn { nft_type: Option<String> },  // Burn de NFT (filtre optionnel par type)
+    OnNftBurn { nft_type: Option<String> },  // Burn de NFT — plus aucune action depuis 0.36.0
     OnTokenBurn { asset_id: String },        // Burn de token fungible (UTXO)
     OnTransfer { asset_id: Option<String> }, // Transfert de tokens (v0.5.5)
 }
 ```
 
-- `OnNftBurn { nft_type: None }` : wildcard, matche tous les burns NFT quel que soit le type.
-- `OnNftBurn { nft_type: Some("cube") }` : matche uniquement les burns de NFTs dont `metadata.nft_type == "cube"`.
-- `OnTokenBurn` : prévu pour les burns de tokens fungibles (pas encore intégré dans les handlers).
+- `OnNftBurn { nft_type }` : se désérialise toujours (contrats legacy, simulation), mais **rien ne s'exécute sur un burn de NFT** depuis 0.36.0 — la seule action qui l'utilisait (`AccumulateRefund`) est retirée. Gains de jeu : [[game-settlement]].
+- `OnTokenBurn { asset_id }` : déclenché par `POST /v1/wallet/token/burn`, évalué de façon synchrone par `evaluate_token_burn()` (voie B, action `MintNative`, v0.14.0).
 - `OnTransfer { asset_id: None }` : matche tous les transferts quel que soit l'asset (v0.5.5).
 - `OnTransfer { asset_id: Some("edenite") }` : matche uniquement les transferts d'edenite.
 
@@ -375,9 +366,9 @@ Action exécutée quand un contrat est déclenché.
 
 ```rust
 pub enum ContractAction {
-    AccumulateRefund {
-        asset_id: Option<String>,  // Asset à créditer (None = PMS natif)
-        formula: MintFormula,      // Formule de calcul du montant
+    AccumulateRefund {             // RETIRÉE (0.36.0) — lecture seule, toujours refusée par validate()
+        asset_id: Option<String>,
+        formula: MintFormula,
     },
     EmitEvent {
         event_type: String,        // Type d'événement (pour traitement off-chain)
@@ -386,11 +377,16 @@ pub enum ContractAction {
         formula: TransferFeeFormula,  // Formule de calcul du frais
         splits: Vec<TransferFeeSplit>, // Répartition multi-wallet (somme = 10000 bps)
     },
+    MintNative {                   // Conversion token → PMS natif (v0.14.0, voie B)
+        rate_numerator: u64,       // PMS minté = burn × num / den
+        rate_denominator: u64,     // ≠ 0
+    },
 }
 ```
 
-- `AccumulateRefund` : accumule un montant dans le `FeePool`, distribué au prochain cycle de [[fee-distribution]] (Milestone/Reward).
+- `AccumulateRefund` (**retirée en 0.36.0**) : conservée à sa place, champs inchangés, uniquement pour désérialiser les contrats stockés et rejouer les anciens blocs `ContractRegister`. `ContractAction::validate()` la refuse toujours avec `ACCUMULATE_REFUND_RETIRED` ; le moteur ne l'évalue jamais. Elle créditait autrefois un remboursement au burner d'un NFT via le `FeePool`. Les gains de jeu passent désormais par [[game-settlement]].
 - `EmitEvent` : émet un log/événement (pour webhooks, notifications off-chain).
+- `MintNative` (v0.14.0) : sur `OnTokenBurn`, minte du PMS natif au burner au taux `num/den`, **sous le budget d'émission partagé** (le contrat ne porte que le taux, le mint est exécuté par le serveur). Voir [[budget-emission]]. `validate()` exige `rate_numerator > 0` et `rate_denominator ≠ 0`.
 - `TransferFee` (v0.5.5, multi-wallet v0.5.6) : prélève un frais au sender lors d'un transfert et le répartit entre plusieurs bénéficiaires via `splits`. Chaque split a une `address` et un `share_bps` (basis points, somme = 10,000). Le frais est un `TxOutput` additionnel par split dans la transaction (déductif, pas de mint). Arrondi dust-free : le dernier split reçoit `total - sum(previous)`. Évalué au moment de la préparation de la TX.
 
 ### `TransferFeeSplit` (v0.5.6)
@@ -408,9 +404,9 @@ pub struct TransferFeeSplit {
 - La somme de tous les `share_bps` DOIT être exactement 10,000.
 - Validé par `ContractAction::validate()` : non-vide, somme = 10000, shares > 0, adresses non-vides.
 
-### `MintFormula`
+### `MintFormula` (lecture seule depuis 0.36.0)
 
-Formule pour calculer le montant d'un refund.
+Formule de montant de l'action retirée `AccumulateRefund`. Conservée pour désérialiser les contrats existants ; plus aucune action en service ne l'utilise et **le moteur ne l'évalue plus** (l'ancien évaluateur `evaluate_formula` / `find_attribute` a été supprimé). Le format est documenté ci-dessous pour lire les contrats legacy.
 
 ```rust
 pub enum MintFormula {
@@ -428,17 +424,13 @@ pub enum MintFormula {
 }
 ```
 
-**Calculs :**
+**Sens historique des variantes** (avant 0.36.0, plus calculé aujourd'hui) :
 
-| Formule | Calcul | Exemple |
-|---------|--------|---------|
-| `FixedRate` | `count * numerator / denominator` | 10 CUBE à taux 1/10 = 1.0 PMS |
-| `AttributeFormula` | `(attr[0] * attr[1] * ... * attr[n]) * count / divisor` | weight=1000, size=50, density=80, divisor=1M = 4.0 |
-| `FixedAmount` | `amount * count` | 5.5 PMS * 3 items = 16.5 PMS |
-
-- Tous les calculs utilisent `rust_decimal::Decimal` avec arrondi à 8 décimales (`round_dp(8)`).
-- Division par zéro rejetée avec une erreur (`rate_denominator == 0` ou `divisor == 0`).
-- `AttributeFormula` supporte le dot-notation dans les noms d'attributs (ex: `"attributes.weight"` navigue dans `extra["attributes"]["weight"]`).
+| Formule | Calcul (historique) |
+|---------|---------------------|
+| `FixedRate` | `count * numerator / denominator` |
+| `AttributeFormula` | `(attr[0] * attr[1] * ... * attr[n]) * count / divisor` (attributs lus dans `extra` des metadata NFT) |
+| `FixedAmount` | `amount * count` |
 
 ### `TransferFeeFormula` (v0.5.5)
 
@@ -475,17 +467,31 @@ pub struct TransferFeeResult {
 }
 ```
 
+### `MintNativeResult` (v0.14.0)
+
+Instruction de mint de PMS natif retournée par `evaluate_token_burn()` (action `MintNative`). Le mint est exécuté par le handler de burn de token, sous le budget d'émission.
+
+```rust
+pub struct MintNativeResult {
+    pub contract_id: String,    // ID du contrat déclenché
+    pub contract_name: String,  // Nom du contrat
+    pub recipient: String,      // Adresse créditée (le burner)
+    pub amount: Decimal,        // PMS à minter = burn × num / den
+    pub details: String,        // Détails d'exécution (audit/logging)
+}
+```
+
 ### `ContractResult`
 
-Résultat de l'évaluation d'un contrat, retourné par `evaluate_nft_burn()`.
+Crédit qu'un contrat produirait, tel que `simulate_contract()` l'affiche dans `SimulationResult.burn_results` — aujourd'hui uniquement le mint de PMS natif d'un `MintNative` (simulation `TokenBurn`). Les noms de champs `refund_*` sont conservés pour la stabilité du format JSON public de la simulation ; ils datent de l'action retirée `AccumulateRefund`.
 
 ```rust
 pub struct ContractResult {
     pub contract_id: String,      // ID du contrat déclenché
     pub contract_name: String,    // Nom du contrat
-    pub refund_address: String,   // Adresse du wallet recevant le refund
-    pub refund_amount: Decimal,   // Montant du refund
-    pub asset_id: Option<String>, // Asset du refund (None = PMS natif)
+    pub refund_address: String,   // Adresse du wallet crédité
+    pub refund_amount: Decimal,   // Montant crédité
+    pub asset_id: Option<String>, // Asset crédité (None = PMS natif)
     pub details: String,          // Détails d'exécution (audit/logging)
 }
 ```
@@ -516,9 +522,9 @@ pub enum SimulationEvent {
 }
 ```
 
-- `NftBurn` : simule un burn de NFT(s). `metadata` optionnel pour tester les `AttributeFormula`.
+- `NftBurn` : accepté pour compatibilité du format, mais aucun contrat ne s'exécute sur un burn de NFT : la réponse est `matched: false` avec `match_reason` = `ON_NFT_BURN_RETIRED` (v0.36.0), quel que soit le candidat. `metadata` est ignoré.
 - `Transfer` : simule un transfert de tokens. `transfer_amount` en string pour éviter les pertes de précision JSON.
-- `TokenBurn` : simule un burn de tokens fungibles. Retourne un warning "not yet implemented" (trigger `OnTokenBurn` non encore intégré).
+- `TokenBurn` : simule un burn de tokens fungibles (voie B) : évalue les `MintNative` du candidat et des contrats existants (`evaluate_token_burn`), résultats dans `burn_results`.
 
 ### `SimulationResult` (v0.6.8)
 
@@ -537,10 +543,21 @@ pub struct SimulationResult {
 
 - `matched` : `true` si le contrat candidat match le scope et le trigger de l'événement.
 - `match_reason` : explication textuelle du match/mismatch.
-- `burn_results` : résultats pour les triggers `OnNftBurn` (montants de refund).
+- `burn_results` : crédits `MintNative` d'une simulation `TokenBurn` (`ContractResult`).
 - `transfer_fee_results` : résultats pour les triggers `OnTransfer` (montants de fees).
-- `warnings` : avertissements (ex: "OnTokenBurn not yet implemented").
+- `warnings` : avertissements.
 - `existing_contract_matches` : contrats déjà enregistrés qui matchent aussi l'événement (alerte de conflit).
+
+Les champs vides sont omis du JSON (`skip_serializing_if = "Vec::is_empty"` / `Option::is_none`).
+
+**Exemple — simulation `NftBurn` (v0.36.0)** : un candidat `OnNftBurn` est refusé avant la simulation (`400 {"error": "trigger: OnNftBurn is retired: no contract action runs on NFT burns; game payouts go through GameSettle"}`) ; un candidat d'un autre trigger contre un événement `NftBurn` reçoit :
+
+```json
+{
+  "matched": false,
+  "match_reason": "OnNftBurn is retired: no contract action runs on NFT burns; game payouts go through GameSettle"
+}
+```
 
 ### `ExistingContractMatch` (v0.6.8)
 
@@ -574,29 +591,17 @@ Ces blocs sont validés par `validate_block()` dans `pms-core` avec les règles 
 
 ## Interactions
 
-### Burn NFT → EventBus → ContractListener (3 handlers)
+### [[nft-system|Burn NFT]] — aucune évaluation de contrat (v0.36.0)
 
-Les contrats sont évalués automatiquement après chaque burn NFT réussi, via l'[[event-system|EventBus]]. Les 3 handlers burn du [[nft-system]] émettent un événement `NftBurnProcessed` :
+Les 3 handlers burn du [[nft-system]] (`burn_nft`, `burn_nft_simple`, `burn_nft_batch_simple`) n'évaluent plus aucun contrat et n'émettent plus d'événement dédié : ils ne pré-chargent plus non plus les metadata du NFT depuis le DAG avant le burn (ce pré-chargement ne servait qu'au listener). Un burn de NFT détruit le token, rien de plus. Les gains de jeu en EDN passent par [[game-settlement]].
 
-1. **`burn_nft()`** : burn signé par le client via `WireBlock` (single ou batch).
-2. **`burn_nft_simple()`** : burn simplifié (single NFT, le serveur construit le bloc).
-3. **`burn_nft_batch_simple()`** : burn batch simplifié (multiple NFTs).
+### [[game-settlement|GameSettle]] (gains de jeu)
 
-**Flux d'exécution :**
-1. Le handler reçoit la requête de burn.
-2. Les metadata du NFT sont récupérées AVANT le burn via `decrypt_nft_metadata_from_dag()` (car `apply_action()` supprime le `block_id` du NFT).
-3. Le burn est exécuté (`apply_action()` + persistence du bloc dans le DAG).
-4. `emit_nft_burn_processed()` émet un événement `NftBurnProcessed` sur l'EventBus avec les metadata pre-fetched.
-5. Le `ContractListener` (dans `pms-contracts`) reçoit l'événement de manière asynchrone.
-6. `evaluate_nft_burn()` recherche les contrats matching (type NFT + scope ledger).
-7. Les formules sont évaluées et les refunds sont poussés via `RefundSink::add_burn_refund()`.
-8. `FeePoolRefundSink` route le refund vers le bon `FeePool` via `FeePoolRegistry`.
+Le remplaçant du couple « burn de cube → refund `AccumulateRefund` » : un service de jeu signe des lots de paiements, le coordinateur les grave dans un bloc `GameSettle`, sous un budget quotidien gouverné par actif. Ce n'est **pas** un contrat déclaratif : le moteur de contrats n'y participe pas.
 
-### FeePool et [[fee-distribution|Fee Distribution]]
+### [[fee-distribution|Fee Distribution]]
 
-Les refunds de contrats sont accumulés dans le `FeePool` via `add_burn_refund(wallet_address, amount, asset_id)`. Ils sont distincts des fees de nœuds et sont distribués directement aux wallets des utilisateurs lors du prochain cycle de fee distribution (bloc Milestone ou Reward).
-
-Le `FeePool` maintient un `HashMap<(String, Option<String>), Decimal>` pour les `burn_refunds` (clé = (adresse, asset_id)), accessible via `get_burn_refunds()` et `total_burn_refunds()`.
+Les contrats ne créditent plus rien via le `FeePool` : celui-ci ne contient que des frais en PMS natif (plus de `burn_refunds` depuis 0.36.0). Les `TransferFee` sont des `TxOutput` de la transaction elle-même ; les `MintNative` passent par le budget d'émission ([[budget-emission]]).
 
 ### Validation DAG (pms-core)
 
@@ -605,6 +610,9 @@ Les blocs `ContractRegister` et `ContractUpdate` sont validés au niveau du DAG 
 - `contract_id` non vide.
 - `name` non vide et non whitespace-only (pour `ContractRegister`).
 - Au moins une action (pour `ContractRegister`).
+- Pas d'`AccumulateRefund` en **PMS natif** (`asset_id: null`) dans un `ContractRegister` (`crates/pms-core/src/validations/authority.rs`, depuis 0.35.0 A3).
+
+Le consensus **accepte** encore un `ContractRegister` portant un `AccumulateRefund` en asset custom : le DAG du testnet contient le contrat `edenite-cube-burn` et un nœud doit pouvoir le rejouer depuis la genèse. L'accepter est sans effet — un bloc n'écrit pas le store de contrats, et l'action n'est jamais évaluée. Le refus de toute nouvelle action `AccumulateRefund` se fait à l'API (`ContractAction::validate()`).
 
 ### Configuration hot-swap (RuntimeConfig)
 
@@ -638,4 +646,4 @@ Les contrats `OnTransfer` sont évalués **au moment de la préparation de la tr
 
 ### [[economics|Gas Pool]] (ledgers custom)
 
-Pour les ledgers custom (non-main), les handlers de burn vérifient les conditions du gas pool (`try_consume_gas()`) et de la subscription (`check_subscription_active()`) avant d'exécuter le burn et les contrats associés.
+Pour les ledgers custom (non-main), les handlers de burn vérifient les conditions du gas pool (`try_consume_gas()`) et de la subscription (`check_subscription_active()`) avant d'exécuter le burn.

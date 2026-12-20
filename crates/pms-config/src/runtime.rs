@@ -302,6 +302,13 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "crate::TransferLimits::is_unset")]
     pub transfer_limits: crate::TransferLimits,
 
+    /// Politiques de règlement des gains de jeu (0.36.0 B1), par actif custom :
+    /// qui peut créer l'actif par lots `GameSettle`, sous quelles bornes. Vide
+    /// par défaut (aucun jeu ne peut rien créer). Changées par
+    /// `ConfigUpdate::SetGamePolicy`, appliquées au consensus.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub game_settlement: std::collections::BTreeMap<String, crate::GamePolicy>,
+
     /// Block ID où cette config a été appliquée (vide = config initiale)
     pub updated_at_block: String,
 
@@ -389,6 +396,7 @@ impl Default for RuntimeConfig {
             features: crate::FeatureSet::default(),
             genesis_supply: None,
             transfer_limits: crate::TransferLimits::default(),
+            game_settlement: std::collections::BTreeMap::new(),
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
         }
@@ -618,6 +626,20 @@ impl RuntimeConfig {
                 limits.validate()?;
                 new_config.transfer_limits = limits.clone();
             }
+            ConfigUpdate::SetGamePolicy { asset_id, policy } => {
+                if asset_id.trim().is_empty() {
+                    return Err("game policy: empty asset_id".into());
+                }
+                match policy {
+                    Some(p) => {
+                        p.validate()?;
+                        new_config.game_settlement.insert(asset_id.clone(), p.clone());
+                    }
+                    None => {
+                        new_config.game_settlement.remove(asset_id);
+                    }
+                }
+            }
             ConfigUpdate::BatchUpdate(updates) => {
                 for u in updates {
                     new_config = new_config.apply_update_inner(u, block_id, timestamp)?;
@@ -794,6 +816,16 @@ pub enum ConfigUpdate {
     /// retirer une limite, ajouter une exemption = desserrage (15 jours).
     SetTransferLimits { limits: crate::TransferLimits },
 
+    /// Poser, remplacer (`Some`) ou retirer (`None`) la **politique de jeu**
+    /// d'un actif custom (0.36.0 B1, cf. [`crate::GamePolicy`]). Palier
+    /// `Policy`. Retirer, ôter une clé ou baisser une borne = resserrage
+    /// (instantané) ; créer, ajouter une clé ou monter une borne = desserrage
+    /// (15 jours).
+    SetGamePolicy {
+        asset_id: String,
+        policy: Option<crate::GamePolicy>,
+    },
+
     /// Appliquer plusieurs updates en une transaction
     BatchUpdate(Vec<ConfigUpdate>),
 }
@@ -871,6 +903,10 @@ impl ConfigUpdate {
             Self::SetTransferLimits { limits } => {
                 format!("SetTransferLimits({})", limits.summary())
             }
+            Self::SetGamePolicy { asset_id, policy } => match policy {
+                Some(p) => format!("SetGamePolicy({asset_id}: {})", p.summary()),
+                None => format!("SetGamePolicy({asset_id}: removed)"),
+            },
             Self::BatchUpdate(updates) => {
                 format!("BatchUpdate({} items)", updates.len())
             }

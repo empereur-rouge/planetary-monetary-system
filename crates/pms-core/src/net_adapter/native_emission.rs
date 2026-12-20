@@ -92,6 +92,15 @@ where
     /// CE ledger est-il le ledger main ? Fixé à la construction
     /// (`set_ledger_id`, appelé par `LedgerInstance::bootstrap`). Un adapter
     /// sans identifiant est un moteur à un seul ledger : le main.
+    /// Id du ledger de cet adapter (`main` tant qu'il n'a pas été fixé par
+    /// `set_ledger_id`, comme [`Self::is_main_ledger`]).
+    pub(super) fn ledger_label(&self) -> &str {
+        self.ledger_id
+            .get()
+            .map(String::as_str)
+            .unwrap_or(pms_config::MAIN_LEDGER_ID)
+    }
+
     pub(super) fn is_main_ledger(&self) -> bool {
         self.ledger_id
             .get()

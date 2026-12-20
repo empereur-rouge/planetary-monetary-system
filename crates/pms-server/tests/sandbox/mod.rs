@@ -15,7 +15,7 @@
 //!   ├─ Server::new(adapter, ledger_mgr)
 //!   ├─ AppState (full production-like)
 //!   ├─ spawn_fee_distributor_task()   // 2s interval
-//!   ├─ FeePoolRefundSink + spawn_contract_listener()
+//!   ├─ activity cache invalidation loop (EventBus)
 //!   └─ axum::serve on random port
 //! ```
 //!
@@ -27,7 +27,7 @@
 use anyhow::{Context, Result};
 use pms_config::{ServerConfig, TreasuryWallets, load_config};
 use pms_server::api::{
-    AppState, FeePoolRefundSink, build_api_router, spawn_chain_day_task,
+    AppState, build_api_router, spawn_chain_day_task,
     spawn_fee_distributor_task, spawn_ledger_profile_sync_task, spawn_sponsor_settlement_task,
 };
 use pms_server::stats::Stats;
@@ -409,7 +409,7 @@ pub fn upsert_fees_key(config: String, key: &str, value_toml: &str) -> String {
 /// - LedgerManager with "main" ledger
 /// - Full AppState with fee pool registry, contract event bus
 /// - Fee distribution task (2s interval for fast testing)
-/// - Contract listener wired via FeePoolRefundSink
+/// - Activity cache invalidation wired on the main EventBus
 /// - Axum server on a random port (HTTP, no TLS)
 pub async fn boot_sandbox() -> Result<Sandbox> {
     boot_sandbox_with(SandboxOptions::default()).await
@@ -729,7 +729,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
         treasury_wallets: TreasuryWallets::empty(),
         node_registry: pms_server::node_registry::create_registry(),
         fee_pool: main_fee_pool,
-        fee_pool_registry: fee_pool_registry.clone(),
+        fee_pool_registry,
         api_key_store: pms_server::api_keys::create_api_key_store(None)
             .expect("empty api key store must work"),
         ledger_mgr: Some(mgr),
@@ -741,7 +741,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
         activity_cache: Arc::new(pms_server::api_fn::activity::ActivityCache::new(1_000, 30)),
         tps_tracker: Arc::new(pms_economics::dynamic_fee::TpsTracker::new(60)),
         contract_event_bus: main_event_bus.clone(),
-        contract_store: main_store_for_contracts.clone(),
+        contract_store: main_store_for_contracts,
         compliance_lock: Arc::new(tokio::sync::Mutex::new(())),
         coord_shard_wallets: std::sync::Arc::new(coord_shard_wallets),
         coord_shard_round_robin: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -762,7 +762,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
     spawn_ledger_profile_sync_task(state.clone());
     spawn_chain_day_task(state.clone());
 
-    // ── 12. Wire contract listener via FeePoolRefundSink ─────────────
+    // ── 12. Activity cache invalidation on the main EventBus ─────────
     if let Some(bus) = main_event_bus {
         // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
         // Sans elle, la 2e requête d'activité sur une adresse renvoie la réponse
@@ -773,11 +773,6 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
             state.activity_cache.clone(),
             bus.subscribe(),
         ));
-        let sink = Arc::new(FeePoolRefundSink {
-            registry: fee_pool_registry.clone(),
-        });
-        pms_contracts::spawn_contract_listener(bus, main_store_for_contracts, sink);
-        println!("   ContractListener spawned on EventBus");
     }
 
     // ── 13. Build router + bind to random port ───────────────────────
@@ -944,6 +939,49 @@ impl Sandbox {
             .as_str()
             .unwrap_or("unknown")
             .to_string())
+    }
+
+    /// Create the custom token `asset_id` (8 decimals, no `max_supply`) on
+    /// `ledger_id` if it does not exist yet, then mint `amount` of it to `to`
+    /// (`/l/{id}/admin/tokens/create` then `/admin/tokens/mint`).
+    pub async fn create_and_mint_token(
+        &self,
+        ledger_id: &str,
+        asset_id: &str,
+        symbol: &str,
+        to: &str,
+        amount: &str,
+    ) -> Result<()> {
+        let (status, resp) = self
+            .admin_post_ledger(
+                ledger_id,
+                "/admin/tokens/create",
+                json!({ "asset_id": asset_id, "symbol": symbol, "name": symbol, "decimals": 8 }),
+            )
+            .await;
+        println!("   Create {asset_id} on '{ledger_id}': {status} — {resp:?}");
+        anyhow::ensure!(
+            status.is_success() || status == reqwest::StatusCode::CONFLICT,
+            "{asset_id} create failed: {status} — {resp}"
+        );
+        let (status, resp) = self
+            .admin_post_ledger(
+                ledger_id,
+                "/admin/tokens/mint",
+                json!({ "asset_id": asset_id, "to": to, "amount": amount }),
+            )
+            .await;
+        println!("   Mint {amount} {symbol} → {to}: {status} — {resp:?}");
+        anyhow::ensure!(status.is_success(), "{asset_id} mint failed: {status} — {resp}");
+        Ok(())
+    }
+
+    /// [`Self::create_and_mint_token`] for the game token `edenite` (EDN).
+    /// Since 0.36.0 a cube burn credits nothing; tests that need EDN in a
+    /// wallet fund it this way.
+    pub async fn mint_edenite(&self, ledger_id: &str, to: &str, amount: &str) -> Result<()> {
+        self.create_and_mint_token(ledger_id, "edenite", "EDN", to, amount)
+            .await
     }
 
     /// Mint an NFT on a ledger via POST /l/{id}/admin/nft/mint.
@@ -1117,6 +1155,27 @@ impl Sandbox {
             .unwrap_or_default())
     }
 
+    /// Fil d'activité d'une adresse sur le ledger `ledger_id` (`"main"` ou un
+    /// ledger custom), lu avec le token opérateur — comme `get_utxos` : sous
+    /// `closed_loop`, ces helpers contrôlent ce qui est indexé, pas l'accès.
+    pub async fn activity_items_on(&self, ledger_id: &str, address: &str) -> Result<Vec<Value>> {
+        let url = match ledger_id {
+            "main" => format!("{}/v1/wallet/{}/activity", self.base_url, address),
+            lid => format!("{}/l/{}/v1/wallet/{}/activity", self.base_url, lid, address),
+        };
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.admin_token)
+            .send()
+            .await
+            .context("GET activity failed")?;
+        let status = resp.status();
+        let json: Value = resp.json().await.unwrap_or(json!({}));
+        anyhow::ensure!(status.is_success(), "activity query failed: {status} — {json}");
+        Ok(json["items"].as_array().cloned().unwrap_or_default())
+    }
+
     /// Current DAG tips (parents for a hand-forged block).
     pub async fn tips(&self) -> Result<Vec<String>> {
         self.tips_on(None).await
@@ -1184,6 +1243,46 @@ pub async fn submit_raw_plain(
 
 /// [`submit_raw_plain`] sur le ledger `ledger` (`None` = main), au-dessus de
 /// ses tips. L'endpoint attend le `network_id` du nœud.
+/// Proposition de gouvernance (palier `Policy`) **antidatée de 16 jours** sur
+/// `ledger` : son préavis de 15 jours est écoulé (raccourci de test du
+/// timelock ; le bloc est signé par le Coordinator).
+pub async fn propose_due_on(
+    sb: &Sandbox,
+    ledger: &str,
+    id: &str,
+    update: pms_config::ConfigUpdate,
+) -> Result<()> {
+    let announced = pms_utils::ts_ms() - 16 * pms_config::DAY_MS;
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        pms_types::PlainPayload::GovernanceProposal {
+            proposal_id: id.into(),
+            update,
+            tier: pms_config::GovernanceTier::Policy,
+            reason: "sandbox".into(),
+            announced_at_ms: announced,
+            enact_after_ms: announced + 15 * pms_config::DAY_MS,
+        },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} proposal: {st} {r}");
+    Ok(())
+}
+
+/// [`propose_due_on`] puis son application immédiate (desserrage gouverné en test).
+pub async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: pms_config::ConfigUpdate) -> Result<()> {
+    propose_due_on(sb, ledger, id, update).await?;
+    let (st, r) = submit_raw_plain_on(
+        sb,
+        Some(ledger),
+        pms_types::PlainPayload::GovernanceEnact { proposal_id: id.into(), reason: "sandbox".into() },
+    )
+    .await?;
+    anyhow::ensure!(st.is_success(), "{id} enact: {st} {r}");
+    Ok(())
+}
+
 pub async fn submit_raw_plain_on(
     sandbox: &Sandbox,
     ledger: Option<&str>,

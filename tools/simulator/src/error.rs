@@ -43,6 +43,17 @@ impl SimError {
     ///
     /// **Erreur transitoire** (`false`) : réseau, timeout, 5xx — l'état
     /// distant est peut-être inchangé, un retry rapide est légitime.
+    /// Code d'erreur stable d'une réponse au wire format `{"code": N, …}`
+    /// (moteur ou service de jeu), s'il y en a un.
+    pub fn api_code(&self) -> Option<u64> {
+        match self {
+            SimError::ServerError { message, .. } => serde_json::from_str::<serde_json::Value>(message)
+                .ok()
+                .and_then(|v| v.get("code").and_then(|c| c.as_u64())),
+            _ => None,
+        }
+    }
+
     pub fn is_state_error(&self) -> bool {
         match self {
             SimError::InsufficientBalance { .. } => true,
@@ -59,10 +70,8 @@ impl SimError {
                 // (migration ApiError planifiée) : la tranche 3xxx =
                 // état/business. Prioritaire sur les substrings car les
                 // messages publics migrés seront volontairement vagues.
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(message) {
-                    if let Some(code) = v.get("code").and_then(|c| c.as_u64()) {
-                        return (3000..=3999).contains(&code);
-                    }
+                if let Some(code) = self.api_code() {
+                    return (3000..=3999).contains(&code);
                 }
                 // Format legacy : wording du serveur dans le body brut.
                 let m = message.to_lowercase();

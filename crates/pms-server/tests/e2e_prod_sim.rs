@@ -707,12 +707,6 @@ async fn e2e_production_simulation() -> Result<()> {
         fee_pool_status["total_fees"].as_str().unwrap_or("0")
     );
     println!(
-        "  💰 Total burn refunds: {} PMS",
-        fee_pool_status["total_burn_refunds"]
-            .as_str()
-            .unwrap_or("0")
-    );
-    println!(
         "  📦 Transactions processed: {}",
         fee_pool_status["tx_count"]
     );

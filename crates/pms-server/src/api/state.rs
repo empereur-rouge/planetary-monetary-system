@@ -1,4 +1,4 @@
-// pms-server/src/api/state — AppState, FeePoolRefundSink, DAG size metric helpers.
+// pms-server/src/api/state — AppState, DAG size metric helpers.
 
 use crate::api_keys::SharedApiKeyStore;
 use crate::stats::Stats;
@@ -7,47 +7,6 @@ use pms_storage::ContractStorage;
 use pms_storage::rocks_store::store::RocksStore;
 use pms_wallet::Wallet;
 use std::sync::{Arc, atomic::AtomicBool};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// RefundSink implementation for pms-contracts listener
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Adapts `FeePoolRegistry` to the `RefundSink` trait required by `pms-contracts`.
-///
-/// Each call routes the refund to the correct per-ledger FeePool.
-pub struct FeePoolRefundSink {
-    pub registry: Arc<crate::fee_pool::FeePoolRegistry>,
-}
-
-impl pms_contracts::RefundSink for FeePoolRefundSink {
-    fn add_burn_refund(
-        &self,
-        ledger_id: &str,
-        address: &str,
-        amount: rust_decimal::Decimal,
-        asset_id: Option<String>,
-    ) {
-        let pool = self.registry.get_or_create(ledger_id);
-        // Use try_write to avoid blocking the EventBus listener task.
-        // If the lock is held (fee distribution in progress), use blocking write.
-        match pool.try_write() {
-            Ok(mut guard) => {
-                guard.add_burn_refund(address, amount, asset_id);
-            }
-            Err(_) => {
-                // Fallback: spawn a blocking write to avoid deadlock.
-                // This is rare — only when fee distribution holds the write lock.
-                let pool = pool.clone();
-                let address = address.to_string();
-                tokio::spawn(async move {
-                    pool.write()
-                        .await
-                        .add_burn_refund(&address, amount, asset_id);
-                });
-            }
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -74,7 +33,7 @@ pub struct AppState {
     /// (set by `dynamic_ledger_handler` via `fee_pool_registry`).
     pub fee_pool: crate::fee_pool::SharedFeePool,
     /// Per-ledger fee pool registry. Each ledger gets an isolated pool so
-    /// that burn refunds (e.g. EDN on eden) are distributed on the correct ledger.
+    /// that its fees are distributed on that ledger.
     pub fee_pool_registry: Arc<crate::fee_pool::FeePoolRegistry>,
     /// Multi-ledger manager (Phase 2).
     /// Quand présent, les routes /l/{ledger_id}/* sont actives.
@@ -91,10 +50,9 @@ pub struct AppState {
     pub activity_cache: Arc<crate::api_fn::activity::ActivityCache>,
     /// TPS tracker for dynamic fee calculation (congestion-based multiplier).
     pub tps_tracker: Arc<pms_economics::dynamic_fee::TpsTracker>,
-    /// Main EventBus for contract evaluation.
-    /// Burns on ANY ledger emit `NftBurnProcessed` to this bus,
-    /// where the `ContractListener` is subscribed.
-    /// `None` in test contexts where contracts are not needed.
+    /// Main EventBus, shared by every ledger. The token-burn handler emits
+    /// `TokenBurnProcessed` on it (observability).
+    /// `None` in test contexts that do not need it.
     pub contract_event_bus: Option<pms_event::EventBus>,
     /// Contract storage — always points to the **main** RocksDB store.
     /// Contracts are registered globally (via `POST /admin/contracts`) and stored

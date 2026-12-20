@@ -1,28 +1,28 @@
 ---
 tags: [feature]
 created: 2026-01-10
-updated: 2026-07-09
-version: v0.30.0
+updated: 2026-12-19
+version: v0.36.0
 ---
 
 # Fee Distribution (Distribution Automatique des Frais)
 
 ## Résumé
 
-Le système de Fee Distribution gère la collecte, l'accumulation et la distribution périodique des frais de transaction dans le réseau PMS. Les frais sont collectés à chaque transaction dans un pool en mémoire (`FeePool`), puis distribués automatiquement à intervalles réguliers via un bloc `Mint` signé par le Coordinator. La distribution répartit les frais entre le Coordinator (65% par défaut), le Treasury (35% par défaut) et les nœuds participants, avec possibilité de N-way split configurable. Le système intègre également un mécanisme de [[economics|fee burn]] (destruction permanente d'une fraction des frais), des burn refunds (remboursements de [[smart-contracts|contrats smart]]), et une inflation programmée quotidienne.
+Le système de Fee Distribution gère la collecte, l'accumulation et la distribution périodique des frais de transaction dans le réseau PMS. Les frais sont collectés à chaque transaction dans un pool en mémoire (`FeePool`), puis distribués automatiquement à intervalles réguliers via un bloc `Mint` signé par le Coordinator. La distribution répartit les frais entre le Coordinator (65% par défaut), le Treasury (35% par défaut) et les nœuds participants, avec possibilité de N-way split configurable. Le système intègre également un mécanisme de [[economics|fee burn]] (destruction permanente d'une fraction des frais) et une inflation programmée quotidienne. Le pool ne contient que des **frais en PMS natif** : les anciens « burn refunds » de [[smart-contracts|contrats smart]] ont été retirés en 0.36.0 (les gains de jeu passent par [[game-settlement]]).
 
 Ce mécanisme est essentiel au modèle économique du réseau : il rémunère les opérateurs de nœuds, alimente la trésorerie du projet, et contrôle la masse monétaire via le burn déflationniste.
 
 ### Transfer Fees (v0.5.5)
 
-En plus des frais de gas PMS et des burn refunds, le système supporte désormais les **frais de transfert smart contract** : un pourcentage ou montant fixe prélevé au sender lors de chaque transfert, routé vers un bénéficiaire fixe (ex: le créateur du ledger). Ces frais sont des `TxOutput` additionnels dans la transaction elle-même — ils ne passent PAS par le FeePool ni la fee distribution. Voir [[smart-contracts#Transfer Fees → TX Preparation (v0.5.5)]] pour les détails.
+En plus des frais de gas PMS, le système supporte désormais les **frais de transfert smart contract** : un pourcentage ou montant fixe prélevé au sender lors de chaque transfert, routé vers un bénéficiaire fixe (ex: le créateur du ledger). Ces frais sont des `TxOutput` additionnels dans la transaction elle-même — ils ne passent PAS par le FeePool ni la fee distribution. Voir [[smart-contracts#Transfer Fees → TX Preparation (v0.5.5)]] pour les détails.
 
 ## Dates
 
 | | Date |
 |---|---|
 | Créée | 2026-01-10 (commit `1f3d2ba`) |
-| Dernière mise à jour | 2026-03-15 |
+| Dernière mise à jour | 2026-12-19 |
 | Version d'introduction | v0.1.0 |
 
 ### Historique des changements majeurs
@@ -35,12 +35,13 @@ En plus des frais de gas PMS et des burn refunds, le système supporte désormai
 | 2026-03-11 | `89e1a2f` | `fix(storage): protect last RocksDB tip from deletion -- unblock fee distribution` -- Protection duale RAM+RocksDB, diagnostics améliorés |
 | 2026-03-13 | `1bb09bd` | `fix(perf): resolve TPS degradation + add smart contract system (v0.2.1)` -- Intégration fee burn et contrats smart |
 | 2026-03-14 | branche `feature/economics` | Intégration fee burn (`burn_rate_bps`), gas pool, subscriptions, dynamic fees |
-| 2026-03-15 | v0.5.1 | Fix: `contract_store` field in `AppState` — burn refunds now work on custom ledgers (contracts looked up from main store) |
+| 2026-03-15 | v0.5.1 | Fix: `contract_store` field in `AppState` — burn refunds now work on custom ledgers (contracts looked up from main store). Historique : les burn refunds ont été retirés en 0.36.0. |
 | 2026-03-18 | v0.5.12 | Fix: PMS fee bootstrap deadlock on custom ledgers — protocol fee waived when PMS unavailable for custom asset transfers |
 | 2026-03-18 | v0.5.15 | Fix: Supply double-counting — removed redundant `add_utxo` calls after `persist_block` for Mint and Reward blocks. `persist_block` already handles UtxoDelta → `apply_diff()` for plain payloads. |
 | 2026-03-19 | v0.5.16 | Test: DAG Sandbox (`dag_sandbox.rs`) — integration test verifying coordinator receives fees from eden transactions via immediate Reward blocks. |
 | 2026-03-19 | v0.5.18 | Fix: Supply endpoint wallet balances (`admin_balance`, `node_balance`, `treasury_balance`) now use `balance_by_address_and_asset()` — correctly displays EDN (or other custom token) balances instead of always PMS native. |
 | 2026-07-09 | v0.30.0 | Fix: **résolution autoritaire des adresses de paiement**. `perform_fee_distribution()` résout le Coordinator (`node_pk == node_wallet.pk`) vers son propre wallet ET l'owner d'un ledger custom vers l'adresse dérivée de la def du ledger (`owner_pubkey`+`owner_x25519`), AVANT le lookup `node_registry`. Corrige (a) la part producteur qui retombait sur le fallback treasury (→ 100% treasury sur `main` et ledgers sans owner au lieu du split 35/65), et (b) un vecteur de hijack : `POST /v1/register` (non authentifié) de la clé du Coordinator OU d'un owner ne peut plus rediriger sa part, ni la diverger via l'expiration TTL 24 h. `API_VERSION` 35→36. |
+| 2026-12-19 | v0.36.0 (B1c) | Retrait des **burn refunds** : `FeePool.burn_refunds`, `add_burn_refund()`, `get_burn_refunds()`, `total_burn_refunds()` supprimés ; l'étape « 2a. BURN REFUNDS » de `perform_fee_distribution()` (un output par (wallet, asset)) supprimée ; `GET /v1/fee_pool` ne renvoie plus `total_burn_refunds` ni `burn_refund_count`. Le pool ne porte plus que des frais PMS natifs. Gains de jeu : [[game-settlement]]. |
 
 ## Mécanisme
 
@@ -55,7 +56,8 @@ Les sources de fees incluent :
 - **Frais de transaction standard** (`TxUtxo`) -- accumulés dans `blocks.rs`
 - **Frais de mint de token** -- accumulés dans `token.rs`
 - **Frais de mint de [[nft-system|NFT]]** -- accumulés dans `nft.rs`
-- **Burn refunds** ([[smart-contracts|contrats smart]]) -- via `pool.add_burn_refund(address, amount)` dans `nft.rs`
+
+Le pool ne reçoit **que** des frais en PMS natif. Aucun contrat ne l'alimente (les burn refunds ont été retirés en 0.36.0).
 
 ### 2. Distribution périodique
 
@@ -63,12 +65,12 @@ Un timer asynchrone (`spawn_fee_distributor_task`) exécute `perform_fee_distrib
 
 1. **Vérification d'autorisation** : Seul le Coordinator (ou mode dev) peut distribuer.
 2. **Résolution du parent** : Récupère le tip le plus récent du DAG via `top_tips(1)`. Si le DAG est vide (over-pruned), la distribution est bloquée avec un warning.
-3. **Lecture du pool** : Récupère `total_fees`, `shares` (parts par nœud), et `burn_refunds`.
+3. **Lecture du pool** (swap atomique) : Récupère `total_fees` et `shares` (parts par nœud).
 4. **Fee burn** : Calcule et soustrait la fraction à brûler (`burn_rate_bps`) via `calculate_fee_burn()`. Le montant brûlé est persisté dans RocksDB (`increment_total_burned()`).
 5. **Construction des outputs** :
-   - **Burn refunds** : Outputs directs vers les wallets utilisateurs (remboursements de contrats)
-   - **Treasury tax** : Pourcentage (`treasury_fee_percent`) prélevé vers un wallet treasury
-   - **Node rewards** : Montant restant distribué proportionnellement aux nœuds selon leurs contributions (nombre de blocs)
+   - **2a. Treasury tax** : Pourcentage (`treasury_fee_percent`) prélevé vers un wallet treasury
+   - **2b. Node fees** : Montant restant distribué proportionnellement aux nœuds selon leurs contributions (nombre de blocs)
+   - Métrique `pms_fees_distributed_total{recipient_type}` : labels `treasury` et `node` (le label `burn_refund` ne croît plus depuis 0.36.0)
 6. **Création du bloc Mint** : Un bloc `PlainPayload::Mint` est créé avec tous les outputs, miné (PoW si requis), signé par le Coordinator.
 7. **Persistance et broadcast** : Le bloc est persisté dans le DAG, les UTXOs sont créés, et le bloc est broadcast aux pairs.
 8. **Reset du pool** : Le `FeePool` est remis à zéro.
@@ -173,7 +175,7 @@ Les paramètres suivants peuvent être modifiés à chaud via des blocs `ConfigU
 | `pms-server` | `src/fee_distribution/compute.rs` | `compute_fee_outputs()`, `compute_block_reward_outputs()` |
 | `pms-server` | `src/fee_distribution/distribute.rs` | `perform_fee_distribution()` |
 | `pms-server` | `src/fee_distribution/inflation.rs` | `perform_daily_inflation_mint()` |
-| `pms-server` | `src/fee_pool.rs` | Structure `FeePool` : accumulation des fees, calcul des parts, burn refunds |
+| `pms-server` | `src/fee_pool.rs` | Structure `FeePool` : accumulation des fees PMS natifs (`total_fees`, `node_contributions`, `tx_count`), calcul des parts, `FeePoolRegistry` per-ledger |
 | `pms-server` | `src/api_fn/milestone.rs` | Endpoints : `POST /admin/distribute_fees`, `GET /v1/fee_pool` |
 | `pms-server` | `src/api_fn/tx_helpers/mod.rs` | `EffectiveFees`, `resolve_effective_fees()`, re-exports |
 | `pms-server` | `src/api_fn/tx_helpers/fee_policy.rs` | `load_burn_rate_bps()`, fee policy resolution |
@@ -183,7 +185,7 @@ Les paramètres suivants peuvent être modifiés à chaud via des blocs `ConfigU
 | `pms-server` | `src/api_fn/supply.rs` | `GET /v1/supply` : expose `total_burned` |
 | `pms-server` | `src/api_fn/blocks.rs` | Accumulation des fees dans le pool lors de la validation des blocs |
 | `pms-server` | `src/api_fn/token.rs` | Accumulation des fees de mint/création de token |
-| `pms-server` | `src/api_fn/nft.rs` | Accumulation des fees de mint NFT et burn refunds (contrats) |
+| `pms-server` | `src/api_fn/nft.rs` | Accumulation des fees de mint NFT |
 | `pms-server` | `src/api/tasks.rs` | `spawn_fee_distributor_task()`, `spawn_inflation_mint_task()` |
 | `pms-server` | `src/api/state.rs` | `AppState.fee_pool` |
 | `pms-config` | `src/config.rs` | `FeesSettings`, `FeeDistributionConfig`, `FeeBeneficiary`, `LedgerFeesOverride` |
@@ -208,8 +210,8 @@ Les paramètres suivants peuvent être modifiés à chaud via des blocs `ConfigU
 | `accumulate_tx_fee()` | `pms-server/src/api_fn/tx_helpers/fee_accumulation.rs` | Accumule une fee dans le FeePool pour distribution consolidée (v0.5.19). Remplace `create_reward_block()`. |
 | `create_reward_block()` | `pms-server/src/api_fn/tx_helpers/fee_accumulation.rs` | **DEPRECATED** — Créait un bloc `Reward` immédiat per-TX. Cause prolifération d'UTXOs. Remplacé par `accumulate_tx_fee()`. |
 | `FeePool::add_fee()` | `pms-server/src/fee_pool.rs` | Ajoute une fee au pool avec suivi de contribution du nœud. |
-| `FeePool::merge_from()` | `pms-server/src/fee_pool.rs` | Fusionne un snapshot de pool (récupération d'erreur après swap atomique, v0.5.19). |
-| `FeePool::add_burn_refund()` | `pms-server/src/fee_pool.rs` | Ajoute un remboursement de burn pour un wallet utilisateur. |
+| `FeePool::merge_from()` | `pms-server/src/fee_pool.rs` | Fusionne un snapshot de pool (récupération d'erreur après swap atomique, v0.5.19) : fees, contributions, tx_count. |
+| `FeePool::has_fees()` | `pms-server/src/fee_pool.rs` | `true` si `total_fees > 0` (v0.36.0 : plus de refunds à considérer). |
 | `FeePool::calculate_shares()` | `pms-server/src/fee_pool.rs` | Calcule les parts proportionnelles de chaque nœud (bloc count / total blocks). |
 | `FeePool::reset()` | `pms-server/src/fee_pool.rs` | Remet le pool à zéro après distribution. |
 | `calculate_fee_burn()` | `pms-economics/src/fee_burn.rs` | Calcule le montant à brûler vs distribuer selon `burn_rate_bps`. |
@@ -223,7 +225,7 @@ Les paramètres suivants peuvent être modifiés à chaud via des blocs `ConfigU
 
 | Méthode | Path | Description |
 |---------|------|-------------|
-| `GET` | `/v1/fee_pool` | Statut du pool de fees : `total_fees`, `total_burn_refunds`, `burn_refund_count`, `tx_count`, `num_contributors`. Public. |
+| `GET` | `/v1/fee_pool` | Statut du pool de fees : `total_fees`, `tx_count`, `num_contributors` (`total_burn_refunds` et `burn_refund_count` retirés en 0.36.0). Public. |
 | `POST` | `/admin/distribute_fees` | Déclenche une distribution manuelle. Coordinator-only (403 sinon). Body optionnel : `{ "parent_id": "..." }`. |
 | `GET` | `/v1/supply` | Supply circulant avec champ `total_burned` (cumul des fees brûlées). |
 
@@ -243,8 +245,6 @@ Les paramètres suivants peuvent être modifiés à chaud via des blocs `ConfigU
 ```json
 {
   "total_fees": "125.35000000",
-  "total_burn_refunds": "2.50000000",
-  "burn_refund_count": 1,
   "tx_count": 47,
   "num_contributors": 2
 }
@@ -270,11 +270,11 @@ En production, les outputs de récompense peuvent être chiffrés individuelleme
 
 Les paramètres de distribution peuvent être modifiés sans redémarrage via des blocs `ConfigUpdate` signés par le Coordinator. La chaîne de priorité pour le chargement des paramètres est : `RuntimeConfig` (RocksDB) > `EffectiveFees` (per-ledger override) > `FeesSettings` (config TOML globale).
 
-### Avec les [[smart-contracts|contrats smart]] (burn refunds)
+### Avec les [[smart-contracts|contrats smart]]
 
-Lorsqu'un contrat smart déclenche un burn refund (ex: `OnNftBurn`), le montant est ajouté au pool via `pool.add_burn_refund()`. Ces refunds sont distribués directement aux wallets utilisateurs lors de la prochaine distribution périodique, séparément des fees de nœuds.
+Aucun contrat n'alimente le `FeePool` depuis 0.36.0. Les `TransferFee` sont des outputs de la transaction elle-même (hors pool), les `MintNative` passent par le budget d'émission ([[budget-emission]]), et les gains de jeu (EDN) passent par [[game-settlement]].
 
-**Note (v0.5.1)** : Avant cette version, les burn refunds ne fonctionnaient pas sur les custom ledgers. `evaluate_contracts_after_burn()` cherchait les contrats dans `state.store` (le RocksDB du ledger courant), mais les contrats sont stockés uniquement dans le store du main ledger. Les burns sur un custom ledger (ex: eden) ne trouvaient aucun contrat et ne produisaient donc aucun refund dans le FeePool. Le fix ajoute un champ `AppState.contract_store` qui pointe toujours vers le main store, utilisé par `evaluate_contracts_after_burn()` pour les lookups de contrats. Voir [[smart-contracts]] pour les details.
+> **Historique (retiré en 0.36.0)** : un contrat `OnNftBurn` + `AccumulateRefund` créditait un remboursement au burner via `pool.add_burn_refund()` ; `perform_fee_distribution()` ajoutait un output par (wallet, asset) au bloc de distribution. Le fix v0.5.1 (`AppState.contract_store` pointant toujours vers le main store) concernait ce chemin pour les custom ledgers ; il reste en vigueur pour les autres contrats.
 
 ### Avec le Node Registry (rewards multi-nœuds)
 

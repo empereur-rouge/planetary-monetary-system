@@ -29,11 +29,11 @@ pub struct AgentContext {
     /// Pre-v0.7.5 there was only ever one — `game_engine` below is a
     /// convenience alias that resolves to the agent's `game_index`-th
     /// entry. Empty if no game is configured.
-    pub game_engines: Vec<Arc<RwLock<GameEngine>>>,
+    pub game_engines: Vec<Arc<GameEngine>>,
     /// Convenience alias resolving to `game_engines.first()`. Kept so
     /// agents that don't care about multi-ledger (observers,
     /// coordinator) still work without specifying an index.
-    pub game_engine: Option<Arc<RwLock<GameEngine>>>,
+    pub game_engine: Option<Arc<GameEngine>>,
     /// Coordinator wallet for PMS distribution (agents request refuel from coordinator)
     pub coordinator_wallet: Option<WalletInfo>,
 }
@@ -46,7 +46,7 @@ impl AgentContext {
     pub fn game_engine_for(
         &self,
         index: usize,
-    ) -> Option<&Arc<RwLock<GameEngine>>> {
+    ) -> Option<&Arc<GameEngine>> {
         self.game_engines
             .get(index)
             .or_else(|| self.game_engines.first())

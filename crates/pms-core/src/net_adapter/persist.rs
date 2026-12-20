@@ -128,7 +128,7 @@ where
     /// with divergent store health would resolve different royalties and
     /// accept/reject the same block differently). On `Err` the settlement is
     /// rejected so every node reaches the same verdict.
-    fn resolve_asset_metadata_strict(
+    pub(super) fn resolve_asset_metadata_strict(
         &self,
         asset_id: &str,
     ) -> Result<Option<pms_types::TokenMetadata>, String> {
@@ -1088,12 +1088,14 @@ where
         // pour les assets custom la signature `mint_authority` est un gate PLUS fort
         // que le gate coordinateur pour le cas délégué.
         //
-        // `custodial_mint_cap_guard` (lock per-asset) est acquis ici et TENU
-        // jusqu'après `apply_diff` (section 5) : deux mints concurrents du MÊME asset
-        // ne peuvent pas lire la même `circulating_supply` obsolète et dépasser le cap.
-        let mut custodial_mint_cap_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        // `asset_supply_guard` (lock d'émission per-asset, `asset_supply`) est
+        // acquis par un `CustodialMint` (ici) ou un `GameSettle` (rendu par son
+        // commit) et TENU jusqu'après `apply_diff` (section 5) : deux créations
+        // concurrentes du MÊME asset ne peuvent pas lire la même
+        // `circulating_supply` obsolète et dépasser le cap.
+        let mut asset_supply_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
         // Lock par asset du pool de sponsorisation (2.9), même forme que
-        // `custodial_mint_cap_guard` : il sérialise la fenêtre lecture-du-solde →
+        // `asset_supply_guard` : il sérialise la fenêtre lecture-du-solde →
         // apply, faute de quoi deux blocs concurrents du même asset liraient le
         // même solde et le dépenseraient deux fois (le bug exact de l'ancien
         // `consume_gas`). `None` pour tout autre payload → `drop` no-op.
@@ -1105,6 +1107,10 @@ where
         // son `WriteBatch` : instantané d'activation (arms de config), compteurs
         // et premiers crédits (commit-point), jour du DAG (`ChainDay`).
         let mut transfer_limit_writes = pms_storage::TransferLimitWrites::default();
+        // Lot de gains de jeu admis (0.36.0 B1) : son verrou d'actif est tenu
+        // jusqu'après `apply_diff` ; ses mutations vont dans le `WriteBatch`.
+        let mut game_plan: Option<super::game_settlement::GameSettlePlan> = None;
+        let mut game_settlement_writes: Option<pms_storage::GameSettlementWrites> = None;
         // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
@@ -1264,54 +1270,57 @@ where
             //     l'Arc<Mutex> (RefMut DashMap droppée avant l'await → pas de deadlock
             //     de shard), puis on lock_owned. Seuls la lecture supply + la validation
             //     du cap sont sous le lock (le calcul `minted` ci-dessus, pur, ne l'est pas).
-            //     NOTE (audit F3) : ce lock sérialise CustodialMint-vs-CustodialMint du
-            //     MÊME asset. Il n'est PAS partagé avec le `Mint` classique ni
-            //     `BridgeMint`, mais ce n'est pas exploitable : un asset custodial a un
-            //     `mint_authority` ≠ coordinateur, donc un `Mint` classique de cet asset
-            //     est rejeté par `validate_custom_asset_mints` (signer bloc == coordinateur
-            //     ≠ mint_authority), et `BridgeMint` ne crée que des assets bridgés (pas
-            //     d'émission neuve d'un asset custodial). Aucun autre chemin ne peut donc
-            //     émettre concurremment le même asset custodial. (Le `Mint` classique
-            //     porte le MÊME TOCTOU de cap pré-existant pour les assets coordinateur-
-            //     mintés cappés ; le généraliser exigerait un lock multi-asset ordonné
-            //     — évité ici, blast-radius consensus — à traiter séparément.)
-            let lock_arc = self
-                .custodial_mint_locks
-                .entry(asset_id.clone())
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone();
-            custodial_mint_cap_guard = Some(lock_arc.lock_owned().await);
+            //     NOTE (audit F3) : ce lock (`lock_asset_supply`) est partagé avec
+            //     `GameSettle` (0.36.0 B1) — les deux voies qui créent un asset
+            //     custom hors `Mint` classique. Il n'est PAS partagé avec le `Mint`
+            //     classique ni `BridgeMint`, mais ce n'est pas exploitable pour un
+            //     asset custodial : son `mint_authority` ≠ coordinateur, donc un
+            //     `Mint` classique de cet asset est rejeté par
+            //     `validate_custom_asset_mints`, et `BridgeMint` ne crée que des
+            //     assets bridgés. (Le `Mint` classique porte le MÊME TOCTOU de cap
+            //     pré-existant pour les assets coordinateur-mintés cappés — dont un
+            //     actif de jeu ; le généraliser exigerait un lock multi-asset
+            //     ordonné — évité ici, blast-radius consensus — à traiter
+            //     séparément.)
+            asset_supply_guard = Some(self.lock_asset_supply(asset_id).await);
 
             let now_ms_cm = now_ms_for_signers.max(0) as u64;
-            let mut metadata = std::collections::HashMap::new();
-            let mut circulating = std::collections::HashMap::new();
-            let mut locked_collateral = std::collections::HashMap::new();
-            if meta.max_supply.is_some() || meta.collateral_address.is_some() {
-                let (supply, _n) = self.utxos.circulating_supply_by_asset(Some(asset_id)).await;
-                circulating.insert(asset_id.clone(), supply);
-            }
-            if let Some(reserve_addr) = &meta.collateral_address {
-                let reserve_utxos = self.utxos.utxos_by_address(reserve_addr).await;
-                let locked = crate::validations::mint::sum_locked_collateral(
-                    &reserve_utxos,
-                    &meta.collateral_asset_id,
-                    now_ms_cm,
-                );
-                locked_collateral.insert(asset_id.clone(), locked);
-            }
-            metadata.insert(asset_id.clone(), Some(meta));
-            if let Err(e) = crate::validations::mint::validate_custom_asset_mint_amounts(
-                outputs,
-                &minted,
-                &metadata,
-                &circulating,
-                &locked_collateral,
-            ) {
+            if let Err(e) = self
+                .check_asset_supply_cap(asset_id, meta, outputs, &minted, now_ms_cm)
+                .await
+            {
                 tracing::warn!(
                     "🚫 Custodial mint blocked on block {}: {e}",
                     &wb.id[..16.min(wb.id.len())]
                 );
                 return Ok(PutResult::Rejected(format!("custodial mint: {e}")));
+            }
+        }
+
+        // 1.x') Règlement de gains de jeu (0.36.0 B1) — cf. `game_settlement`.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::GameSettle {
+            asset_id,
+            batch_id,
+            day,
+            outputs,
+            service_pubkey_hex,
+            service_signature_b64,
+        })) = &payload
+        {
+            let input = super::game_settlement::GameSettleInput {
+                asset_id,
+                batch_id,
+                day: *day,
+                outputs,
+                service_pubkey_hex,
+                service_signature_b64,
+            };
+            match self
+                .admit_game_settle(input, runtime_cfg.as_ref().ok(), now_ms_for_signers.max(0) as u64)
+                .await
+            {
+                Ok(plan) => game_plan = Some(plan),
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
 
@@ -3535,8 +3544,9 @@ where
         } else {
             match &payload {
             Some(PayloadEnvelope::Plain(PlainPayload::Mint { outputs, .. }))
-            | Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint { outputs, .. })) => {
-                // Mint / CustodialMint = create only (no inputs). Both stamp
+            | Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint { outputs, .. }))
+            | Some(PayloadEnvelope::Plain(PlainPayload::GameSettle { outputs, .. })) => {
+                // Mint / CustodialMint / GameSettle = create only (no inputs). All stamp
                 // `created_at` via the system clock (anti-antidatage).
                 Some(UtxoDelta {
                     spend: vec![],
@@ -3823,7 +3833,7 @@ where
         // (validation section) catches replays of already-persisted nonces; THIS
         // atomic test-and-set closes the validate→apply window for two concurrent
         // mints of the SAME `(asset_id, mint_nonce)` racing before either's durable
-        // write lands. Held under `custodial_mint_cap_guard` (per-asset) so ordering
+        // write lands. Held under `asset_supply_guard` (per-asset) so ordering
         // vs the cap read is total. `CustodialMint` has no `spend`, so there is no
         // post-claim reject path before `apply_diff` → no unconsume needed here.
         if let Some(PayloadEnvelope::Plain(PlainPayload::CustodialMint {
@@ -3837,6 +3847,20 @@ where
                 return Ok(PutResult::Rejected(format!(
                     "custodial mint nonce already consumed (replay): {asset_id}"
                 )));
+            }
+        }
+
+        // ── Lot de gains de jeu (0.36.0 B1) — claim atomique au commit-point,
+        // sous le verrou de l'actif. Aucun `spend` : rien à défaire après.
+        // Le verrou d'émission de l'actif passe dans `asset_supply_guard`, tenu
+        // jusqu'après `apply_diff` comme celui d'un mint custodial.
+        if let Some(plan) = game_plan.take() {
+            match self.commit_game_settle(plan, &wb.id) {
+                Ok((writes, guard)) => {
+                    game_settlement_writes = Some(writes);
+                    asset_supply_guard = Some(guard);
+                }
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
 
@@ -4116,14 +4140,17 @@ where
                 .unwrap_or(0);
             self.transfer_limits.advance_day(day, cooldown);
             transfer_limit_writes.chain_day = Some(day);
+            // Les totaux de jeu des jours révolus disparaissent avec eux.
+            self.game_settlement.advance_day(day);
             tracing::info!(target = "pms_limits", day, "chain day advanced");
             drop(guard);
         }
 
-        // Relâche le lock-cap du mint custodial (protocole 2.8) DÈS que la supply
-        // RAM est à jour (`apply_diff`) : un mint concurrent du même asset lira la
-        // nouvelle `circulating`. No-op pour tout autre payload (guard = None).
-        drop(custodial_mint_cap_guard);
+        // Relâche le lock d'émission (mint custodial 2.8 ou lot de jeu B1) DÈS
+        // que la supply RAM est à jour (`apply_diff`) — et, pour un lot de jeu,
+        // ses totaux du jour : une création concurrente du même asset lira les
+        // nouvelles valeurs. No-op pour tout autre payload (guard = None).
+        drop(asset_supply_guard);
         // Relâché DÈS que le solde RAM/durable du pool est cohérent, pour qu'un
         // bloc concurrent du même asset lise la nouvelle valeur.
         drop(sponsor_pool_guard);
@@ -4319,9 +4346,16 @@ where
         // 10-100 KB for encrypted blocks). The pre-extracted `block_id` above
         // covers everything that still needs a stable string reference below.
         let payload_json_for_event = sb.payload_json.clone().unwrap_or_default();
+        // Taille du delta (inputs dépensés + outputs créés) pour
+        // `pms_tx_total` / `pms_balance_updates_total`, comptés au succès.
+        let balance_updates = delta
+            .as_ref()
+            .map(|d| (d.spend.len() + d.create.len()) as u64)
+            .unwrap_or(0);
         let job = PersistJob {
             transfer_limit_writes: (!transfer_limit_writes.is_empty())
                 .then_some(transfer_limit_writes),
+            game_settlement_writes,
             sponsor_pool_updates,
             block: sb,
             delta,
@@ -4456,6 +4490,14 @@ where
             if let Err(e) = self.store.increment_node_block_count(&wb.signer_pk_hex) {
                 tracing::warn!("Failed to increment node block count: {}", e);
             }
+        }
+
+        if balance_updates > 0 {
+            let ledger = self.ledger_label();
+            crate::metrics::TX_TOTAL.with_label_values(&[ledger]).inc();
+            crate::metrics::BALANCE_UPDATES_TOTAL
+                .with_label_values(&[ledger])
+                .inc_by(balance_updates);
         }
 
         // ============================================================

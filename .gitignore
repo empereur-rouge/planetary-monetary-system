@@ -42,6 +42,7 @@ etc/pms/api-keys.json
 etc/config/config.dev.toml
 etc/config/config.bench.toml
 etc/config/config.closed-loop-sandbox.toml
+etc/config/config.edenite-e2e-sandbox.toml
 benchmark_results/
 
 # Test data (large files)
@@ -84,3 +85,7 @@ pms-mainnet-*.json
 admin_token
 test_output*.txt
 deploy.env
+
+# Secrets du service de jeu edenite-pms (0.36.0 B1e) : seule la config sans secret est versionnée.
+etc/edenite/*
+!etc/edenite/edenite.testnet.toml

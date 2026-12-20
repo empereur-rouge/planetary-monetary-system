@@ -377,4 +377,12 @@ pub trait NetDagAdapter: Send + Sync {
     fn chain_day(&self) -> Option<u64> {
         None
     }
+
+    /// Total créé par règlement de gains de jeu pour `asset_id` au jour `day`
+    /// du DAG (0.36.0 B1) — la valeur même que le consensus compare au budget
+    /// (RAM, puis RocksDB). `Err` pour les adapters de test sans état de
+    /// consensus.
+    fn game_emitted(&self, _day: u64, _asset_id: &str) -> Result<rust_decimal::Decimal> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
 }

@@ -44,21 +44,21 @@ Récupère le status du pool de frais en attente de distribution.
 
 ```json
 {
-  "accumulated_fees": "123.45678900",
-  "pending_refunds": "5.67890000",
-  "last_distribution_ts": 1706000000000,
-  "blocks_since_distribution": 150,
-  "distribution_threshold": 1000
+  "total_fees": "123.45678900",
+  "tx_count": 1500,
+  "num_contributors": 2
 }
 ```
 
 | Champ | Description |
 |-------|-------------|
-| `accumulated_fees` | Frais accumulés depuis le dernier Milestone |
-| `pending_refunds` | Remboursements de burn en attente |
-| `last_distribution_ts` | Timestamp de la dernière distribution |
-| `blocks_since_distribution` | Nombre de blocs depuis |
-| `distribution_threshold` | Seuil en blocs avant distribution |
+| `total_fees` | Frais (PMS natif) accumulés depuis la dernière distribution, sur le ledger courant |
+| `tx_count` | Nombre de frais accumulés depuis |
+| `num_contributors` | Nombre de nœuds qui ont produit ces blocs |
+
+> 0.36.0 : `total_burn_refunds` et `burn_refund_count` ont disparu avec les
+> remboursements de burn (les gains de jeu passent par [[game]] /
+> `GameSettle`).
 
 ### Exemple
 

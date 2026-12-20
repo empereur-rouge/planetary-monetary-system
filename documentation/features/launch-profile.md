@@ -41,7 +41,7 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 | `holder_rewards` | récompense de blocage (phase B3) | éteint | **interdit** | Constitution |
 | `binding_votes` | votes contraignants | éteint | **interdit** | Constitution |
 | `weighted_votes` | votes pondérés par les avoirs | éteint | **interdit** | Constitution |
-| `game_settlement` | règlements de jeu par lots (phase B1) | éteint | permis | Policy (15 j) |
+| `game_settlement` | règlements de jeu par lots `GameSettle` ([[game-settlement]]) | éteint | permis | Policy (15 j) |
 
 > **Branchement des surfaces.** `fiat_onramp` : `POST /admin/onramp` refuse
 > (`3073` sous `closed_loop`, `3074` en `open` éteint) et le consensus refuse tout
@@ -51,7 +51,10 @@ Les deux se cumulent. Au lancement : `closed_loop` actif, mode restreint éteint
 > que l'interrupteur est éteint (toujours sous `closed_loop`) — les items (classes SFT) se
 > vendent normalement, royalty comprise. `binding_votes` / `weighted_votes` : aucun
 > code de vote n'existe ; les interrupteurs sont déclarés pour que tout futur code
-> de vote passe par eux. La
+> de vote passe par eux. `game_settlement` (B1) : `POST /v1/game/settle` refuse
+> (`3074`) et le consensus rejette tout `GameSettle` tant que l'interrupteur du
+> ledger est éteint ; allumé, chaque lot reste borné par la politique de jeu de
+> l'actif (budget du jour, plafonds) — voir [[game-settlement]]. La
 > liste interdite est une **constante du code** (`Feature::forbidden_by_closed_loop`),
 > non gouvernable.
 >

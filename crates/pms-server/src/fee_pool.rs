@@ -4,6 +4,10 @@
 //
 // Fees sont accumulées ici au lieu d'être distribuées immédiatement.
 // Le Coordinator distribue le pool via Milestone avec distribute_node_rewards=true
+//
+// Le pool ne porte que des frais en PMS natif. Les remboursements de burn
+// (`burn_refunds`, action de contrat `AccumulateRefund`) ont été retirés en
+// 0.36.0 : les gains de jeu passent par le payload `GameSettle`.
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -20,10 +24,6 @@ pub struct FeePool {
     pub node_contributions: HashMap<String, u64>,
     /// Compteur total de transactions traitées (pour stats)
     pub tx_count: u64,
-    /// Refunds de burn en attente: (wallet_address, asset_id) -> montant total
-    /// asset_id = None pour PMS natif, Some("edenite") pour custom token
-    /// Ces refunds sont distribués directement aux wallets utilisateurs
-    pub burn_refunds: HashMap<(String, Option<String>), Decimal>,
 }
 
 impl FeePool {
@@ -32,7 +32,6 @@ impl FeePool {
             total_fees: Decimal::ZERO,
             node_contributions: HashMap::new(),
             tx_count: 0,
-            burn_refunds: HashMap::new(),
         }
     }
 
@@ -45,39 +44,6 @@ impl FeePool {
             .node_contributions
             .entry(node_pk.to_string())
             .or_insert(0) += 1;
-    }
-
-    /// Ajoute un refund de burn pour un wallet utilisateur
-    /// Ces refunds sont séparés des fees de nœuds et vont directement aux wallets
-    /// `asset_id`: None = PMS natif, Some("edenite") = custom token
-    pub fn add_burn_refund(
-        &mut self,
-        wallet_address: &str,
-        amount: Decimal,
-        asset_id: Option<String>,
-    ) {
-        *self
-            .burn_refunds
-            .entry((wallet_address.to_string(), asset_id))
-            .or_insert(Decimal::ZERO) += amount;
-    }
-
-    /// Retourne les refunds de burn en attente: Vec<(wallet_address, asset_id, amount)>
-    pub fn get_burn_refunds(&self) -> Vec<(String, Option<String>, Decimal)> {
-        self.burn_refunds
-            .iter()
-            .filter(|(_, amount)| **amount > Decimal::ZERO)
-            .map(|((addr, asset_id), amount)| (addr.clone(), asset_id.clone(), *amount))
-            .collect()
-    }
-
-    /// Total des refunds de burn PMS natif en attente (pour stats/logs)
-    pub fn total_burn_refunds(&self) -> Decimal {
-        self.burn_refunds
-            .iter()
-            .filter(|((_, asset_id), _)| asset_id.is_none())
-            .map(|(_, amount)| *amount)
-            .sum()
     }
 
     /// Calcule les parts proportionnelles de chaque nœud
@@ -104,7 +70,6 @@ impl FeePool {
         self.total_fees = Decimal::ZERO;
         self.node_contributions.clear();
         self.tx_count = 0;
-        self.burn_refunds.clear();
     }
 
     /// Merge another pool's data into this one (for error recovery).
@@ -117,17 +82,11 @@ impl FeePool {
         for (pk, count) in &other.node_contributions {
             *self.node_contributions.entry(pk.clone()).or_insert(0) += count;
         }
-        for ((addr, asset), amount) in &other.burn_refunds {
-            *self
-                .burn_refunds
-                .entry((addr.clone(), asset.clone()))
-                .or_insert(Decimal::ZERO) += amount;
-        }
     }
 
-    /// Retourne true si le pool a des fees ou refunds à distribuer
+    /// Retourne true si le pool a des fees à distribuer
     pub fn has_fees(&self) -> bool {
-        self.total_fees > Decimal::ZERO || !self.burn_refunds.is_empty()
+        self.total_fees > Decimal::ZERO
     }
 }
 
@@ -203,102 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn test_burn_refund_pms_native() {
-        let mut pool = FeePool::new();
-        pool.add_burn_refund("wallet_a", Decimal::from(5), None);
-        pool.add_burn_refund("wallet_a", Decimal::from(3), None);
-
-        let refunds = pool.get_burn_refunds();
-        assert_eq!(refunds.len(), 1);
-        let (addr, asset_id, amount) = &refunds[0];
-        assert_eq!(addr, "wallet_a");
-        assert_eq!(*asset_id, None);
-        assert_eq!(*amount, Decimal::from(8));
-        assert_eq!(pool.total_burn_refunds(), Decimal::from(8));
-        println!(
-            "PMS native refund: addr={}, asset={:?}, amount={}",
-            addr, asset_id, amount
-        );
-    }
-
-    #[test]
-    fn test_burn_refund_custom_asset() {
-        let mut pool = FeePool::new();
-        pool.add_burn_refund("wallet_b", Decimal::from(10), Some("edenite".into()));
-        pool.add_burn_refund("wallet_b", Decimal::from(7), Some("edenite".into()));
-
-        let refunds = pool.get_burn_refunds();
-        assert_eq!(refunds.len(), 1);
-        let (addr, asset_id, amount) = &refunds[0];
-        assert_eq!(addr, "wallet_b");
-        assert_eq!(*asset_id, Some("edenite".into()));
-        assert_eq!(*amount, Decimal::from(17));
-        // Custom assets should NOT count towards total_burn_refunds (PMS stats)
-        assert_eq!(pool.total_burn_refunds(), Decimal::ZERO);
-        println!(
-            "Custom asset refund: addr={}, asset={:?}, amount={}",
-            addr, asset_id, amount
-        );
-    }
-
-    #[test]
-    fn test_burn_refund_same_address_different_assets() {
-        let mut pool = FeePool::new();
-        pool.add_burn_refund("wallet_c", Decimal::from(5), None);
-        pool.add_burn_refund("wallet_c", Decimal::from(100), Some("edenite".into()));
-
-        let refunds = pool.get_burn_refunds();
-        assert_eq!(
-            refunds.len(),
-            2,
-            "Same address, different assets = separate entries"
-        );
-
-        let pms_entry = refunds.iter().find(|(_, a, _)| a.is_none()).unwrap();
-        let edn_entry = refunds
-            .iter()
-            .find(|(_, a, _)| a.as_deref() == Some("edenite"))
-            .unwrap();
-
-        assert_eq!(pms_entry.0, "wallet_c");
-        assert_eq!(pms_entry.2, Decimal::from(5));
-        assert_eq!(edn_entry.0, "wallet_c");
-        assert_eq!(edn_entry.2, Decimal::from(100));
-
-        // Only PMS native counts
-        assert_eq!(pool.total_burn_refunds(), Decimal::from(5));
-
-        println!(
-            "Multi-asset: PMS={}, EDN={}, total_pms={}",
-            pms_entry.2,
-            edn_entry.2,
-            pool.total_burn_refunds()
-        );
-    }
-
-    #[test]
-    fn test_burn_refund_has_fees_with_custom_asset_only() {
-        let mut pool = FeePool::new();
-        assert!(!pool.has_fees());
-
-        pool.add_burn_refund("wallet_d", Decimal::from(50), Some("edenite".into()));
-        assert!(
-            pool.has_fees(),
-            "Pool should have fees even with only custom-asset refunds"
-        );
-        assert_eq!(
-            pool.total_burn_refunds(),
-            Decimal::ZERO,
-            "PMS total should be 0"
-        );
-        println!(
-            "has_fees={} with custom asset only, total_pms={}",
-            pool.has_fees(),
-            pool.total_burn_refunds()
-        );
-    }
-
-    #[test]
     fn test_fee_pool_precision() {
         let mut pool = FeePool::new();
 
@@ -361,32 +224,22 @@ mod tests {
             "Different ledgers must have separate pools"
         );
 
-        // Add fees to main only
+        // Fees on each ledger, different amounts and nodes
         main_pool.write().await.add_fee(Decimal::from(100), "node1");
-        // Add burn refund to eden only
-        eden_pool.write().await.add_burn_refund(
-            "wallet_a",
-            Decimal::from(50),
-            Some("edenite".into()),
-        );
+        eden_pool.write().await.add_fee(Decimal::from(7), "node2");
 
         let main_total = main_pool.read().await.total_fees;
         let eden_total = eden_pool.read().await.total_fees;
-        let eden_refunds = eden_pool.read().await.get_burn_refunds();
-
-        assert_eq!(main_total, Decimal::from(100));
-        assert_eq!(
-            eden_total,
-            Decimal::ZERO,
-            "Eden pool must not have main's fees"
-        );
-        assert_eq!(eden_refunds.len(), 1);
-        assert_eq!(eden_refunds[0].2, Decimal::from(50));
+        let eden_nodes = eden_pool.read().await.node_contributions.clone();
 
         println!(
-            "Isolation: main_fees={}, eden_fees={}, eden_refunds={}",
-            main_total, eden_total, eden_refunds[0].2
+            "Isolation: main_fees={}, eden_fees={}, eden_nodes={:?}",
+            main_total, eden_total, eden_nodes
         );
+        assert_eq!(main_total, Decimal::from(100));
+        assert_eq!(eden_total, Decimal::from(7), "Eden pool must not have main's fees");
+        assert_eq!(eden_nodes.get("node1"), None);
+        assert_eq!(eden_nodes.get("node2"), Some(&1));
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -405,24 +258,18 @@ mod tests {
         snapshot.add_fee(Decimal::from(10), "node1");
         snapshot.add_fee(Decimal::from(10), "node1");
         snapshot.add_fee(Decimal::from(5), "node2");
-        snapshot.add_burn_refund("wallet_x", Decimal::from(7), None);
-        snapshot.add_burn_refund("wallet_y", Decimal::from(3), Some("edenite".into()));
 
         let mut target = FeePool::new();
         target.merge_from(&snapshot);
 
         println!(
-            "merged: total_fees={}, tx_count={}, nodes={:?}, refunds={}",
-            target.total_fees,
-            target.tx_count,
-            target.node_contributions,
-            target.get_burn_refunds().len()
+            "merged: total_fees={}, tx_count={}, nodes={:?}",
+            target.total_fees, target.tx_count, target.node_contributions
         );
         assert_eq!(target.total_fees, Decimal::from(25));
         assert_eq!(target.tx_count, 3);
         assert_eq!(target.node_contributions.get("node1"), Some(&2));
         assert_eq!(target.node_contributions.get("node2"), Some(&1));
-        assert_eq!(target.get_burn_refunds().len(), 2);
         assert!(target.has_fees());
     }
 
@@ -433,7 +280,6 @@ mod tests {
         pool.add_fee(Decimal::from(10), "node1");
         pool.add_fee(Decimal::from(10), "node1");
         pool.add_fee(Decimal::from(5), "node2");
-        pool.add_burn_refund("wallet_x", Decimal::from(7), None);
         let pre_total = pool.total_fees;
         let pre_tx = pool.tx_count;
         let pre_shares = pool.calculate_shares();
@@ -457,7 +303,6 @@ mod tests {
         );
         assert_eq!(pool.tx_count, pre_tx);
         assert_eq!(pool.node_contributions, snapshot.node_contributions);
-        assert_eq!(pool.get_burn_refunds().len(), 1);
         assert!(pool.has_fees());
         // Les parts recalculées après restore sont identiques à avant le swap.
         let post_shares = pool.calculate_shares();

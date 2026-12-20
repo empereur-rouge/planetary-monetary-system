@@ -90,6 +90,7 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3074` | **403** | `FeatureDisabled { feature }` | `the {feature} feature is turned off on this network` | `feature {feature} refused: off` |
 | `3075` | **403** | `FaucetUnavailable { reason }` | `the faucet is only available on a dev network outside closed_loop` | `faucet refused: {reason}` |
 | `3076` | **503** | `BridgeMintPending { lock_block_id, reason }` | `bridge lock {lock_block_id} is recorded but its mint is pending; retry with POST /admin/bridge/retry` | `bridge mint for lock {lock_block_id} failed: {reason}` |
+| `3077` | **422** | `GameSettleRejected { reason }` | `Game settlement refused` | `game settle: <cause>` — lot de jeu refusé au consensus (forme ou plafond d'un paiement, taille du lot, jour du DAG, politique absente, gel ; 0.36.0 B1). Le budget (`5041`), le plafond d'un joueur (`5042`), le rejeu (`3050`), la clé (`1050`), la signature (`4001`) et l'interrupteur (`3074`) ont leur propre code |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une
@@ -142,8 +143,10 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `5013` | 422 | `SponsorNotEligible{asset_id}` | `Operation failed` | Un garde-fou de l'émetteur écarte cette transaction : montant sous `min_transfer_amount`, frais au-dessus de `max_fee_per_tx_pms`, ou dépensier absent de l'allowlist en mode `allowlist_only`. **Action client** : la transaction ne passera pas telle quelle ; détenir du PMS reste une issue si le mode est `Preferred`. |
 | `5020` | 503 | `SubscriptionInactive(ledger_id)` | `Subscription required` | `subscription inactive: <id>` |
 | `5030` | 503 | `EmissionBudgetExhausted{reason}` | `Emission budget exhausted for this period` | `voie=<v> requested=<x> remaining=<y> budget=<z>` (montants jamais publics) |
-| `5031` | 503 | `MintDisabled` | `Native mint is disabled` | `native PMS mint disabled by governance (mint_enabled=false)` — kill-switch d'émission, distinct du 5030 (épuisement, récupère à l'epoch suivant) : halt délibéré jusqu'à réactivation par la gouvernance |
+| `5031` | 503 | `MintDisabled` | `Native mint is disabled` | `native PMS mint disabled by governance (mint_enabled=false)` — kill-switch d'émission (refuse aussi tout lot `GameSettle`), distinct du 5030 (épuisement, récupère à l'epoch suivant) : halt délibéré jusqu'à réactivation par la gouvernance |
 | `5040` | 429 | `TransferLimitExceeded{reason}` | `Transfer limit reached` | `transfer limit: <plafond / nombre du jour / délai d'adresse neuve>` — refus au consensus d'une limite gouvernée (0.35.0 A6, [[transfer-limits]]) ; lequel, et l'ancienneté de l'adresse, restent internes. Renvoyé par `/submit/block`, `/v1/wallet/tx/send`, `/v1/wallet/send-simple`, `/v1/market/settle` |
+| `5041` | 429 | `GameBudgetExhausted{reason}` | `Game payouts are paused until tomorrow` | `game settle: daily budget exhausted (requested=…, remaining=…)` — le budget du jour du DAG d'une politique de jeu est épuisé (0.36.0 B1) ; le lot attend le jour suivant. `POST /v1/game/settle` |
+| `5042` | 429 | `GameWalletCapReached{reason}` | `Game payout limit hit for a recipient` | `game settle: per-wallet daily cap reached` — un destinataire du lot a atteint son plafond du jour (0.36.0 B1). `POST /v1/game/settle` |
 
 ### 9xxx — Internal (jamais explicite)
 

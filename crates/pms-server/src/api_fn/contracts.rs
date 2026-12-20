@@ -95,6 +95,13 @@ pub async fn register_contract(
                 .into_response();
         }
     }
+    if let Err(e) = req.trigger.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("trigger: {e}") })),
+        )
+            .into_response();
+    }
 
     // Generate contract_id as SHA-256 of (name + trigger + actions)
     let content_bytes =
@@ -387,6 +394,13 @@ pub async fn simulate_contract_handler(
             )
                 .into_response();
         }
+    }
+    if let Err(e) = req.contract.trigger.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("trigger: {e}") })),
+        )
+            .into_response();
     }
 
     // ── 2. Générer un contract_id temporaire (même algo que register) ──

@@ -63,6 +63,7 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // avoirs au quotidien : une règle d'usage, pas la nature de la monnaie.
         // 15 jours pour les relever.
         ConfigUpdate::SetTransferLimits { .. } => GovernanceTier::Policy,
+        ConfigUpdate::SetGamePolicy { .. } => GovernanceTier::Policy,
 
         // ── Politique : pouvoir de mint, distribution, burn, voies ──
         ConfigUpdate::SetMintEnabled { .. } => GovernanceTier::Policy,
@@ -232,6 +233,12 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
         ConfigUpdate::SetTransferLimits { limits } => {
             current.transfer_limits.direction_to(limits)
         }
+        // Jeu : cf. `GamePolicy::direction` (créer, ajouter une clé ou monter
+        // une borne desserre ; retirer ou baisser resserre).
+        ConfigUpdate::SetGamePolicy { asset_id, policy } => crate::GamePolicy::direction(
+            current.game_settlement.get(asset_id),
+            policy.as_ref(),
+        ),
         // Un batch est tighten SEULEMENT si TOUS ses composants le sont (sinon un
         // desserrage caché passerait en instantané).
         ConfigUpdate::BatchUpdate(updates) => {
@@ -877,5 +884,35 @@ mod tests {
             set(Some(11)),
         ]);
         assert_eq!(direction(&batch, &limited), Direction::Loosen);
+    }
+
+    /// Politique de jeu (0.36.0 B1) : palier Policy ; créer = 15 jours,
+    /// supprimer ou baisser = instantané. Goldens hardcodés.
+    #[test]
+    fn game_policy_is_policy_and_directional() {
+        let policy = |budget: &str| crate::GamePolicy {
+            service_keys: ["02ab".to_string()].into_iter().collect(),
+            daily_budget: budget.into(),
+            max_per_output: "10".into(),
+            max_outputs_per_batch: 100,
+            max_per_wallet_per_day: "50".into(),
+        };
+        let set = |p: Option<crate::GamePolicy>| ConfigUpdate::SetGamePolicy {
+            asset_id: "edenite".into(),
+            policy: p,
+        };
+        assert_eq!(min_tier(&set(Some(policy("1000")))), GovernanceTier::Policy);
+        let none = cfg();
+        let create = required_timelock_ms(&set(Some(policy("1000"))), &none, GovernanceTier::Policy);
+        let mut live = cfg();
+        live.game_settlement.insert("edenite".into(), policy("1000"));
+        let lower = required_timelock_ms(&set(Some(policy("500"))), &live, GovernanceTier::Policy);
+        let raise = required_timelock_ms(&set(Some(policy("2000"))), &live, GovernanceTier::Policy);
+        let remove = required_timelock_ms(&set(None), &live, GovernanceTier::Policy);
+        println!("create={create}ms lower={lower}ms raise={raise}ms remove={remove}ms");
+        assert_eq!(create, 1_296_000_000, "15 days");
+        assert_eq!(lower, 0);
+        assert_eq!(raise, 1_296_000_000, "15 days");
+        assert_eq!(remove, 0);
     }
 }

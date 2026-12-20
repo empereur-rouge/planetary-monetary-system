@@ -159,6 +159,7 @@ fn make_job(id: &str) -> PersistJob {
         parent_count_updates: vec![],
         sponsor_pool_updates: vec![],
         transfer_limit_writes: None,
+        game_settlement_writes: None,
     }
 }
 

@@ -1,34 +1,21 @@
 //! # pms-contracts
 //!
-//! Crate dédié à l'évaluation des contrats déclaratifs PMS.
+//! Crate dédié à l'évaluation des contrats déclaratifs PMS (module
+//! [`engine`]) : évaluation pure, appelée par les handlers de `pms-server`.
 //!
-//! Ce crate contient :
-//! - **engine** : Évaluation pure des contrats (formulas, matching de triggers)
-//! - **listener** : Subscriber EventBus qui réagit aux burns NFT et accumule les refunds
+//! - `OnTransfer` + `TransferFee` → frais déductifs, évalués à la préparation
+//!   d'un transfert ([`evaluate_transfer`]).
+//! - `OnTokenBurn` + `MintNative` → mint de PMS natif sous budget d'émission,
+//!   évalué par le handler de burn de token ([`evaluate_token_burn`]).
+//! - [`simulate_contract`] → dry-run admin.
 //!
-//! ## Architecture
-//!
-//! Les contrats sont enregistrés via les endpoints admin de `pms-server`.
-//! L'évaluation est déclenchée par des événements `NftBurnProcessed` émis
-//! par les handlers NFT burn. Le listener écoute ces événements, évalue les
-//! contrats matchants, et pousse les refunds via le trait `RefundSink`.
-//!
-//! ```text
-//! NFT burn handler → emit NftBurnProcessed → EventBus
-//!                                              ↓
-//!                                     contract listener
-//!                                              ↓
-//!                               engine::evaluate_nft_burn()
-//!                                              ↓
-//!                                  RefundSink::add_burn_refund()
-//! ```
+//! Plus aucun contrat ne s'exécute sur un burn de NFT : l'action
+//! `AccumulateRefund` et son listener EventBus ont été retirés en 0.36.0 ;
+//! les gains de jeu passent par le payload `GameSettle`.
 
 pub mod engine;
-pub mod listener;
 
 pub use engine::{
     ContractResult, ExistingContractMatch, MintNativeResult, SimulationEvent, SimulationResult,
-    TransferFeeResult, evaluate_nft_burn, evaluate_token_burn, evaluate_transfer,
-    simulate_contract,
+    TransferFeeResult, evaluate_token_burn, evaluate_transfer, simulate_contract,
 };
-pub use listener::{RefundSink, spawn_contract_listener};
