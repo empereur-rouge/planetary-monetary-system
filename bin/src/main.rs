@@ -73,7 +73,11 @@ async fn main() -> Result<()> {
     //      fallback); mainnet accepts only the envelope, with its passphrase
     //      read from the file named by PMS_COORDINATOR_KEY_PASSPHRASE_FILE.
     let (node_wallet, key_source) = pms_server::node_identity::load_node_identity(&settings)?;
-    eprintln!("[node-key] loaded from {key_source}");
+    eprintln!(
+        "[node-key] loaded from {key_source}; signer={}; node secrets {}",
+        node_wallet.backend_name(),
+        node_wallet.secrets_origin()
+    );
     let node_wallet = Arc::new(node_wallet);
 
     let cwd = env::current_dir()?;

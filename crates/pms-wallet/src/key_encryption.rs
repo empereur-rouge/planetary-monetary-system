@@ -60,7 +60,8 @@ use zeroize::Zeroize;
 /// AEAD associated data used on every envelope to bind the ciphertext to
 /// its domain. If a future format re-uses raw AES-GCM with different
 /// semantics, this prevents a cross-format replay.
-const AEAD_AAD: &[u8] = b"pms/coordinator-key/v1";
+pub const COORDINATOR_KEY_AAD: &[u8] = b"pms/coordinator-key/v1";
+const AEAD_AAD: &[u8] = COORDINATOR_KEY_AAD;
 
 /// Argon2id parameters for key derivation. Not exposed to the caller:
 /// they are pinned by the envelope format. Changing them is a format
@@ -105,6 +106,32 @@ pub struct KdfParams {
 /// that reads it from stdin can't accidentally leave it in its stack
 /// frame.
 pub fn encrypt_key(plaintext_32: &[u8; 32], passphrase: &mut String) -> Result<EncryptedKeyFile> {
+    seal_bytes(plaintext_32, AEAD_AAD, passphrase)
+}
+
+/// Decrypt an `EncryptedKeyFile` and return the 32 raw bytes of the
+/// coordinator private key. Passphrase is zeroized on the way out.
+///
+/// A wrong passphrase surfaces as `Err("wrong passphrase or corrupt envelope")`
+/// rather than a cryptic AEAD error so the CLI can print something useful.
+pub fn decrypt_key(env: &EncryptedKeyFile, passphrase: &mut String) -> Result<[u8; 32]> {
+    let plaintext = open_bytes(env, AEAD_AAD, passphrase)?;
+    if plaintext.len() != 32 {
+        return Err(anyhow!(
+            "decrypted plaintext must be 32 bytes (coordinator private key), got {}",
+            plaintext.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&plaintext);
+    Ok(out)
+}
+
+/// Seals arbitrary `plaintext` in the same envelope format, bound to `aad`
+/// (the domain of the secret: `pms/coordinator-key/v1` for the node key,
+/// `pms/node-secrets/v1` for the node secrets). An envelope sealed for one
+/// domain does not open in another. The passphrase is zeroized.
+pub fn seal_bytes(plaintext: &[u8], aad: &[u8], passphrase: &mut String) -> Result<EncryptedKeyFile> {
     // 1. random salt + nonce
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -121,13 +148,7 @@ pub fn encrypt_key(plaintext_32: &[u8; 32], passphrase: &mut String) -> Result<E
     let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|e| anyhow!("aes init: {e}"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: plaintext_32,
-                aad: AEAD_AAD,
-            },
-        )
+        .encrypt(nonce, Payload { msg: plaintext, aad })
         .map_err(|e| anyhow!("aes-gcm encrypt: {e}"))?;
 
     // 4. hygiene: zero derived key + passphrase before returning
@@ -148,12 +169,13 @@ pub fn encrypt_key(plaintext_32: &[u8; 32], passphrase: &mut String) -> Result<E
     })
 }
 
-/// Decrypt an `EncryptedKeyFile` and return the 32 raw bytes of the
-/// coordinator private key. Passphrase is zeroized on the way out.
-///
-/// A wrong passphrase surfaces as `Err("wrong passphrase or corrupt envelope")`
-/// rather than a cryptic AEAD error so the CLI can print something useful.
-pub fn decrypt_key(env: &EncryptedKeyFile, passphrase: &mut String) -> Result<[u8; 32]> {
+/// Opens an envelope sealed by [`seal_bytes`] for the domain `aad`. The
+/// plaintext is wiped when dropped; the passphrase is zeroized.
+pub fn open_bytes(
+    env: &EncryptedKeyFile,
+    aad: &[u8],
+    passphrase: &mut String,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     if env.version != 1 {
         return Err(anyhow!(
             "unsupported encrypted key envelope version {}",
@@ -188,31 +210,12 @@ pub fn decrypt_key(env: &EncryptedKeyFile, passphrase: &mut String) -> Result<[u
     let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|e| anyhow!("aes init: {e}"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: &ct,
-                aad: AEAD_AAD,
-            },
-        )
-        .map_err(|_| anyhow!("wrong passphrase or corrupt envelope"))?;
+        .decrypt(nonce, Payload { msg: &ct, aad })
+        .map_err(|_| anyhow!("wrong passphrase or corrupt envelope"));
 
     aes_key.zeroize();
     passphrase.zeroize();
-
-    if plaintext.len() != 32 {
-        return Err(anyhow!(
-            "decrypted plaintext must be 32 bytes (coordinator private key), got {}",
-            plaintext.len()
-        ));
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&plaintext);
-    // Zero the allocated plaintext buffer too — the returned array is the
-    // only copy the caller sees.
-    let mut pt = plaintext;
-    pt.zeroize();
-    Ok(out)
+    Ok(zeroize::Zeroizing::new(plaintext?))
 }
 
 fn derive_aes_key(passphrase: &[u8], salt: &[u8], out: &mut [u8; 32]) -> Result<()> {

@@ -557,7 +557,6 @@ impl Server {
     /// Envoie la preuve de possession de notre clé de nœud sur le défi du pair,
     /// en désignant ce pair comme vérifieur.
     async fn send_hello_auth(self: &Arc<Self>, sa: &SocketAddr, peer_challenge: u64, peer_id: &str) {
-        use pms_wallet::SignerBackend;
         let msg =
             super::p2p_auth_message(&self.network_id, peer_challenge, &self.node_id, peer_id);
         match self.node_wallet.sign(&msg) {

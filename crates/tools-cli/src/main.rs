@@ -543,6 +543,44 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // B4c (docs/KEY_CUSTODY.md §7.2) : exporte les secrets du nœud — clé X25519
+    // et graines des 256 shards — calculés avec les dérivations v1 depuis la clé
+    // existante, scellés à part (même passphrase). Les adresses ne changent pas,
+    // et la clé de signature peut ensuite vivre dans un signataire matériel.
+    if args.len() > 1 && args[1] == "export-node-secrets" {
+        if args.len() != 4 {
+            eprintln!("Usage: tools-cli export-node-secrets <coordinator_key_file> <out_node_secrets_enc>");
+            eprintln!("  coordinator_key_file : 64-hex key or sealed envelope");
+            eprintln!("  passphrase           : PMS_COORDINATOR_KEY_PASSPHRASE_FILE (same as the key's)");
+            eprintln!("  then set [secrets].node_secrets_encrypted_path to the output");
+            std::process::exit(1);
+        }
+        let wallet = pms_wallet::node_key::load_coordinator_key_file_from_env(&args[2])?;
+        let pass = pms_wallet::node_key::resolve_passphrase_from_env(true)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "export-node-secrets needs {}",
+                pms_wallet::node_key::PASSPHRASE_FILE_ENV
+            )
+        })?;
+        let secrets = pms_wallet::NodeSecrets::derive_v1(&wallet)?;
+        // `seal_to_file` rouvre le fichier et compare les octets. Contrôle
+        // indépendant ici : la clé X25519 et le shard 0 sont ceux que la clé
+        // publie déjà (son wallet et la dérivation historique).
+        secrets.seal_to_file(&pass.value, &args[3])?;
+        let shard0 = secrets.coord_shards(1)?.remove(0).get_address("8e");
+        let legacy0 = pms_wallet::shard_derivation::derive_coord_shard_wallet(&wallet, 0)
+            .map_err(anyhow::Error::msg)?
+            .get_address("8e");
+        if secrets.x25519_pub_hex() != wallet.x25519_pub_hex() || shard0 != legacy0 {
+            anyhow::bail!("exported node secrets do not reproduce the key's X25519 key and shards");
+        }
+        println!("✅ Node secrets sealed: {} (passphrase: {})", args[3], pass.source);
+        println!("   x25519_public_key = {}", secrets.x25519_pub_hex());
+        println!("   shard 0           = {shard0}");
+        println!("   Set [secrets].node_secrets_encrypted_path = \"{}\"", args[3]);
+        return Ok(());
+    }
+
     // Forge a CoordinatorKeyRotate block offline and print the signed
     // WireBlock JSON to stdout (or write it to --out). The operator
     // submits it to the running engine via the existing

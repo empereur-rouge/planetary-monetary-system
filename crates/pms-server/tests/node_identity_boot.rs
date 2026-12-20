@@ -8,7 +8,7 @@ use pms_server::node_identity::{NodeKeySource, load_node_identity_with};
 use pms_wallet::node_key::{
     PASSPHRASE_ENV, PASSPHRASE_FILE_ENV, PassphraseSource, seal_wallet_to_file, write_private_file,
 };
-use pms_wallet::{SignerBackend, Wallet};
+use pms_wallet::{NodeIdentity, NodeSecrets, SignerBackend, Wallet};
 use std::collections::HashMap;
 
 const PASS: &str = "a correct horse battery staple";
@@ -71,15 +71,32 @@ fn run(
     s: &SecretSettings,
     mode: NetworkMode,
     env: &[(&str, &str)],
-) -> anyhow::Result<(Wallet, NodeKeySource)> {
+) -> anyhow::Result<(NodeIdentity, NodeKeySource)> {
+    run_with_coordinator(s, mode, None, env)
+}
+
+/// Same, with `[validation]`'s configured `(coordinator_public_key,
+/// coordinator_x25519_public_key)`.
+fn run_with_coordinator(
+    s: &SecretSettings,
+    mode: NetworkMode,
+    coordinator: Option<(&str, &str)>,
+    env: &[(&str, &str)],
+) -> anyhow::Result<(NodeIdentity, NodeKeySource)> {
     let env: HashMap<String, String> = env
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    load_node_identity_with(s, &mode, &|k| env.get(k).cloned())
+    load_node_identity_with(
+        s,
+        &mode,
+        coordinator.map(|c| c.0),
+        coordinator.map(|c| c.1),
+        &|k| env.get(k).cloned(),
+    )
 }
 
-fn err_of(r: anyhow::Result<(Wallet, NodeKeySource)>) -> String {
+fn err_of(r: anyhow::Result<(NodeIdentity, NodeKeySource)>) -> String {
     match r {
         Ok((_, src)) => panic!("expected a refusal, got a key from {src}"),
         Err(e) => e.to_string(),
@@ -287,3 +304,65 @@ fn wrong_or_missing_passphrase_is_a_clear_refusal() {
     assert!(none.contains(PASSPHRASE_FILE_ENV), "{none}");
     assert!(wrong.contains("wrong passphrase"), "{wrong}");
 }
+
+// ── B4c : secrets du nœud séparés de la clé de signature ──────────────────
+
+/// Les secrets exportés (dérivation v1) donnent la même clé X25519 et les mêmes
+/// shards que la clé elle-même : migrer vers le fichier ne change aucune adresse.
+#[test]
+fn node_secrets_file_keeps_the_x25519_key_and_the_shard_addresses() {
+    let f = fixture();
+    let secrets_path = f.dir.path().join("node-secrets.enc");
+    let secrets_path = secrets_path.to_str().unwrap().to_string();
+    NodeSecrets::derive_v1(&f.wallet).unwrap().seal_to_file(PASS, &secrets_path).unwrap();
+    let mut s = secrets("", Some(&f.envelope), true);
+    s.node_secrets_encrypted_path = Some(secrets_path);
+    let coord = (f.wallet.public_key_hex.as_str(), f.wallet.x25519_pub_hex());
+    let (id, src) = run_with_coordinator(
+        &s,
+        NetworkMode::Mainnet,
+        Some(coord),
+        &[(PASSPHRASE_FILE_ENV, &f.pass_file)],
+    )
+    .unwrap();
+    println!(
+        "mainnet with node secrets → {src}; secrets {}; x25519={}",
+        id.secrets_origin(),
+        id.x25519_pub_hex()
+    );
+    assert_eq!(id.x25519_pub_hex(), f.wallet.x25519_pub_hex());
+    assert_eq!(Some(id.x25519_secret_hex().to_string()), f.wallet.x25519_sk_hex());
+    assert!(matches!(id.secrets_origin(), pms_wallet::SecretsOrigin::File(_)));
+    let legacy = pms_wallet::shard_derivation::derive_coord_shard_set(&f.wallet, 32).unwrap();
+    let now = id.coord_shards(32).unwrap();
+    assert!(legacy.iter().zip(&now).all(|(a, b)| a.get_address("8e") == b.get_address("8e")));
+    println!("32 shard addresses unchanged; shard31={}", now[31].get_address("8e"));
+}
+
+#[test]
+fn node_secrets_that_do_not_match_the_coordinator_are_refused() {
+    let f = fixture();
+    let other = Wallet::generate();
+    let secrets_path = f.dir.path().join("node-secrets.enc");
+    let secrets_path = secrets_path.to_str().unwrap().to_string();
+    NodeSecrets::derive_v1(&other).unwrap().seal_to_file(PASS, &secrets_path).unwrap();
+    let mut s = secrets("", Some(&f.envelope), true);
+    s.node_secrets_encrypted_path = Some(secrets_path.clone());
+    let coord = (f.wallet.public_key_hex.as_str(), f.wallet.x25519_pub_hex());
+    let err = err_of(run_with_coordinator(
+        &s,
+        NetworkMode::Mainnet,
+        Some(coord),
+        &[(PASSPHRASE_FILE_ENV, &f.pass_file)],
+    ));
+    println!("someone else's node secrets → {err}");
+    // Refused by the binding of the secrets to their signer (identity
+    // invariant), before the config-level X25519 check.
+    assert!(err.contains("not to the signer"), "{err}");
+
+    std::fs::remove_file(&secrets_path).unwrap();
+    let err = err_of(run(&s, NetworkMode::Mainnet, &[(PASSPHRASE_FILE_ENV, &f.pass_file)]));
+    println!("configured node secrets missing → {err}");
+    assert!(err.contains("node secrets") && err.contains("do not exist"), "{err}");
+}
+

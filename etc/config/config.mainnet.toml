@@ -115,6 +115,10 @@ api_keys_file = "/home/pms/config/pms/api-keys.json"
 # (docker-compose.mainnet.yml → PMS_COORDINATOR_KEY_PASSPHRASE_FILE), jamais
 # une variable d'environnement.
 node_identity_key_encrypted_path = "/home/pms/config/pms/node.key.enc"
+# Clé X25519 + graines des shards, scellées à part (0.37.0 B4c, même
+# passphrase) : la clé de signature peut passer dans un signataire matériel
+# sans changer d'adresse. Écrit par `tools-cli export-node-secrets`.
+node_secrets_encrypted_path = "/home/pms/config/pms/node-secrets.enc"
 # Imposé de toute façon en mainnet (clé et passphrase en 0600/0400).
 strict_key_permissions = true
 

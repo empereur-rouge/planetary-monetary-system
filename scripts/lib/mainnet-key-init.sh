@@ -9,7 +9,9 @@
 #   1. passphrase : fichier 0600 créé une seule fois, jamais écrasé (l'écraser
 #      rendrait l'enveloppe existante inutilisable) ;
 #   2. clé : `tools-cli gen-coordinator --sealed` → enveloppe chiffrée
-#      `node.key.enc` + `coordinator.json` PUBLIC (adresse, clés publiques) ;
+#      `node.key.enc` + `coordinator.json` PUBLIC (adresse, clés publiques),
+#      puis `export-node-secrets` → `node-secrets.enc` (clé X25519 + graines
+#      des shards, scellées à part : B4c) ;
 #   3. trésorerie : la liste d'adresses (générée sur le poste de l'opérateur,
 #      clés privées restées là-bas) est signée avec l'enveloppe ;
 #   4. ménage : toute copie claire laissée par un déploiement antérieur
@@ -69,6 +71,11 @@ $TOOLS_CLI gen-coordinator "$CTR_PMS_DIR/node.key.enc" "$CTR_PMS_DIR/coordinator
 if grep -q '"private_key"\|"mnemonic"' "$HOST_PMS_DIR/coordinator.json"; then
     die "coordinator.json contains private material"
 fi
+
+# --- 2b. Node secrets (B4c) : X25519 + shard seeds, sealed apart -----------
+# shellcheck disable=SC2086
+$TOOLS_CLI export-node-secrets "$CTR_PMS_DIR/node.key.enc" "$CTR_PMS_DIR/node-secrets.enc"
+[ -s "$HOST_PMS_DIR/node-secrets.enc" ] || die "node secrets not written"
 
 # --- 3. Treasury list signed with the sealed key ----------------------------
 [ -s "$HOST_PMS_DIR/treasury-wallets.json" ] || die "$HOST_PMS_DIR/treasury-wallets.json missing (generated on the operator machine, uploaded by deploy-mainnet.sh)"

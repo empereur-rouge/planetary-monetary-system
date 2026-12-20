@@ -15,6 +15,10 @@ pub enum SignError {
     InvalidLength,
     #[error("Signing key error")]
     SigningKey,
+    /// The signer backend (e.g. a PKCS#11 token) failed or returned an
+    /// unusable signature. The detail is for logs, not for API clients.
+    #[error("Signer backend error: {0}")]
+    Backend(String),
 }
 
 /// Erreurs possibles lors de la vérification d’une signature.

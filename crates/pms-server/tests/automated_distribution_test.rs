@@ -149,7 +149,7 @@ async fn test_automated_fee_distribution() {
     });
 
     // 3. Setup Wallet (Coordinator)
-    let node_wallet = Arc::new(Wallet::generate());
+    let node_wallet = Arc::new(pms_wallet::NodeIdentity::software(Wallet::generate()).unwrap());
     let node_pk = node_wallet.encoded_public_key();
 
     // 4. Setup Config with 1s interval
@@ -200,6 +200,7 @@ async fn test_automated_fee_distribution() {
         secrets: SecretSettings {
             node_identity_key_path: ".".into(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },

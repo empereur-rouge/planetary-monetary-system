@@ -177,21 +177,50 @@ pub fn private_key_bytes(wallet: &Wallet) -> Result<Zeroizing<[u8; 32]>> {
 /// Seals `wallet`'s private key into an envelope written at `out_path` (0600),
 /// refusing a passphrase shorter than [`MIN_PASSPHRASE_LEN`], then **reopens**
 /// it and checks it yields the same key: the envelope is often the only copy,
-/// so `Ok` means it really opens with this passphrase.
+/// so `Ok` means it really opens with this passphrase. Same format as
+/// [`crate::key_encryption::encrypt_key`].
 pub fn seal_wallet_to_file(wallet: &Wallet, passphrase: &str, out_path: &str) -> Result<()> {
+    let key = private_key_bytes(wallet)?;
+    seal_bytes_to_file(
+        &*key,
+        crate::key_encryption::COORDINATOR_KEY_AAD,
+        passphrase,
+        out_path,
+    )
+}
+
+/// Seals `plaintext` for the domain `aad` into a 0600 envelope at `path`,
+/// refusing a passphrase shorter than [`MIN_PASSPHRASE_LEN`], then reopens it
+/// and checks the bytes come back identical. Shared by the node key and the
+/// node secrets.
+pub fn seal_bytes_to_file(
+    plaintext: &[u8],
+    aad: &[u8],
+    passphrase: &str,
+    path: &str,
+) -> Result<()> {
     if passphrase.chars().count() < MIN_PASSPHRASE_LEN {
         bail!("passphrase must be at least {MIN_PASSPHRASE_LEN} characters");
     }
-    let key = private_key_bytes(wallet)?;
     let mut pass = passphrase.to_string();
-    let env = crate::key_encryption::encrypt_key(&key, &mut pass)?;
-    let json = serde_json::to_string_pretty(&env)?;
-    write_private_file(out_path, json.as_bytes())?;
-    let reopened = unseal_wallet(out_path, passphrase)?;
-    if reopened.public_key_hex != wallet.public_key_hex {
-        bail!("sealed envelope {out_path} does not reopen to the same key");
+    let env = crate::key_encryption::seal_bytes(plaintext, aad, &mut pass)?;
+    write_private_file(path, serde_json::to_string_pretty(&env)?.as_bytes())?;
+    if open_bytes_from_file(path, aad, passphrase)?.as_slice() != plaintext {
+        bail!("sealed envelope {path} does not reopen to the same content");
     }
     Ok(())
+}
+
+/// Opens the envelope at `path` for the domain `aad`.
+pub fn open_bytes_from_file(
+    path: &str,
+    aad: &[u8],
+    passphrase: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let raw = Zeroizing::new(std::fs::read(path).map_err(|e| anyhow!("read {path}: {e}"))?);
+    let env = parse_envelope(&raw).ok_or_else(|| anyhow!("{path} is not an encrypted envelope"))?;
+    let mut pass = passphrase.to_string();
+    crate::key_encryption::open_bytes(&env, aad, &mut pass)
 }
 
 /// Writes `bytes` to `path` with mode 0600, created that way (no window where

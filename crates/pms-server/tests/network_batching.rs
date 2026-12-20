@@ -136,7 +136,7 @@ async fn make_server() -> Result<Arc<Server>> {
         adapter,
         "test-network",
         1,
-        Arc::new(Wallet::generate()),
+        Arc::new(pms_wallet::NodeIdentity::software(Wallet::generate()).unwrap()),
         &pms_config::P2pConfig::default(),
         None,
     ))

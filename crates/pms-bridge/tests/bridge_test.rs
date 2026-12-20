@@ -59,6 +59,7 @@ fn test_settings(db_path: &str) -> pms_config::Settings {
             node_identity_key_path: ".".into(),
             admin_wallet_file: None,
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
         },
         validation: pms_config::ValidationSettings {

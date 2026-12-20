@@ -5,6 +5,9 @@
 > (redémarrage automatique possible), **B4 complet** (refactor du signataire,
 > backend PKCS#11, approbations M-of-N au consensus, exercice de restauration).
 > Implémentation sur `feature/key-custody`, version cible **0.37.0**.
+> Avancement : B4a (cette note), B4b (clé scellée, refus du clair, exercice de
+> restauration) et B4c (signataire abstrait, secrets du nœud séparés) faits le
+> 2026-12-20.
 
 ## 1. Objectif
 
@@ -312,7 +315,7 @@ dérivent de la clé brute, aucune clé ne peut quitter le logiciel. Nouveau
 fichier de secrets du nœud (même enveloppe, AAD `pms/node-secrets/v1`) :
 
 ```
-NodeSecrets { version: 1, x25519_sk: [u8; 32], shard_seeds: [[u8; 32]; 256] }
+NodeSecrets { version: 1, signer_pk: [u8; 65], x25519_sk: [u8; 32], shard_seeds: [[u8; 32]; 256] }
 ```
 
 - **Migration sans changement d'adresse** : `tools-cli export-node-secrets`
@@ -328,7 +331,8 @@ NodeSecrets { version: 1, x25519_sk: [u8; 32], shard_seeds: [[u8; 32]; 256] }
 ```rust
 pub trait BlockSigner: Send + Sync {
     fn public_key_hex(&self) -> &str;           // SEC1 non compressé
-    fn sign(&self, message: &[u8]) -> Result<String, SignError>; // b64 DER, low-S
+    fn sign(&self, message: &str) -> Result<String, SignError>; // b64 DER, low-S
+    fn backend_name(&self) -> &'static str;     // "software", "pkcs11"
 }
 ```
 

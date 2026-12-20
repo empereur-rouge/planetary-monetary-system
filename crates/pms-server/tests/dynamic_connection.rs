@@ -44,7 +44,7 @@ async fn spawn_node(port: u16, seed: u8) -> Arc<Server> {
 
     // UNIQUE WALLET PER NODE using seed
     // Using explicit seed ensures nodes have different IDs (prevent loopback detection)
-    let node_wallet = Arc::new(Wallet::from_seed(&[seed; 32], None).unwrap());
+    let node_wallet = Arc::new(pms_wallet::NodeIdentity::software(Wallet::from_seed(&[seed; 32], None).unwrap()).unwrap());
 
     let srv = Server::new(
         adapter,

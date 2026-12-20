@@ -383,8 +383,8 @@ chmod 644 secrets/telegram_bot_token
 # bouclerait au démarrage, service coupé.
 case " $SERVICES_TO_RECREATE " in
     *" pms-engine "*)
-        if [ ! -s etc/pms/node.key.enc ] || [ ! -f secrets/coordinator-key-passphrase ]; then
-            echo -e "\${RED}   Sealed Coordinator key missing (etc/pms/node.key.enc + secrets/coordinator-key-passphrase).\${NC}"
+        if [ ! -s etc/pms/node.key.enc ] || [ ! -s etc/pms/node-secrets.enc ] || [ ! -f secrets/coordinator-key-passphrase ]; then
+            echo -e "\${RED}   Sealed Coordinator key missing (etc/pms/node.key.enc, etc/pms/node-secrets.enc, secrets/coordinator-key-passphrase).\${NC}"
             echo -e "\${RED}   Seal the key first: documentation/runbooks/key-custody.md. Nothing was restarted.\${NC}"
             exit 1
         fi

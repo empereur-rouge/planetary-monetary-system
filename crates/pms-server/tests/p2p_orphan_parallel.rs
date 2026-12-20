@@ -94,7 +94,7 @@ impl pms_interface::NetDagAdapter for MockAdapter {
 async fn test_parallel_orphan_fetch_logic() {
     // 1. Setup Server with Mock Adapter
     let adapter = Arc::new(MockAdapter::new());
-    let wallet = Arc::new(Wallet::generate());
+    let wallet = Arc::new(pms_wallet::NodeIdentity::software(Wallet::generate()).unwrap());
 
     // We instantiate Server but do NOT run the network layer.
     // We only access: server.process_incoming_blocks()

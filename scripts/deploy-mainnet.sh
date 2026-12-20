@@ -537,6 +537,7 @@ if [ "\$DO_INIT_COORD" = "true" ]; then
 else
     # 0.37.0 B4b : enveloppe chiffrée + passphrase, plus de node.key en clair.
     check_file "etc/pms/node.key.enc" "true"
+    check_file "etc/pms/node-secrets.enc" "true"
     check_file "secrets/coordinator-key-passphrase" "true"
     check_file "etc/pms/coordinator.json" "true"
     check_file "etc/pms/treasury-wallets.json" "true"
@@ -771,6 +772,7 @@ if ask_yes_no "   Download Secure Backup (coordinator keys) locally?" "Y"; then
     # cette machine (LOCAL_KEYS_DIR).
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/coordinator.json" "$TMP_DIR/coordinator.json" 2>/dev/null || echo "{}" > "$TMP_DIR/coordinator.json"
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/node.key.enc" "$TMP_DIR/node.key.enc" 2>/dev/null || echo "{}" > "$TMP_DIR/node.key.enc"
+    scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/node-secrets.enc" "$TMP_DIR/node-secrets.enc" 2>/dev/null || echo "{}" > "$TMP_DIR/node-secrets.enc"
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/treasury-wallets.json" "$TMP_DIR/treasury-wallets.json" 2>/dev/null || echo "[]" > "$TMP_DIR/treasury-wallets.json"
     scp -q $SSH_OPTS "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/pms/sdk-api-key.json" "$TMP_DIR/sdk-api-key.json" 2>/dev/null || echo "{}" > "$TMP_DIR/sdk-api-key.json"
     PASSPHRASE_BACKUP="${BACKUP_FILE%.json}.passphrase"
@@ -797,6 +799,7 @@ data = {
     'coordinator': {
         'public': json.loads(read_file('$TMP_DIR/coordinator.json', '{}')),
         'sealed_key': json.loads(read_file('$TMP_DIR/node.key.enc', '{}')),
+        'sealed_node_secrets': json.loads(read_file('$TMP_DIR/node-secrets.enc', '{}')),
         'passphrase_file': os.path.basename('$PASSPHRASE_BACKUP') or None
     },
     'treasury_public': json.loads(read_file('$TMP_DIR/treasury-wallets.json', '[]')),

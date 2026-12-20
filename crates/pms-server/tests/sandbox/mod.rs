@@ -671,7 +671,7 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
 
     // ── 6. Node wallet (signs blocks, receives coordinator fees) ─────
     let node_wallet = match &opts.node_key_envelope {
-        None => Arc::new(admin_wallet.clone()),
+        None => Arc::new(pms_wallet::NodeIdentity::software(admin_wallet.clone())?),
         Some(env) => {
             let secrets = pms_config::SecretSettings {
                 node_identity_key_encrypted_path: Some(env.path.to_string_lossy().into()),
@@ -682,6 +682,8 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
             let (wallet, source) = pms_server::node_identity::load_node_identity_with(
                 &secrets,
                 &settings.network.mode,
+                settings.validation.coordinator_public_key.as_deref(),
+                settings.validation.coordinator_x25519_public_key.as_deref(),
                 &|k| (k == pms_wallet::node_key::PASSPHRASE_FILE_ENV).then(|| pass_file.clone()),
             )?;
             anyhow::ensure!(
@@ -733,20 +735,9 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
     // the in-process sandbox boot path. When [fees].coord_shard_count
     // = 0 (default), the vec stays empty and fee handlers fall back
     // to admin.wallet_addresses[0].
-    let coord_shard_wallets: Vec<pms_wallet::Wallet> = if settings.fees.coord_shard_count > 0 {
-        pms_wallet::shard_derivation::derive_coord_shard_set(
-            &node_wallet,
-            settings.fees.coord_shard_count,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "derive {} coord shards in sandbox: {e}",
-                settings.fees.coord_shard_count
-            )
-        })?
-    } else {
-        Vec::new()
-    };
+    // Comme serve.rs (B4c) : depuis les secrets du nœud ; vide si le compte vaut 0.
+    let coord_shard_wallets: Vec<pms_wallet::Wallet> =
+        node_wallet.coord_shards(settings.fees.coord_shard_count)?;
 
     let cfg = Arc::new(ServerConfig {
         bind_addr: "127.0.0.1:0".into(),

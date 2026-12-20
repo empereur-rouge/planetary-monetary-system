@@ -4,7 +4,6 @@ use pms_config::FeeDistributionConfig;
 use pms_storage::PutResult;
 use pms_types::TxOutput;
 use pms_types_payload::{PayloadEnvelope, PlainPayload};
-use pms_wallet::SignerBackend;
 use rust_decimal::Decimal;
 
 use super::block_ops::{forge_and_sign_block, persist_and_broadcast};

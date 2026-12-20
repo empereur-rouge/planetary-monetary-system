@@ -5,8 +5,6 @@ use pms_storage::{DagStorage, PutResult};
 use pms_types::{Block, OutputId, TxInput, TxOutput, Unlock};
 use pms_types_payload::PayloadEnvelope;
 use pms_utils::{check_pow_leading_zero_bits, compute_block_id};
-use pms_wallet::SignerBackend;
-use pms_wallet::Wallet;
 use pms_wallet::signing_wire::canonical_wireblock_message;
 use pms_wire::{WireBlock, WireMeta};
 use std::sync::Arc;
@@ -54,7 +52,7 @@ pub async fn forge_and_sign_block(
     payload: Option<PayloadEnvelope>,
     parents: Vec<String>,
     adapter: &Arc<dyn NetDagAdapter>,
-    node_wallet: &Arc<Wallet>,
+    node_wallet: &Arc<pms_wallet::NodeIdentity>,
     settings: &Settings,
     description: Option<&str>,
 ) -> Result<WireBlock, String> {

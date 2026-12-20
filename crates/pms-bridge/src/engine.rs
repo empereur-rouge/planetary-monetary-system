@@ -5,7 +5,6 @@ use pms_types_payload::{PayloadEnvelope, PlainPayload};
 use pms_types_transaction::{SpendCondition, TxInput, TxOutput};
 use pms_utils::{check_pow_leading_zero_bits, compute_block_id};
 use pms_wallet::utils::signing_wire::canonical_wireblock_message;
-use pms_wallet::{SignerBackend, Wallet};
 use pms_wire::WireBlock;
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -22,14 +21,14 @@ use crate::types::{
 pub struct BridgeEngine {
     pub ledger_mgr: Arc<LedgerManager>,
     pub bridge_store: BridgeStore,
-    pub node_wallet: Arc<Wallet>,
+    pub node_wallet: Arc<pms_wallet::NodeIdentity>,
 }
 
 impl BridgeEngine {
     pub fn new(
         ledger_mgr: Arc<LedgerManager>,
         bridge_store: BridgeStore,
-        node_wallet: Arc<Wallet>,
+        node_wallet: Arc<pms_wallet::NodeIdentity>,
     ) -> Self {
         Self {
             ledger_mgr,

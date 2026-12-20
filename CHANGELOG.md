@@ -66,6 +66,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enveloppe par la vraie politique de démarrage ; il sert les mêmes soldes, se
   reconnaît Coordinator et persiste un nouveau bloc signé par cette clé. La
   sandbox gagne `SandboxOptions::{rocks_path, node_key_envelope}`.
+- **feat(key-custody, B4c)**: l'identité du nœud ne donne plus accès à la clé
+  de signature brute (`pms-wallet/src/identity.rs`). Le trait
+  [`BlockSigner`] couvre la signature, la clé publique et le nom du backend ;
+  `SoftwareSigner` (k256 en mémoire) est la première implémentation, B4d
+  ajoute PKCS#11. `NodeIdentity` réunit un signataire et `NodeSecrets`, et
+  remplace `Wallet` dans `AppState.node_wallet`, `Server`, `BridgeEngine`,
+  `forge_and_sign_block` et la consolidation, avec les mêmes noms de méthodes.
+  Plus aucun chemin du serveur ne lit `private_key_b64` de la clé du nœud.
+- **feat(key-custody, B4c)**: **secrets du nœud séparés** — `NodeSecrets`
+  contient la clé X25519 et les 256 graines de shards, dans une enveloppe
+  distincte (AAD `pms/node-secrets/v1`, même passphrase, une enveloppe
+  n'ouvre pas l'autre). `[secrets].node_secrets_encrypted_path` est le défaut
+  mainnet ; `tools-cli export-node-secrets` les calcule **avec les
+  dérivations v1** depuis la clé existante et vérifie qu'elles reproduisent
+  sa clé X25519 et ses shards. **Aucune adresse ne change** : le test réel le
+  prouve sur le vrai moteur (clé X25519 et 32 shards identiques avec et sans
+  le fichier). Une rotation ne change donc plus les shards ni la clé X25519.
+  Sans le fichier, le comportement d'avant est conservé : dérivation depuis la
+  clé logicielle. Le moteur refuse au démarrage des secrets dont la clé X25519
+  diffère de `coordinator_x25519_public_key` quand il porte la clé
+  Coordinator configurée. `mainnet-key-init.sh` exporte ces secrets,
+  `upgrade-mainnet.sh` exige leur présence, et la sauvegarde les rapatrie
+  scellés.
+- **refactor(wallet, B4c)**: `key_encryption::{seal_bytes, open_bytes}`
+  (enveloppe générique liée à un domaine AAD) ; `encrypt_key`/`decrypt_key`
+  s'appuient dessus, le format est inchangé et les tests existants passent
+  tels quels. `shard_derivation::{shard_seed_v1, shard_wallet_from_seed}` ;
+  nouvelle variante `SignError::Backend`. Le helper de test
+  `forge_signed_wire_block_for_test` accepte tout `BlockSigner` (`Wallet`,
+  `NodeIdentity`, `Arc<_>`).
+- **simplify(B4c)**: corrections issues de la revue `/simplify` à quatre angles :
+  - `Wallet` et `NodeIdentity` implémentent eux-mêmes `BlockSigner` (avec une
+    implémentation générique pour `Arc<T>`), ce qui supprime l'énumération
+    `ConsolidationKey` et le trait de test `TestBlockSigner` ;
+  - `SoftwareSigner` garde une `SigningKey` analysée une fois, au lieu de
+    décoder le base64 et de reconstruire la clé à chaque bloc ; ses signatures
+    restent identiques octet pour octet à celles du wallet (RFC 6979, testé) ;
+  - les secrets du nœud sont **liés à la clé publique de leur signataire**
+    (dans le texte clair de la v1), et `NodeIdentity::new` refuse des secrets
+    d'une autre clé : la règle devient un invariant de l'identité, et non plus
+    seulement un contrôle de config ;
+  - la politique de démarrage produit un signataire abstrait et une source v1
+    optionnelle ; « ni fichier de secrets ni clé logicielle » devient un refus,
+    prêt pour B4d ;
+  - aides partagées `seal_bytes_to_file` / `open_bytes_from_file`,
+    `x25519_secret_v1` et `shard_seeds_v1` (une seule extraction HKDF pour les
+    256 graines) ;
+  - champs privés et secret X25519 en `Zeroizing` ;
+  - le journal de démarrage indique le backend et l'origine des secrets ;
+  - `coordinator_x25519_public_key = ""` vaut « non configuré ».
+- **test(B4c)**: `identity` (4 tests : adresses et shards inchangés,
+  signature vérifiable comme celle d'un wallet, aller-retour et séparation des
+  domaines, fichier tronqué refusé) ; `node_identity_boot` +2 (secrets du
+  nœud fidèles aux adresses v1 ; secrets d'une autre clé ou absents refusés).
 - **docs(ops, B4b)**: runbook `documentation/runbooks/key-custody.md`
   (premier déploiement, migration d'une clé claire, exercice de restauration
   trimestriel, rotation par ledger) ; fiches `wallet-encryption`,

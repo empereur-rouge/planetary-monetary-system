@@ -41,6 +41,8 @@ celui-là, c'est l'autorité froide (B4e) qui borne ce que la clé permet.
      `pms` du conteneur ; le script refuse sinon) ;
    - `tools-cli gen-coordinator --sealed` : enveloppe `etc/pms/node.key.enc`,
      `coordinator.json` **public** (adresse, clés publiques), config mise à jour ;
+   - `tools-cli export-node-secrets` : clé X25519 + graines des shards scellées à
+     part dans `etc/pms/node-secrets.enc` (même passphrase, B4c) ;
    - la liste de trésorerie est signée avec l'enveloppe ;
    - toute copie claire d'un déploiement antérieur (`node.key`,
      `coordinator.key`, `treasury-keys/`) est supprimée.
@@ -70,13 +72,20 @@ head -c 32 /dev/urandom | base64 | tr -d '\n' > secrets/coordinator-key-passphra
 docker compose -f docker-compose.mainnet.yml run --rm -T \
   --entrypoint /usr/local/bin/tools-cli pms-engine \
   encrypt-coordinator-key /home/pms/config/pms/node.key /home/pms/config/pms/node.key.enc
-# vérifie que l'enveloppe rouvre sur la même clé (le CLI le fait), puis :
+# vérifie que l'enveloppe rouvre sur la même clé (le CLI le fait), puis
+# exporte la clé X25519 et les graines des shards à part (B4c) :
+docker compose -f docker-compose.mainnet.yml run --rm -T \
+  --entrypoint /usr/local/bin/tools-cli pms-engine \
+  export-node-secrets /home/pms/config/pms/node.key.enc /home/pms/config/pms/node-secrets.enc
 rm etc/pms/node.key etc/pms/coordinator.key
 ```
 
-Puis `[secrets]` de `config.mainnet.toml` : `node_identity_key_encrypted_path`
-+ `strict_key_permissions = true`, sans `node_identity_key_path` (c'est la
-config livrée depuis 0.37.0). Les adresses ne changent pas : c'est la même clé.
+Puis `[secrets]` de `config.mainnet.toml` : `node_identity_key_encrypted_path`,
+`node_secrets_encrypted_path`, `strict_key_permissions = true`, sans
+`node_identity_key_path` (c'est la config livrée depuis 0.37.0). Les adresses
+ne changent pas : c'est la même clé, et `export-node-secrets` vérifie que les
+secrets exportés reproduisent sa clé X25519 et ses shards. Le moteur refuse
+des secrets dont la clé X25519 diffère de `coordinator_x25519_public_key`.
 
 ## 3. Exercice de restauration (avant le lancement, puis chaque trimestre)
 
@@ -122,12 +131,14 @@ d'exploitation.
 Planifiée, ou clé chaude suspectée compromise (B4e ajoutera la rotation par
 l'autorité froide sans l'ancienne clé).
 
-1. **Garder l'ancienne enveloppe.** Jusqu'à B4c, les 32 adresses de frais
-   (shards) dérivent de la clé : après rotation le moteur dérive de nouveaux
-   shards, et les fonds des anciens ne sont dépensables qu'avec l'ancienne clé.
-   La consolidation (`POST /admin/consolidate-utxos`, tâche automatique) fusionne
-   les UTXOs d'une adresse **sur elle-même** : elle ne vide pas un shard.
-   B4c sépare ces secrets de la clé (`docs/KEY_CUSTODY.md` §7.2).
+1. **Vérifier que le nœud a ses secrets à part** (`etc/pms/node-secrets.enc`,
+   `[secrets].node_secrets_encrypted_path` — défaut mainnet depuis 0.37.0 B4c).
+   Avec eux, la clé X25519 et les 32 adresses de frais (shards) **ne changent
+   pas** à la rotation : seule `node.key.enc` est remplacée. Sans eux (nœud
+   antérieur), les shards dérivent de la clé : après rotation leurs fonds ne
+   sont dépensables qu'avec l'ancienne clé — exporter d'abord les secrets
+   (§2), la consolidation (`POST /admin/consolidate-utxos`) ne vide pas un
+   shard, elle fusionne ses UTXOs sur lui-même.
 2. Générer la nouvelle clé scellée **avec la même passphrase** :
    `tools-cli gen-coordinator --sealed node.key.new.enc coordinator.new.json`.
 3. Forger la rotation (les deux clés peuvent être des enveloppes) :

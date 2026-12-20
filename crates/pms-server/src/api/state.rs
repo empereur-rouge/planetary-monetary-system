@@ -18,7 +18,7 @@ pub struct AppState {
     /// Token admin déjà résolu (valeur réelle, pas "env:XXX").
     /// None = pas d'API admin active.
     pub admin_token: Option<String>,
-    pub node_wallet: Arc<Wallet>,
+    pub node_wallet: Arc<pms_wallet::NodeIdentity>,
     /// Settings for API handlers (fees, admin addresses, etc.)
     pub settings: Arc<Settings>,
     /// Parsed IP networks for admin access (from allowed_ips config)
@@ -253,7 +253,7 @@ impl AppState {
     /// Compare à la clé **en vigueur** : après une rotation, le nœud qui porte
     /// la nouvelle clé l'est, l'ancien non.
     pub fn is_coordinator(&self) -> bool {
-        self.is_coordinator_key(&self.node_wallet.public_key_hex)
+        self.is_coordinator_key(self.node_wallet.public_key_hex())
     }
 
     /// Pick the next coordinator-side address that should receive a

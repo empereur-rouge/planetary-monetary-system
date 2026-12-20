@@ -562,8 +562,10 @@ pré-rotation restent donc sur les anciens shards et ne sont dépensables
 qu'avec l'ancienne clé : (a) garder l'ancienne enveloppe, (b) re-dériver
 les anciens shards, (c) signer les unlocks vers le nouveau master,
 (d) soumettre ces blocs. Procédure à jour : `documentation/runbooks/key-custody.md`
-§4 ; B4c retire la cause (secrets des shards séparés de la clé,
-`docs/KEY_CUSTODY.md` §7.2).
+§4. **Depuis 0.37.0 (B4c)**, un nœud configuré avec
+`[secrets].node_secrets_encrypted_path` (défaut mainnet) lit les graines des
+shards et sa clé X25519 dans ce fichier, pas dans la clé : une rotation ne
+change plus ni les shards ni la clé X25519 (`docs/KEY_CUSTODY.md` §7.2).
 
 ---
 

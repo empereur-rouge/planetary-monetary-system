@@ -839,9 +839,13 @@ pub async fn consolidation_tick(state: &AppState, min_utxos: usize) -> Vec<Strin
     }
     let hrp = &state.settings.address.hrp;
     let adapter = state.srv.adapter_arc();
-    let wallets = std::iter::once(&*state.node_wallet).chain(state.coord_shard_wallets.iter());
-    for wallet in wallets {
-        let addr = wallet.get_address(hrp);
+    let node: (&dyn pms_wallet::BlockSigner, String) =
+        (&*state.node_wallet, state.node_wallet.get_address(hrp));
+    let shards = state
+        .coord_shard_wallets
+        .iter()
+        .map(|w| (w as &dyn pms_wallet::BlockSigner, w.get_address(hrp)));
+    for (signer, addr) in std::iter::once(node).chain(shards) {
         let (probe, _) = adapter
             .utxos_for_selection(&addr, &None, rust_decimal::Decimal::ZERO, min_utxos)
             .await;
@@ -849,7 +853,7 @@ pub async fn consolidation_tick(state: &AppState, min_utxos: usize) -> Vec<Strin
             tracing::debug!(target = "consolidation", address = %addr, count = probe.len(), min_utxos, "below threshold");
             continue;
         }
-        match crate::api_fn::consolidation::consolidate_address(state, wallet, &None, 64).await {
+        match crate::api_fn::consolidation::consolidate_address(state, signer, &addr, &None, 64).await {
             Ok(crate::api_fn::consolidation::ConsolidateOutcome::Consolidated(r)) => {
                 consolidated.push(r.block_id);
             }

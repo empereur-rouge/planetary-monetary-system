@@ -232,10 +232,9 @@ pub async fn serve_api(
     // is correct, the operator can pick a different shard_count.
     // ═══════════════════════════════════════════════════════════════════════
     let coord_shard_wallets: Vec<pms_wallet::Wallet> = if settings.fees.coord_shard_count > 0 {
-        match pms_wallet::shard_derivation::derive_coord_shard_set(
-            &node_wallet,
-            settings.fees.coord_shard_count,
-        ) {
+        // Depuis les secrets du nœud (B4c), pas depuis la clé de signature :
+        // mêmes adresses (dérivation v1), signataire matériel possible.
+        match node_wallet.coord_shards(settings.fees.coord_shard_count) {
             Ok(v) => {
                 tracing::info!(
                     target = "coord_sharding",

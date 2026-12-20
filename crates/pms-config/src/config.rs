@@ -619,12 +619,24 @@ pub struct SecretSettings {
     /// mainnet `false` only warns.
     #[serde(default)]
     pub strict_key_permissions: bool,
+    /// Node secrets envelope (B4c, `tools-cli export-node-secrets`): the X25519
+    /// key and the coordinator shard seeds, sealed apart from the signing key
+    /// with the same passphrase. Empty = derived from the software key (v1).
+    #[serde(default)]
+    pub node_secrets_encrypted_path: Option<String>,
 }
 
 impl SecretSettings {
     /// Configured plain-text key path; an empty string means none.
     pub fn plain_key_path(&self) -> Option<&str> {
         Some(self.node_identity_key_path.as_str()).filter(|p| !p.is_empty())
+    }
+
+    /// Configured node-secrets envelope path; empty means none.
+    pub fn node_secrets_path(&self) -> Option<&str> {
+        self.node_secrets_encrypted_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
     }
 
     /// Configured encrypted envelope path; empty means none.

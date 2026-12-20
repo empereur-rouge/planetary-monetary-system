@@ -19,7 +19,6 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use pms_storage::{PutResult, SftClassStorage};
 use pms_types::{PayloadEnvelope, PlainPayload, SftClass, TxOutput};
-use pms_wallet::SignerBackend;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;

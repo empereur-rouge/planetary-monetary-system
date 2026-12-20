@@ -162,7 +162,8 @@ Exploitation : [[runbooks/key-custody]] ; conception : `docs/KEY_CUSTODY.md`.
 | `pms-types-payload` | `crates/pms-types-payload/src/encrypted_payload.rs` | `EncryptedPayload` : chiffrement hybride X25519 + AES-256-GCM multi-destinataires |
 | `pms-wallet` | `crates/pms-wallet/src/key_encryption.rs` | Enveloppe chiffrée de la clé du nœud : `encrypt_key`, `decrypt_key` (Argon2id + AES-256-GCM) |
 | `pms-wallet` | `crates/pms-wallet/src/node_key.rs` | Passphrase (fichier ou variable), scellement/ouverture, lecture d'une clé claire ou scellée pour les outils (0.37.0 B4b) |
-| `pms-server` | `crates/pms-server/src/node_identity.rs` | Politique de démarrage de la clé du nœud (refus du clair en mainnet, pas de repli) |
+| `pms-server` | `crates/pms-server/src/node_identity.rs` | Politique de démarrage de la clé du nœud (refus du clair en mainnet, pas de repli, secrets du nœud, contrôle X25519) |
+| `pms-wallet` | `crates/pms-wallet/src/identity.rs` | `BlockSigner` (signataire sans accès à la clé brute), `SoftwareSigner`, `NodeSecrets` (clé X25519 + 256 graines de shards, enveloppe `pms/node-secrets/v1`), `NodeIdentity` (0.37.0 B4c) |
 | `pms-config` | `crates/pms-config/src/treasury_wallets.rs` | `TreasuryWallets`, `sign_treasury_wallets()`, `load_treasury_wallets()` - gestion signee des wallets treasury |
 
 ## Fonctions Cles
@@ -191,7 +192,11 @@ Exploitation : [[runbooks/key-custody]] ; conception : `docs/KEY_CUSTODY.md`.
 | `resolve_passphrase(lookup, strict)` | `node_key.rs` | Passphrase depuis `PMS_COORDINATOR_KEY_PASSPHRASE_FILE` (permissions vérifiées) ou `PMS_COORDINATOR_KEY_PASSPHRASE` ; les deux = erreur. |
 | `seal_wallet_to_file(wallet, pass, path)` / `unseal_wallet(path, pass)` | `node_key.rs` | Scelle (≥ 12 caractères, fichier créé en 0600) / ouvre une enveloppe. |
 | `load_coordinator_key_file(path, lookup)` | `node_key.rs` | Clé claire 64-hex ou enveloppe, pour `tools-cli`. |
-| `load_node_identity(settings)` | `node_identity.rs` | Charge la clé du nœud selon la politique de démarrage ; renvoie la source (logguée). |
+| `load_node_identity(settings)` | `node_identity.rs` | Charge l'identité du nœud selon la politique de démarrage ; renvoie la source (logguée). |
+| `NodeIdentity::software(wallet)` / `NodeIdentity::new(signer, secrets)` | `identity.rs` | Identité du nœud : signataire + secrets séparés ; mêmes noms de méthodes que `Wallet` (`sign`, `get_address`, `x25519_sk_hex`…), aucune clé brute exposée. |
+| `NodeSecrets::derive_v1(wallet)` | `identity.rs` | Calcule clé X25519 + graines des shards avec les dérivations v1 : mêmes adresses. `seal_to_file` / `unseal_from_file`. |
+| `NodeIdentity::coord_shards(n)` | `identity.rs` | Les `n` shards de frais depuis les secrets du nœud (plus depuis la clé de signature). |
+| `seal_bytes` / `open_bytes` | `key_encryption.rs` | Enveloppe générique liée à un domaine AAD ; `encrypt_key`/`decrypt_key` (format inchangé) s'appuient dessus. |
 | `sign_treasury_wallets(wallets, priv_key_hex)` | `treasury_wallets.rs` | Signe une liste de wallets treasury. Format : `PMS_TREASURY_v1:<w1>,<w2>,...` |
 | `load_treasury_wallets(file, coordinator_pk)` | `treasury_wallets.rs` | Charge et verifie la signature Coordinator sur la liste treasury. |
 

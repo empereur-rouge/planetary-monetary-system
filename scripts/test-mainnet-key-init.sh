@@ -71,6 +71,7 @@ run_init() {
 run_init
 
 [ -s "$WORK/etc/pms/node.key.enc" ] && pass "sealed envelope written" || fail "no envelope"
+[ -s "$WORK/etc/pms/node-secrets.enc" ] && pass "node secrets sealed apart (B4c)" || fail "no node secrets"
 PUB=$(python3 -c "import json;print(json.load(open('$WORK/etc/pms/coordinator.json'))['public_key'])")
 python3 - "$WORK/etc/pms/coordinator.json" <<'PY' || fail "coordinator.json carries private material"
 import json, sys
@@ -106,14 +107,20 @@ boot() {
         "$BIN" --config "$CFG" > "$log" 2>&1 &
     ENGINE_PID=$!
 }
+# Waits for the engine API; prints GET /v1/coordinator/info on stdout.
+wait_info() {
+    local log="$1" info=""
+    for _ in $(seq 1 90); do
+        if info=$(curl -sfk -H "Authorization: Bearer test-admin-token" https://127.0.0.1:28080/v1/coordinator/info 2>/dev/null); then
+            printf '%s' "$info"; return 0
+        fi
+        kill -0 "$ENGINE_PID" 2>/dev/null || { tail -30 "$log" >&2; fail "engine exited during boot ($log)"; }
+        sleep 1
+    done
+    tail -30 "$log" >&2; fail "engine API never answered ($log)"
+}
 boot "$WORK/engine.log" PMS_COORDINATOR_KEY_PASSPHRASE_FILE="$WORK/secrets/coordinator-key-passphrase"
-INFO=""
-for _ in $(seq 1 90); do
-    if INFO=$(curl -sfk -H "Authorization: Bearer test-admin-token" https://127.0.0.1:28080/v1/coordinator/info 2>/dev/null); then break; fi
-    kill -0 "$ENGINE_PID" 2>/dev/null || { tail -30 "$WORK/engine.log"; fail "engine exited during boot"; }
-    sleep 1
-done
-[ -n "$INFO" ] || { tail -30 "$WORK/engine.log"; fail "engine API never answered"; }
+INFO=$(wait_info "$WORK/engine.log")
 grep -q "\[node-key\] loaded from encrypted envelope" "$WORK/engine.log" \
     && pass "engine loaded the encrypted envelope" || fail "no envelope load line"
 grep -q "Treasury wallets loaded" "$WORK/engine.log" \
@@ -126,7 +133,28 @@ assert info["is_coordinator"] is True, info
 assert info["secp256k1_pubkey"].lower() == pub.lower(), (info, pub)
 PY
 pass "engine is the Coordinator with the sealed key"
+grep -q "node secrets file $WORK/etc/pms/node-secrets.enc" "$WORK/engine.log" \
+    && pass "engine read its node secrets from the sealed file" || fail "node secrets not read from the file"
 kill "$ENGINE_PID"; wait "$ENGINE_PID" 2>/dev/null || true; ENGINE_PID=""
+
+# Same key WITHOUT the node-secrets file (v1 derivation from the key): the
+# published X25519 key and the 32 shard addresses must be identical.
+grep -v '^node_secrets_encrypted_path' "$CFG" > "$CFG.nosecrets"
+cp "$CFG" "$CFG.withsecrets"; cp "$CFG.nosecrets" "$CFG"
+boot "$WORK/engine-v1.log" PMS_COORDINATOR_KEY_PASSPHRASE_FILE="$WORK/secrets/coordinator-key-passphrase"
+INFO_V1=$(wait_info "$WORK/engine-v1.log")
+grep -q "node secrets derived from the signing key (v1)" "$WORK/engine-v1.log" \
+    || fail "v1 boot did not derive its node secrets"
+kill "$ENGINE_PID"; wait "$ENGINE_PID" 2>/dev/null || true; ENGINE_PID=""
+cp "$CFG.withsecrets" "$CFG"
+python3 - "$INFO" "$INFO_V1" <<'PY' || fail "node secrets change the published keys or shards"
+import json, sys
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert a["x25519_pubkey"] == b["x25519_pubkey"], (a["x25519_pubkey"], b["x25519_pubkey"])
+assert [s["address"] for s in a["shards"]] == [s["address"] for s in b["shards"]]
+print("  x25519 and %d shard addresses identical with and without node secrets" % len(a["shards"]))
+PY
+pass "node secrets reproduce the v1 X25519 key and shard addresses"
 
 echo "== 3. refusals =="
 expect_refusal() {

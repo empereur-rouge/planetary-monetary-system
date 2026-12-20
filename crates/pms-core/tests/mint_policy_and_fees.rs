@@ -277,6 +277,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
         secrets: SecretSettings {
             node_identity_key_path: "".to_string(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },
@@ -433,6 +434,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
         secrets: SecretSettings {
             node_identity_key_path: "".to_string(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },
@@ -594,6 +596,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
         secrets: SecretSettings {
             node_identity_key_path: "".to_string(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },
@@ -755,6 +758,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
         secrets: SecretSettings {
             node_identity_key_path: "".to_string(),
             node_identity_key_encrypted_path: None,
+            node_secrets_encrypted_path: None,
             strict_key_permissions: false,
             admin_wallet_file: None,
         },

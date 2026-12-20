@@ -69,6 +69,7 @@ api_keys_file = "/home/pms/config/pms/api-keys.json"
 # Mainnet : enveloppe chiffrée uniquement (0.37.0 B4b) ; passphrase dans le
 # fichier nommé par PMS_COORDINATOR_KEY_PASSPHRASE_FILE.
 node_identity_key_encrypted_path = "/home/pms/config/pms/node.key.enc"
+node_secrets_encrypted_path = "/home/pms/config/pms/node-secrets.enc"
 strict_key_permissions = true
 
 [validation]

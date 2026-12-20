@@ -76,7 +76,7 @@ pub async fn decrypt_nft_metadata_from_dag(
     };
 
     // 5. Déchiffrer avec la clé X25519 du coordinateur
-    let x25519_sk = state.node_wallet.x25519_sk_hex()?;
+    let x25519_sk = state.node_wallet.x25519_secret_hex();
     let plaintext = match encrypted.decrypt_with(&x25519_sk) {
         Ok(pt) => pt,
         Err(e) => {

@@ -16,7 +16,6 @@ use crate::rate::TokenBucket;
 use dashmap::DashMap;
 use lru::LruCache;
 use pms_interface::NetDagAdapter;
-use pms_wallet::{SignerBackend, Wallet};
 use pms_wire::WireBlock;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,7 +43,7 @@ pub struct Server {
     parent_dependency: DashMap<String, Vec<String>>, // ParentID -> Vec<ChildID>
     pub(super) network_id: String,
     pub(super) protocol_version: u32,
-    pub(super) node_wallet: Arc<Wallet>,
+    pub(super) node_wallet: Arc<pms_wallet::NodeIdentity>,
     /// Canal pour agréger les diffusions (batching)
     pub(super) broadcast_tx: mpsc::Sender<String>,
     pub(super) allowed_peer_ips: Vec<String>,
@@ -110,7 +109,7 @@ impl Server {
         adapter: Arc<dyn NetDagAdapter>,
         network_id: impl Into<String>,
         protocol_version: u32,
-        node_wallet: Arc<Wallet>,
+        node_wallet: Arc<pms_wallet::NodeIdentity>,
         p2p_config: &pms_config::P2pConfig,
         ledger_mgr: Option<Arc<pms_ledger::LedgerManager>>,
     ) -> Arc<Self> {
@@ -163,7 +162,7 @@ impl Server {
         adapter: Arc<dyn NetDagAdapter>,
         network_id: impl Into<String>,
         protocol_version: u32,
-        node_wallet: Arc<Wallet>,
+        node_wallet: Arc<pms_wallet::NodeIdentity>,
         shared_broadcast_tx: Option<mpsc::Sender<String>>,
     ) -> Arc<Self> {
         let node_id = node_wallet.encoded_public_key();
@@ -303,7 +302,7 @@ impl Server {
         }
     }
 
-    pub fn node_identity_wallet(&self) -> Arc<Wallet> {
+    pub fn node_identity_wallet(&self) -> Arc<pms_wallet::NodeIdentity> {
         self.node_wallet.clone()
     }
 

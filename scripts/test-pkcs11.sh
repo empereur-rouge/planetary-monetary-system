@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# =============================================================================
+# test-pkcs11.sh — PKCS#11 signer backend against a real SoftHSM2 token
+# (0.37.0 B4d, docs/KEY_CUSTODY.md §7.3), in a Debian container.
+#
+# Nothing is installed on the host: the repo is mounted READ-ONLY, the cargo
+# target and registry live in named Docker volumes (fast re-runs), the token
+# lives in the container only. Each run:
+#   1. initialises a fresh SoftHSM2 token (label pms-test, user PIN from a
+#      0600 file as in production);
+#   2. runs the ignored PKCS#11 tests of pms-wallet (token signer: import of an
+#      existing key, generation in the token, signature verified by k256 and
+#      by the wallet verifier, low-S) and of pms-server (boot policy with a
+#      token signer + node secrets; block signed through the token accepted by
+#      the consensus verifier).
+#
+# Usage : bash scripts/test-pkcs11.sh            (needs a running Docker)
+#   PKCS11_TEST_FILTER=<name>  run only matching tests
+# =============================================================================
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE=pms-pkcs11-test:latest
+
+docker info >/dev/null 2>&1 || { echo "Docker is not running" >&2; exit 1; }
+echo "== build $IMAGE =="
+docker build -q -t "$IMAGE" "$ROOT/docker/pkcs11-test" >/dev/null
+
+docker run --rm \
+    -v "$ROOT:/work:ro" \
+    -v pms-pkcs11-target:/target \
+    -v pms-pkcs11-cargo:/usr/local/cargo/registry \
+    -e CARGO_TARGET_DIR=/target \
+    -e PKCS11_TEST_FILTER="${PKCS11_TEST_FILTER:-}" \
+    "$IMAGE" bash -euo pipefail -c '
+        mkdir -p /softhsm/tokens
+        printf "directories.tokendir = /softhsm/tokens\nobjectstore.backend = file\nlog.level = ERROR\n" > /softhsm/softhsm2.conf
+        softhsm2-util --init-token --free --label pms-test --pin 123456 --so-pin 12345678 >/dev/null
+        umask 077; printf "123456\n" > /softhsm/pin
+        export PMS_PKCS11_TOKEN_LABEL=pms-test PMS_PKCS11_PIN_FILE=/softhsm/pin
+        echo "== token pms-test ready ($(softhsm2-util --version)) =="
+        cargo test --locked -p pms-wallet --features pkcs11 --test pkcs11_softhsm \
+            -- --ignored --nocapture --test-threads=1 $PKCS11_TEST_FILTER
+        cargo test --locked -p pms-server --features pkcs11 --test node_identity_pkcs11 \
+            -- --ignored --nocapture --test-threads=1 $PKCS11_TEST_FILTER
+        echo "PKCS11 TESTS PASSED"
+    '

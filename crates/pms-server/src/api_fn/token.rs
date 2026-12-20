@@ -193,7 +193,6 @@ pub async fn admin_create_token(
     use pms_types_payload::{PayloadEnvelope, PlainPayload};
     use pms_utils::check_pow::check_pow_leading_zero_bits;
     use pms_utils::compute_block_id;
-    use pms_wallet::SignerBackend;
     use pms_wallet::signing_wire::canonical_wireblock_message;
     use pms_wire::WireBlock;
     use rust_decimal::Decimal;
@@ -344,7 +343,6 @@ pub async fn admin_mint_token(
     use pms_types_payload::{PayloadEnvelope, PlainPayload};
     use pms_utils::check_pow::check_pow_leading_zero_bits;
     use pms_utils::compute_block_id;
-    use pms_wallet::SignerBackend;
     use pms_wallet::signing_wire::canonical_wireblock_message;
     use pms_wire::WireBlock;
     use rust_decimal::Decimal;

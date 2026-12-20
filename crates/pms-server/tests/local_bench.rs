@@ -222,7 +222,7 @@ async fn local_bench() -> Result<()> {
 
     // ── 6. Node wallet (used by /wallet/tx/send for block signing) ───────
     let node_wallet =
-        Arc::new(Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail"));
+        Arc::new(pms_wallet::NodeIdentity::software(Wallet::from_seed(&[7u8; 32], None).expect("test wallet must not fail")).expect("node identity"));
 
     // ── 7. Server + AppState ─────────────────────────────────────────────
     let srv = Server::new(

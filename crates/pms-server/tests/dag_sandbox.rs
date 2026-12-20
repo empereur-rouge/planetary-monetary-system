@@ -3000,16 +3000,16 @@ async fn boot_one_engine(
     // would be rejected by single-writer enforcement, but it accepts
     // blocks broadcast by the coordinator (signed by admin_pk) because
     // every engine shares the same coordinator_public_key in config.
-    let node_wallet: Arc<Wallet> = if idx == 0 {
-        Arc::new(admin_wallet.clone())
+    let node_wallet: Arc<pms_wallet::NodeIdentity> = if idx == 0 {
+        Arc::new(pms_wallet::NodeIdentity::software(admin_wallet.clone())?)
     } else {
         // Distinct seed per follower so node_id differs (required for
         // P2P self-loop detection and distinct peer IDs).
         let seed = [idx as u8 + 100; 32];
-        Arc::new(
+        Arc::new(pms_wallet::NodeIdentity::software(
             Wallet::from_seed(&seed, None)
                 .map_err(|e| anyhow::anyhow!("follower wallet from_seed: {e}"))?,
-        )
+        )?)
     };
 
     // Override P2P bind address on the per-engine settings before
@@ -11690,7 +11690,7 @@ async fn test_closed_loop_reads_over_http() -> Result<()> {
 #[ignore]
 async fn test_auto_consolidation_covers_shards_and_respects_read_only() -> Result<()> {
     let sandbox = boot_sandbox().await?;
-    let shards = pms_wallet::shard_derivation::derive_coord_shard_set(&sandbox.state.node_wallet, 2)
+    let shards = pms_wallet::shard_derivation::derive_coord_shard_set(&sandbox.admin_wallet, 2)
         .map_err(|e| anyhow::anyhow!("derive shards: {e}"))?;
     let hrp = sandbox.state.settings.address.hrp.clone();
     let busy = shards[0].get_address(&hrp);
