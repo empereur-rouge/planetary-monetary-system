@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.36.1] - 2026-12-20 — Le simulateur testnet configure à nouveau son jeu
+
+### Fixed
+
+- **fix(simulator)**: `simulator.testnet.toml` avait perdu son en-tête
+  `[[simulation.games]]` dans la réécriture de B1e (le remplacement avait visé
+  l'occurrence du nom de table dans un commentaire) : les champs du jeu
+  tombaient sous `[simulation]`, qui les ignore, et le simulateur du testnet
+  démarrait **sans aucun jeu** (vu au déploiement du 2026-12-20 : « cubes
+  minted: 0 », aucun appel au service). En-tête rétabli ; simulateur **0.3.0 →
+  0.3.1**.
+- **test(simulator)**: `shipped_config_tests::every_shipped_config_declares_the_game_service`
+  charge les trois configs livrées (dev, docker, testnet) et exige un jeu
+  `eden` avec `service_url` et `service_token`. Rouge sur la config fautive
+  (0 jeu), vert après correction.
+- **ops(testnet)**: déployé le 2026-12-20 avec la 0.36.0 — moteur, gateway,
+  `edenite-postgres`, `edenite-pms` et simulateur ; `eden` transféré à la clé du
+  service, amorçage fait, propositions `SetFeature game_settlement` et
+  `SetGamePolicy` (budget 1 500 EDN/jour, 10 EDN par wallet et par jour, 5 par
+  paiement, 250 paiements par lot) applicables le 2027-01-04 00:45 UTC.
+
 ## [0.36.0] - 2026-12-20 — Règlement des gains de jeu (B1) et sortie du jeu hors du moteur
 
 > Cible de merge `0.36.0`, branche `feature/game-settlement`. Objectif : le
@@ -6332,6 +6353,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |
 | 0.36.0 | 2026-12-20 | Game payouts leave the engine (B1a→B1e): governed `GamePolicy` and signed `GameSettle` batches under a daily budget, old `AccumulateRefund` path retired, per-ledger governance; game service `edenite-pms` (Axum + Postgres) owns the cube rules; simulator plays through it; `pms_tx_total` / `pms_balance_updates_total`; bounded, shard-wide auto-consolidation; testnet deploy of the game service |
 | 0.35.0 | 2026-12-19 | Launch profile `closed_loop` (A0→A8): governed switches and boot guard, consensus-bounded native emission, items-only market, internal-only bridge, gated reads and authenticated P2P, governed transfer limits, public CLOSED_LOOP page, end-to-end matrix; Seize/Reverse conservation; internal bridge repaired (change, retry, burned fee) |
 | 0.34.0 | 2026-12-19 | Restricted mode "boucle fermée" (protocol 2.10): governed parameter, custodial surface closed, acceptor registry at consensus, irreversible per-asset transfer policy |

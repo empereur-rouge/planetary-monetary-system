@@ -37,7 +37,10 @@ max_rss_mb = 1500
 # constant memtable footprint but zero compute. Wipe them only if
 # memory becomes a concern (see the "wipe unused ledger" runbook).
 #
-# To re-enable multi-ledger stress: add additional `[[simulation.games]]
+# To re-enable multi-ledger stress: add additional `[[simulation.games]]`
+# blocks below + bump the agents' `game_index` to 1..N in
+# `agents_testnet.toml`.
+[[simulation.games]]
 # 0.36.0 B1e : le jeu est servi par `edenite-pms` (règles des cubes, gains,
 # règlement GameSettle). Le ledger, le token et la politique de jeu viennent
 # de `edenite-pms bootstrap` ; le simulateur ne fait que jouer.
