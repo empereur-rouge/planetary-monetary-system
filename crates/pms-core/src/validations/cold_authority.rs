@@ -50,15 +50,25 @@ pub fn already_used(request_id: &str, block: Option<&str>) -> String {
     }
 }
 
+/// The ledger's current set when `update` loosens `cfg` — the set whose
+/// quorum a proposal of `update` carries ([`required_sets`]), that `persist`
+/// records on the proposal (`GovernanceProposalRecord.approved_under`) and that
+/// [`enact_authorized`] requires at enact.
+pub fn approving_set<'a>(
+    update: &ConfigUpdate,
+    cfg: &'a RuntimeConfig,
+) -> Option<&'a std::sync::Arc<AuthoritySet>> {
+    cfg.authority
+        .as_ref()
+        .filter(|_| pms_config::direction(update, cfg) == Direction::Loosen)
+}
+
 /// The approver sets whose quorum `payload` needs under `cfg` (deduplicated).
 pub fn required_sets(payload: &PlainPayload, cfg: &RuntimeConfig) -> Vec<AuthoritySet> {
     let current = || cfg.authority.as_deref().into_iter().collect::<Vec<_>>();
     let sets: Vec<&AuthoritySet> = match payload {
         PlainPayload::GovernanceProposal { update, .. } => {
-            let mut v = Vec::new();
-            if pms_config::direction(update, cfg) == Direction::Loosen {
-                v.extend(current());
-            }
+            let mut v: Vec<&AuthoritySet> = approving_set(update, cfg).map(|a| a.as_ref()).into_iter().collect();
             v.extend(installed_sets(update));
             v
         }
@@ -192,6 +202,30 @@ fn check(
 
 fn short(pk: &str) -> &str {
     &pk[..16.min(pk.len())]
+}
+
+/// May a pending proposal be enacted under `current`? A change that
+/// **loosens** the current config, on a ledger that has an approver set, must
+/// have been approved by **that** set when it was announced (`approved_under`,
+/// recorded by `persist`). Otherwise a proposal announced before the set was
+/// installed — or under another set — would loosen (or remove, or replace the
+/// set) without the current approvers: it must be re-proposed with them.
+pub fn enact_authorized(
+    update: &ConfigUpdate,
+    approved_under: Option<&AuthoritySet>,
+    current: &RuntimeConfig,
+) -> Result<(), String> {
+    let Some(set) = approving_set(update, current) else {
+        return Ok(());
+    };
+    if approved_under == Some(set.as_ref()) {
+        return Ok(());
+    }
+    Err(format!(
+        "{COLD_AUTHORITY}: this loosening was not approved by the ledger's current authority set \
+         ({}) — cancel it, or propose it again with the set's approvals",
+        set.summary()
+    ))
 }
 
 /// Recovery rotation (§4.4): a `CoordinatorKeyRotate` signed by its **new**

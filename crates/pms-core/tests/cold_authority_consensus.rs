@@ -386,3 +386,110 @@ async fn a_lost_or_stolen_hot_key_is_replaced_by_the_cold_authority() -> anyhow:
     assert!(matches!(new_after, PutResult::Inserted), "{new_after:?}");
     Ok(())
 }
+
+/// Security review (0.37.0 B4f): proposals announced while the ledger had no
+/// set stay pending, and their timelock is long elapsed by the time the set is
+/// installed. Once the set is in force, none of them may loosen without it.
+/// They include the takeover — removing the set, or replacing it with one the
+/// hot key's holder controls (its proof of possession made with their own keys)
+/// — and an ordinary loosening queued before the installation. A loosening
+/// approved by the set in force is still enacted (the control).
+#[tokio::test]
+async fn a_proposal_announced_before_the_set_cannot_loosen_once_it_is_installed() -> anyhow::Result<()> {
+    let mut e = ConsensusEngine::with_declared_coordinator("authority-preinstall").await?;
+    let w = approvers(3);
+    let legit = set_of(&w, 2);
+    let att = approvers(1);
+    let long_ago = pms_utils::ts_ms() - 50 * pms_config::DAY_MS;
+    assert!(matches!(
+        e.raw_config(ConfigUpdate::SetMintEnabled { enabled: false }).await?,
+        PutResult::Inserted
+    ));
+
+    // Announced while no set is installed.
+    let remove = proposal(&e, "pre-remove", ConfigUpdate::SetAuthority { authority: None }, GovernanceTier::Constitution, long_ago);
+    let replace = proposal(
+        &e,
+        "pre-replace",
+        ConfigUpdate::SetAuthority { authority: Some(set_of(&att, 1)) },
+        GovernanceTier::Constitution,
+        long_ago,
+    );
+    let mint = proposal(&e, "pre-mint", ConfigUpdate::SetMintEnabled { enabled: true }, GovernanceTier::Policy, long_ago);
+    for (label, p) in [
+        ("remove the set", remove),
+        ("attacker's set, own proof of possession", approve(&e, replace, &[&att[0]], long_ago)),
+        ("re-enable the mint", mint),
+    ] {
+        let (r, _) = e.persist(p).await?;
+        println!("announced before the set ({label}) → {r:?}");
+        assert!(matches!(r, PutResult::Inserted), "{label}: {r:?}");
+    }
+
+    install(&mut e, &legit, &[&w[0], &w[1]]).await;
+    for id in ["pre-remove", "pre-replace", "pre-mint"] {
+        let (r, _) = e
+            .persist(PlainPayload::GovernanceEnact { proposal_id: id.into(), reason: "timelock long elapsed".into() })
+            .await?;
+        println!("enact {id} under the installed set → {r:?}");
+        assert!(
+            rejected_for(&r, "this loosening was not approved by the ledger's current authority set (2-of-3)"),
+            "{id}: {r:?}"
+        );
+    }
+    let cfg = e.store.get_runtime_config()?;
+    println!("after: authority = {:?} ; mint_enabled = {}", cfg.authority.as_deref().map(|s| s.summary()), cfg.mint_enabled);
+    assert_eq!(cfg.authority.as_deref(), Some(&legit), "the installed set survives");
+    assert!(!cfg.mint_enabled);
+
+    // Control: the same loosening, approved by the set in force.
+    let approved = approve(
+        &e,
+        proposal(&e, "approved-mint", ConfigUpdate::SetMintEnabled { enabled: true }, GovernanceTier::Policy, long_ago),
+        &[&w[1], &w[2]],
+        long_ago,
+    );
+    let (r, _) = e.persist(approved).await?;
+    assert!(matches!(r, PutResult::Inserted), "{r:?}");
+    let (r, _) = e
+        .persist(PlainPayload::GovernanceEnact { proposal_id: "approved-mint".into(), reason: "approved".into() })
+        .await?;
+    println!("enact of a loosening approved by the set → {r:?} ; mint_enabled = {}", e.store.get_runtime_config()?.mint_enabled);
+    assert!(matches!(r, PutResult::Inserted), "{r:?}");
+    assert!(e.store.get_runtime_config()?.mint_enabled);
+    Ok(())
+}
+
+/// Security review (0.37.0 B4f): a ledger's ownership is recorded on `main`,
+/// under `main`'s authority — a custom ledger's consensus refuses any
+/// `LedgerOwnershipTransfer`, so a set installed on another ledger cannot
+/// approve one. The same block is accepted on `main` (the control).
+#[tokio::test]
+async fn a_ledger_ownership_transfer_is_valid_on_the_main_ledger_only() -> anyhow::Result<()> {
+    let owner = Wallet::generate();
+    let transfer = || -> anyhow::Result<PlainPayload> {
+        let data = serde_json::to_vec(&pms_types::OwnershipTransferData {
+            new_owner_pubkey: Some(owner.public_key_hex.clone()),
+            reason: "takeover".into(),
+            new_owner_x25519_pubkey: Some(owner.x25519_pub_hex().to_string()),
+        })?;
+        let encrypted_transfer = pms_types::EncryptedPayload::encrypt_for(&data, &[owner.x25519_pub_hex().to_string()], data.len() as u32)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(PlainPayload::LedgerOwnershipTransfer {
+            ledger_id: "victim".into(),
+            encrypted_transfer,
+            authorization: None,
+        })
+    };
+    let mut custom = ConsensusEngine::with_declared_coordinator("authority-transfer-custom").await?;
+    custom.adapter.set_ledger_id("vault".into());
+    let (r, _) = custom.persist(transfer()?).await?;
+    println!("LedgerOwnershipTransfer on ledger 'vault' → {r:?}");
+    assert!(rejected_for(&r, "ledger ownership transfer: recorded on the main ledger only"), "{r:?}");
+
+    let mut main = ConsensusEngine::with_declared_coordinator("authority-transfer-main").await?;
+    let (r, _) = main.persist(transfer()?).await?;
+    println!("the same transfer on main (no set) → {r:?}");
+    assert!(matches!(r, PutResult::Inserted), "{r:?}");
+    Ok(())
+}

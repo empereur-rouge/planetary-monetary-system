@@ -293,6 +293,12 @@ Changer ou retirer l'ensemble est un **desserrage** : il faut le quorum de
 l'ensemble courant **et** celui du nouveau, et il garde le timelock
 Constitution (45 jours).
 
+Après l'installation, `GET /v1/governance/pending` peut encore lister des
+propositions annoncées avant elle. Un desserrage parmi elles ne s'appliquera
+jamais : l'enact exige l'approbation de l'ensemble en vigueur, et l'auto-enact
+ne le retente pas. L'annuler (`POST /admin/governance/cancel/<id>`), ou le
+re-proposer et passer par la cérémonie.
+
 ### 6.4 Rotation de récupération (clé chaude perdue ou volée)
 
 Le moteur ne peut plus préparer la demande : elle se fait hors ligne.

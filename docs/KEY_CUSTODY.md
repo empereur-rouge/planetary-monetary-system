@@ -7,9 +7,9 @@
 > Implémentation sur `feature/key-custody`, version cible **0.37.0**.
 > Avancement : B4a (cette note), B4b (clé scellée, refus du clair, exercice de
 > restauration), B4c (signataire abstrait, secrets du nœud séparés), B4d
-> (signataire PKCS#11, testé contre SoftHSM2 dans Docker) et B4e (autorité
-> froide au consensus, cérémonie d'approbation en HTTP et en CLI) faits le
-> 2026-12-20.
+> (signataire PKCS#11, testé contre SoftHSM2 dans Docker), B4e (autorité
+> froide au consensus, cérémonie d'approbation en HTTP et en CLI) et B4f (revue
+> de sécurité, deux contournements refermés : §6, §5.4) faits le 2026-12-20.
 
 ## 1. Objectif
 
@@ -287,6 +287,14 @@ l'écrit hors ligne. Les approbateurs la signent, puis `… --approvals r.json
 --parent <tip> --out bloc.json` forge le bloc **signé par la nouvelle clé**,
 qu'on soumet par `/v1/submit/block`.
 
+**Ancrage du transfert de ledger** (revue de sécurité B4f) : la propriété d'un
+ledger custom est inscrite sur `main`, sous l'ensemble de `main`. Le
+consensus d'un autre ledger refuse tout `LedgerOwnershipTransfer`, et la
+soumission refuse un document qui n'est pas ancré sur `main`. Sans cette
+règle, un ensemble installé sur un ledger quelconque, ou sur un ledger tout
+juste créé par l'opérateur, approuverait le transfert d'un autre ledger sans
+le quorum de `main`.
+
 **Limite assumée (transfert de ledger)** : le nouveau propriétaire est
 chiffré dans le payload (X25519, destinataires : le nouveau propriétaire et le
 Coordinator). Les approbateurs signent donc ce chiffré sans pouvoir le relire.
@@ -315,6 +323,19 @@ l'ensemble est le premier acte du lancement mainnet (checklist). Une clé
 chaude volée *avant* l'installation peut installer son propre ensemble : ce
 n'est pas pire que l'état actuel, et une fois l'ensemble légitime installé,
 elle ne peut plus le remplacer.
+
+**L'enact relit l'autorité en vigueur** (revue de sécurité B4f). Sans cette
+règle, une proposition annoncée *avant* l'installation contournerait l'ensemble.
+Elle reste en attente, son préavis s'écoule, et elle s'appliquerait après
+l'installation sans approbation : retirer l'ensemble (`SetAuthority{None}`
+resserre quand aucun ensemble n'existe), le remplacer par celui de l'attaquant
+(preuve de possession faite avec ses propres clés), ou desserrer n'importe quel
+paramètre. Le registre de la proposition retient donc l'ensemble dont le quorum
+a été vérifié à l'annonce (`approved_under`). L'enact d'un **desserrage**, sur
+un ledger qui a un ensemble, exige que ce soit l'ensemble **en vigueur**
+(`cold_authority::enact_authorized`, sous le verrou d'écriture de la config).
+Une proposition d'avant l'installation reste listée : l'annuler, ou la
+re-proposer avec les approbations. La tâche d'auto-enact ne la retente pas.
 
 Si `m` approbateurs sont perdus, plus aucun desserrage n'est possible sur ce
 ledger ; le resserrage reste possible. D'où la sauvegarde SLIP-39 par

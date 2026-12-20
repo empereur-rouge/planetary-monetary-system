@@ -1305,7 +1305,7 @@
               "opportunity": "[Assumption] authority-approve already prints the count; it could also print 'quorum reached' against the required sets.",
               "evidence": "",
               "frontstage": "200 {block_id, kind, request_id} (a proposal also returns proposal_id, announced_at_ms, enact_after_ms, instant; a bridge mint answers 201); 422 {code: 3079} with the consensus reason (quorum, foreign key, invalid signature, already used).",
-              "backstage": "AuthorityRequest::act rebuilds the payload and checks the round trip; governance::propose_at announces at max(now, not_before); market::forge_persist_plain (a ledger transfer is then applied by ledger::apply_ownership_transfer, owner pair decrypted from the approved block) or bridge::submit_approved_mint; request_id consumed at the commit point.",
+              "backstage": "AuthorityRequest::act rebuilds the payload and checks the round trip; governance::propose_at announces at max(now, not_before); market::forge_persist_plain (a ledger transfer is then applied by ledger::apply_ownership_transfer, owner pair decrypted from the approved block) or bridge::submit_approved_mint; request_id consumed at the commit point. A LedgerOwnershipTransfer is accepted on main only (consensus and submit, 400/2030 otherwise).",
               "support": "crates/pms-server/tests/cold_authority_e2e.rs (seize 1/3 → 3079, 2/3 → persisted, replay → 3079, tampered → 3079)."
             },
             {
@@ -1318,7 +1318,7 @@
               "opportunity": "[Assumption] One command that installs the same set on every ledger.",
               "evidence": "",
               "frontstage": "GET /admin/config → authority {threshold, approvers}.",
-              "backstage": "The install needs a quorum of the new set (proof of possession), so a typo cannot lock the ledger; changing or removing it later loosens (45 days, current + new quorum).",
+              "backstage": "The install needs a quorum of the new set (proof of possession), so a typo cannot lock the ledger; changing or removing it later loosens (45 days, current + new quorum). A loosening proposal announced before the install never applies: enact requires the set in force to have approved it (GovernanceProposalRecord.approved_under, cold_authority::enact_authorized); auto-enact skips it, the operator cancels or re-proposes it.",
               "support": "runbook key-custody §6.3; cold_authority_e2e (install on main and on a custom ledger)."
             }
           ]

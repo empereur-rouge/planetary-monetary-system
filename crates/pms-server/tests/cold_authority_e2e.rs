@@ -16,6 +16,9 @@
 //!    the approved mint is delivered through `/admin/authority/submit`.
 //! 5. A ledger ownership transfer → `409/3078`; once approved, the submission
 //!    persists it AND applies the new owner pair read from the approved block.
+//! 6. (security review, B4f) a transfer anchored on a custom ledger and approved
+//!    by that ledger's own set is refused (`400/2030`): ownership lives on
+//!    `main`, under `main`'s set.
 //!
 //! The approvers sign the document exactly as `tools-cli authority-approve`
 //! does (`AuthorityRequest::message`, recomputed from the subject); the CLI
@@ -298,5 +301,34 @@ async fn the_cold_authority_ceremony_over_http() -> Result<()> {
     assert_eq!(body["new_owner"], json!(owner.public_key_hex));
     assert_eq!(after["owner_pubkey"], json!(owner.public_key_hex), "{after}");
     assert_eq!(def.owner_x25519_pubkey.as_deref(), Some(owner.x25519_pub_hex()));
+
+    // ── 6. security review (B4f): a transfer anchored on another ledger ──
+    // The operator holds the vault set's keys (installed in step 4): a
+    // transfer of `vault` approved by THAT set, anchored on `vault`, must not
+    // bypass main's quorum.
+    // The payload is the route's own (main's request), re-anchored on vault.
+    let mallory = Wallet::generate();
+    let (st, body) = sb
+        .admin_post(
+            "/admin/ledgers/vault/transfer-ownership",
+            json!({ "new_owner_pubkey": mallory.public_key_hex, "new_owner_x25519_pubkey": mallory.x25519_pub_hex(),
+                    "reason": "takeover" }),
+        )
+        .await;
+    let id = request_id("takeover transfer on main", st, &body);
+    let forged = match fetch(&sb, &id).await.act().expect("act") {
+        pms_types::ApprovedAct::Payload(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let vault_net = mint.network_id.clone();
+    let mut takeover = AuthorityRequest::for_payload(&forged, &vault_net, "vault", pms_utils::ts_ms(), vec![]).unwrap();
+    approve(&mut takeover, &[&v[0]]);
+    let (st, body) = submit(&sb, &takeover).await;
+    let def = sb.state.ledger_mgr.as_ref().unwrap().get("vault").unwrap().def.clone();
+    println!("[transfer anchored on vault, approved by vault's set] → {st} {body} ; vault owner = {:?}", def.owner_pubkey);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], json!(2030), "{body}");
+    assert!(body["message"].as_str().unwrap().contains("recorded on the main ledger only"), "{body}");
+    assert_eq!(def.owner_pubkey.as_deref(), Some(owner.public_key_hex.as_str()), "owner unchanged");
     Ok(())
 }

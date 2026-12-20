@@ -124,7 +124,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.36.1` |
+| Software | `Cargo.toml` (workspace) | `0.37.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
 | DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.35.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |

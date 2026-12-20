@@ -2,7 +2,7 @@
 
 use super::state::AppState;
 use crate::read_only::ReadOnlyReason;
-use pms_storage::{DagStorage, GovernanceStorage};
+use pms_storage::{ConfigStorage, DagStorage, GovernanceStorage};
 use std::time::Duration;
 
 /// Intervalle de scan de la tâche d'auto-enact de gouvernance (spec §6). Les
@@ -356,7 +356,6 @@ pub fn spawn_chain_day_task(state: AppState) {
 /// `ChainDay` de chaque ledger en retard. Renvoie `(ledger, jour)` des blocs
 /// acceptés. `pub` pour être testable sans attendre le tick.
 pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)> {
-    use pms_storage::ConfigStorage;
     let mut targets = vec![state.clone()];
     if let Some(mgr) = &state.ledger_mgr {
         for instance in mgr.list_all() {
@@ -426,11 +425,29 @@ pub async fn governance_enact_tick(state: &AppState) {
     }
 }
 
-fn has_due_proposal(store: &impl pms_storage::GovernanceStorage, now: u64) -> bool {
-    store.list_governance_proposals().is_ok_and(|ps| {
-        ps.iter()
-            .any(|r| r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now)
-    })
+fn has_due_proposal(store: &(impl GovernanceStorage + ConfigStorage), now: u64) -> bool {
+    let cfg = store.get_runtime_config().ok();
+    store
+        .list_governance_proposals()
+        .is_ok_and(|ps| ps.iter().any(|r| auto_enactable(r, cfg.as_ref(), now)))
+}
+
+/// A proposal the auto-enact applies at `now`: pending, past `enact_after`,
+/// and — on a ledger with an approver set — not a loosening the set in force
+/// did not approve (0.37.0 B4e: that one never passes, it is not retried; it
+/// stays listed, to cancel or re-propose with its approvals). A refusal that
+/// clears with time (the re-derived notice) is retried.
+fn auto_enactable(
+    r: &pms_config::GovernanceProposalRecord,
+    cfg: Option<&pms_config::RuntimeConfig>,
+    now: u64,
+) -> bool {
+    r.status == pms_config::GovernanceStatus::Pending
+        && r.enact_after_ms <= now
+        && cfg.is_none_or(|c| {
+            pms_core::validations::cold_authority::enact_authorized(&r.update, r.approved_under.as_deref(), c)
+                .is_ok()
+        })
 }
 
 /// Applique les propositions échues du ledger servi par `state`.
@@ -443,10 +460,8 @@ async fn enact_due_proposals(state: &AppState) {
             return;
         }
     };
-    for rec in proposals
-        .iter()
-        .filter(|r| r.status == pms_config::GovernanceStatus::Pending && r.enact_after_ms <= now)
-    {
+    let cfg = state.store.get_runtime_config().ok();
+    for rec in proposals.iter().filter(|r| auto_enactable(r, cfg.as_ref(), now)) {
         match crate::api_fn::governance::do_enact(
             state,
             &rec.proposal_id,

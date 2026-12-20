@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-06-14
-updated: 2026-12-19
-version: v0.36.0
+updated: 2026-12-20
+version: v0.37.0
 ---
 
 # Gouvernance Timelock
@@ -138,6 +138,15 @@ Aucune activation requise : les routes sont montées en standard ; les `propose`
 - **Fin du bypass** : `POST /admin/config` forge désormais un `GovernanceProposal`
   (palier auto = `min_tier`) au lieu d'appliquer en direct. Resserrage = instantané,
   desserrage = timelocké. Plus aucun chemin n'applique la config hors-DAG.
+
+## Autorité froide (0.37.0 B4e/B4f)
+
+Sur un ledger qui a un ensemble d'approbateurs ([[cold-authority]]), une
+proposition qui **desserre** porte le quorum de l'ensemble (vérifié à
+l'annonce). Son **enact** exige en plus que ce soit l'ensemble **en vigueur**
+(`GovernanceProposalRecord.approved_under`, `cold_authority::enact_authorized`).
+Une proposition annoncée avant l'installation ne desserre donc jamais. Le
+resserrage reste instantané et sans approbation.
 
 ## Endpoints API
 

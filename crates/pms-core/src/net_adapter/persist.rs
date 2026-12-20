@@ -839,6 +839,14 @@ where
         // `request_id` est consommé au commit-point.
         let mut authority_request: Option<String> = None;
         if let Some(PayloadEnvelope::Plain(p)) = &payload {
+            // La propriété d'un ledger custom est inscrite sur `main`, sous
+            // l'autorité froide de `main` : un ledger ne peut pas transférer un
+            // ledger (ni lui-même) sous son propre ensemble.
+            if matches!(p, PlainPayload::LedgerOwnershipTransfer { .. }) && !self.is_main_ledger() {
+                return Ok(PutResult::Rejected(
+                    "ledger ownership transfer: recorded on the main ledger only".to_string(),
+                ));
+            }
             if p.approval_kind().is_some() || matches!(p, PlainPayload::ConfigUpdate(_)) {
                 match self.check_cold_authority(p, &runtime_cfg, &meta.network_id, recovery_rotation) {
                     Ok(r) => authority_request = r,
@@ -1678,6 +1686,9 @@ where
                 proposal_block_id: wb.id.clone(),
                 enact_block_id: None,
                 cancel_block_id: None,
+                // Un desserrage sous un ensemble installé a passé son quorum au
+                // 1.w' (même config) : on retient lequel, l'enact l'exige.
+                approved_under: crate::validations::cold_authority::approving_set(update, &current_cfg).cloned(),
             };
             if let Err(e) = self.store.put_governance_proposal(&record) {
                 return Ok(PutResult::Rejected(format!(
@@ -1731,6 +1742,13 @@ where
                     current.transfer_limits.cooldown_days(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                // AUTORITÉ FROIDE (0.37.0 B4e) — un desserrage n'est enacté que
+                // s'il a été approuvé par l'ensemble EN VIGUEUR.
+                crate::validations::cold_authority::enact_authorized(
+                    &record.update,
+                    record.approved_under.as_deref(),
+                    current,
+                )?;
                 pms_config::notice_elapsed(
                     &record.update,
                     current,

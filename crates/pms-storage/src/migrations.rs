@@ -278,7 +278,10 @@ pub const CURRENT_VER: i64 = 18;
 // Constitution, jamais en `ConfigUpdate` brut) ; quorum vérifié dans
 // `persist_block` (`validations::cold_authority`) ; anti-rejeu des
 // `request_id` sous un nouveau préfixe du CF `transfer_limits` (CURRENT_VER
-// inchangé) ; rotation de récupération signée par `new_pk`. Sans ensemble
+// inchangé) ; rotation de récupération signée par `new_pk`. Revue de
+// sécurité (B4f) : l'enact d'un desserrage exige que l'ensemble EN VIGUEUR
+// l'ait approuvé à l'annonce (`GovernanceProposalRecord.approved_under`), et un
+// `LedgerOwnershipTransfer` n'est valide que sur `main`. Sans ensemble
 // installé, aucun bloc ne change de verdict (sauf `SetAuthority` brut, refusé).
 // MINOR, pas de wipe ; un nœud 3.34.x ignore les approbations : upgrade
 // coordonné avant d'installer un ensemble.

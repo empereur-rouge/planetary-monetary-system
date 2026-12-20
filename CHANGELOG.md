@@ -360,6 +360,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **security(consensus, B4f)**: **une proposition annoncée avant
+  l'installation de l'autorité froide ne desserre plus rien après.**
+  - La faille (revue de sécurité B4f) : l'enact ne vérifiait que le préavis.
+    Une proposition annoncée quand le ledger n'avait pas d'ensemble restait en
+    attente et s'appliquait une fois l'ensemble installé, sans son quorum.
+    Elle pouvait retirer l'ensemble (`SetAuthority{None}` resserre quand aucun
+    ensemble n'existe), le remplacer par celui de l'attaquant (preuve de
+    possession faite avec ses propres clés), ou desserrer n'importe quel
+    paramètre. Les auto-enacts du nœud honnête l'auraient même appliquée
+    après une rotation de récupération.
+  - Correctif : `GovernanceProposalRecord.approved_under` retient l'ensemble
+    dont le quorum a été vérifié à l'annonce. Le champ JSON est optionnel,
+    donc les records existants restent lisibles. L'enact d'un desserrage sur
+    un ledger doté d'un ensemble exige que ce soit l'ensemble **en vigueur**
+    (`cold_authority::enact_authorized`, vérifié sous le verrou d'écriture de
+    la config, au primaire comme au rejeu). Le resserrage reste instantané.
+    L'auto-enact ne retente pas une proposition ainsi bloquée.
+- **security(consensus, api, B4f)**: **un transfert de ledger n'est valide
+  que sur `main`.**
+  - La faille : `/admin/authority/submit` forgeait l'acte sur le ledger que
+    nommait le document, et le consensus de ce ledger ne vérifiait que son
+    propre ensemble. Un opérateur pouvait installer sur un ledger custom (même
+    créé pour l'occasion) un ensemble à lui, puis lui faire approuver le
+    `LedgerOwnershipTransfer` d'un autre ledger. Il en devenait propriétaire
+    (part de frais, droits de propriétaire) sans le quorum de `main`.
+  - Correctif : le consensus d'un ledger custom refuse tout
+    `LedgerOwnershipTransfer` (« recorded on the main ledger only »), et la
+    soumission refuse un document qui n'est pas ancré sur `main` (`400/2030`).
+    Aucun bloc historique n'est concerné : la route forgeait déjà ces blocs
+    sur `main`.
+- **test(B4f)**:
+  - `cold_authority_consensus` (6 tests) reproduit les deux attaques sur le
+    vrai `persist_block` : trois propositions d'avant l'installation refusées
+    à l'enact, l'ensemble installé survit, un desserrage approuvé par
+    l'ensemble en vigueur passe, et un transfert sur un ledger custom est
+    refusé alors qu'il est accepté sur `main`.
+  - `cold_authority_e2e` essaie la prise de contrôle par HTTP (un transfert
+    ancré sur `vault`, approuvé par l'ensemble de `vault`) : `400/2030`, le
+    propriétaire ne change pas. Le payload de l'attaque est celui de la
+    vraie route, réancré sur `vault`.
+- **simplify(B4f)**:
+  - `cold_authority::approving_set` est la seule source de la règle
+    « l'ensemble courant approuve un desserrage ». Il sert au quorum exigé à
+    l'annonce, à `approved_under` et à l'enact.
+  - `tasks::auto_enactable` est partagé par le réveil des ledgers custom et
+    l'auto-enact. Un ledger dont la seule proposition échue est bloquée ne
+    construit plus d'état à chaque tick.
+
 - **fix(supply, B4b)**: `GET /v1/supply` → `admin_balance` valait toujours 0. Le
   handler désérialisait `admin_wallet_file` (clé privée et mnémonique comprises)
   à **chaque requête** dans un `Wallet` dont les noms de champs ne

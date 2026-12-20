@@ -28,6 +28,13 @@ prendre. Si elle est perdue, l'autorité froide la remplace sans elle
   **nouvel** ensemble. Le changer ou le retirer desserre : 45 jours, quorum
   courant + nouveau.
 - Tant qu'aucun ensemble n'est installé, rien ne change (ledgers de dev/test).
+- L'enact d'un desserrage exige que l'ensemble **en vigueur** ait approuvé la
+  proposition à l'annonce (`GovernanceProposalRecord.approved_under`). Une
+  proposition annoncée avant l'installation, ou sous un autre ensemble, ne
+  desserre plus rien : il faut l'annuler ou la re-proposer avec ses
+  approbations. L'auto-enact ne la retente pas.
+- Un `LedgerOwnershipTransfer` n'est valide que sur `main`, sous l'ensemble de
+  `main`, au consensus comme à la soumission.
 - Procédure : runbook [[runbooks/key-custody]] §6.
 
 ## Crates et Fichiers
@@ -56,6 +63,9 @@ prendre. Si elle est perdue, l'autorité froide la remplace sans elle
 | `required_sets` | `pms-core/src/validations/cold_authority.rs` | Ensembles dont le quorum est exigé pour un payload |
 | `verify` | idem | Approbations valides, une par clé, seuils atteints, pas d'antidatage |
 | `is_recovery_rotation` | idem | Rotation signée par sa nouvelle clé |
+| `approving_set` | idem | L'ensemble courant si la mise à jour desserre : quorum exigé à l'annonce, `approved_under`, enact |
+| `enact_authorized` | idem | L'enact d'un desserrage exige l'approbation de l'ensemble en vigueur |
+| `auto_enactable` | `pms-server/src/api/tasks.rs` | L'auto-enact ne retente pas un desserrage que l'ensemble en vigueur n'a pas approuvé |
 | `AuthorityRequest::message` / `act` | `pms-types-payload/src/authority.rs` | Message recalculé depuis le sujet ; acte reconstruit et vérifié en aller-retour |
 | `block_refusal_error` / `refusal_error` | `pms-server/src/api_fn/authority.rs` | Refus du consensus sur un chemin admin : « approval required » → demande ouverte et `3078` (avec `request_id`), autre refus de l'autorité froide → `3079`, sinon `None` |
 | `admin_submit_authority_request` | idem | Document complété → acte forgé avec ses approbations |

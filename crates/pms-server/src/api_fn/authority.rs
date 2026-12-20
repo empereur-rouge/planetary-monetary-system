@@ -316,6 +316,14 @@ async fn submit(state: &AppState, request: &AuthorityRequest) -> Result<Response
             encrypted_transfer,
             ..
         }) => {
+            // Recorded on `main`, under `main`'s set, like the route does (the
+            // consensus of any other ledger refuses it as well).
+            if target.ledger_id != pms_config::MAIN_LEDGER_ID {
+                return Err(ApiError::InvalidField {
+                    field: "ledger_id",
+                    reason: "a ledger ownership transfer is recorded on the main ledger only".into(),
+                });
+            }
             // The new owner is applied from the approved block itself: the
             // Coordinator is one of its recipients.
             let data: OwnershipTransferData = encrypted_transfer
