@@ -255,6 +255,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Quatre gardes nouvelles : conservation par actif, pas d'actif sans input,
     inputs dépensés dans le delta chiffré, plancher de frais du handler
     chiffré. Le script prouve maintenant **25 gardes**.
+- **security(consensus, B7g)**: **revue de sécurité de la branche : un
+  contournement du gel refermé.**
+  - Le défaut : la dépense d'une sortie pubkey-hex retirait **tous** les
+    préfixes `0x`, alors que l'identité d'adresse (qui porte le gel) n'en
+    retirait qu'un. Une sortie `0x0x<pk>` était donc dépensable par `pk` sans
+    être son identité : une identité gelée s'y faisait payer puis la
+    dépensait. Reproduit au vrai `persist_block`.
+  - Le correctif : une seule normalisation, `strip_hex_prefix` (un préfixe
+    `0x`/`0X` au plus), sert à `address_identity` et à
+    `unlock_matches_address`. Une sortie `0x0x<pk>` n'appartient plus à aucune
+    clé, et une sortie `0X<pk>`, jusque-là indépensable, revient à `pk`.
+  - Règle de `DAG_VERSION` 3.36.0, pas encore publiée. Aucun wallet ni SDK ne
+    produit ces formes.
+  - Test `freeze_identity_test::a_frozen_key_cannot_spend_through_a_repeated_0x_prefix`,
+    vu rouge avant le correctif.
+  - Les autres remarques de la revue sont listées dans
+    `docs/SECURITY_B7.md` §5.
+- **infra(test, B7g)**: `prove-guards-red.sh` compile maintenant dans le
+  `target/` du dépôt, sans compilation incrémentale. Son ancien cache par
+  défaut, `/tmp/dag-pms-target`, sur le disque système, avait atteint
+  205 Gio et rempli ce disque. La garde `spend-prefix-matches-identity` porte
+  le total à **26 gardes prouvées**.
+- **docs(B7g)**:
+  - `documentation/trust-model.md` : ce que le moteur vérifie sur chaque
+    transaction, et la limite assumée du chemin chiffré (validé par le seul
+    Coordinator).
+  - MOC (logiciel 0.38.0, entrée « Audit B7 »).
+  - `docs/SECURITY_B7.md` §5 : revue de la branche et restes hors périmètre.
 - **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
   dans la copie de travail, exige que son test échoue, puis restaure le
   fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du

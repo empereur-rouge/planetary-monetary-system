@@ -8,7 +8,8 @@
 > Avancement : B7a (note), B7b (codes stables, tests du chemin chiffré), B7c
 > (gel par identité, gels et mode restreint fail-closed), B7d (plafonds de
 > taille, `Decimal` vérifié, borne des montants demandés), B7e (bornes du
-> listener P2P) et B7f (propriétés de conservation, refus high-S épinglé)
+> listener P2P), B7f (propriétés de conservation, refus high-S épinglé) et
+> B7g (revue de sécurité de la branche, un contournement du gel refermé, 0.38.0)
 > faits.
 
 ## 1. Objectif
@@ -178,6 +179,30 @@ Chaque phase est un commit qui compile et dont les tests passent.
 
 ## 5. Ouvert à la fin (mis à jour en B7g)
 
+### Revue de sécurité de la branche (B7g)
+
+La revue de B7a→B7f contre `main` a trouvé **un contournement du gel**, refermé
+avant la version :
+
+- **Préfixe `0x` répété.** La dépense (`unlock_matches_address`) retirait tous
+  les `0x` d'une adresse pubkey-hex, mais l'identité (`address_identity`) un
+  seul. Une sortie `0x0x<pk>` était donc dépensable par `pk` sans être son
+  identité : une identité gelée s'y faisait payer, puis la dépensait.
+  Reproduit au vrai `persist_block` (`Inserted`). Désormais les deux règles
+  passent par une seule normalisation, `strip_hex_prefix` (un préfixe
+  `0x`/`0X` au plus), et une sortie `0x0x<pk>` n'appartient à aucune clé.
+  - Test : `freeze_identity_test::a_frozen_key_cannot_spend_through_a_repeated_0x_prefix`.
+  - Garde prouvée : `spend-prefix-matches-identity`.
+  - Règle de consensus de `DAG_VERSION` 3.36.0, qui n'était pas encore
+    publiée.
+
+Le reste a été vérifié sans faille : gel (toutes formes, gel et dégel, cache
+au boot), portée de l'alias `/v1/wallet/tx/send`, messages publics des
+nouveaux codes, ordre des plafonds de taille, admission P2P, arithmétique des
+contrats, bornes de montants, mode restreint.
+
+### Restes, hors périmètre de B7
+
 - **Borne des montants au niveau du type** (relevé en B7d) : la borne
   `MAX_REQUEST_AMOUNT` (10^18) protège les routes de transfert, qui la
   partagent par `tx_helpers::parse_request_amount`. Le consensus, lui, accepte
@@ -199,5 +224,23 @@ Chaque phase est un commit qui compile et dont les tests passent.
   - `MAX_CONN_PER_IP` (8) est défini mais pas appliqué.
   - La connexion sortante réelle (`connect_to_peer`) ne consulte pas la liste
     blanche : elle compose vers les pairs configurés par l'opérateur.
-
-À compléter en B7g.
+- **Adresses de sortie non canoniques** (revue B7g) : le consensus ne vérifie
+  pas la forme d'une adresse de sortie. Après B7g, une forme inconnue n'est
+  plus contournable (elle n'appartient à aucune clé), mais elle reste un trou
+  noir : des fonds envoyés à `0x0x<pk>` sont perdus. Refuser au consensus
+  toute adresse hors des formes canoniques (pubkey hex 33/65 octets, bech32m,
+  `msig1…`) fermerait toute la famille ; cela change la validité des blocs et
+  demande un nouveau `DAG_VERSION` et une revue du rejeu.
+- **Un input absent se distingue d'un input d'autrui** (revue B7g, sous le
+  seuil) : `3080` (dépensé ou inconnu) contre `4001` (signature). Qui connaît
+  un `txid:index` peut savoir s'il est encore dépensable. C'est le prix de la
+  règle « divergence d'état ≠ erreur transitoire » des clients ; à revoir si
+  l'énumération des UTXO doit être fermée sous `closed_loop`.
+- **MultiSig et HashLock ne sont pas liés au gel** (antérieur à B7) : une
+  sortie MultiSig 1-of-1 sur la clé gelée, ou HashLock, se reçoit et se dépense.
+  Cela revient à utiliser une nouvelle clé ; un gel vise une identité
+  d'adresse, pas une clé dans une condition.
+- **Une clé compressée et la même non compressée** ont deux identités
+  distinctes, par construction (même règle que la dépense).
+- `GET /v1/version` rend `dag_version: "1.0.0"` quand la version stockée ne se
+  lit pas : un repli trompeur, sans enjeu de sécurité.

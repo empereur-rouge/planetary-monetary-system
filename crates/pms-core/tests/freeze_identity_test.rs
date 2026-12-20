@@ -106,3 +106,50 @@ async fn restricted_mode_fails_closed_on_an_unreadable_config() -> anyhow::Resul
     assert_eq!(e.balance(&bob_addr).await.to_string(), "0", "nothing moved");
     Ok(())
 }
+
+/// **Revue de sécurité B7g** : la dépense acceptait une adresse pubkey-hex à
+/// préfixe `0x` RÉPÉTÉ (`0x0x<pk>`), que `address_identity` ne rattache pas à
+/// la clé (un seul `0x` retiré → forme inconnue, `nonkey:`). Une identité gelée
+/// pouvait donc se faire payer sous cette forme (le contrôle du destinataire ne
+/// la reconnaît pas) PUIS la dépenser avec sa clé : le gel était contourné. La
+/// dépense suit maintenant la même normalisation que l'identité (un seul
+/// préfixe) : une sortie `0x0x<pk>` n'appartient à aucune clé.
+#[tokio::test]
+async fn a_frozen_key_cannot_spend_through_a_repeated_0x_prefix() -> anyhow::Result<()> {
+    let mut e = ConsensusEngine::new("freeze-0x0x").await?;
+    let alice = Wallet::from_seed(&[75u8; 32], None).unwrap();
+    let bob = Wallet::from_seed(&[76u8; 32], None).unwrap();
+    let (alice_bech, bob_addr) = (alice.get_address("8e"), bob.get_address("8e"));
+    let doubled = format!("0x0x{}", alice.public_key_hex);
+    println!(
+        "identity(alice bech32m) = {}\nidentity(0x0x<alice pk>) = {}",
+        pms_types::address_identity(&alice_bech),
+        pms_types::address_identity(&doubled)
+    );
+    let from_bob = e.mint_outputs(&bob_addr, &["100"]).await?;
+    let (r, _) = e.persist(freeze(&alice_bech)).await?;
+    assert!(matches!(r, PutResult::Inserted), "{r:?}");
+
+    // Bob pays "0x0x<alice pk>": not alice's identity, so not refused as frozen.
+    let (r, pay_block) = e.send(&bob, &from_bob[0], "100", &doubled, "99").await?;
+    println!("bob pays 0x0x<alice pk> → {r:?}");
+    assert!(matches!(r, PutResult::Inserted), "{r:?}");
+    let utxo = pms_types::OutputId { txid: pay_block, index: 0 };
+
+    // Frozen alice tries to spend it with her key.
+    let (r, _) = e.send(&alice, &utxo, "99", &bob_addr, "98").await?;
+    println!("frozen alice spends the 0x0x output → {r:?}");
+    assert!(
+        rejected_for(&r, "does not authorize spending the referenced output"),
+        "an output at 0x0x<pk> belongs to no key, the frozen one included: {r:?}"
+    );
+    assert_eq!(e.balance(&bob_addr).await.to_string(), "0", "nothing came back to bob");
+    assert!(e.adapter.get_utxo(&utxo).await.is_some(), "the output is not spent");
+
+    // A single 0x (lower or upper case) stays alice's own form — and frozen.
+    for single in [format!("0x{}", alice.public_key_hex), format!("0X{}", alice.public_key_hex)] {
+        assert_eq!(pms_types::address_identity(&single), pms_types::address_identity(&alice_bech));
+        assert!(e.store.is_frozen(&single)?, "{single:.10}… is frozen with the identity");
+    }
+    Ok(())
+}

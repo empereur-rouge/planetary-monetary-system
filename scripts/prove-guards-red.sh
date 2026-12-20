@@ -20,7 +20,13 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PMS_CONFIG="${PMS_CONFIG:-$ROOT/etc/config/config.dev.toml}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dag-pms-target}"
+# The repo's own target/ (same disk as the sources, cache shared with the
+# usual test runs). It used to default to /tmp/dag-pms-target, on the system
+# disk: each neutralised guard rebuilt the crates there, and by 25 guards the
+# cache had grown to 205 GiB and filled that disk (0.38.0 B7g).
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Each neutralisation is a one-off edit: incremental artifacts would only pile up.
+export CARGO_INCREMENTAL=0
 # Property tests (proptest) run on a fixed seed here, so a guard's verdict is
 # reproducible; outside this script they draw (and print) a fresh one.
 export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-20261220}"
@@ -106,6 +112,7 @@ GUARDS=(
             .take(0)
             .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
   "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
+  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --test freeze_identity_test a_frozen_key_cannot_spend_through_a_repeated_0x_prefix"
 )
 
 BACKUP=""

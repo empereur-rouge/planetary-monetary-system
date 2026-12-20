@@ -1,6 +1,6 @@
 ---
 tags: [index]
-updated: 2026-12-18
+updated: 2026-12-20
 ---
 
 # PMS Engine — Map of Content
@@ -13,7 +13,8 @@ updated: 2026-12-18
 
 | Fiche | Description |
 |-------|-------------|
-| [[trust-model]] | Modèle de confiance : **custody de la surface API (3 familles)**, ce que le Coordinator peut/ne peut pas, SPOF, RTO/RPO, comparaison Bitcoin/Ethereum, résumé pour CGV |
+| [[trust-model]] | Modèle de confiance : **custody de la surface API (3 familles)**, ce que le Coordinator peut/ne peut pas, ce que le moteur vérifie sur chaque transaction (0.38.0), SPOF, RTO/RPO, comparaison Bitcoin/Ethereum, résumé pour CGV |
+| Audit B7 (0.38.0) | Note `docs/SECURITY_B7.md` : inventaire des failles ouvertes au 2026-12-20, correctif et test rouge de chacune, gardes prouvées par `scripts/prove-guards-red.sh`, ce qui reste ouvert (§5) |
 | [[gouvernance-timelock]] | Gouvernance timelock : propose→timelock→enact ancré DAG, paliers 7/15/45 j, annonce publique, délai inviolable au protocole |
 | [[restricted-mode]] | Mode restreint « boucle fermée » (2.10) : surface custodiale + bridge fermés, transferts limités aux accepteurs inscrits au CONSENSUS, et politique de transfert **irréversible** par actif |
 | [[launch-profile]] | Profil de lancement `closed_loop` (0.35.0) : interrupteurs gouvernés (on-ramp, marché fongible, pools, récompenses, votes), interdits non rallumables sous le profil, garde de démarrage TOML ↔ DAG. Page publique en anglais : `docs/CLOSED_LOOP.md` (gardée par un test) |
@@ -29,7 +30,7 @@ updated: 2026-12-18
 | [[gateway]] | Proxy public (rate limiting, SSE streaming, catch-all fallback) |
 | [[storage-rocksdb]] | Persistance RocksDB, column families, migrations, tuning |
 | [[config-system]] | Configuration TOML, RuntimeConfig, hot-swap |
-| [[p2p-network]] | Réseau P2P, TLS mutual auth, gossip, whitelist |
+| [[p2p-network]] | Réseau P2P, TLS, gossip, whitelist ; admission et plafonds d'une connexion (0.38.0) |
 | [[event-system]] | Bus d'événements interne (tokio::broadcast), PmsEvent enum |
 | [[metrics-monitoring]] | Métriques Prometheus, /metrics endpoints, observabilité |
 | [[deployment-operations]] | Docker, scripts de déploiement, architecture TLS, topologie 4 processus |
@@ -54,7 +55,7 @@ updated: 2026-12-18
 
 | Fiche | Description |
 |-------|-------------|
-| [[validation-consensus]] | Pipeline de validation, Single Writer, PoW, ValidatePolicy |
+| [[validation-consensus]] | Pipeline de validation, Single Writer, PoW, ValidatePolicy ; conservation et refus high-S prouvés (0.38.0) |
 | [[milestones-finality]] | Finalité K-depth, milestones, checkpoints RocksDB |
 
 ## Fonctionnalités
@@ -124,7 +125,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.37.0` |
+| Software | `Cargo.toml` (workspace) | `0.38.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
 | DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.36.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |

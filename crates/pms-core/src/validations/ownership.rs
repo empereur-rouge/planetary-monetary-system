@@ -34,14 +34,19 @@
 /// let pk = "04abcdef";
 /// assert!(unlock_matches_address(pk, "04ABCDEF"));
 /// assert!(unlock_matches_address(pk, "0x04abcdef"));
+/// assert!(unlock_matches_address(pk, "0X04abcdef"));
+/// assert!(!unlock_matches_address(pk, "0x0x04abcdef"), "a single prefix, like address_identity");
 /// assert!(!unlock_matches_address(pk, "04abcde0"));
 /// ```
 pub fn unlock_matches_address(pubkey_hex: &str, address: &str) -> bool {
-    let pk_norm = pubkey_hex.trim().trim_start_matches("0x");
+    // UN préfixe `0x`/`0X` au plus, comme `address_identity` : une sortie
+    // `0x0x<pk>` n'appartient à aucune clé (0.38.0 B7g — sinon une identité
+    // gelée s'y faisait payer puis la dépensait, cf. `strip_hex_prefix`).
+    let pk_norm = pms_types::strip_hex_prefix(pubkey_hex.trim());
     let addr = address.trim();
 
     // Forme 1 : adresse = pubkey hex brute.
-    if addr.trim_start_matches("0x").eq_ignore_ascii_case(pk_norm) {
+    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {
         return true;
     }
 

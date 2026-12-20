@@ -85,11 +85,7 @@ pub fn address_identity(addr: &str) -> String {
     // Forme pubkey secp brute (0x/0X optionnel) : identité = sha256(pubkey)[..20].
     // La contrainte de longueur (33 compressé / 65 non-compressé) évite de hasher
     // par erreur un hex arbitraire qui ne serait pas une clé.
-    let stripped = a
-        .strip_prefix("0x")
-        .or_else(|| a.strip_prefix("0X"))
-        .unwrap_or(a);
-    if let Ok(pk) = hex::decode(stripped) {
+    if let Ok(pk) = hex::decode(strip_hex_prefix(a)) {
         if pk.len() == 33 || pk.len() == 65 {
             // Même dérivation pubkey→hash20 que make_address / get_address.
             return hex::encode(pubkey_hash20(&pk));
@@ -104,4 +100,28 @@ pub fn address_identity(addr: &str) -> String {
     // Forme inconnue/multisig : keyée par elle-même, PRÉFIXÉE pour ne jamais
     // collisionner avec un hash20 réel (cf. doc — anti « black-hole »).
     format!("nonkey:{}", a.to_lowercase())
+}
+
+/// Retire **un** préfixe `0x` / `0X` d'une forme hex (pubkey brute), au plus.
+///
+/// Seule normalisation du préfixe pour les deux règles qui doivent rester
+/// d'accord : l'identité d'une adresse ([`address_identity`], qui porte le
+/// gel) et l'appartenance d'une sortie à une clé (`unlock_matches_address`,
+/// pms-core). Si la dépense retirait les préfixes répétés et pas l'identité,
+/// une sortie `0x0x<pk>` serait dépensable par `pk` sans être son identité, et
+/// une identité gelée s'y ferait payer puis dépenserait (revue de sécurité
+/// B7g, 0.38.0). Avec un seul préfixe retiré partout, `0x0x<pk>` n'appartient
+/// à aucune clé.
+///
+/// # Examples
+///
+/// ```
+/// use pms_types_transaction::strip_hex_prefix;
+/// assert_eq!(strip_hex_prefix("0x04ab"), "04ab");
+/// assert_eq!(strip_hex_prefix("0X04ab"), "04ab");
+/// assert_eq!(strip_hex_prefix("0x0x04ab"), "0x04ab", "one prefix only");
+/// assert_eq!(strip_hex_prefix("04ab"), "04ab");
+/// ```
+pub fn strip_hex_prefix(s: &str) -> &str {
+    s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s)
 }

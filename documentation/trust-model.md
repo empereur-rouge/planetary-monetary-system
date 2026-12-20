@@ -2,7 +2,7 @@
 tags: [security, governance, trust-model]
 created: 2026-04-25
 updated: 2026-12-20
-version: v0.37.0
+version: v0.38.0
 ---
 
 # Trust Model — PMS Engine
@@ -309,6 +309,38 @@ famille 2 en mode pré-signé.
 - **Falsifier rétroactivement** sans laisser de trace. Toute modification d'état
   passe par un bloc DAG signé et horodaté ; un audit du DAG complet permet de
   reconstruire la chaîne d'évènements.
+
+### Ce que le moteur vérifie sur chaque transaction (v0.38.0, B7)
+
+Ces règles sont prouvées par des tests qui échouent quand on retire la garde
+(`scripts/prove-guards-red.sh`, 25 gardes). Le détail est dans
+`docs/SECURITY_B7.md`.
+
+- **Aucune valeur n'est créée par une transaction.** PMS natif : les sorties
+  ne dépassent pas les entrées, et la différence est le frais brûlé. Token :
+  égalité stricte. Aucun actif n'apparaît sans entrée, aucune entrée n'est
+  comptée deux fois. Des tests de propriétés le vérifient au consensus et sur
+  le chemin chiffré, sur des centaines de transactions générées, par l'état
+  réel (supply par actif, soldes).
+- **Un gel vise le titulaire, pas une écriture.** Toutes les formes d'une
+  adresse (bech32m, clé publique hex) partagent le gel. Un ledger dont les gels
+  ne se lisent pas refuse de démarrer, et le mode restreint refuse un transfert
+  si sa config est illisible.
+- **Signatures** : seule la forme basse (low-S) d'une signature ECDSA est
+  acceptée, partout. La jumelle malléable est refusée.
+- **Tailles** : 64 entrées et 64 sorties au plus par transaction, au
+  consensus. Sur le chemin chiffré, la taille est bornée avant toute
+  vérification de signature.
+- **P2P** : la liste blanche (TCP et TLS) et le plafond de connexions
+  s'appliquent avant tout octet lu. Un pair ne fait pas lire plus de 512 blocs
+  ni plus de 128 tips par demande.
+
+**Limite assumée — le chemin chiffré.** Une transaction chiffrée
+(`/wallet/tx/send`) n'est validée que par le handler du Coordinator, sur le
+texte clair, avant chiffrement. Le consensus, et donc un nœud suiveur, ne voit
+que le chiffré : il ne peut pas revérifier la conservation de ce bloc. C'est
+cohérent avec le mode single-writer, où seul le Coordinator produit ces blocs.
+Un nœud suiveur fait donc confiance au Coordinator pour ces transactions.
 
 ---
 

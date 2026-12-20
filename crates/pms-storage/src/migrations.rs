@@ -298,6 +298,11 @@ pub const CURRENT_VER: i64 = 18;
 // coordonné. B7d : une `TxUtxo` de plus de `max_inputs` inputs ou
 // `max_outputs` outputs (64 dans toutes les configs livrées) est refusée au
 // consensus (le plafond n'était appliqué que par le validateur hérité).
+// B7g (revue de sécurité) : la dépense d'une sortie pubkey-hex ne retire plus
+// qu'UN préfixe `0x`/`0X`, comme `address_identity` (`strip_hex_prefix`). Une
+// sortie `0x0x<pk>` n'appartient plus à `pk` (sinon une identité gelée s'y
+// faisait payer puis la dépensait) ; une sortie `0X<pk>`, jusque-là
+// indépensable, revient à `pk`. Aucun wallet ni SDK ne produit ces formes.
 pub const DAG_VERSION: &str = "3.36.0";
 
 /// Erreurs possibles lors des migrations.
