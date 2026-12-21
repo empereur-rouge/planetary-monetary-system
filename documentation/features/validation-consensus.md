@@ -1,8 +1,8 @@
 ---
 tags: [feature, security]
 created: 2025-12-15
-updated: 2026-06-11
-version: v0.9.0
+updated: 2026-12-20
+version: v0.38.0
 ---
 
 # Validation & Consensus Rules
@@ -674,6 +674,24 @@ Helper generique pour les payloads Coordinator-only. Verifie que `b.signer_pk ==
 pub fn try_from_global_config() -> Result<Self, ValidationError>
 ```
 Construit une `ValidatePolicy` complete depuis la configuration globale, incluant la resolution de la cle Coordinator selon le `NetworkMode` et la verification de la signature de la `platform_address`.
+
+## Preuves de la conservation et des signatures (0.38.0 B7f)
+
+- **Conservation par actif en propriétés** (`proptest`) : chemin clair au vrai
+  `persist_block` (`pms-core/tests/conservation_props.rs`, 256 cas, natif +
+  deux tokens, transactions honnêtes ou altérées) et chemin chiffré au vrai
+  `/wallet/tx/send` (`wallet_send_tx_e2e::encrypted_path_conserves_value_per_asset`).
+  La règle vérifiée : aucune valeur créée — natif `Σout ≤ Σin` (la différence
+  est brûlée), token sans démurrage `Σout = Σin`, aucun actif sans input, aucun
+  input dupliqué ; l'état réel (supply par actif, soldes) suit exactement le
+  verdict. Graine affichée, rejouable par `PROPTEST_RNG_SEED`.
+- **Signatures high-S refusées** : la jumelle `(r, n − s)` d'une signature
+  valide est refusée par tous les vérificateurs (unlock, détachée, bloc,
+  trésoreries, `/wallet/tx/send`, `/submit/block`) —
+  `pms-core/tests/high_s_signatures_test.rs`. Le refus vient de `k256` 0.13
+  (`verify_prehashed`), épinglé par ces tests.
+- Chaque garde de ces règles est prouvée par `scripts/prove-guards-red.sh`
+  (le test échoue quand on la retire) ; cf. `docs/SECURITY_B7.md`.
 
 ## Interactions
 

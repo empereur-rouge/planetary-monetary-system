@@ -7,7 +7,6 @@ use axum::response::IntoResponse;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
-use pms_contracts::engine::evaluate_transfer;
 use pms_storage::{ConfigStorage, PutResult};
 use pms_storage::{SponsorAllowlistStorage, SponsorPoolStorage};
 use pms_types::{Transaction, TxInput, TxOutput};
@@ -530,22 +529,12 @@ pub async fn wallet_send_simple(
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // 2) Parse et validation du montant
+    // 2) Parse et validation du montant — borné AVANT toute cotation (le gaz
+    //    sponsorisé multiplie le montant, 0.38.0 B7d)
     // ════════════════════════════════════════════════════════════════════
-    let amount_dec = match Decimal::from_str_exact(&req.amount) {
-        Ok(d) if d > Decimal::ZERO => d,
-        Ok(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "amount must be > 0" })),
-            );
-        }
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid amount decimal format" })),
-            );
-        }
+    let amount_dec = match tx_helpers::parse_request_amount(&req.amount) {
+        Ok(d) => d,
+        Err(e) => return e.into_json_reply(),
     };
 
     // ════════════════════════════════════════════════════════════════════
@@ -563,12 +552,10 @@ pub async fn wallet_send_simple(
     // ════════════════════════════════════════════════════════════════════
     // 3.a) Évaluer les contrats de frais de transfert (smart contract fees)
     // ════════════════════════════════════════════════════════════════════
-    let transfer_fees = evaluate_transfer(
-        state.contract_store.as_ref(),
-        &state.ledger_id,
-        req.asset_id.as_deref(),
-        amount_dec,
-    );
+    let transfer_fees = match tx_helpers::transfer_fees(&state, req.asset_id.as_deref(), amount_dec) {
+        Ok(f) => f,
+        Err(e) => return e.into_json_reply(),
+    };
     let total_transfer_fee: Decimal = transfer_fees.iter().map(|f| f.fee_amount).sum();
 
     let total_needed = if req.asset_id.is_some() {
@@ -848,11 +835,7 @@ pub async fn wallet_send_simple(
         .validate_txutxo_full(&signed_tx, pms_utils::ts_ms())
         .await
     {
-        tracing::warn!("wallet_send_simple: plaintext validation rejected: {e}");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "transaction validation failed" })),
-        );
+        return crate::api_error::ApiError::from_tx_rejection(&e).into_json_reply();
     }
 
     // ════════════════════════════════════════════════════════════════════

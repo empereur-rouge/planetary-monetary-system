@@ -3,7 +3,6 @@ use crate::utxo_store::gather_wallet_utxos_dec;
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use bech32::{FromBase32, Variant, decode};
 use bip39::rand_core::OsRng;
 use bip39::{Language, Mnemonic};
 use hkdf::Hkdf;
@@ -356,24 +355,6 @@ impl Wallet {
     }
 }
 
-/// Parse une adresse Bech32m et renvoie (hash20_hex, x25519_pub_hex)
-pub fn decode_address(addr: &str) -> Result<(String, String), String> {
-    let (hrp, data, variant) = decode(addr).map_err(|e| e.to_string())?;
-    if variant != Variant::Bech32m {
-        return Err("invalid bech32 variant".into());
-    }
-    // HRP optionnel: tu peux vérifier qu'il correspond à Wallet::bech32_hrp()
-    let _ = hrp;
-
-    let bytes: Vec<u8> = Vec::<u8>::from_base32(&data).map_err(|e| e.to_string())?;
-    if bytes.len() != 52 {
-        return Err(format!("invalid payload len {}, expected 52", bytes.len()));
-    }
-    let h20 = hex::encode(&bytes[..20]);
-    let xpk = hex::encode(&bytes[20..]);
-    Ok((h20, xpk))
-}
-
 /// `true` si `s` (hex, **sans** préfixe `0x`) encode une clé publique
 /// secp256k1 valide : 33 octets (compressée) ou 65 (non-compressée) ET un point
 /// réellement sur la courbe (pas seulement la bonne longueur).
@@ -401,21 +382,7 @@ pub fn is_valid_secp_pubkey_hex(s: &str) -> bool {
     }
 }
 
-/// Hash20 canonique d'une clé publique secp256k1 : `SHA256(pubkey)[..20]`.
-///
-/// **Source unique** de la dérivation pubkey→hash20 dont dépendent l'adresse
-/// bech32m ([`make_address`] / [`Wallet::get_address`]), le binding
-/// d'autorisation (`pms_core::validations::ownership::unlock_matches_address`) et
-/// l'identité de comptabilité (`…::ownership::address_identity`). Toutes ces
-/// fonctions doivent produire des octets IDENTIQUES — les lier à ce helper
-/// empêche une divergence silencieuse qui re-piégerait les fonds.
-pub fn pubkey_hash20(pubkey_bytes: &[u8]) -> [u8; 20] {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(pubkey_bytes);
-    let mut h20 = [0u8; 20];
-    h20.copy_from_slice(&digest[..20]);
-    h20
-}
+pub use pms_types_transaction::{decode_address, pubkey_hash20};
 
 pub fn make_address(hrp: &str, ecdsa_pub_hex: &str, x25519_pub_hex: &str) -> String {
     use bech32::{ToBase32, Variant, encode};

@@ -370,3 +370,41 @@ async fn checkpoint_interval_from_settings_reaches_every_store() -> Result<()> {
     assert_eq!(got, Duration::from_secs(86_400));
     Ok(())
 }
+
+/// 0.38.0 B7c (F2) — a ledger whose freezes cannot be read does NOT start.
+/// Before, `load_frozen_cache` failing only logged a warning: the node ran with
+/// an empty (or partial) set of freezes, and every frozen address could move
+/// funds. A key that is not UTF-8 in `compliance_frozen` makes the load fail.
+#[tokio::test]
+async fn a_ledger_with_unreadable_freezes_refuses_to_start() -> Result<()> {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("frozen-cache-test");
+    std::fs::create_dir_all(&db_path)?;
+    let settings = test_settings(db_path.to_str().unwrap());
+    let mgr = LedgerManager::bootstrap(&settings).await?;
+    let main = mgr.get("main").unwrap();
+    main.store
+        .db
+        .put_cf(&main.store.cf("compliance_frozen"), [0xff, 0xfe, 0x00], b"{}")?;
+    println!("corrupted compliance_frozen of 'main'");
+    // The ledger booted again on the same shared database (the path of every
+    // restart): reopening the directory itself is locked by this process.
+    let reopened = pms_ledger::LedgerInstance::bootstrap(
+        main.store.db.clone(),
+        main.def.clone(),
+        settings.rocks.tip_limit,
+        settings.rocks.max_dag_blocks,
+        settings.rocks.max_spent_outpoints,
+        settings.rocks.max_utxos,
+        None,
+    )
+    .await;
+    let msg = match &reopened {
+        Ok(_) => "started".to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+    println!("bootstrap with unreadable freezes → {msg}");
+    assert!(reopened.is_err(), "must refuse to start");
+    assert!(msg.contains("refusing to start without its freezes"), "{msg}");
+    Ok(())
+}

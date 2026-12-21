@@ -62,8 +62,11 @@ pub struct Server {
     /// Multi-ledger manager (optional). When present, P2P routes blocks
     /// to the correct ledger based on `network_id` in WireBlock metadata.
     pub(super) ledger_mgr: Option<Arc<pms_ledger::LedgerManager>>,
-    /// Semaphore limiting concurrent inbound P2P connections.
+    /// Créneaux des connexions P2P entrantes (`max_connections`) : chaque
+    /// connexion admise en tient un jusqu'à sa fin (0.38.0 B7e).
     pub(super) conn_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Numéro de la prochaine connexion ([`PeerState::conn_id`]).
+    pub(super) next_conn_id: std::sync::atomic::AtomicU64,
 
     // ── Configurable P2P limits (from [p2p] TOML, v0.5.9) ─────────────
     /// Maximum concurrent inbound P2P connections. Default: 256.
@@ -80,6 +83,10 @@ pub struct Server {
 
 #[derive(Debug)]
 pub(super) struct PeerState {
+    /// Numéro de la connexion : la fin d'une connexion ne retire de `peers`
+    /// que sa propre entrée, pas celle d'une connexion plus récente vers la
+    /// même adresse.
+    pub(super) conn_id: u64,
     /// File de sortie vers ce pair (pre-serialized JSON lines)
     pub(super) tx: mpsc::Sender<Arc<str>>,
     /// Seau à jetons par pair pour limiter le débit (anti-flood)
@@ -140,6 +147,7 @@ impl Server {
             ledger_mgr,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections)),
             max_connections,
+            next_conn_id: std::sync::atomic::AtomicU64::new(0),
             per_peer_queue_cap: p2p_config.per_peer_queue_cap,
             max_orphans: p2p_config.max_orphans,
             max_inflight_requests: p2p_config.max_inflight_requests,
@@ -194,6 +202,7 @@ impl Server {
             ledger_mgr: None,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(defaults.max_connections)),
             max_connections: defaults.max_connections,
+            next_conn_id: std::sync::atomic::AtomicU64::new(0),
             per_peer_queue_cap: defaults.per_peer_queue_cap,
             max_orphans: defaults.max_orphans,
             max_inflight_requests: defaults.max_inflight_requests,
@@ -343,6 +352,13 @@ impl Server {
     pub(super) fn node_key_allowed(&self, node_key: &str) -> bool {
         let k = node_key.trim().to_ascii_lowercase();
         self.allowed_node_keys.iter().any(|a| *a == k)
+    }
+
+    /// La liste blanche refuse-t-elle `addr` (`strict_whitelist` activé et
+    /// IP hors `allowed_peer_ips`) ? Seule règle, partagée par l'admission
+    /// entrante (TCP et TLS) et `dial` (0.38.0 B7e).
+    pub(super) fn whitelist_refuses(&self, addr: &SocketAddr) -> bool {
+        self.strict_whitelist && !self.is_peer_allowed(addr)
     }
 
     pub(super) fn is_peer_allowed(&self, addr: &SocketAddr) -> bool {

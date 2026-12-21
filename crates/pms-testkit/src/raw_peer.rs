@@ -9,9 +9,9 @@
 use anyhow::Result;
 use pms_network::messages::NetMsg;
 use pms_wallet::{SignerBackend, Wallet};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{Duration, timeout};
 
 enum Next {
@@ -22,8 +22,8 @@ enum Next {
 
 /// Connexion P2P brute, après réception du `Hello` du serveur.
 pub struct RawPeer {
-    r: BufReader<OwnedReadHalf>,
-    w: OwnedWriteHalf,
+    r: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+    w: Box<dyn AsyncWrite + Unpin + Send>,
     /// Défi du serveur (nonce de son `Hello`).
     pub server_nonce: u64,
     /// Clé de nœud annoncée par le serveur.
@@ -34,6 +34,33 @@ impl RawPeer {
     /// Se connecte à `addr` et lit le `Hello` du serveur (≤ 1 s).
     pub async fn connect(addr: &str) -> Result<Self> {
         let (r, w) = TcpStream::connect(addr).await?.into_split();
+        Self::start(Box::new(r), Box::new(w)).await
+    }
+
+    /// Comme [`Self::connect`], en TLS vers `addr` (nom `localhost`), avec
+    /// `root` pour seule racine de confiance (cf. [`crate::self_signed_tls`]).
+    /// Échoue si le serveur ferme avant ou pendant la poignée de main TLS.
+    pub async fn connect_tls(
+        addr: &str,
+        root: rustls::pki_types::CertificateDer<'static>,
+    ) -> Result<Self> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(root)?;
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tcp = TcpStream::connect(addr).await?;
+        let name = rustls::pki_types::ServerName::try_from("localhost")?.to_owned();
+        let tls = timeout(Duration::from_secs(3), connector.connect(name, tcp)).await??;
+        let (r, w) = tokio::io::split(tls);
+        Self::start(Box::new(r), Box::new(w)).await
+    }
+
+    async fn start(
+        r: Box<dyn AsyncRead + Unpin + Send>,
+        w: Box<dyn AsyncWrite + Unpin + Send>,
+    ) -> Result<Self> {
         let mut c = Self {
             r: BufReader::new(r),
             w,
@@ -68,6 +95,12 @@ impl RawPeer {
                 Err(_) => Next::Closed,
             },
         }
+    }
+
+    /// Ferme le sens d'écriture (FIN) en gardant la lecture ouverte : le
+    /// serveur voit une fin de flux, la socket reste ouverte de notre côté.
+    pub async fn half_close(&mut self) {
+        let _ = self.w.shutdown().await;
     }
 
     /// Tout ce que le serveur envoie pendant `ms`, et s'il a fermé.

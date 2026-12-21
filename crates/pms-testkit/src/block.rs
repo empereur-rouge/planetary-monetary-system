@@ -25,6 +25,37 @@ pub fn sign_tx_inputs(wallet: &Wallet, tx: &Transaction, network_id: &str) -> Tr
     signed
 }
 
+/// Signe `tx` en UN unlock de condition de dépense (MultiSig / HashLock) :
+/// premier signataire en principal, les autres en cosigners, préimage
+/// optionnel. Partagé par les tests de `validate_transaction_full` et du
+/// chemin chiffré (0.38.0 B7b).
+pub fn sign_tx_condition(
+    tx: &Transaction,
+    network_id: &str,
+    signers: &[&Wallet],
+    preimage_hex: Option<String>,
+) -> Transaction {
+    let msg = tx.signing_message(network_id).expect("signing_message");
+    let mut sigs: Vec<(String, String)> = signers
+        .iter()
+        .map(|w| (w.public_key_hex.clone(), w.sign(&msg).expect("sign")))
+        .collect();
+    let (pk, sig) = sigs.remove(0);
+    let mut unlock = Unlock::new(pk, sig);
+    unlock.cosigners = sigs
+        .into_iter()
+        .map(|(pubkey_hex, signature_b64)| pms_types::Cosigner {
+            pubkey_hex,
+            signature_b64,
+        })
+        .collect();
+    unlock.preimage_hex = preimage_hex;
+    Transaction {
+        unlocks: vec![unlock],
+        ..tx.clone()
+    }
+}
+
 pub fn forge_signed_wire_block_for_test(
     parents: Vec<String>,
     meta: &WireMeta,

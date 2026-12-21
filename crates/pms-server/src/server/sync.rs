@@ -101,7 +101,14 @@ impl Server {
     async fn dial(self: &Arc<Self>, addr: &str) -> anyhow::Result<()> {
         let stream = TcpStream::connect(addr).await?;
         let sa = stream.peer_addr()?; // adresse du remote
-        self.handle_new_peer(stream, sa).await?;
+        if self.whitelist_refuses(&sa) {
+            tracing::warn!(peer = %sa, "🚫 P2P dial refused (not in whitelist)");
+            return Ok(());
+        }
+        // Traitée comme un pair entrant (comportement historique de `dial`),
+        // mais sans créneau entrant : c'est nous qui composons.
+        let (r, w) = tokio::io::split(stream);
+        self.handle_new_peer_from_io(r, w, sa, true).await?;
 
         // prépare le waiter pour le Pong
         let (tx, rx) = oneshot::channel::<()>();

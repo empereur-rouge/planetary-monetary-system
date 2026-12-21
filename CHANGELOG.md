@@ -7,6 +7,288 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.38.0] - 2026-12-21 — Sécurité (B7)
+
+### Added
+
+- **docs(security, B7a)**: `docs/SECURITY_B7.md`, note de conception de B7.
+  - Inventaire au 2026-12-20 :
+    - deux des quatre tests du chemin chiffré sont refusés pour une autre
+      raison (`fee: "0"`), et aucun n'affirme de code ;
+    - un gel est contournable par l'autre forme d'une même adresse ;
+    - le cache des gels démarre vide si son chargement échoue, et le mode
+      restreint s'ouvre sur une config illisible ;
+    - les plafonds d'inputs et d'outputs ne sont pas appliqués en production ;
+    - l'arithmétique `Decimal` des contrats n'est pas vérifiée ;
+    - les erreurs de `wallet_send_tx` laissent fuir l'état interne ;
+    - résidus P2P ; refus high-S non épinglé ; aucun test de propriétés.
+  - Décision pour chacun, découpage B7a→B7g, versions touchées.
+- **feat(api, B7b)**: **codes stables sur les transactions**
+  (`API_VERSION` 68).
+  - `POST /wallet/tx/send`, `POST /v1/tx/prepare` et le refus de validation
+    de send-simple répondent `{"code", "message"}` au lieu d'un JSON ad hoc.
+  - Codes :
+    - `2020` montant ;
+    - `2050` montants déséquilibrés ;
+    - `3001` solde insuffisant ;
+    - `3060` gel ;
+    - `3080` input dépensé, inconnu ou dupliqué : divergence d'état côté
+      client, il faut oublier l'UTXO ;
+    - `3081` time-lock ;
+    - `3082` destinataire non accepteur ;
+    - `3083` frais sous le minimum ;
+    - `3084` autre règle ;
+    - `4001` signature, ownership, MultiSig ou HashLock non satisfaits.
+  - Les statuts changent en conséquence (`409`, `422`, `401` au lieu de
+    `400`/`403`).
+  - Les messages publics sont vagues, et un test vérifie qu'aucun outpoint,
+    adresse ou montant n'y apparaît.
+  - Mécanisme : `NetDagAdapter::validate_txutxo_full` renvoie un
+    `TxRejection { kind, detail }` typé. Le `kind` choisit le code, la raison
+    du consensus reste dans les logs et dans `persist_block`.
+- **fix(api, B7b)**: `POST /v1/wallet/tx/send` est maintenant servi (même
+  handler et mêmes couches que `/wallet/tx/send`). C'est le chemin qu'emploie
+  `client.send()` du SDK, qui recevait un `404` faute de route. La CLI
+  (`pms_utils::send_tx_http_to`) affiche le code et le message des refus.
+- **security(api, B7b)**: `POST /v1/tx/prepare` ne renvoie plus
+  `insufficient balance: available=X` pour une adresse `from` quelconque. Avant,
+  n'importe quel appelant lisait ainsi le solde d'un tiers. Le refus est
+  maintenant `3001`, vague.
+- **test(B7b)**: les tests d'audit du chemin chiffré (`wallet_send_tx_e2e`)
+  sont réparés.
+  - Chaque test paie maintenant un vrai frais, affirme le **code**, et vérifie
+    les deux soldes. Le doublon d'input et le time-lock étaient auparavant
+    refusés pour frais nul, quelle que soit la garde. Le test de l'émetteur
+    gelé était, lui, refusé par le contrôle du destinataire, à cause du rendu
+    de monnaie vers l'émetteur.
+  - Nouveaux tests : MultiSig 2-of-2 et HashLock sur le chemin chiffré, avec
+    un témoin accepté dans chaque cas.
+  - Nouveau test `spend_conditions::a_duplicated_input_is_refused_by_validation`
+    pour le dédoublonnage seul. Le doublon a deux couches de protection : la
+    validation et la claim du commit-point.
+- **simplify(B7b)**:
+  - Les refus « course perdue sur un input » (`DOUBLE_SPEND_REJECTION`,
+    `INPUT_UNAVAILABLE_REJECTION`, constantes de pms-core) sont classés en
+    `3080` par `from_consensus_rejection` : sur toutes les routes
+    (`/wallet/tx/send`, send-simple, `/submit/block`), pas sur une seule.
+  - La table `ValidationError → TxRejectKind` est exhaustive : une nouvelle
+    variante doit recevoir son code.
+  - `resolve_scope` classe `/v1/wallet/tx/send` en portée `wallet`. Sans ça,
+    l'alias tombait dans `/v1/wallet/` (portée `nft`) : une clé `wallet`
+    était refusée et une clé `nft` acceptée.
+  - `pms_testkit::sign_tx_condition` est partagé par les tests MultiSig et
+    HashLock des deux chemins.
+- **security(consensus, B7c)**: **le gel porte sur l'identité d'une adresse**
+  (`DAG_VERSION` 3.36.0).
+  - La faille, vue sur le vrai `persist_block` avant le correctif : une
+    adresse gelée sous sa forme bech32m dépensait l'UTXO qu'elle détenait
+    sous sa forme pubkey hex (`Inserted`), et pouvait y recevoir des fonds.
+    Les deux formes ont la même `address_identity` et possèdent les mêmes
+    UTXO, mais le gel comparait la chaîne brute.
+  - Correctif : `frozen_set` devient `identité → formes gelées`. Le contrôle,
+    le gel, le dégel et `get_freeze_entry` passent par l'identité. Geler une
+    seconde forme d'une identité gelée est refusé (« already frozen »), et
+    dégeler n'importe quelle forme dégèle l'identité. La CF
+    `compliance_frozen` reste indexée par la forme gelée, donc pas de
+    changement de schéma.
+  - `address_identity`, `pubkey_hash20` et `decode_address` descendent dans
+    `pms-types-transaction` (source unique, sous la couche de stockage).
+    `pms-core` et `pms-wallet` les ré-exportent sous les mêmes chemins.
+- **security(boot, B7c)**: un ledger dont les gels ne se lisent pas refuse
+  de démarrer. Avant, `load_frozen_cache` qui échouait ne faisait que logger
+  un avertissement, et le nœud tournait avec un ensemble vide ou partiel.
+  Le chargement est maintenant en tout ou rien.
+- **security(consensus, B7c)**: le mode restreint global refuse le transfert
+  quand la config gouvernée est illisible, au lieu de l'ouvrir. Le refus
+  vaut au persist et dans la validation en clair des handlers chiffrés,
+  avec le code `3084`.
+- **perf(simplify, B7c)**: `is_frozen` répond `false` sur une seule lecture
+  atomique quand rien n'est gelé (le cas normal), sans dériver l'identité.
+  `freeze_address` vérifie et insère en un seul `entry()`.
+- **test(B7c)**: `pms-core/tests/freeze_identity_test.rs` (vrai
+  `persist_block`, toutes les formes ; mode restreint sur config illisible) et
+  `pms-ledger/tests/multi_ledger_test.rs::a_ledger_with_unreadable_freezes_refuses_to_start`.
+  Chacun a été vu rouge avant son correctif, et `prove-guards-red.sh` couvre
+  maintenant 9 gardes, toutes prouvées. Le séparateur du script passe à `~`,
+  car `|` apparaît dans les closures.
+- **security(consensus, B7d)**: **plafonds de taille d'une transaction
+  appliqués en production.**
+  - Avant, `max_inputs` / `max_outputs` / `max_tx_bytes` (64 / 64 / 64 Kio)
+    n'étaient vérifiés que par le validateur hérité, retiré du chemin chaud.
+    En production, seuls les 64 Kio du payload bornaient une transaction. Sur
+    le chemin chiffré, la vérification ECDSA de chaque input tournait avant
+    tout plafond, sur un corps HTTP jusqu'à 1 Mio.
+  - Maintenant :
+    - `check_tx_shape` (inputs et outputs) est vérifié au consensus pour toute
+      `TxUtxo` ;
+    - `check_tx_bytes` est vérifié à l'entrée des handlers chiffrés
+      (`validate_txutxo_full`), avant toute signature ou lecture d'UTXO ;
+    - sur le chemin clair, la taille reste bornée par le plafond du payload,
+      ce qui évite de sérialiser la transaction sur le chemin chaud ;
+    - nouveau code `2041` (`413`).
+  - `POST /admin/consolidate-utxos` est borné au plafond du consensus (au
+    lieu de 256), sinon le consensus aurait refusé la consolidation.
+- **security(api, B7d)**: **plus de panique de dépassement `Decimal`.**
+  - Le moteur de contrats calcule en arithmétique vérifiée.
+    `evaluate_transfer` renvoie une erreur (`2020`) au lieu de paniquer ou
+    de sauter le frais en silence. Un `MintNative` qui déborde ne mint rien.
+  - `/v1/tx/prepare`, `/v1/estimate-fee` et send-simple refusent un montant
+    au-delà de `10^18` (`2020`). Avant, `Decimal::MAX` faisait paniquer le
+    calcul des frais (`500`).
+- **simplify(B7d)**:
+  - Un seul `utxo_rejection` construit les refus de validation : la nature du
+    refus vient de `tx_reject_kind`, même pour les plafonds.
+  - `check_tx_shape` passe avant la résolution du demurrage.
+  - `TransferFeeError` typée : `Overflow` donne `2020` (montant de
+    l'appelant), `InvalidFormula` donne `9999` (contrat mal configuré, en
+    log).
+  - `tx_helpers::parse_request_amount` est le parseur unique de `tx/prepare`
+    et de send-simple, ce qui supprime le `{"error"}` ad hoc. Send-simple
+    borne le montant **avant** sa cotation de gaz : la formule sponsorisée
+    multipliait le montant sans vérification.
+- **test(B7d)**:
+  - `pms-core/tests/tx_size_caps_test.rs` passe par le vrai `persist_block` :
+    65 inputs ou 65 outputs sont refusés, 64 inputs sont acceptés. À l'entrée
+    chiffrée, une transaction trop grosse, aux signatures fausses et aux UTXO
+    inexistants est refusée pour sa taille.
+  - Deux tests de dépassement dans `pms-contracts`.
+  - `wallet_send_tx_e2e::absurd_amounts_are_refused_not_overflowed`.
+  - `prove-guards-red.sh` prouve maintenant **14 gardes**.
+- **security(p2p, B7e)**: **`max_connections` est appliqué, en TCP comme en
+  TLS.** Avant, le listener TCP ne prenait aucun créneau : il regardait
+  seulement s'il en restait. Le listener TLS rendait le sien dès que les
+  tâches du pair étaient lancées, si bien que la limite ne bornait rien. Une
+  admission commune (`Server::admit_inbound`) prend maintenant le créneau avant
+  tout octet lu ou toute poignée de main TLS, et la connexion le tient jusqu'à
+  sa fin.
+- **security(p2p, B7e)**: **le listener TLS applique la liste blanche**
+  (`strict_whitelist` + `allowed_peer_ips`). Elle est vérifiée avant la
+  poignée de main TLS, comme en TCP. Aucune config livrée ne change de
+  comportement : seul `config.prod.template.toml` active la liste, et sa liste
+  vide admet tout le monde.
+- **security(p2p, B7e)**: **la poignée de main TLS d'un pair entrant est
+  bornée à 5 s** (`TLS_ACCEPT_TIMEOUT_MS`). Avant, une socket muette gardait
+  son créneau indéfiniment.
+- **fix(p2p, B7e)**: **une connexion terminée quitte la table des pairs et rend
+  son créneau.** La fin de lecture (EOF ou erreur) ne retirait pas le pair : un
+  pair qui fermait seulement son sens d'écriture gardait son entrée dans
+  `peers` et sa tâche d'écriture pour toujours. Maintenant la fin de lecture
+  retire le pair par son numéro de connexion (`PeerState::conn_id`, pas par
+  l'adresse). L'écriture vide sa file, au plus 2 s, ce qui laisse passer un
+  refus motivé, puis s'arrête.
+- **security(p2p, B7e)**: **`GetBlocks` sert au plus 512 blocs, sans doublon,
+  et `GetTips` au plus 128 tips par ledger.** Avant, un pair pouvait demander
+  des milliers d'ids, ou 600 fois le même, et recevoir autant de blocs. Le
+  format des messages ne change pas : `protocol_version` est inchangé.
+- **simplify(B7e)**:
+  - Les trois boucles d'acceptation (TLS, `listen`, `listen_ready`) partagent
+    `accept_next` et `accept_plain`.
+  - Une seule règle de liste blanche (`Server::whitelist_refuses`) sert à
+    l'admission entrante et à `dial`. La connexion sortante ne prend pas de
+    créneau entrant.
+  - Il n'y a plus qu'un seul nettoyage, dans la tâche de lecture. Elle se
+    termine aussi dès que l'écriture s'arrête (socket cassée), au lieu de
+    garder le créneau jusqu'à 60 s d'inactivité.
+  - `GetBlocks` ne copie que les ids nouveaux : au plus 512 copies, même pour
+    une ligne de 10 Mio remplie du même id.
+- **test(B7e)**: `pms-server/tests/p2p_limits.rs`, 7 tests sur le vrai
+  `Server::run`, en TCP et en TLS avec un certificat auto-signé :
+  - créneaux tenus puis rendus ;
+  - pair à demi fermé qui quitte la table ;
+  - liste blanche en TLS, avec un témoin admis ;
+  - socket muette libérée en 5 s ;
+  - `GetBlocks` (600 ids donnent 512 blocs, 600 fois la genèse en donne 1) ;
+  - `GetTips` (`limit` de 1 000 000 donne 128 tips, `limit` de 5 en donne 5).
+
+  Outils de test dans `pms-testkit` :
+  - `spawn_node_rocks_with_extras` et `NodeExtras` (TLS du listener, mode
+    single-writer) ;
+  - `self_signed_tls` (`rcgen`, dépendance de test seulement) ;
+  - `RawPeer::connect_tls` et `RawPeer::half_close`.
+
+  `prove-guards-red.sh` prouve maintenant **21 gardes**.
+- **test(security, B7f)**: **la conservation de la valeur par actif est
+  vérifiée par des tests de propriétés `proptest`**, sur les deux chemins de
+  persistance.
+  - Chemin clair (`pms-core/tests/conservation_props.rs`, 256 cas, vrai
+    `persist_block`) : transactions générées sur PMS natif, `gold` et
+    `silver`, honnêtes ou altérées. Les altérations : sortie gonflée, réduite,
+    retirée ou changée d'actif (dont `copper`, jamais minté), et input
+    dupliqué. Le verdict doit suivre la règle écrite dans le test (aucune
+    valeur créée, natif `Σout ≤ Σin`, token `Σout = Σin`). L'état réel doit
+    suivre aussi : supply par actif, soldes au 10⁻⁸ près, inputs dépensés ou
+    intacts. Avec la graine fixe, 148 acceptées et 108 refusées ; dix sorties
+    gonflées passent à juste titre, couvertes par le frais brûlé.
+  - Chemin chiffré (`wallet_send_tx_e2e::encrypted_path_conserves_value_per_asset`,
+    32 cas, vrai `/wallet/tx/send`) sur PMS natif et `gold`. Une transaction
+    honnête est acceptée et l'état bouge exactement. Une transaction altérée
+    est refusée avec son code (`2050`, `3080` ou `3083`) et rien ne bouge.
+  - La graine est tirée et affichée à chaque passe ; `PROPTEST_RNG_SEED` la
+    rejoue.
+- **test(security, B7f)**: **le refus des signatures high-S est épinglé**
+  (F8). `pms_testkit::high_s_b64` et `high_s_hex` fabriquent la jumelle
+  `(r, n − s)` d'une signature valide, vérifiée comme étant la même
+  signature. Elle est refusée par :
+  - la signature détachée ;
+  - les unlocks d'une transaction (1 et 4 inputs), à l'unité et au vrai
+    `persist_block` ;
+  - la signature d'un bloc au vrai `persist_block` ;
+  - la liste signée des trésoreries ;
+  - `/wallet/tx/send` (`401/4001`) et `/submit/block` (`401`).
+
+  La forme basse est acceptée à chaque fois. Le refus vient de `k256` 0.13.4 :
+  ces tests épinglent la bibliothèque.
+- **infra(test, B7f)**:
+  - `pms_testkit::props_config` et `props_config_with` : graine reproductible,
+    nombre de cas, réduction bornée à 64 pas.
+  - `pms_testkit::run_props` : lanceur partagé des deux propriétés.
+  - `high_s_twin_b64` : jumelle high-S vérifiée.
+  - `make_test_ctx_with_settings` : réglage des `Settings` de l'API par
+    l'appelant (nœud Coordinator, limiteur HTTP).
+  - Dépendance de test `proptest` 1.12, déclarée dans
+    `[workspace.dependencies]`.
+  - `prove-guards-red.sh` compile d'abord (`cargo test --no-run`). Une
+    neutralisation qui ne compile pas est signalée « non prouvée » au lieu de
+    compter comme rouge ; la première version de la garde du delta chiffré
+    tombait dans ce cas. Le script fixe aussi la graine `proptest` et
+    désactive la réduction.
+  - Quatre gardes nouvelles : conservation par actif, pas d'actif sans input,
+    inputs dépensés dans le delta chiffré, plancher de frais du handler
+    chiffré. Le script prouve maintenant **25 gardes**.
+- **security(consensus, B7g)**: **revue de sécurité de la branche : un
+  contournement du gel refermé.**
+  - Le défaut : la dépense d'une sortie pubkey-hex retirait **tous** les
+    préfixes `0x`, alors que l'identité d'adresse (qui porte le gel) n'en
+    retirait qu'un. Une sortie `0x0x<pk>` était donc dépensable par `pk` sans
+    être son identité : une identité gelée s'y faisait payer puis la
+    dépensait. Reproduit au vrai `persist_block`.
+  - Le correctif : une seule normalisation, `strip_hex_prefix` (un préfixe
+    `0x`/`0X` au plus), sert à `address_identity` et à
+    `unlock_matches_address`. Une sortie `0x0x<pk>` n'appartient plus à aucune
+    clé, et une sortie `0X<pk>`, jusque-là indépensable, revient à `pk`.
+  - Règle de `DAG_VERSION` 3.36.0, pas encore publiée. Aucun wallet ni SDK ne
+    produit ces formes.
+  - Test `freeze_identity_test::a_frozen_key_cannot_spend_through_a_repeated_0x_prefix`,
+    vu rouge avant le correctif.
+  - Les autres remarques de la revue sont listées dans
+    `docs/SECURITY_B7.md` §5.
+- **infra(test, B7g)**: `prove-guards-red.sh` compile maintenant dans le
+  `target/` du dépôt, sans compilation incrémentale. Son ancien cache par
+  défaut, `/tmp/dag-pms-target`, sur le disque système, avait atteint
+  205 Gio et rempli ce disque. La garde `spend-prefix-matches-identity` porte
+  le total à **26 gardes prouvées**.
+- **docs(B7g)**:
+  - `documentation/trust-model.md` : ce que le moteur vérifie sur chaque
+    transaction, et la limite assumée du chemin chiffré (validé par le seul
+    Coordinator).
+  - MOC (logiciel 0.38.0, entrée « Audit B7 »).
+  - `docs/SECURITY_B7.md` §5 : revue de la branche et restes hors périmètre.
+- **infra(test, B7b)**: `scripts/prove-guards-red.sh` neutralise chaque garde
+  dans la copie de travail, exige que son test échoue, puis restaure le
+  fichier. Six gardes sont prouvées : dédoublonnage, gel de l'émetteur, gel du
+  destinataire, time-lock, MultiSig, HashLock. Le script a trouvé le test creux
+  de l'émetteur gelé.
+
 ## [0.37.0] - 2026-12-20 — Garde des clés : clé chaude + autorité froide (B4)
 
 ### Added
@@ -6772,6 +7054,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |
 | 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |
 | 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |
 | 0.36.0 | 2026-12-20 | Game payouts leave the engine (B1a→B1e): governed `GamePolicy` and signed `GameSettle` batches under a daily budget, old `AccumulateRefund` path retired, per-ledger governance; game service `edenite-pms` (Axum + Postgres) owns the cube rules; simulator plays through it; `pms_tx_total` / `pms_balance_updates_total`; bounded, shard-wide auto-consolidation; testnet deploy of the game service |

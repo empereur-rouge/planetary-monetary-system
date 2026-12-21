@@ -29,7 +29,8 @@ pub struct ConsolidateRequest {
     /// Asset ID to consolidate. `null` = PMS native.
     #[serde(default)]
     pub asset_id: Option<String>,
-    /// Maximum number of UTXO inputs per consolidation (default: 64, max: 256).
+    /// Maximum number of UTXO inputs per consolidation (default: 64, at most
+    /// `[validation].max_inputs`, the consensus cap).
     #[serde(default = "default_max_inputs")]
     pub max_inputs: usize,
 }
@@ -73,7 +74,9 @@ pub(crate) async fn consolidate_address(
     asset_id: &Option<String>,
     max_inputs: usize,
 ) -> Result<ConsolidateOutcome, (StatusCode, String)> {
-    let max_inputs = max_inputs.clamp(2, 256);
+    // Never above the consensus cap (0.38.0 B7d): a larger consolidation
+    // would be refused by `persist_block`.
+    let max_inputs = max_inputs.clamp(2, state.settings.validation.max_inputs.max(2));
     let adapter = state.srv.adapter_arc();
 
     // Cible nulle : la sélection s'arrête dès `max_inputs` UTXOs retenus (une

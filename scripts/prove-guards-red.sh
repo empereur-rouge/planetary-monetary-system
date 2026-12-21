@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# =============================================================================
+# prove-guards-red.sh — each security guard has a test that FAILS without it
+# (0.38.0 B7, docs/SECURITY_B7.md).
+#
+# For every guard below the script:
+#   1. checks that its test passes on the current code;
+#   2. neutralises the guard in the working tree (one exact text replacement);
+#   3. runs the same test and requires it to FAIL;
+#   4. restores the file byte for byte (also on Ctrl-C / error).
+#
+# A guard whose test stays green once removed is reported as HOLLOW and the
+# script exits non-zero. Add a line to GUARDS when you add a guard + its test.
+#
+# Usage : bash scripts/prove-guards-red.sh            (all guards)
+#         bash scripts/prove-guards-red.sh <name>     (one guard)
+# Needs : cargo ; PMS_CONFIG defaults to etc/config/config.dev.toml.
+# =============================================================================
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+export PMS_CONFIG="${PMS_CONFIG:-$ROOT/etc/config/config.dev.toml}"
+# The repo's own target/ (same disk as the sources, cache shared with the
+# usual test runs). It used to default to /tmp/dag-pms-target, on the system
+# disk: each neutralised guard rebuilt the crates there, and by 25 guards the
+# cache had grown to 205 GiB and filled that disk (0.38.0 B7g).
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# Each neutralisation is a one-off edit: incremental artifacts would only pile up.
+export CARGO_INCREMENTAL=0
+# Property tests (proptest) run on a fixed seed here, so a guard's verdict is
+# reproducible; outside this script they draw (and print) a fresh one.
+export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-20261220}"
+# Only red/green matters here: no shrinking of a failing property.
+export PROPTEST_MAX_SHRINK_ITERS="${PROPTEST_MAX_SHRINK_ITERS:-0}"
+LOG_DIR="$ROOT/target/prove-guards"
+mkdir -p "$LOG_DIR"
+
+# name ~ file ~ exact text to neutralise ~ replacement ~ cargo test args (`~` never
+# appears in the guarded code; `|` would, in closures).
+GUARDS=(
+  "dedup-inputs~crates/pms-core/src/validations/transactions.rs~        if !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);~        if false && !seen.insert(key) {
+            return Err(ValidationError::DoubleSpend);~-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
+  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: sender~            if false {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: sender~-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
+  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: recipient~            if false {
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!(\"compliance: recipient~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
+  "time-lock~crates/pms-core/src/validations/transactions.rs~    check_input_time_locks(&input_outputs, now_ms)?;
+
+    check_asset_conservation_with_demurrage~    let _ = check_input_time_locks;
+
+    check_asset_conservation_with_demurrage~-p pms-server --test wallet_send_tx_e2e timelocked_input_cannot_be_spent_early_via_encrypted_path"
+  "spend-condition-multisig~crates/pms-core/src/validations/transactions.rs~    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+
+    check_input_time_locks~    let _ = check_spend_authorization;
+
+    check_input_time_locks~-p pms-server --test wallet_send_tx_e2e multisig_needs_its_quorum_via_encrypted_path"
+  "spend-condition-hashlock~crates/pms-core/src/validations/transactions.rs~    check_spend_authorization(&tx.unlocks, &input_outputs)?;
+
+    check_input_time_locks~    let _ = check_spend_authorization;
+
+    check_input_time_locks~-p pms-server --test wallet_send_tx_e2e hashlock_needs_its_preimage_via_encrypted_path"
+  "freeze-by-identity~crates/pms-storage/src/rocks_store/compliance_registry.rs~        Ok(self.frozen_set.contains_key(&address_identity(address)))~        Ok(self.frozen_set.contains_key(address))~-p pms-core --test freeze_identity_test a_freeze_covers_every_form_of_the_address"
+  "freezes-at-boot~crates/pms-ledger/src/instance.rs~        store.load_frozen_cache().with_context(|| {
+            format!(
+                \"load_frozen_cache failed for ledger '{}' — refusing to start without its freezes\",
+                def.id
+            )
+        })?;~        let _ = store.load_frozen_cache();~-p pms-ledger --test multi_ledger_test a_ledger_with_unreadable_freezes_refuses_to_start"
+  "restricted-mode-config~crates/pms-core/src/net_adapter/persist.rs~            .map(|c| c.restricted_mode)
+            .map_err(|e| {
+                TxRejection::new(
+                    TxRejectKind::Other,
+                    format!(\"restricted mode: runtime config unreadable — transfer refused: {e}\"),
+                )
+            })?;~            .map(|c| c.restricted_mode)
+            .unwrap_or(false);~-p pms-core --test freeze_identity_test restricted_mode_fails_closed_on_an_unreadable_config"
+  "tx-shape-consensus~crates/pms-core/src/net_adapter/persist.rs~        crate::validations::amount::check_tx_shape(tx, policy).map_err(utxo_rejection)?;~        let _ = crate::validations::amount::check_tx_shape;~-p pms-core --test tx_size_caps_test sixty_five_inputs_or_outputs_are_refused_at_consensus"
+  "tx-bytes-encrypted~crates/pms-core/src/net_adapter/mod.rs~        crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;~        let _ = crate::validations::amount::check_tx_bytes;~-p pms-core --test tx_size_caps_test the_encrypted_entry_refuses_an_oversized_tx_before_any_signature"
+  "contract-fee-checked~crates/pms-contracts/src/engine.rs~            let fee = amount
+                .checked_mul(Decimal::from(*rate_bps))
+                .ok_or_else(|| Overflow(format!(\"PercentageBps: amount {amount} too large\")))?
+                / Decimal::from(10_000u32);~            let fee = amount * Decimal::from(*rate_bps) / Decimal::from(10_000u32);~-p pms-contracts --lib engine::tests::an_overflowing_transfer_fee_is_an_error_not_a_panic"
+  "contract-mint-checked~crates/pms-contracts/src/engine.rs~                    let Some(scaled) = burn_amount.checked_mul(Decimal::from(*rate_numerator))~                    let Some(scaled) = Some(burn_amount * Decimal::from(*rate_numerator))~-p pms-contracts --lib engine::tests::an_overflowing_token_burn_mints_nothing"
+  "request-amount-bound~crates/pms-server/src/api_fn/tx_helpers/mod.rs~    if amount > rust_decimal::Decimal::from(MAX_REQUEST_AMOUNT) {~    if false {~-p pms-server --test wallet_send_tx_e2e absurd_amounts_are_refused_not_overflowed"
+  "p2p-tcp-slot-held~crates/pms-server/src/server/listener.rs~            self.run_peer(r, w, sa, true, Some(permit)).await;~            drop(permit);
+            self.run_peer(r, w, sa, true, None).await;~-p pms-server --test p2p_limits plain_tcp_slot_is_held_for_the_connection_life"
+  "p2p-peer-leaves-on-eof~crates/pms-server/src/server/peer.rs~            this.peers.remove_if(&sa, |_, p| p.conn_id == conn_id);
+            if !writer_done~            if !writer_done~-p pms-server --test p2p_limits half_closed_peer_leaves_and_gives_its_slot_back"
+  "p2p-tls-whitelist~crates/pms-server/src/server/mod.rs~        self.strict_whitelist && !self.is_peer_allowed(addr)~        false~-p pms-server --test p2p_limits tls_listener_applies_the_whitelist"
+  "p2p-tls-slot-held~crates/pms-server/src/server/listener.rs~                        this.run_peer(r, w, sa, true, Some(permit)).await;~                        drop(permit);
+                        this.run_peer(r, w, sa, true, None).await;~-p pms-server --test p2p_limits tls_slot_is_held_for_the_connection_life"
+  "p2p-tls-handshake-timeout~crates/pms-server/src/server/listener.rs~                    Duration::from_millis(TLS_ACCEPT_TIMEOUT_MS),~                    Duration::from_secs(3600),~-p pms-server --test p2p_limits tls_handshake_is_bounded_in_time"
+  "p2p-getblocks-cap~crates/pms-server/src/server/peer.rs~                            let ids = bounded_unique_ids(ids, MAX_BLOCKS_BATCH);~                            let _ = bounded_unique_ids;~-p pms-server --test p2p_limits get_blocks_is_capped_and_deduplicated"
+  "p2p-gettips-cap~crates/pms-server/src/server/peer.rs~this.all_tips(limit.min(MAX_TIPS_PER_REQUEST))~this.all_tips(limit)~-p pms-server --test p2p_limits get_tips_is_capped"
+  "conservation-per-asset~crates/pms-core/src/validations/transactions.rs~        if violated {~        if false && violated {~-p pms-core --test conservation_props plain_path_conserves_value_per_asset"
+  "no-asset-from-nothing~crates/pms-core/src/validations/transactions.rs~        if !inputs_by_asset.contains_key(asset_id) {~        if false {~-p pms-core --test conservation_props plain_path_conserves_value_per_asset"
+  "encrypted-delta-spends-inputs~crates/pms-interface/src/net_adapter.rs~        let spend = inputs
+            .iter()
+            .map(|inp|~        let spend = inputs
+            .iter()
+            .take(0)
+            .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
+  "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
+  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --test freeze_identity_test a_frozen_key_cannot_spend_through_a_repeated_0x_prefix"
+)
+
+BACKUP=""
+FILE=""
+restore() {
+  if [[ -n "$BACKUP" && -f "$BACKUP" ]]; then
+    cp "$BACKUP" "$FILE" && rm -f "$BACKUP"
+    BACKUP=""
+  fi
+}
+trap restore EXIT INT TERM
+
+run_test() { # $1 = cargo args ; $2 = log ; 0 = pass, 3 = does not compile, else = fails
+  # Build first: a failed build is not a failed test (it proves nothing).
+  # shellcheck disable=SC2086
+  if ! cargo test $1 --no-run >"$2" 2>&1; then
+    return 3
+  fi
+  # shellcheck disable=SC2086
+  cargo test $1 -- --exact --nocapture --test-threads=4 >"$2" 2>&1
+  local rc=$?
+  # A filter that matched no test is not a pass.
+  if [[ $rc -eq 0 ]] && grep -q "running 0 tests" "$2" && ! grep -q "test result: ok. [1-9]" "$2"; then
+    echo "      (no test matched — check the filter)"; return 2
+  fi
+  return $rc
+}
+
+ONLY="${1:-}"
+HOLLOW=0
+for entry in "${GUARDS[@]}"; do
+  # Entries span several lines: read up to NUL, then drop the trailing newline.
+  IFS='~' read -r -d '' name file old new args <<<"$entry" || true
+  args="${args%$'\n'}"
+  [[ -n "$ONLY" && "$ONLY" != "$name" ]] && continue
+  echo "── $name  ($file)"
+  if ! run_test "$args" "$LOG_DIR/$name.green.log"; then
+    echo "   ✗ test does not pass WITH the guard — see $LOG_DIR/$name.green.log"; HOLLOW=1; continue
+  fi
+  echo "   ✓ green with the guard"
+  FILE="$file"; BACKUP="$(mktemp)"; cp "$file" "$BACKUP"
+  if ! python3 - "$file" "$old" "$new" <<'PY'
+import sys
+path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(path).read()
+n = s.count(old)
+if n != 1:
+    sys.exit(f"guard text found {n} times in {path}, expected exactly 1")
+open(path, "w").write(s.replace(old, new))
+PY
+  then
+    echo "   ✗ could not neutralise the guard (text drifted?)"; restore; HOLLOW=1; continue
+  fi
+  run_test "$args" "$LOG_DIR/$name.red.log"; rc=$?
+  if [[ $rc -eq 0 ]]; then
+    echo "   ✗ HOLLOW: the test stays green without the guard — see $LOG_DIR/$name.red.log"; HOLLOW=1
+  elif [[ $rc -eq 3 ]]; then
+    echo "   ✗ the neutralised code does not compile — fix the replacement text ($LOG_DIR/$name.red.log)"; HOLLOW=1
+  else
+    reason=$(grep -m1 -E "panicked at|assertion|error\[" "$LOG_DIR/$name.red.log" | cut -c1-160)
+    echo "   ✓ red without the guard: $reason"
+  fi
+  restore
+done
+
+if [[ $HOLLOW -ne 0 ]]; then echo "SOME GUARDS ARE NOT PROVEN"; exit 1; fi
+echo "ALL GUARDS PROVEN (each test fails without its guard)"

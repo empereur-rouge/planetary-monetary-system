@@ -57,6 +57,36 @@ pub struct TransferFeeResult {
 
 /// Évalue les contrats de frais de transfert pour un transfert donné.
 ///
+/// Why a transfer's contract fees cannot be computed (0.38.0 B7d).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferFeeError {
+    /// The amount makes the fee arithmetic overflow `Decimal` — the caller's
+    /// amount is out of range.
+    Overflow(String),
+    /// A contract's formula is invalid — a server-side misconfiguration.
+    InvalidFormula(String),
+}
+
+impl std::fmt::Display for TransferFeeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransferFeeError::Overflow(m) | TransferFeeError::InvalidFormula(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for TransferFeeError {}
+
+impl TransferFeeError {
+    fn in_contract(self, name: &str) -> Self {
+        let wrap = |m: String| format!("transfer fee of contract '{name}' cannot be computed: {m}");
+        match self {
+            TransferFeeError::Overflow(m) => TransferFeeError::Overflow(wrap(m)),
+            TransferFeeError::InvalidFormula(m) => TransferFeeError::InvalidFormula(wrap(m)),
+        }
+    }
+}
+
 /// Cherche les contrats avec trigger `OnTransfer` dont le scope inclut `ledger_id`.
 /// Retourne les frais à ajouter comme `TxOutput` additionnels dans la transaction.
 ///
@@ -65,17 +95,23 @@ pub struct TransferFeeResult {
 /// * `ledger_id` - ID du ledger où le transfert a lieu
 /// * `asset_id` - Asset transféré (`None` = PMS, `Some("edenite")` = EDN)
 /// * `transfer_amount` - Montant du transfert (pour le calcul du pourcentage)
+///
+/// # Errors
+///
+/// A fee that cannot be computed — the arithmetic overflows `Decimal` on an
+/// absurd amount (0.38.0 B7d), or a formula is invalid — refuses the
+/// transfer instead of panicking or silently dropping the contract's fee.
 pub fn evaluate_transfer(
     contract_store: &dyn ContractStorage,
     ledger_id: &str,
     asset_id: Option<&str>,
     transfer_amount: Decimal,
-) -> Vec<TransferFeeResult> {
+) -> Result<Vec<TransferFeeResult>, TransferFeeError> {
     let contracts = match contract_store.find_transfer_contracts(asset_id, ledger_id) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("ContractEngine: failed to find transfer contracts: {e}");
-            return vec![];
+            return Ok(vec![]);
         }
     };
 
@@ -85,7 +121,7 @@ pub fn evaluate_transfer(
             asset_id,
             ledger_id,
         );
-        return vec![];
+        return Ok(vec![]);
     }
 
     tracing::debug!(
@@ -102,53 +138,54 @@ pub fn evaluate_transfer(
         for action in &contract.actions {
             match action {
                 ContractAction::TransferFee { formula, splits } => {
-                    match evaluate_transfer_formula(formula, transfer_amount) {
-                        Ok(total_fee) => {
-                            if total_fee > Decimal::ZERO && !splits.is_empty() {
-                                // Répartit le frais total entre les splits.
-                                // Le dernier split récupère le reste pour éviter la poussière
-                                // due aux arrondis (dust-free rounding).
-                                let mut distributed = Decimal::ZERO;
-                                let last_idx = splits.len() - 1;
+                    let total_fee = evaluate_transfer_formula(formula, transfer_amount)
+                        .map_err(|e| e.in_contract(&contract.name))?;
+                    if total_fee > Decimal::ZERO && !splits.is_empty() {
+                        // Répartit le frais total entre les splits.
+                        // Le dernier split récupère le reste pour éviter la poussière
+                        // due aux arrondis (dust-free rounding).
+                        let mut distributed = Decimal::ZERO;
+                        let last_idx = splits.len() - 1;
+                        let split_overflow =
+                            || TransferFeeError::Overflow("transfer fee split overflows".into());
 
-                                for (i, split) in splits.iter().enumerate() {
-                                    let split_amount = if i < last_idx {
-                                        let a = (total_fee * Decimal::from(split.share_bps)
-                                            / Decimal::from(10_000u32))
-                                        .round_dp(8);
-                                        distributed += a;
-                                        a
-                                    } else {
-                                        // Dernier split : total_fee - sum(précédents)
-                                        (total_fee - distributed).round_dp(8)
-                                    };
+                        for (i, split) in splits.iter().enumerate() {
+                            let split_amount = if i < last_idx {
+                                let a = total_fee
+                                    .checked_mul(Decimal::from(split.share_bps))
+                                    .map(|v| v / Decimal::from(10_000u32))
+                                    .ok_or_else(split_overflow)?
+                                    .round_dp(8);
+                                distributed = distributed
+                                    .checked_add(a)
+                                    .ok_or_else(split_overflow)?;
+                                a
+                            } else {
+                                // Dernier split : total_fee - sum(précédents)
+                                total_fee
+                                    .checked_sub(distributed)
+                                    .ok_or_else(split_overflow)?
+                                    .round_dp(8)
+                            };
 
-                                    if split_amount > Decimal::ZERO {
-                                        tracing::info!(
-                                            "ContractEngine: transfer fee '{}' v{}: {} {} → {} to {} ({}bps)",
-                                            contract.name,
-                                            contract.version,
-                                            transfer_amount,
-                                            asset_id.unwrap_or("PMS"),
-                                            split_amount,
-                                            &split.address[..20.min(split.address.len())],
-                                            split.share_bps,
-                                        );
-                                        results.push(TransferFeeResult {
-                                            contract_id: contract.contract_id.clone(),
-                                            contract_name: contract.name.clone(),
-                                            beneficiary_address: split.address.clone(),
-                                            fee_amount: split_amount,
-                                        });
-                                    }
-                                }
+                            if split_amount > Decimal::ZERO {
+                                tracing::info!(
+                                    "ContractEngine: transfer fee '{}' v{}: {} {} → {} to {} ({}bps)",
+                                    contract.name,
+                                    contract.version,
+                                    transfer_amount,
+                                    asset_id.unwrap_or("PMS"),
+                                    split_amount,
+                                    &split.address[..20.min(split.address.len())],
+                                    split.share_bps,
+                                );
+                                results.push(TransferFeeResult {
+                                    contract_id: contract.contract_id.clone(),
+                                    contract_name: contract.name.clone(),
+                                    beneficiary_address: split.address.clone(),
+                                    fee_amount: split_amount,
+                                });
                             }
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "ContractEngine: transfer fee formula failed for contract '{}': {e}",
-                                contract.name
-                            );
                         }
                     }
                 }
@@ -158,27 +195,34 @@ pub fn evaluate_transfer(
         }
     }
 
-    results
+    Ok(results)
 }
 
-/// Évalue une formule de frais de transfert sur un montant décimal.
+/// Évalue une formule de frais de transfert sur un montant décimal
+/// (arithmétique vérifiée : un dépassement est une erreur, pas une panique).
 fn evaluate_transfer_formula(
     formula: &TransferFeeFormula,
     amount: Decimal,
-) -> anyhow::Result<Decimal> {
+) -> Result<Decimal, TransferFeeError> {
+    use TransferFeeError::{InvalidFormula, Overflow};
     match formula {
         TransferFeeFormula::PercentageBps { rate_bps } => {
             if *rate_bps > 10_000 {
-                anyhow::bail!("PercentageBps: rate_bps {} exceeds 100%", rate_bps);
+                return Err(InvalidFormula(format!(
+                    "PercentageBps: rate_bps {rate_bps} exceeds 100%"
+                )));
             }
-            let fee = amount * Decimal::from(*rate_bps) / Decimal::from(10_000u32);
+            let fee = amount
+                .checked_mul(Decimal::from(*rate_bps))
+                .ok_or_else(|| Overflow(format!("PercentageBps: amount {amount} too large")))?
+                / Decimal::from(10_000u32);
             Ok(fee.round_dp(8))
         }
         TransferFeeFormula::FixedAmount { amount: fixed } => {
             let fee = Decimal::from_str(fixed)
-                .map_err(|e| anyhow::anyhow!("FixedAmount: invalid amount '{fixed}': {e}"))?;
+                .map_err(|e| InvalidFormula(format!("FixedAmount: invalid amount '{fixed}': {e}")))?;
             if fee < Decimal::ZERO {
-                anyhow::bail!("FixedAmount: negative fee '{fixed}'");
+                return Err(InvalidFormula(format!("FixedAmount: negative fee '{fixed}'")));
             }
             Ok(fee.round_dp(8))
         }
@@ -246,9 +290,16 @@ pub fn evaluate_token_burn(
                         );
                         continue;
                     }
-                    let amount = (burn_amount * Decimal::from(*rate_numerator)
-                        / Decimal::from(*rate_denominator))
-                    .round_dp(8);
+                    // Arithmétique vérifiée (0.38.0 B7d) : un dépassement ne mint rien.
+                    let Some(scaled) = burn_amount.checked_mul(Decimal::from(*rate_numerator))
+                    else {
+                        tracing::error!(
+                            "ContractEngine: MintNative of contract '{}' overflows on burn {burn_amount} — no mint",
+                            contract.name
+                        );
+                        continue;
+                    };
+                    let amount = (scaled / Decimal::from(*rate_denominator)).round_dp(8);
                     if amount > Decimal::ZERO {
                         let details = format!(
                             "Contract '{}' v{}: {} {} burned → {} PMS mint (R={}/{})",
@@ -474,7 +525,7 @@ pub fn simulate_contract(
                 anyhow::anyhow!("Invalid transfer_amount '{}': {}", transfer_amount, e)
             })?;
 
-            let all_results = evaluate_transfer(&ephemeral, ledger_id, asset_id.as_deref(), amount);
+            let all_results = evaluate_transfer(&ephemeral, ledger_id, asset_id.as_deref(), amount)?;
             transfer_fee_results = all_results
                 .into_iter()
                 .filter(|r| r.contract_id == candidate.contract_id)
@@ -520,7 +571,8 @@ pub fn simulate_contract(
             // Parsing already validated above
             if let Ok(amount) = Decimal::from_str(transfer_amount) {
                 let orig_results =
-                    evaluate_transfer(existing_store, ledger_id, asset_id.as_deref(), amount);
+                    evaluate_transfer(existing_store, ledger_id, asset_id.as_deref(), amount)
+                        .unwrap_or_default();
                 dedup_existing_matches(
                     &orig_results
                         .iter()
@@ -625,7 +677,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
 
         println!("Transfer fee results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -649,7 +701,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
 
         println!("Fixed transfer fee results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -668,7 +720,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(&store, "main", None, Decimal::from(100));
+        let results = evaluate_transfer(&store, "main", None, Decimal::from(100)).unwrap();
 
         println!("No matching contract results: {results:?}");
         assert!(results.is_empty());
@@ -686,13 +738,13 @@ mod tests {
             .unwrap();
 
         // Should fire on eden
-        let r1 = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(200));
+        let r1 = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(200)).unwrap();
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].fee_amount, Decimal::from(6)); // 3% of 200
         println!("Transfer fee fires on eden: {} fee: OK", r1[0].fee_amount);
 
         // Should NOT fire on main
-        let r2 = evaluate_transfer(&store, "main", None, Decimal::from(200));
+        let r2 = evaluate_transfer(&store, "main", None, Decimal::from(200)).unwrap();
         assert!(r2.is_empty());
         println!("Transfer fee silent on main: OK");
     }
@@ -721,12 +773,12 @@ mod tests {
         store.put_contract(&contract).unwrap();
 
         // EDN transfer → should match
-        let r1 = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let r1 = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
         assert_eq!(r1.len(), 1);
         println!("Asset-specific contract matches EDN: OK");
 
         // PMS transfer → should NOT match
-        let r2 = evaluate_transfer(&store, "eden", None, Decimal::from(100));
+        let r2 = evaluate_transfer(&store, "eden", None, Decimal::from(100)).unwrap();
         assert!(r2.is_empty());
         println!("Asset-specific contract ignores PMS: OK");
     }
@@ -741,7 +793,7 @@ mod tests {
         contract.enabled = false;
         store.put_contract(&contract).unwrap();
 
-        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
         assert!(results.is_empty());
         println!("Disabled transfer fee contract ignored: OK");
     }
@@ -804,7 +856,7 @@ mod tests {
         };
         store.put_contract(&contract).unwrap();
 
-        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
 
         println!("Two-split results: {results:?}");
         assert_eq!(results.len(), 2);
@@ -857,7 +909,7 @@ mod tests {
         // 3333/10000 * 0.7 = 0.23331 → rounded 0.23331
         // 3333/10000 * 0.7 = 0.23331 → rounded 0.23331
         // last = 0.7 - 0.23331 - 0.23331 = 0.23338
-        let results = evaluate_transfer(&store, "eden", None, Decimal::from(7));
+        let results = evaluate_transfer(&store, "eden", None, Decimal::from(7)).unwrap();
 
         println!("Three-split results: {results:?}");
         assert_eq!(results.len(), 3);
@@ -880,7 +932,7 @@ mod tests {
             ))
             .unwrap();
 
-        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100));
+        let results = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(100)).unwrap();
 
         println!("Single split (backward compat) results: {results:?}");
         assert_eq!(results.len(), 1);
@@ -1203,4 +1255,56 @@ mod tests {
             result.transfer_fee_results[0].fee_amount,
         );
     }
+
+    // ─── 0.38.0 B7d : arithmétique vérifiée ─────────────────────────────
+
+    /// A transfer amount the percentage overflows (`Decimal::MAX × bps`): the
+    /// evaluation is an error — before, `amount * rate_bps` panicked (a `500`
+    /// on `/v1/tx/prepare`, `/v1/estimate-fee`, send-simple).
+    #[test]
+    fn an_overflowing_transfer_fee_is_an_error_not_a_panic() {
+        let store = InMemoryContractStore::new();
+        store
+            .put_contract(&make_transfer_fee_contract(
+                ContractScope::Ledger(vec!["eden".into()]),
+                TransferFeeFormula::PercentageBps { rate_bps: 500 },
+            ))
+            .unwrap();
+        let r = std::panic::catch_unwind(|| evaluate_transfer(&store, "eden", Some("edenite"), Decimal::MAX));
+        println!("PercentageBps on Decimal::MAX → {r:?}");
+        let r = r.expect("must not panic");
+        let e = r.expect_err("must refuse");
+        assert!(e.to_string().contains("too large"), "{e}");
+        // A normal amount still yields its golden fee.
+        let ok = evaluate_transfer(&store, "eden", Some("edenite"), Decimal::from(200)).unwrap();
+        assert_eq!(ok[0].fee_amount, Decimal::from(10));
+    }
+
+    /// A burn the `MintNative` rate overflows mints nothing (no panic).
+    #[test]
+    fn an_overflowing_token_burn_mints_nothing() {
+        let store = InMemoryContractStore::new();
+        store
+            .put_contract(&Contract {
+                contract_id: "edenite-to-pms".into(),
+                name: "edenite-to-pms".into(),
+                scope: ContractScope::Global,
+                trigger: ContractTrigger::OnTokenBurn {
+                    asset_id: "edenite".into(),
+                },
+                actions: vec![ContractAction::MintNative {
+                    rate_numerator: u64::MAX,
+                    rate_denominator: 1,
+                }],
+                enabled: true,
+                version: 1,
+            })
+            .unwrap();
+        let r = std::panic::catch_unwind(|| {
+            evaluate_token_burn(&store, "main", "8e1burner", "edenite", Decimal::MAX)
+        });
+        println!("MintNative u64::MAX on Decimal::MAX → {r:?}");
+        assert!(r.expect("must not panic").is_empty(), "nothing is minted");
+    }
+
 }

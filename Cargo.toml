@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.37.0"
+version = "0.38.0"
 
 [workspace]
 members = [
@@ -40,6 +40,8 @@ resolver = "2"
 default-members = ["crates/pms-wallet", "crates/pms-core", "crates/pms-types"]
 
 [workspace.dependencies]
+# Tests de propriétés (0.38.0 B7f) — dev-dependency seulement.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 hyper-rustls = { version = "0.27", features = ["ring", "http2"] }
 tokio-rustls = "0.26"

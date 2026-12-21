@@ -98,6 +98,13 @@ pub enum ApiError {
     InvalidField { field: &'static str, reason: String },
     /// 2040 — Body / parameter exceeded a configured size limit.
     TooLarge { kind: &'static str, limit: u64 },
+    /// 2041 — The transaction has more inputs or outputs, or more bytes, than
+    /// the protocol allows (`[validation].max_inputs / max_outputs /
+    /// max_tx_bytes`, 0.38.0 B7d).
+    TransactionTooLarge { reason: String },
+    /// 2050 — The transaction's amounts do not balance per asset, or an amount
+    /// is malformed (0.38.0 B7b). Specific public message, the detail is logged.
+    UnbalancedTransaction { reason: String },
 
     // ── 3xxx state / business (vague public) ──────────────────────
     /// 3001 — Source has insufficient balance for the requested
@@ -183,6 +190,25 @@ pub enum ApiError {
     /// Refus de l'autorité froide au consensus (quorum, approbateur inconnu,
     /// signature, rejeu, antidatage). Route admin : raison remontée telle quelle.
     AuthorityRejected { reason: String },
+    /// 3080 — An input is already spent, unknown, or appears twice in the
+    /// transaction (0.38.0 B7b). Clients drop their local copy of the input
+    /// (state divergence) and re-sync.
+    DoubleSpend { reason: String },
+    /// 3081 — An input is time-locked past now (0.38.0 B7b).
+    InputTimeLocked { reason: String },
+    /// 3082 — An output goes to an address that is not a registered acceptor
+    /// (restricted mode or an `AcceptorsOnly` asset, 0.38.0 B7b).
+    RecipientNotAcceptor { reason: String },
+    /// 3083 — The fee the transaction burns is below the protocol minimum
+    /// (0.38.0 B7b). Amounts stay internal; `GET /v1/estimate-fee` quotes it.
+    InsufficientFee {
+        provided: String,
+        expected: String,
+        taxable: String,
+    },
+    /// 3084 — The transaction is refused by another rule (0.38.0 B7b). Vague
+    /// public message, the consensus reason is logged.
+    TransactionRejected { reason: String },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -290,6 +316,13 @@ impl ApiError {
             ApiError::GameSettleRejected { .. } => 3077,
             ApiError::AuthorityApprovalRequired { .. } => 3078,
             ApiError::AuthorityRejected { .. } => 3079,
+            ApiError::UnbalancedTransaction { .. } => 2050,
+            ApiError::TransactionTooLarge { .. } => 2041,
+            ApiError::DoubleSpend { .. } => 3080,
+            ApiError::InputTimeLocked { .. } => 3081,
+            ApiError::RecipientNotAcceptor { .. } => 3082,
+            ApiError::InsufficientFee { .. } => 3083,
+            ApiError::TransactionRejected { .. } => 3084,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -358,13 +391,19 @@ impl ApiError {
             | ApiError::SponsorQuotaExceeded { .. }
             | ApiError::TransferLimitExceeded { .. }
             | ApiError::GameBudgetExhausted { .. }
-            | ApiError::GameWalletCapReached { .. } => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+            | ApiError::GameWalletCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::GameSettleRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             // L'acte attend une action humaine (approbations), pas une erreur client.
             ApiError::AuthorityApprovalRequired { .. } => StatusCode::CONFLICT,
             ApiError::AuthorityRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::UnbalancedTransaction { .. } | ApiError::InsufficientFee { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            ApiError::DoubleSpend { .. } => StatusCode::CONFLICT,
+            ApiError::TransactionTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::InputTimeLocked { .. }
+            | ApiError::RecipientNotAcceptor { .. }
+            | ApiError::TransactionRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             // Réessayable : le lock est fait, seul le mint reste à livrer.
             ApiError::BridgeMintPending { .. } => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::StorageError { .. }
@@ -454,6 +493,19 @@ impl ApiError {
                  (GET /admin/authority/requests/{request_id})"
             ),
             ApiError::AuthorityRejected { reason } => reason.clone(),
+            ApiError::UnbalancedTransaction { .. } => "the amounts do not add up".into(),
+            ApiError::TransactionTooLarge { .. } => {
+                "transaction exceeds the protocol size limits (inputs, outputs, bytes)".into()
+            }
+            ApiError::DoubleSpend { .. } => "this input cannot be used".into(),
+            ApiError::InputTimeLocked { .. } => "locked funds cannot move yet".into(),
+            ApiError::RecipientNotAcceptor { .. } => {
+                "payment destination refused by the closed loop".into()
+            }
+            ApiError::InsufficientFee { .. } => {
+                "fee below the protocol minimum (GET /v1/estimate-fee)".into()
+            }
+            ApiError::TransactionRejected { .. } => "transaction rejected".into(),
             ApiError::BridgeMintPending { lock_block_id, .. } => format!(
                 "bridge lock {lock_block_id} is recorded but its mint is pending; \
                  retry with POST /admin/bridge/retry"
@@ -549,6 +601,19 @@ impl ApiError {
             ApiError::GameSettleRejected { reason } => reason.clone(),
             ApiError::AuthorityApprovalRequired { reason, .. } => reason.clone(),
             ApiError::AuthorityRejected { reason } => reason.clone(),
+            ApiError::UnbalancedTransaction { reason }
+            | ApiError::TransactionTooLarge { reason }
+            | ApiError::DoubleSpend { reason }
+            | ApiError::InputTimeLocked { reason }
+            | ApiError::RecipientNotAcceptor { reason }
+            | ApiError::TransactionRejected { reason } => reason.clone(),
+            ApiError::InsufficientFee {
+                provided,
+                expected,
+                taxable,
+            } => format!(
+                "insufficient fee: burned {provided}, expected {expected} on taxable {taxable}"
+            ),
             ApiError::SignatureMismatch { reason } => reason.clone(),
             ApiError::ReplayDetected { reason } => reason.clone(),
             ApiError::CryptoFailure { reason } => reason.clone(),
@@ -654,7 +719,31 @@ impl ApiError {
         if reason.starts_with(na::GAME_SETTLE_REJECTION) {
             return Some(ApiError::GameSettleRejected { reason: r });
         }
+        // An input lost to a concurrent spend, or no longer in the UTXO set
+        // (0.38.0 B7b): state divergence for the client.
+        if reason.starts_with(na::DOUBLE_SPEND_REJECTION)
+            || reason.starts_with(na::INPUT_UNAVAILABLE_REJECTION)
+        {
+            return Some(ApiError::DoubleSpend { reason: r });
+        }
         None
+    }
+
+    /// The API error of a `TxUtxo` refused by `validate_txutxo_full` (0.38.0
+    /// B7b): one stable code per kind of rule, the consensus reason logged.
+    pub fn from_tx_rejection(r: &pms_interface::TxRejection) -> ApiError {
+        use pms_interface::TxRejectKind as K;
+        let reason = r.detail.clone();
+        match r.kind {
+            K::DoubleSpend => ApiError::DoubleSpend { reason },
+            K::TimeLocked => ApiError::InputTimeLocked { reason },
+            K::Unauthorized => ApiError::SignatureMismatch { reason },
+            K::Frozen => ApiError::AddressFrozen(reason),
+            K::Unbalanced => ApiError::UnbalancedTransaction { reason },
+            K::NotAcceptor => ApiError::RecipientNotAcceptor { reason },
+            K::TooLarge => ApiError::TransactionTooLarge { reason },
+            K::Other => ApiError::TransactionRejected { reason },
+        }
     }
 
     /// Status + JSON body, with the same metric and log as
@@ -822,6 +911,18 @@ mod tests {
             }
             .code(),
             ApiError::AuthorityRejected { reason: "x".into() }.code(),
+            ApiError::UnbalancedTransaction { reason: "x".into() }.code(),
+            ApiError::TransactionTooLarge { reason: "x".into() }.code(),
+            ApiError::DoubleSpend { reason: "x".into() }.code(),
+            ApiError::InputTimeLocked { reason: "x".into() }.code(),
+            ApiError::RecipientNotAcceptor { reason: "x".into() }.code(),
+            ApiError::InsufficientFee {
+                provided: "x".into(),
+                expected: "y".into(),
+                taxable: "z".into(),
+            }
+            .code(),
+            ApiError::TransactionRejected { reason: "x".into() }.code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
@@ -865,10 +966,18 @@ mod tests {
         let fault = ApiError::from_consensus_rejection(
             "transfer-limit state unavailable: counter: io error",
         );
-        let other = ApiError::from_consensus_rejection("double-spend: outpoint x:0 already spent");
-        println!("limit → {:?}\nfault → {fault:?}\nother → {other:?}", limit.as_ref().map(ApiError::code));
+        let race = ApiError::from_consensus_rejection("double-spend: outpoint x:0 already spent");
+        let other =
+            ApiError::from_consensus_rejection("utxo validation failed: asset balance mismatch");
+        println!(
+            "limit → {:?}\nfault → {fault:?}\nrace → {:?}\nother → {other:?}",
+            limit.as_ref().map(ApiError::code),
+            race.as_ref().map(ApiError::code)
+        );
         assert_eq!(limit.map(|e| e.code()), Some(5040));
         assert!(fault.is_none(), "a storage fault is not a limit");
+        // 0.38.0 B7b: a lost race on an input is a stable 3080.
+        assert_eq!(race.map(|e| e.code()), Some(3080));
         assert!(other.is_none());
     }
 
@@ -877,15 +986,29 @@ mod tests {
     #[test]
     fn game_settle_rejections_map_to_their_codes() {
         let cases = [
-            ("game settle: daily budget exhausted (requested=12.5, remaining=3.25)", Some(5041)),
+            (
+                "game settle: daily budget exhausted (requested=12.5, remaining=3.25)",
+                Some(5041),
+            ),
             ("game settle: per-wallet daily cap reached", Some(5042)),
-            ("game settle: batch already settled (block ab12)", Some(3050)),
-            ("game settle: service key not registered for this asset", Some(1050)),
+            (
+                "game settle: batch already settled (block ab12)",
+                Some(3050),
+            ),
+            (
+                "game settle: service key not registered for this asset",
+                Some(1050),
+            ),
             ("game settle: invalid service signature", Some(4001)),
             ("game settle: the game_settlement switch is off", Some(3074)),
             ("game settle: mint_enabled=false (kill-switch)", Some(5031)),
-            ("game settle: payout 31 above the per-payout cap 30", Some(3077)),
-            ("double-spend: outpoint x:0 already spent", None),
+            (
+                "game settle: payout 31 above the per-payout cap 30",
+                Some(3077),
+            ),
+            // 0.38.0 B7b: a lost race on an input has its own code.
+            ("double-spend: outpoint x:0 already spent", Some(3080)),
+            ("utxo validation failed: asset balance mismatch", None),
         ];
         for (reason, want) in cases {
             let got = ApiError::from_consensus_rejection(reason).map(|e| e.code());
@@ -904,7 +1027,10 @@ mod tests {
         println!("3076 public = {public:?} ; status = {}", e.http_status());
         assert_eq!(e.code(), 3076);
         assert_eq!(e.http_status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(public.contains("ab12cd"), "the operator needs the lock id to retry");
+        assert!(
+            public.contains("ab12cd"),
+            "the operator needs the lock id to retry"
+        );
         assert!(!public.contains("rocksdb") && !public.contains("secret-path"));
     }
 
@@ -954,6 +1080,28 @@ mod tests {
             ApiError::Forbidden {
                 reason: "provided key is not the current royalty beneficiary 8e1benef_secret"
                     .into(),
+            },
+            // Transaction rejections (0.38.0 B7b): outpoints, addresses and
+            // amounts of the consensus reason stay internal.
+            ApiError::DoubleSpend {
+                reason: "double-spend: outpoint 9f3c21aa77:1 already spent".into(),
+            },
+            ApiError::InputTimeLocked {
+                reason: "input 0 is time-locked until 1797999999999 (now: 1797000000000)".into(),
+            },
+            ApiError::RecipientNotAcceptor {
+                reason: "restricted mode: recipient is not a registered acceptor: 8e1notacceptor".into(),
+            },
+            ApiError::InsufficientFee {
+                provided: "0.0000001".into(),
+                expected: "3.0000001".into(),
+                taxable: "100".into(),
+            },
+            ApiError::TransactionRejected {
+                reason: "utxo validation failed: secretdetail42".into(),
+            },
+            ApiError::UnbalancedTransaction {
+                reason: "asset balance mismatch: inputs=100 outputs=200".into(),
             },
         ];
         for err in cases {

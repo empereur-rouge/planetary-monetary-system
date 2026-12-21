@@ -9,6 +9,7 @@ use pms_storage::UtxoDelta;
 use pms_types::{OutputId, TxOutput};
 use pms_types::{PayloadEnvelope, PlainPayload};
 
+use super::INPUT_UNAVAILABLE_REJECTION;
 use crate::CoreAdapter;
 use crate::transfer_limits::{
     LimitPlan, Outflows, TRANSFER_LIMIT_STATE_UNAVAILABLE, is_transfer, outflows,
@@ -77,7 +78,7 @@ where
                 // existé. Ce n'est pas une limite (pas de préfixe, donc pas de
                 // code 5040) ; la validation l'a déjà refusé pour un payload clair.
                 None if subject => {
-                    return Err(format!("spent output not found (already spent or unknown): {txid}:{index}"));
+                    return Err(format!("{INPUT_UNAVAILABLE_REJECTION} {txid}:{index}"));
                 }
                 None => {}
             }

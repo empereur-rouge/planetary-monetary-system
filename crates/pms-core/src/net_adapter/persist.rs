@@ -4,6 +4,7 @@
 //! pipeline extracted from the `NetDagAdapter` impl so the trait impl in
 //! `mod.rs` can remain thin.
 
+use super::DOUBLE_SPEND_REJECTION;
 use super::helpers::plain_payload_type_str;
 use crate::CoreAdapter;
 use crate::crypto::crypto::verify_block_signature;
@@ -430,13 +431,21 @@ where
             .collect()
     }
 
+    /// The single `TxUtxo` validation, shared by the plain hot path
+    /// (`persist_block`) and the encrypted handlers (`validate_txutxo_full`).
+    /// The refusal carries its kind (API code) and the consensus reason.
     pub(crate) async fn validate_plain_txutxo(
         &self,
         tx: &pms_types::Transaction,
         policy: &crate::ValidatePolicy,
         now_ms: u64,
-    ) -> Result<Vec<pms_types::TxOutput>, String> {
+    ) -> Result<Vec<pms_types::TxOutput>, pms_interface::TxRejection> {
+        use pms_interface::{TxRejectKind, TxRejection};
         use crate::validations::transactions::validate_transaction_full;
+
+        // Plafonds d'inputs / outputs (0.38.0 B7d) — avant toute autre lecture,
+        // signature ou UTXO.
+        crate::validations::amount::check_tx_shape(tx, policy).map_err(utxo_rejection)?;
 
         // Résout les taux de demurrage des assets custom touchés (cf. hot-path).
         let demurrage_rates = self.demurrage_rates(&tx.outputs);
@@ -444,22 +453,22 @@ where
         let tx_input_outputs =
             validate_transaction_full(&self.utxos, tx, policy, now_ms, &demurrage_rates)
                 .await
-                .map_err(|e| format!("utxo validation failed: {e}"))?;
+                .map_err(utxo_rejection)?;
 
         // Compliance : ni un input gelé, ni une sortie vers une adresse gelée.
         for out in &tx_input_outputs {
             if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(format!(
-                    "compliance: sender address is frozen: {}",
-                    out.address
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!("compliance: sender address is frozen: {}", out.address),
                 ));
             }
         }
         for out in &tx.outputs {
             if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(format!(
-                    "compliance: recipient address is frozen: {}",
-                    out.address
+                return Err(TxRejection::new(
+                    TxRejectKind::Frozen,
+                    format!("compliance: recipient address is frozen: {}", out.address),
                 ));
             }
         }
@@ -511,16 +520,24 @@ where
         tx: &pms_types::Transaction,
         tx_input_outputs: &[pms_types::TxOutput],
         policy: &crate::ValidatePolicy,
-    ) -> Result<(), String> {
+    ) -> Result<(), pms_interface::TxRejection> {
+        use pms_interface::{TxRejectKind, TxRejection};
         use std::collections::HashSet;
 
         // Le mode GLOBAL contraint toutes les sorties ; sinon seules celles dont
         // l'ACTIF est gravé le sont (2.10 P4).
+        // Fail-closed (0.38.0 B7c): a config that cannot be read refuses the
+        // transfer — it must not open the loop.
         let global = self
             .store
             .get_runtime_config()
             .map(|c| c.restricted_mode)
-            .unwrap_or(false);
+            .map_err(|e| {
+                TxRejection::new(
+                    TxRejectKind::Other,
+                    format!("restricted mode: runtime config unreadable — transfer refused: {e}"),
+                )
+            })?;
 
         // Court-circuit du chemin chaud : hors mode global, une transaction qui ne
         // porte que du PMS natif (`asset_id = None`) ne peut être contrainte par
@@ -571,9 +588,9 @@ where
             } else {
                 "restricted mode"
             };
-            return Err(format!(
-                "{origin}: recipient is not a registered acceptor: {}",
-                out.address
+            return Err(TxRejection::new(
+                TxRejectKind::NotAcceptor,
+                format!("{origin}: recipient is not a registered acceptor: {}", out.address),
             ));
         }
         Ok(())
@@ -2816,7 +2833,7 @@ where
             // ne puisse exister sur un chemin et manquer sur l'autre (audit
             // 2026-06, cause A). Mêmes messages de rejet qu'avant.
             if let Err(e) = self.validate_plain_txutxo(tx, policy, now_ms).await {
-                return Ok(PutResult::Rejected(e));
+                return Ok(PutResult::Rejected(e.detail));
             }
 
             // ── Gaz sponsorisé (protocole 2.9) ─────────────────────────────
@@ -2864,7 +2881,7 @@ where
             }
 
             if let Err(e) = self.validate_plain_txutxo(tx, policy, now_ms).await {
-                return Ok(PutResult::Rejected(e));
+                return Ok(PutResult::Rejected(e.detail));
             }
 
             // (b) Montant crédité = somme des outputs NATIFS vers la réserve.
@@ -3228,7 +3245,7 @@ where
             //    nécessaires au binding de rôle vendeur/acheteur.
             let input_outputs = match self.validate_plain_txutxo(tx, policy, now_ms).await {
                 Ok(outs) => outs,
-                Err(e) => return Ok(PutResult::Rejected(format!("settlement tx: {e}"))),
+                Err(e) => return Ok(PutResult::Rejected(format!("settlement tx: {}", e.detail))),
             };
             // 2. Montants déclarés.
             let Ok(qty) = rust_decimal::Decimal::from_str_exact(quantity) else {
@@ -4029,7 +4046,7 @@ where
                         idx
                     );
                     return Ok(PutResult::Rejected(format!(
-                        "double-spend: outpoint {txid}:{idx} already spent"
+                        "{DOUBLE_SPEND_REJECTION} outpoint {txid}:{idx} already spent"
                     )));
                 }
             }
@@ -4701,6 +4718,58 @@ fn single_writer_gate(
         ));
     }
     Ok(())
+}
+
+/// A [`pms_errors::ValidationError`] of the `TxUtxo` validation as a
+/// refusal: its kind (API code) and the consensus reason.
+pub(super) fn utxo_rejection(e: pms_errors::ValidationError) -> pms_interface::TxRejection {
+    pms_interface::TxRejection::new(tx_reject_kind(&e), format!("utxo validation failed: {e}"))
+}
+
+/// The API kind of a [`pms_errors::ValidationError`] raised by
+/// `validate_transaction_full` (0.38.0 B7b).
+fn tx_reject_kind(e: &pms_errors::ValidationError) -> pms_interface::TxRejectKind {
+    use pms_errors::ValidationError as V;
+    use pms_interface::TxRejectKind as K;
+    match e {
+        V::DoubleSpend | V::MissingInput | V::OutputAlreadySpent { .. } => K::DoubleSpend,
+        V::OutputTimeLocked { .. } => K::TimeLocked,
+        V::InvalidSignature(_)
+        | V::OwnershipMismatch { .. }
+        | V::SpendConditionNotMet { .. }
+        | V::InvalidSpendCondition { .. } => K::Unauthorized,
+        V::AddressFrozen(_) => K::Frozen,
+        V::AssetBalanceMismatch { .. }
+        | V::InsufficientFunds
+        | V::InvalidAmount { .. }
+        | V::FeeTooHigh { .. }
+        | V::MissingOutput => K::Unbalanced,
+        V::TooManyInputs | V::TooManyOutputs | V::TxTooLarge | V::PayloadTooLarge => K::TooLarge,
+        // Listed, not `_`: a new variant must be classified here (its API
+        // code is a client contract).
+        V::ParentMissing(_)
+        | V::DuplicateParents
+        | V::SelfParent
+        | V::TooManyParents(_)
+        | V::NotEnoughParents
+        | V::BadGenesis
+        | V::CycleDetected
+        | V::InvalidGenesis(_)
+        | V::InvalidDifficulty { .. }
+        | V::UnauthorizedMint { .. }
+        | V::MintAmountTooHigh { .. }
+        | V::InvalidFeeRecipient { .. }
+        | V::Other(_)
+        | V::InvalidPlatformSignature { .. }
+        | V::MissingPlatformSignature
+        | V::ProdKeyInDevMode { .. }
+        | V::ConfigError(_)
+        | V::TokenNotRegistered(_)
+        | V::UnauthorizedTokenMint(_)
+        | V::MaxSupplyExceeded(_)
+        | V::InsufficientCollateral(_)
+        | V::TokenAlreadyExists(_) => K::Other,
+    }
 }
 
 #[cfg(test)]

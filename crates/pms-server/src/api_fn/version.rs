@@ -242,7 +242,23 @@ use crate::api::AppState;
 /// /admin/authority/requests`, `GET /admin/authority/requests/{id}` (le
 /// document à approuver) et `POST /admin/authority/submit` (le document
 /// complété → l'acte, `200` avec `block_id`).
-pub const API_VERSION: u32 = 67;
+///
+/// v68 (0.38.0 phase B7b) : `POST /wallet/tx/send`, `POST /v1/tx/prepare` et le
+/// refus de validation de `send-simple` répondent avec un code stable
+/// (`{"code", "message"}`) au lieu d'un JSON ad hoc : `2020` montant, `2050`
+/// déséquilibre, `3001` solde insuffisant (vague : le solde de `from` n'est plus
+/// renvoyé), `3060` gel, `3080` input dépensé / inconnu / dupliqué, `3081`
+/// time-lock, `3082` destinataire non accepteur, `3083` frais insuffisant (montants
+/// internes), `3084` autre règle, `4001` signature / condition de dépense. Les
+/// statuts changent en conséquence (`409`, `422`, `401` au lieu de `400`).
+/// Nouvel alias `POST /v1/wallet/tx/send` (le chemin du SDK, qui recevait 404).
+/// B7d : `2041` (`413`) pour une transaction au-delà des plafonds
+/// `max_inputs` / `max_outputs` / `max_tx_bytes` ; un montant au-delà de
+/// `10^18` sur `tx/prepare`, `estimate-fee` et send-simple est un `400/2020` (send-simple répond aussi `2020` à un montant mal formé ou ≤ 0, au lieu de `{"error"}`)
+/// (il faisait paniquer le calcul des frais : `500`) ; un frais de contrat
+/// incalculable pour ce montant aussi. `POST /admin/consolidate-utxos` borne
+/// `max_inputs` au plafond du consensus (au lieu de 256).
+pub const API_VERSION: u32 = 68;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -419,6 +435,7 @@ mod tests {
         // v0.36.0: 64 → 65 (B1e : consolidation à sélection bornée).
         // v0.37.0: 65 → 66 (B4b : admin_balance réel, coordinator/info sur la clé en vigueur).
         // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
-        assert_eq!(parsed.api_version, 67);
+        // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
+        assert_eq!(parsed.api_version, 68);
     }
 }

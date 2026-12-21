@@ -400,6 +400,8 @@ pub fn resolve_scope(path: &str) -> &'static str {
         || path.starts_with("/v1/tx/")
         || path.starts_with("/v1/wallet/create")
         || path.starts_with("/v1/wallet/send")
+        // Le chemin du SDK (0.38.0 B7b), sinon happé par `/v1/wallet/` (nft).
+        || path.starts_with("/v1/wallet/tx/")
     {
         return "wallet";
     }
@@ -556,6 +558,8 @@ mod tests {
         assert_eq!(resolve_scope("/v1/tx/prepare"), "wallet");
         assert_eq!(resolve_scope("/v1/wallet/create"), "wallet");
         assert_eq!(resolve_scope("/v1/wallet/send-simple"), "wallet");
+        assert_eq!(resolve_scope("/v1/wallet/tx/send"), "wallet");
+        assert_eq!(resolve_scope("/wallet/tx/send"), "wallet");
     }
 
     #[test]

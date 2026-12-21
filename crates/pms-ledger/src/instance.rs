@@ -82,10 +82,16 @@ impl LedgerInstance {
             )
         })?;
 
-        // Load frozen addresses into in-memory cache (O(1) lookups on hot path)
-        if let Err(e) = store.load_frozen_cache() {
-            tracing::warn!(ledger = %def.id, "load_frozen_cache: {e}");
-        }
+        // Load frozen addresses into in-memory cache (O(1) lookups on hot
+        // path). Fail-closed (0.38.0 B7c): a ledger whose freezes cannot be
+        // read does not start — running with an empty set would let every
+        // frozen address move funds.
+        store.load_frozen_cache().with_context(|| {
+            format!(
+                "load_frozen_cache failed for ledger '{}' — refusing to start without its freezes",
+                def.id
+            )
+        })?;
 
         // Genesis block si DB vide pour ce prefix.
         // O(1) check — avoids loading all block IDs into RAM.

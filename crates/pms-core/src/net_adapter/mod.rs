@@ -24,6 +24,13 @@ pub use game_settlement::{
     GameSettlementState,
 };
 pub use native_emission::closed_loop_admit;
+
+/// Prefix of the commit-point refusal of an input already claimed by another
+/// block (a lost race on a double spend). API: `3080` (0.38.0 B7b).
+pub const DOUBLE_SPEND_REJECTION: &str = "double-spend:";
+/// Prefix of the refusal of an input absent from the UTXO set (spent or
+/// unknown) found by the transfer-limit accounting. API: `3080`.
+pub const INPUT_UNAVAILABLE_REJECTION: &str = "spent output not found (already spent or unknown):";
 mod persist;
 mod query;
 mod supply;
@@ -88,11 +95,14 @@ where
         &self,
         tx: &pms_types::Transaction,
         now_ms: u64,
-    ) -> std::result::Result<Vec<pms_types::TxOutput>, String> {
+    ) -> std::result::Result<Vec<pms_types::TxOutput>, pms_interface::TxRejection> {
         let mut policy = self.policy.clone();
         if let Ok(runtime_config) = self.store.get_runtime_config() {
             policy.update_from_runtime_config(&runtime_config);
         }
+        // The encrypted handlers receive bodies up to `max_body_bytes`: the
+        // serialized size is bounded here, before any signature (0.38.0 B7d).
+        crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;
         self.validate_plain_txutxo(tx, &policy, now_ms).await
     }
 

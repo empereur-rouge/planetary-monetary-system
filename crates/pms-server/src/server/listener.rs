@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use crate::limits::TLS_ACCEPT_TIMEOUT_MS;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -212,117 +214,62 @@ impl Server {
         Ok(())
     }
 
+    /// Écoute P2P en TLS sur `bind`.
+    ///
+    /// Chaque connexion passe `admit_inbound` (liste blanche, puis
+    /// créneau de `max_connections`) AVANT la poignée de main TLS ; la poignée
+    /// de main est bornée par [`TLS_ACCEPT_TIMEOUT_MS`] et le créneau est tenu
+    /// jusqu'à la fin de la connexion (0.38.0 B7e).
     pub async fn listen_tls(self: Arc<Self>, bind: &str, tls: TlsConfig) -> anyhow::Result<()> {
-        use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
-        let addr: std::net::SocketAddr = bind.parse()?;
+        let addr: SocketAddr = bind.parse()?;
         let listener = TcpListener::bind(addr).await?;
 
         // charge cert + clé (PKCS#8 OU EC)
         let sc = crate::tls::load_tls(&tls.cert_pem, &tls.key_pem)?;
-        let acceptor = TlsAcceptor::from(std::sync::Arc::new(sc));
+        let acceptor = TlsAcceptor::from(Arc::new(sc));
 
         tracing::info!("P2P TLS listening on {addr}");
 
-        let mut consecutive_errors: u32 = 0;
         loop {
-            let (tcp, sa) = match listener.accept().await {
-                Ok(conn) => {
-                    consecutive_errors = 0;
-                    conn
-                }
-                Err(e) => {
-                    consecutive_errors += 1;
-                    // Log the accept error but DON'T propagate — a single fd
-                    // exhaustion or transient OS error must NOT kill the server.
-                    if consecutive_errors <= 5 || consecutive_errors % 100 == 0 {
-                        tracing::error!(
-                            error = %e,
-                            consecutive_errors,
-                            "P2P TLS accept() failed — retrying in 1s"
-                        );
-                        eprintln!(
-                            "[P2P] accept() error #{}: {} — retrying in 1s",
-                            consecutive_errors, e
-                        );
-                    }
-                    // Back off to avoid busy-looping on persistent errors
-                    // (e.g. fd exhaustion until some connections close).
-                    sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
+            let (tcp, sa) = accept_next(&listener, "TLS").await;
+            let Some(permit) = self.admit_inbound(&sa) else {
+                drop(tcp);
+                continue;
             };
-
             let acceptor = acceptor.clone();
             let this = Arc::clone(&self);
-            let permit = match this.conn_semaphore.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    tracing::warn!(peer = %sa, "P2P connection rejected: max connections ({}) reached", self.max_connections);
-                    drop(tcp);
-                    continue;
-                }
-            };
-
             tokio::spawn(async move {
-                match acceptor.accept(tcp).await {
-                    Ok(tls_stream) => {
-                        if let Err(e) = this.handle_new_peer_tls(tls_stream, sa).await {
-                            tracing::error!(peer = %sa, error = %e, "TLS peer handler error");
-                        }
+                let handshake = tokio::time::timeout(
+                    Duration::from_millis(TLS_ACCEPT_TIMEOUT_MS),
+                    acceptor.accept(tcp),
+                )
+                .await;
+                match handshake {
+                    Ok(Ok(tls_stream)) => {
+                        let (r, w) = tokio::io::split(tls_stream);
+                        this.run_peer(r, w, sa, true, Some(permit)).await;
                     }
-                    Err(e) => tracing::error!(peer = %sa, error = %e, "TLS accept failed"),
+                    Ok(Err(e)) => tracing::warn!(peer = %sa, error = %e, "TLS accept failed"),
+                    Err(_) => tracing::warn!(peer = %sa, "TLS handshake timed out"),
                 }
-                drop(permit); // Release connection slot when peer disconnects
             });
         }
     }
 
-    /// Démarre l’écoute TCP sur `addr` (ex: "0.0.0.0:8050") et boucle pour accepter les connexions.
+    /// Démarre l'écoute TCP en clair sur `addr` (ex: "0.0.0.0:8050") et boucle
+    /// pour accepter les connexions.
     ///
-    /// Pour chaque connexion :
-    /// - on crée un channel mpsc (sortie) pour pouvoir envoyer des messages vers ce pair
-    /// - on spawn 2 tâches :
-    ///     1) tâche **écriture** : consomme le channel et écrit sur le socket
-    ///     2) tâche **lecture**  : lit ligne par ligne (JSONL), traite les messages, gossip des blocs
+    /// Chaque connexion passe `admit_inbound` (liste blanche, puis
+    /// créneau de `max_connections` tenu toute sa vie), puis
+    /// `run_peer` lance ses tâches de lecture et d'écriture.
     pub async fn listen(self: Arc<Self>, addr: &str) -> anyhow::Result<()> {
         let lis = TcpListener::bind(addr).await?;
-        let mut consecutive_errors: u32 = 0;
-        loop {
-            let (stream, sa) = match lis.accept().await {
-                Ok(conn) => {
-                    consecutive_errors = 0;
-                    conn
-                }
-                Err(e) => {
-                    consecutive_errors += 1;
-                    if consecutive_errors <= 5 || consecutive_errors % 100 == 0 {
-                        tracing::error!(
-                            error = %e,
-                            consecutive_errors,
-                            "P2P TCP accept() failed — retrying in 1s"
-                        );
-                        eprintln!(
-                            "[P2P] accept() error #{}: {} — retrying in 1s",
-                            consecutive_errors, e
-                        );
-                    }
-                    sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            if self.conn_semaphore.available_permits() == 0 {
-                tracing::warn!(peer = %sa, "P2P connection rejected: max connections ({}) reached", self.max_connections);
-                drop(stream);
-                continue;
-            }
-            if let Err(e) = self.handle_new_peer(stream, sa).await {
-                tracing::error!(error = %e, "handle_new_peer failed");
-            }
-        }
+        self.accept_plain(lis).await
     }
 
+    /// Comme [`Server::listen`], et signale `ready` dès que le port est lié.
     pub async fn listen_ready(
         self: Arc<Self>,
         addr: &str,
@@ -330,33 +277,59 @@ impl Server {
     ) -> anyhow::Result<()> {
         let lis = TcpListener::bind(addr).await?;
         let _ = ready.send(()); // ✅ signal "bind OK"
-        let mut consecutive_errors: u32 = 0;
+        self.accept_plain(lis).await
+    }
+
+    /// Boucle d'acceptation du listener TCP en clair.
+    async fn accept_plain(self: Arc<Self>, lis: TcpListener) -> anyhow::Result<()> {
         loop {
-            let (stream, sa) = match lis.accept().await {
-                Ok(conn) => {
-                    consecutive_errors = 0;
-                    conn
-                }
-                Err(e) => {
-                    consecutive_errors += 1;
-                    if consecutive_errors <= 5 || consecutive_errors % 100 == 0 {
-                        tracing::error!(
-                            error = %e,
-                            consecutive_errors,
-                            "P2P TCP accept() failed — retrying in 1s"
-                        );
-                    }
-                    sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            if self.conn_semaphore.available_permits() == 0 {
-                tracing::warn!(peer = %sa, "P2P connection rejected: max connections ({}) reached", self.max_connections);
+            let (stream, sa) = accept_next(&lis, "TCP").await;
+            let Some(permit) = self.admit_inbound(&sa) else {
                 drop(stream);
                 continue;
+            };
+            let (r, w) = tokio::io::split(stream);
+            self.run_peer(r, w, sa, true, Some(permit)).await;
+        }
+    }
+
+    /// Admission d'un pair entrant, avant qu'un seul octet soit lu ou qu'une
+    /// poignée de main TLS commence : liste blanche (`strict_whitelist`), puis
+    /// un créneau de `max_connections`. Le permis rendu est tenu par la
+    /// connexion jusqu'à sa fin (`run_peer`) ; `None` = refusé.
+    fn admit_inbound(&self, sa: &SocketAddr) -> Option<OwnedSemaphorePermit> {
+        if self.whitelist_refuses(sa) {
+            tracing::warn!(peer = %sa, "🚫 P2P connection rejected (not in whitelist)");
+            return None;
+        }
+        match self.conn_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                tracing::warn!(peer = %sa, "P2P connection rejected: max connections ({}) reached", self.max_connections);
+                None
             }
-            if let Err(e) = self.handle_new_peer(stream, sa).await {
-                tracing::error!(error = %e, "handle_new_peer failed");
+        }
+    }
+}
+
+/// Prochaine connexion de `lis`. Une erreur d'`accept()` (épuisement des fd,
+/// erreur transitoire de l'OS) ne tue pas le serveur : journalisée, puis
+/// nouvel essai après 1 s pour ne pas boucler à vide.
+async fn accept_next(lis: &TcpListener, kind: &str) -> (TcpStream, SocketAddr) {
+    let mut consecutive_errors: u32 = 0;
+    loop {
+        match lis.accept().await {
+            Ok(conn) => return conn,
+            Err(e) => {
+                consecutive_errors += 1;
+                if consecutive_errors <= 5 || consecutive_errors % 100 == 0 {
+                    tracing::error!(
+                        error = %e,
+                        consecutive_errors,
+                        "P2P {kind} accept() failed — retrying in 1s"
+                    );
+                }
+                sleep(Duration::from_secs(1)).await;
             }
         }
     }

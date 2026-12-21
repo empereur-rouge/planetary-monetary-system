@@ -2,19 +2,20 @@
 
 use super::{PeerState, Server};
 use crate::limits::{
-    HANDSHAKE_TIMEOUT_MS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES, MAX_PARSE_ERRORS, PING_EVERY_MS,
-    RATE_BURST, RATE_MSGS_PER_SEC,
+    HANDSHAKE_TIMEOUT_MS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES, MAX_PARSE_ERRORS, MAX_TIPS_PER_REQUEST,
+    PING_EVERY_MS, RATE_BURST, RATE_MSGS_PER_SEC, WRITER_DRAIN_TIMEOUT_MS,
 };
 use crate::rate::TokenBucket;
 use pms_network::messages::NetMsg;
 use pms_wire::WireBlock;
 use rand::random;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
 /// Vérifications de `HelloAuth` tolérées par connexion avant déconnexion
@@ -22,26 +23,21 @@ use tokio::time::Instant;
 const MAX_PROOF_CHECKS: u8 = 2;
 
 impl Server {
-    pub(super) async fn handle_new_peer(
+    /// Lance une connexion P2P déjà ouverte (sortante, ou injectée par un
+    /// test) : `run_peer` sans créneau de `max_connections`.
+    pub async fn handle_new_peer_from_io<R, W>(
         self: &Arc<Self>,
-        stream: TcpStream,
+        reader_io: R,
+        writer_io: W,
         sa: SocketAddr,
-    ) -> anyhow::Result<()> {
-        if self.strict_whitelist && !self.is_peer_allowed(&sa) {
-            tracing::warn!("🚫 Rejected P2P connection from {} (not in whitelist)", sa);
-            return Ok(());
-        }
-        let (r, w) = tokio::io::split(stream);
-        self.handle_new_peer_from_io(r, w, sa, true).await // inbound = true
-    }
-
-    pub async fn handle_new_peer_tls(
-        self: &Arc<Self>,
-        tls_stream: tokio_rustls::server::TlsStream<TcpStream>,
-        sa: SocketAddr,
-    ) -> anyhow::Result<()> {
-        let (r, w) = tokio::io::split(tls_stream);
-        self.handle_new_peer_from_io(r, w, sa, true).await // inbound = true
+        is_inbound: bool,
+    ) -> anyhow::Result<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.run_peer(reader_io, writer_io, sa, is_inbound, None).await;
+        Ok(())
     }
 
     /// Handles the initialization and management of a new peer connection.
@@ -98,23 +94,40 @@ impl Server {
     /// - This function uses `tokio::spawn` to manage the read and write tasks for the peer in parallel.
     /// - Removes peers from the server's state (`self.peers`) when they disconnect or are forcibly removed.
     /// - Implements basic anti-abuse measures such as rate-limiting and error thresholds.
-    pub async fn handle_new_peer_from_io<R, W>(
+    ///
+    /// # Créneau et fin de connexion (0.38.0 B7e)
+    ///
+    /// `permit` est le créneau
+    /// de `max_connections` d'une connexion entrante admise par le listener
+    /// (`admit_inbound`) : la tâche de lecture le tient jusqu'à la fin de la
+    /// connexion, écriture comprise (0.38.0 B7e ; avant, le TCP n'en prenait
+    /// aucun et le TLS le rendait dès les tâches lancées).
+    ///
+    /// La connexion se termine quand la lecture s'arrête (EOF, erreur, délai,
+    /// pair renvoyé) OU quand l'écriture s'arrête (socket cassée). Alors le pair
+    /// est retiré de `peers` : sa file se ferme, l'écriture la vide (au plus
+    /// [`WRITER_DRAIN_TIMEOUT_MS`]) puis s'arrête, et alors seulement le
+    /// créneau est rendu. Un pair qui ferme son sens d'écriture ne garde donc
+    /// plus son créneau.
+    pub(super) async fn run_peer<R, W>(
         self: &Arc<Self>,
         reader_io: R,
         writer_io: W,
         sa: SocketAddr,
         is_inbound: bool,
-    ) -> anyhow::Result<()>
-    where
+        permit: Option<OwnedSemaphorePermit>,
+    ) where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         // On encapsule le reader dans un BufReader pour faire des `read_line` efficaces.
         let (tx_out, mut rx_out) = mpsc::channel::<Arc<str>>(self.per_peer_queue_cap);
 
         self.peers.insert(
             sa,
             PeerState {
+                conn_id,
                 tx: tx_out,
                 bucket: TokenBucket::new(RATE_MSGS_PER_SEC, RATE_BURST),
                 parse_errors: 0,
@@ -136,8 +149,7 @@ impl Server {
         };
         let _ = self.unicast(&sa, hello).await;
 
-        let this_w = Arc::clone(self);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             // Wrap in BufWriter to batch multiple messages before flushing.
             // This reduces TLS record overhead from per-message to periodic (5ms).
             let mut writer = tokio::io::BufWriter::new(writer_io);
@@ -168,7 +180,6 @@ impl Server {
                 }
             }
             let _ = writer.shutdown().await;
-            this_w.peers.remove(&sa);
         });
 
         let mut handshaked = false;
@@ -193,6 +204,8 @@ impl Server {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let mut writer = writer;
+            let mut writer_done = false;
             let mut line = String::new();
             // Idle timeout: disconnect peers that send nothing for 60s
             let idle_timeout = Duration::from_secs(60);
@@ -205,7 +218,14 @@ impl Server {
                 } else {
                     handshake_deadline.saturating_duration_since(Instant::now())
                 };
-                let read_result = tokio::time::timeout(wait, reader.read_line(&mut line)).await;
+                // Une écriture arrêtée (socket cassée) termine la connexion.
+                let read_result = tokio::select! {
+                    r = tokio::time::timeout(wait, reader.read_line(&mut line)) => r,
+                    _ = &mut writer => {
+                        writer_done = true;
+                        break;
+                    }
+                };
 
                 let bytes_read = match read_result {
                     Ok(Ok(n)) if n > 0 => n,
@@ -214,19 +234,16 @@ impl Server {
                     Err(_) => {
                         // Timeout: peer idle too long
                         tracing::debug!("Peer {} idle timeout ({}s)", sa, idle_timeout.as_secs());
-                        this.peers.remove(&sa);
                         break;
                     }
                 };
                 let _ = bytes_read;
                 {
                     if !handshaked && Instant::now() > handshake_deadline {
-                        this.peers.remove(&sa);
                         break;
                     }
 
                     if line.len() > MAX_LINE_BYTES {
-                        this.peers.remove(&sa);
                         break;
                     }
 
@@ -254,7 +271,6 @@ impl Server {
                         if !authenticated {
                             proof_checks = proof_checks.saturating_add(1);
                             if proof_checks > MAX_PROOF_CHECKS {
-                                this.peers.remove(&sa);
                                 break;
                             }
                             if this.peer_proof_valid(peer_node_id.as_deref(), challenge, sig) {
@@ -293,7 +309,6 @@ impl Server {
                                             },
                                         )
                                         .await;
-                                    this.peers.remove(&sa);
                                     break;
                                 }
                                 if node_id == this.node_id {
@@ -306,7 +321,6 @@ impl Server {
                                             },
                                         )
                                         .await;
-                                    this.peers.remove(&sa);
                                     break;
                                 }
                                 if peer_node_id.is_some() {
@@ -334,7 +348,6 @@ impl Server {
                                                 },
                                             )
                                             .await;
-                                        this.peers.remove(&sa);
                                         break;
                                     }
                                     // Attend la preuve (HelloAuth) avant d'accepter.
@@ -348,7 +361,6 @@ impl Server {
                             }
                             NetMsg::HelloAck { ok, .. } => {
                                 if !ok {
-                                    this.peers.remove(&sa);
                                     break;
                                 }
                                 // Sous `closed_loop`, un HelloAck ne remplace
@@ -363,7 +375,6 @@ impl Server {
                                 continue;
                             }
                             _ => {
-                                this.peers.remove(&sa);
                                 break;
                             }
                         }
@@ -376,7 +387,6 @@ impl Server {
                             && this.p2p_auth_required()
                         {
                             tracing::warn!(peer = %sa, "P2P: unauthenticated peer dropped (closed_loop)");
-                            this.peers.remove(&sa);
                             break;
                         }
                     }
@@ -481,6 +491,7 @@ impl Server {
                         }
                         NetMsg::GetBlocks { ids } => {
                             tracing::debug!(peer = %sa, count = ids.len(), "recv GetBlocks");
+                            let ids = bounded_unique_ids(ids, MAX_BLOCKS_BATCH);
                             let blocks = this.get_blocks_any(&ids).await;
                             if !blocks.is_empty() {
                                 tracing::debug!(peer = %sa, count = blocks.len(), "sending blocks");
@@ -497,7 +508,7 @@ impl Server {
                         }
                         NetMsg::GetTips { limit } => {
                             // Aggregate tips from all ledgers
-                            let ids = this.all_tips(limit).await;
+                            let ids = this.all_tips(limit.min(MAX_TIPS_PER_REQUEST)).await;
                             tracing::debug!(count = ids.len(), "serving GetTips");
                             let _ = this.unicast(&sa, NetMsg::Tips { ids }).await;
                         }
@@ -547,9 +558,18 @@ impl Server {
                 } // end inner block
             } // end loop
             this.pong_waiters.remove(&sa);
+            // Fin de la connexion : le pair quitte `peers` (sa file se ferme),
+            // l'écriture vide ce qui reste puis s'arrête, et le créneau est rendu.
+            this.peers.remove_if(&sa, |_, p| p.conn_id == conn_id);
+            if !writer_done
+                && tokio::time::timeout(Duration::from_millis(WRITER_DRAIN_TIMEOUT_MS), &mut writer)
+                    .await
+                    .is_err()
+            {
+                writer.abort();
+            }
+            drop(permit);
         });
-
-        Ok(())
     }
 }
 
@@ -616,5 +636,32 @@ impl Server {
             )
             .await;
         let _ = self.unicast(sa, NetMsg::GetTips { limit: 64 }).await;
+    }
+}
+
+/// Ids d'une demande `GetBlocks`, sans doublon et au plus `cap` (0.38.0 B7e) :
+/// un pair ne fait pas lire ni renvoyer plus de blocs que la réception n'en
+/// accepte (`MAX_BLOCKS_BATCH`), ni le même bloc plusieurs fois.
+fn bounded_unique_ids(ids: Vec<String>, cap: usize) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(ids.len().min(cap));
+    // `contains` d'abord : seul un id nouveau est copié (au plus `cap`),
+    // quelle que soit la longueur de la demande.
+    ids.into_iter()
+        .filter(|id| !seen.contains(id.as_str()) && seen.insert(id.clone()))
+        .take(cap)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_unique_ids;
+
+    #[test]
+    fn get_blocks_ids_are_deduplicated_then_capped() {
+        let ids: Vec<String> = ["a", "b", "a", "c", "b", "d"].map(String::from).to_vec();
+        let out = bounded_unique_ids(ids, 3);
+        println!("bounded_unique_ids([a,b,a,c,b,d], 3) = {out:?}");
+        assert_eq!(out, vec!["a", "b", "c"]);
+        assert!(bounded_unique_ids(Vec::new(), 3).is_empty());
     }
 }

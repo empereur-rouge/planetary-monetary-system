@@ -87,10 +87,18 @@ pub struct RocksStore {
     /// close par construction. Un TTL n'apporterait qu'un délai de cohérence.
     pub(crate) asset_policy_cache:
         dashmap::DashMap<String, std::sync::Arc<pms_types_payload::ResolvedAssetPolicy>>,
-    /// In-memory set of frozen addresses. Populated at bootstrap from the
-    /// `compliance_frozen` CF. Updated on freeze/unfreeze. Turns O(N) RocksDB
-    /// reads per TxUtxo into O(N) DashSet lookups (lock-free, no I/O).
-    pub(crate) frozen_set: dashmap::DashSet<String>,
+    /// Frozen identities (`ownership::address_identity`) → the raw address
+    /// form(s) under which each freeze is stored in the `compliance_frozen` CF.
+    /// Populated at bootstrap, updated on freeze/unfreeze. Keyed by identity
+    /// (0.38.0 B7c): the bech32m and pubkey-hex forms of one key own the same
+    /// UTXOs, so a freeze covers every form. Lock-free lookups, no I/O.
+    /// More than one form per identity only for data written before 3.36.0
+    /// (freezing a second form of a frozen identity is refused since).
+    pub(crate) frozen_set: dashmap::DashMap<String, Vec<String>>,
+    /// Number of frozen identities: `is_frozen` answers `false` from one
+    /// atomic load when nothing is frozen (the normal case), without deriving
+    /// the address identity. Published after each map change.
+    pub(crate) frozen_count: std::sync::atomic::AtomicUsize,
     /// Counter of block persists. Used to amortize `trim_tips()` calls —
     /// only runs every 64 blocks instead of on every single persist.
     pub(crate) persist_counter: std::sync::atomic::AtomicU64,
@@ -457,7 +465,8 @@ impl RocksStore {
             config_write_lock: parking_lot::Mutex::new(()),
             closed_loop_supply_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
-            frozen_set: dashmap::DashSet::new(),
+            frozen_set: dashmap::DashMap::new(),
+            frozen_count: std::sync::atomic::AtomicUsize::new(0),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),
             append_us_build: std::sync::atomic::AtomicU64::new(0),
@@ -638,7 +647,8 @@ impl RocksStore {
             config_write_lock: parking_lot::Mutex::new(()),
             closed_loop_supply_lock: parking_lot::Mutex::new(()),
             asset_policy_cache: dashmap::DashMap::new(),
-            frozen_set: dashmap::DashSet::new(),
+            frozen_set: dashmap::DashMap::new(),
+            frozen_count: std::sync::atomic::AtomicUsize::new(0),
             persist_counter: std::sync::atomic::AtomicU64::new(0),
             append_us_dedup: std::sync::atomic::AtomicU64::new(0),
             append_us_build: std::sync::atomic::AtomicU64::new(0),
@@ -719,19 +729,31 @@ impl RocksStore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Load frozen addresses from RocksDB into the in-memory DashSet.
-    /// Called once at bootstrap. After this, `is_frozen()` never hits RocksDB.
+    /// Load frozen addresses from RocksDB into the in-memory map, keyed by
+    /// identity. Called once at bootstrap. After this, `is_frozen()` never hits
+    /// RocksDB. All or nothing (0.38.0 B7c): on error the cache is left
+    /// untouched and the error is returned — the ledger refuses to start
+    /// rather than run with a partial set of freezes.
     pub fn load_frozen_cache(&self) -> anyhow::Result<()> {
         let cf = self.cf("compliance_frozen");
-        let mut count = 0usize;
+        let mut loaded: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         for kv in self.db.iterator_cf(&cf, rocksdb::IteratorMode::Start) {
-            let (k, _) = kv?;
-            let address = String::from_utf8(k.to_vec())?;
-            self.frozen_set.insert(address);
-            count += 1;
+            let (k, _) = kv.context("compliance_frozen: read")?;
+            let address = String::from_utf8(k.to_vec())
+                .context("compliance_frozen: a key is not a UTF-8 address")?;
+            loaded
+                .entry(pms_types::address_identity(&address))
+                .or_default()
+                .push(address);
         }
+        let count = loaded.len();
+        for (identity, forms) in loaded {
+            self.frozen_set.insert(identity, forms);
+        }
+        self.frozen_count
+            .store(self.frozen_set.len(), std::sync::atomic::Ordering::Release);
         if count > 0 {
-            tracing::info!("Frozen address cache loaded: {} addresses", count);
+            tracing::info!("Frozen address cache loaded: {} identities", count);
         }
         Ok(())
     }

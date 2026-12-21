@@ -57,7 +57,7 @@ fn custodial_routes() -> Vec<&'static str> {
 
 /// Routes qui doivent RESTER ouvertes : elles ne voient jamais de clé privée.
 fn non_custodial_routes() -> Vec<&'static str> {
-    vec!["/v1/tx/prepare", "/wallet/tx/send"]
+    vec!["/v1/tx/prepare", "/wallet/tx/send", "/v1/wallet/tx/send"]
 }
 
 /// POST avec un corps JSON vide `{}`. On ne cherche pas à réussir l'opération :

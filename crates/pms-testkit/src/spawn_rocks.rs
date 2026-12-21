@@ -106,9 +106,58 @@ pub async fn spawn_node_rocks_with_p2p(
     Arc<Server>,
     JoinHandle<Result<()>>,
 )> {
-    // 0) Config (TLS off pour tests)
+    spawn_node_rocks_with_extras(
+        db_path,
+        prefix,
+        bind_addr,
+        api_addr,
+        tip_limit,
+        forced_genesis,
+        node_seed,
+        coordinator_pk_hex,
+        enforce_parents,
+        p2p,
+        NodeExtras::default(),
+    )
+    .await
+}
+
+/// Réglages d'un nœud de test au-delà de [`spawn_node_rocks_with_p2p`]
+/// (0.38.0 B7e).
+#[derive(Clone, Debug, Default)]
+pub struct NodeExtras {
+    /// Certificat et clé du listener P2P : le nœud écoute en TLS
+    /// (`Server::listen_tls`, le vrai chemin de `Server::run`). `None` = TCP
+    /// en clair. Cf. [`self_signed_tls`].
+    pub tls: Option<pms_config::TlsConfig>,
+    /// Impose `enforce_single_writer` (`None` = la valeur de la config).
+    pub single_writer: Option<bool>,
+}
+
+/// Comme [`spawn_node_rocks_with_p2p`], avec les réglages de `extras`.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_node_rocks_with_extras(
+    db_path: &str,
+    prefix: &str,
+    bind_addr: &str,
+    api_addr: &str,
+    tip_limit: usize,
+    forced_genesis: Option<&Block>,
+    node_seed: Option<[u8; 32]>,
+    coordinator_pk_hex: Option<String>,
+    enforce_parents: bool,
+    p2p: Option<pms_config::P2pConfig>,
+    extras: NodeExtras,
+) -> Result<(
+    Arc<RocksStore>,
+    Arc<ConcurrentDag>,
+    Arc<dyn NetDagAdapter>,
+    Arc<Server>,
+    JoinHandle<Result<()>>,
+)> {
+    // 0) Config (TLS du listener selon `extras`)
     let mut settings = load_config()?;
-    settings.tls = None;
+    settings.tls = extras.tls.clone();
     if let Some(p2p) = p2p {
         settings.p2p = p2p;
     }
@@ -170,6 +219,9 @@ pub async fn spawn_node_rocks_with_p2p(
     let mut policy =
         ValidatePolicy::from_settings(&settings.validation, &settings.network.network_id);
     policy.enforce_parent_existence = enforce_parents;
+    if let Some(single_writer) = extras.single_writer {
+        policy.enforce_single_writer = single_writer;
+    }
     eprintln!(
         "[TEST] spawn_rocks: enforce_parents={} policy.enforce={}",
         enforce_parents, policy.enforce_parent_existence
@@ -191,7 +243,7 @@ pub async fn spawn_node_rocks_with_p2p(
     let cfg = Arc::new(ServerConfig {
         bind_addr: bind_addr.to_string(),
         api_addr: api_addr.to_string(),
-        tls: None,
+        tls: extras.tls,
         api_tls_enabled: false,
         network: pms_config::Network {
             mode: pms_config::NetworkMode::Dev,
@@ -212,4 +264,29 @@ pub async fn spawn_node_rocks_with_p2p(
     let jh = tokio::spawn(async move { srv.run(cfg, st).await });
 
     Ok((store, dag, adapter, server, jh))
+}
+
+/// Certificat auto-signé jetable pour `localhost` / `127.0.0.1`, écrit en PEM
+/// dans `dir` (0.38.0 B7e). Rend la config TLS du listener P2P et le
+/// certificat en DER, à donner comme racine de confiance à
+/// [`crate::RawPeer::connect_tls`].
+///
+/// Installe aussi le fournisseur crypto `ring` de rustls pour le processus,
+/// comme `bin/src/main.rs` au démarrage du vrai nœud.
+pub fn self_signed_tls(
+    dir: &std::path::Path,
+) -> Result<(pms_config::TlsConfig, rustls::pki_types::CertificateDer<'static>)> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
+    let cert_pem = dir.join("p2p-test-cert.pem");
+    let key_pem = dir.join("p2p-test-key.pem");
+    std::fs::write(&cert_pem, ck.cert.pem())?;
+    std::fs::write(&key_pem, ck.signing_key.serialize_pem())?;
+    let cfg = pms_config::TlsConfig {
+        cert_pem: cert_pem.to_string_lossy().into_owned(),
+        key_pem: key_pem.to_string_lossy().into_owned(),
+        ca_pem: None,
+        whitelist_fp256: Vec::new(),
+    };
+    Ok((cfg, ck.cert.der().clone()))
 }

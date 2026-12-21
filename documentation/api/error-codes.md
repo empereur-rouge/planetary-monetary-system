@@ -67,6 +67,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason) |
 | `2030` | 400 | `InvalidField { field, reason }` | `Invalid field '<field>': <reason>` | `field=<f> reason=<r>` |
 | `2040` | 413 | `TooLarge { kind, limit }` | `<kind> exceeds limit of <limit> bytes` | `<kind> > <limit> bytes` |
+| `2041` | 413 | `TransactionTooLarge { reason }` | `transaction exceeds the protocol size limits (inputs, outputs, bytes)` | Plus de `max_inputs` inputs, de `max_outputs` outputs ou de `max_tx_bytes` octets (64 / 64 / 64 Kio livrés). Vérifié avant toute signature sur le chemin chiffré (0.38.0 B7d) |
+| `2050` | 400 | `UnbalancedTransaction { reason }` | `the amounts do not add up` | Transaction dont les montants ne s'équilibrent pas par actif, ou montant mal formé (0.38.0 B7b : `/wallet/tx/send`, send-simple) |
 
 > Note : `InvalidAddress` est un cas borderline. Le champ `addr` n'est PAS
 > dans le message public (anti-enumeration des adresses) mais l'opérateur
@@ -93,6 +95,11 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3077` | **422** | `GameSettleRejected { reason }` | `Game settlement refused` | `game settle: <cause>` — lot de jeu refusé au consensus (forme ou plafond d'un paiement, taille du lot, jour du DAG, politique absente, gel ; 0.36.0 B1). Le budget (`5041`), le plafond d'un joueur (`5042`), le rejeu (`3050`), la clé (`1050`), la signature (`4001`) et l'interrupteur (`3074`) ont leur propre code |
 | `3078` | **409** | `AuthorityApprovalRequired { request_id, reason }` | `cold authority approval required: request <id> (GET /admin/authority/requests/<id>)` | Acte privilégié (desserrage, rotation, transfert de ledger, saisie, renversement, `BridgeMint`, ajout d'accepteur) en attente des approbations de l'autorité froide du ledger (0.37.0 B4e). Le corps porte aussi `request_id`. Le document est lisible 7 jours par `GET /admin/authority/requests/<id>` ; les approbateurs le signent hors ligne (`tools-cli authority-approve`), puis `POST /admin/authority/submit` avec le fichier complété |
 | `3079` | **422** | `AuthorityRejected { reason }` | `cold authority: <cause>` | Acte privilégié refusé par l'autorité froide au consensus (0.37.0 B4e) : quorum non atteint, approbateur hors ensemble, approbation en double ou invalide, `request_id` déjà consommé, proposition antidatée, `SetAuthority` brut. Route admin : raison verbatim |
+| `3080` | **409** | `DoubleSpend { reason }` | `this input cannot be used` | Input déjà dépensé, inconnu ou cité deux fois (validation, ou claim du commit-point perdue face à une dépense concurrente). Client : **divergence d'état**, oublier l'UTXO local et resynchroniser (0.38.0 B7b) |
+| `3081` | 422 | `InputTimeLocked { reason }` | `locked funds cannot move yet` | Input `locked_until` dans le futur (0.38.0 B7b) |
+| `3082` | 422 | `RecipientNotAcceptor { reason }` | `payment destination refused by the closed loop` | Sortie vers une adresse non inscrite comme accepteur (mode restreint ou actif `AcceptorsOnly`, 0.38.0 B7b) |
+| `3083` | 400 | `InsufficientFee { provided, expected }` | `fee below the protocol minimum (GET /v1/estimate-fee)` | Frais brûlé (`in − out` natif) sous le minimum ; montants internes, `GET /v1/estimate-fee` donne le frais (0.38.0 B7b) |
+| `3084` | 422 | `TransactionRejected { reason }` | `transaction rejected` | Transaction refusée par une autre règle (validation ou `persist_block`) ; raison du consensus dans les logs (0.38.0 B7b) |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une
@@ -190,8 +197,8 @@ pms_engine_read_only == 1
 **Prochaines vagues prioritaires** (high-value financial paths) :
 
 1. `wallet_send_simple` — codes attendus : `2010 InvalidAddress`, `2020 InvalidAmount`, `3001 InsufficientBalance`, `4001 SignatureMismatch`, `3060 AddressFrozen`
-2. `wallet_send_tx` — idem
-3. `prepare_tx` — idem (sauf SignatureMismatch — c'est un draft)
+2. `wallet_send_tx` — ✅ migré en 0.38.0 B7b (avec `prepare_tx` et le refus de validation de send-simple) : `2020`, `2050`, `3001`, `3060`, `3080`–`3084`, `4001`
+3. `prepare_tx` — ✅ migré en 0.38.0 B7b (`2010`, `2020`, `3001` vague, `3060`, `9999`)
 4. `nft_mint` / `nft_burn` — `3040 NotFound`, `3001 InsufficientBalance`, `4001 SignatureMismatch`
 5. `admin_mint_token` / `admin_create_token` — `3050 AlreadyExists`, `4020 AuthorizationSignatureInvalid`
 6. `submit_block` — `4001 SignatureMismatch`, `4002 ReplayDetected`, `9002 ConsensusError`

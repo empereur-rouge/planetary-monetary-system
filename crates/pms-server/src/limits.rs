@@ -39,3 +39,14 @@ pub const INFLIGHT_TTL_MS: u128 = 10_000; // 10s TTL pour les requêtes en vol
 // NOTE: These are now configurable via `[p2p] max_orphans` / `max_parent_deps` in TOML.
 pub const MAX_ORPHANS: usize = 2_000;
 pub const MAX_PARENT_DEPS: usize = 5_000;
+
+// Bornes d'une connexion entrante (0.38.0 B7e)
+/// Tips servis au plus par ledger pour un `GetTips { limit }` : nos nœuds en
+/// demandent 64, un pair ne fait pas lister plus que ce plafond.
+pub const MAX_TIPS_PER_REQUEST: usize = 128;
+/// Délai de la poignée de main TLS d'un pair entrant : au-delà, la socket est
+/// fermée et son créneau de `max_connections` rendu.
+pub const TLS_ACCEPT_TIMEOUT_MS: u64 = 5_000;
+/// Délai laissé à l'écriture d'un pair, une fois sa lecture terminée, pour
+/// vider sa file (un refus motivé, `HelloAck { ok: false }`) avant fermeture.
+pub const WRITER_DRAIN_TIMEOUT_MS: u64 = 2_000;
