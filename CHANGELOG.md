@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.38.0] - Unreleased — Sécurité (B7)
+## [0.38.0] - 2026-12-21 — Sécurité (B7)
 
 ### Added
 
@@ -7054,6 +7054,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |
 | 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |
 | 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |
 | 0.36.0 | 2026-12-20 | Game payouts leave the engine (B1a→B1e): governed `GamePolicy` and signed `GameSettle` batches under a daily budget, old `AccumulateRefund` path retired, per-ledger governance; game service `edenite-pms` (Axum + Postgres) owns the cube rules; simulator plays through it; `pms_tx_total` / `pms_balance_updates_total`; bounded, shard-wide auto-consolidation; testnet deploy of the game service |
