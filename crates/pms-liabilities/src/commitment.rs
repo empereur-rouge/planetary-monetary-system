@@ -107,6 +107,16 @@ impl LiabilityCommitment {
         m
     }
 
+    /// Empreinte de l'engagement : SHA-256 (hex) de [`Self::signing_message`].
+    ///
+    /// C'est ce que publie `GET /v1/liabilities/latest` : elle engage tous les
+    /// champs signés (racines, totaux, nombre de feuilles, réseau, signataire)
+    /// sans en révéler aucun.
+    pub fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.signing_message().as_bytes()))
+    }
+
     /// Règles de forme : version, racines en hex, totaux canoniques > 0,
     /// `leaf_count ≥ 1`, actifs triés et uniques, aucun `asset_id` vide.
     pub fn check_structure(&self) -> Result<(), LiabilityError> {

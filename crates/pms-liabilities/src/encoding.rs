@@ -42,6 +42,33 @@ pub fn parse_amount(s: &str) -> Result<Decimal, LiabilityError> {
     Ok(d)
 }
 
+/// Addition **exacte** : `None` si la somme déborde, et aussi si
+/// `rust_decimal` devrait l'arrondir.
+///
+/// Au-delà de 96 bits de mantisse à l'échelle commune, `checked_add` ne
+/// renvoie pas `None` : il réduit l'échelle et arrondit. Une somme d'arbre
+/// arrondie ne serait plus égale à la supply, et un vérificateur l'accepterait
+/// en silence. La somme exacte garde l'échelle la plus grande des deux
+/// opérandes ; une échelle plus petite trahit l'arrondi.
+///
+/// # Examples
+///
+/// ```
+/// use pms_liabilities::exact_add;
+/// use rust_decimal::Decimal;
+/// use std::str::FromStr;
+/// assert_eq!(exact_add(Decimal::new(15, 1), Decimal::new(25, 1)), Some(Decimal::new(40, 1)));
+/// // 7 × 10²⁸ + 0,5 ne tient pas sur 96 bits à l'échelle 1 : `checked_add`
+/// // arrondit à 7 × 10²⁸, exact_add refuse.
+/// let big = Decimal::from_str("70000000000000000000000000000").unwrap();
+/// assert_eq!(big.checked_add(Decimal::new(5, 1)), Some(big));
+/// assert_eq!(exact_add(big, Decimal::new(5, 1)), None);
+/// ```
+pub fn exact_add(a: Decimal, b: Decimal) -> Option<Decimal> {
+    let sum = a.checked_add(b)?;
+    (sum.scale() >= a.scale().max(b.scale())).then_some(sum)
+}
+
 /// Fait entrer `bytes` dans le hash, précédé de sa longueur (4 octets
 /// big-endian).
 pub(crate) fn hash_lp(h: &mut sha2::Sha256, bytes: &[u8]) {

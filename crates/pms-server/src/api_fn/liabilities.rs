@@ -6,7 +6,7 @@
 //!
 //! | Méthode | Path | Classe `closed_loop` |
 //! |---|---|---|
-//! | `GET` | `/v1/liabilities/latest` | toujours publique |
+//! | `GET` | `/v1/liabilities/latest` | toujours publique (empreinte seulement) |
 //! | `GET` | `/v1/wallet/{address}/liabilities/proof` | propriétaire (A5) |
 //!
 //! Fichiers : `<parent du dossier rocks>/liabilities/<prefix>/<block_id>.jsonl`,
@@ -276,17 +276,23 @@ fn latest_anchor(state: &AppState) -> Result<(String, u64, LiabilityCommitment),
     Ok((anchor.block_id, anchor.computed_at_ms, commitment))
 }
 
-/// `GET /v1/liabilities/latest` — dernier engagement de passif ancré.
+/// `GET /v1/liabilities/latest` — empreinte du dernier engagement de passif
+/// ancré.
 ///
-/// Toujours publique, y compris sous `closed_loop` : c'est la racine que
-/// chaque détenteur compare à celle de sa preuve. Ne révèle que des
-/// agrégats (racine, total et nombre de feuilles par actif).
+/// Toujours publique, y compris sous `closed_loop` : c'est ce que chaque
+/// détenteur compare à l'engagement de sa preuve
+/// (`pms-liabilities-verify proof --latest`). Ne révèle **aucune** donnée du
+/// ledger : ni total, ni nombre de détenteurs, ni identifiant d'actif —
+/// seulement le bloc, l'heure et `commitment_id` (SHA-256 du message signé,
+/// [`LiabilityCommitment::id`]). L'engagement complet n'est servi qu'avec une
+/// preuve, à son propriétaire.
 pub async fn get_latest_liabilities(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let (block_id, computed_at_ms, commitment) = latest_anchor(&state)?;
     Ok(Json(json!({
         "block_id": block_id,
         "computed_at_ms": computed_at_ms,
-        "liabilities": commitment,
+        "version": commitment.version,
+        "commitment_id": commitment.id(),
     })))
 }
 

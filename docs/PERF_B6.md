@@ -179,18 +179,24 @@ Aucun lot ni transfert n'a été refusé. Le compteur
 
 `docs/perf-b6/snapshot-*.json`
 
-| UTXOs | Détenteurs (feuilles) | Snapshot complet | Fichier | Rechargement à froid | Preuve HTTP | RAM en plus |
-|---|---|---|---|---|---|---|
-| 1 M | 100 129 | 2,4 s | 8,2 Mio | 0,1 s | p50 0,12 ms, p99 0,17 ms | ≈ 140 Mio |
-| 4 M | 1 000 129 | 10,4 s | 82 Mio | 1,1 s | p50 0,12 ms, p99 0,18 ms | ≈ 560 Mio |
+Chaque solde est découpé en 2 à 4 parts, soit environ 3 feuilles par
+détenteur (`docs/LIABILITIES_B5.md` §3).
+
+| UTXOs | Détenteurs | Feuilles (parts) | Snapshot complet | Fichier | Rechargement à froid | Preuve HTTP | RAM en plus |
+|---|---|---|---|---|---|---|---|
+| 1 M | 100 129 | 299 927 | 2,7 s | 8,2 Mio | 0,4 s | p50 0,14 ms, p99 0,21 ms | ≈ 180 Mio |
+| 4 M | 1 000 129 | 2 996 847 | 13,0 s | 82 Mio | 3,9 s | p50 0,16 ms, p99 0,23 ms | ≈ 690 Mio |
 
 - **Snapshot complet** : la passe sur tous les UTXOs, le `state_root`, la
-  supply, les arbres, le fichier, la signature et l'ancrage.
-- **Coût** : linéaire, environ 2,5 µs par UTXO pour la passe, et de 0,56 à
-  1,4 Ko de RAM par feuille pour l'arbre gardé en cache.
+  supply, le découpage, les arbres, le fichier, la signature et l'ancrage.
+- **Coût** : linéaire, environ 3,2 µs par UTXO, et environ 0,7 Ko de RAM par
+  détenteur pour l'arbre gardé en cache.
+- **Fichier** : une ligne par solde ; le découpage se recalcule depuis le
+  sel, d'où un rechargement à froid plus long que l'écriture.
 - **Sur le VPS** : un snapshot par heure coûte quelques secondes de pool
-  bloquant. Au million de détenteurs, il faut prévoir environ 0,6 Go dans le
-  budget mémoire de 14 Go.
+  bloquant. Au million de détenteurs, il faut prévoir environ 0,7 Go dans le
+  budget mémoire de 14 Go. Après un redémarrage, la première preuve attend
+  le rechargement, environ 4 s ; un seul rechargement a lieu à la fois.
 
 ## 4. Le disque : le vrai plafond d'un débit soutenu
 

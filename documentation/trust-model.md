@@ -25,7 +25,8 @@ PMS est un **moteur monétaire centralisé sur un seul opérateur (le Coordinato
 dont les actes sont **vérifiables** dans un DAG signé — publiquement en profil
 `open` ; sous `closed_loop` (0.35.0 A5), par l'opérateur et les auditeurs munis
 d'une clé `ledger_read`, seules les annonces de gouvernance, les accepteurs et
-la **racine de passif signée** restant publics. Sous ce profil, chaque détenteur
+l'**empreinte de l'engagement de passif signé** restant publiques (aucun
+wallet, solde, total ni nombre de détenteurs). Sous ce profil, chaque détenteur
 vérifie seul que son solde est compté dans le total publié (preuve de passif,
 0.39.0 B5 : [[liabilities-proof]]). Ce n'est pas
 une blockchain décentralisée : le Coordinator peut faire défaut, mais il ne peut

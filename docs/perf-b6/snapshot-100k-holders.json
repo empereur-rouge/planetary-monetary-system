@@ -1,15 +1,15 @@
 {
   "extra": {
-    "cold_load_ms": 102,
+    "cold_load_ms": 405,
     "file_mib": 8.2,
-    "leaves": 100129,
+    "leaves": 299927,
     "proof_http_ms": {
-      "p50": 0.114,
-      "p99": 0.174
+      "p50": 0.137,
+      "p99": 0.209
     },
-    "rss_after_mib": 3542.0,
-    "rss_before_mib": 3398.0,
-    "snapshot_ms": 2385,
+    "rss_after_mib": 3529.0,
+    "rss_before_mib": 3352.0,
+    "snapshot_ms": 2677,
     "utxos": 1001001
   },
   "machine": "Apple M4 Pro | 14 | 25769803776",
@@ -23,21 +23,29 @@
       1
     ],
     "secs": 1,
+    "settle": true,
     "spenders": 64,
     "utxos": 1000000
   },
   "preload": {
     "background_utxos": 1000000,
-    "cpu_secs": 15.979999999999999,
-    "rocksdb_mib": 1425.0,
-    "rss_mib": 2447.0,
-    "secs": 4.841710625,
+    "cpu_secs": 16.416981,
+    "rocksdb_mib": 1405.0,
+    "rss_mib": 2454.0,
+    "secs": 4.921828917,
     "spend_utxos": 1001,
     "utxos": 1001001
   },
   "profile": "closed_loop",
+  "rocks": {
+    "block_cache_size_mb": 512,
+    "db_write_buffer_size_mb": 512,
+    "max_total_wal_size_mb": 1024,
+    "max_write_buffer_number": 3,
+    "write_buffer_size_mb": 16
+  },
   "scenario": "snapshot",
-  "software_version": "0.38.0",
+  "software_version": "0.39.0",
   "steps": [],
-  "timestamp": "2026-12-22T12:38:53.865470+01:00"
+  "timestamp": "2026-12-22T14:23:45.758945+01:00"
 }

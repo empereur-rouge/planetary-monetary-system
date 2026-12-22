@@ -1,11 +1,11 @@
 //! Preuves d'inclusion et leur vérification.
 
 use crate::encoding::{check_asset_id, decode32, parse_amount};
-use crate::tree::{leaf_hash, node_hash};
+use crate::tree::{MAX_SHARES, leaf_hash, node_hash};
 use crate::{AssetCommitment, LiabilityCommitment, LiabilityError, Node};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 /// Marqueur de format d'un lot de preuves.
 pub const PROOF_FORMAT: &str = "pms-liabilities-proof";
@@ -35,12 +35,18 @@ pub struct PathStep {
     pub sum: String,
 }
 
-/// Preuve d'inclusion d'une identité dans l'arbre d'un actif.
+/// Preuve d'inclusion d'**une part** du solde d'une identité dans l'arbre
+/// d'un actif. Le solde est la somme de ses `shares` parts (voir
+/// [`crate::split_balance`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssetProof {
     /// Actif (`None` = natif du ledger).
     pub asset_id: Option<String>,
-    /// Solde de l'identité au snapshot (décimal canonique).
+    /// Rang de la part (`0..shares`).
+    pub share: u32,
+    /// Nombre de parts du solde (1 à [`MAX_SHARES`]).
+    pub shares: u32,
+    /// Montant de cette part (décimal canonique, > 0).
     pub amount: String,
     /// Nonce de la feuille (64 hex).
     pub nonce: String,
@@ -61,13 +67,16 @@ impl AssetProof {
         if self.path.len() > MAX_PATH_STEPS {
             return Err(LiabilityError::PathTooLong);
         }
+        if self.shares == 0 || self.shares > MAX_SHARES || self.share >= self.shares {
+            return Err(LiabilityError::IncompleteShares);
+        }
         let amount = parse_amount(&self.amount)?;
         if amount.is_zero() {
             return Err(LiabilityError::ZeroLeaf);
         }
         let nonce = decode32(&self.nonce, "nonce")?;
         let mut cur = Node {
-            hash: leaf_hash(self.asset_id.as_deref(), identity, &nonce, &amount),
+            hash: leaf_hash(self.asset_id.as_deref(), identity, self.share, self.shares, &nonce, &amount),
             sum: amount,
         };
         for step in &self.path {
@@ -84,7 +93,7 @@ impl AssetProof {
     }
 
     /// Vérifie la preuve contre l'engagement de son actif et rend le montant
-    /// prouvé.
+    /// de la part prouvée.
     pub fn verify_against(
         &self,
         commitment: &AssetCommitment,
@@ -114,14 +123,15 @@ pub struct VerifyExpectations<'a> {
     /// Adresse du détenteur : son identité doit être celle du lot.
     pub address: Option<&'a str>,
     /// Engagement publié (`GET /v1/liabilities/latest` : `block_id` et
-    /// `liabilities`), obtenu hors de la preuve. Quand il est donné, le lot
-    /// doit porter **exactement** ce bloc et cet engagement.
+    /// `commitment_id`, l'empreinte [`LiabilityCommitment::id`]), obtenu hors
+    /// de la preuve. Quand il est donné, le lot doit porter **exactement** ce
+    /// bloc et un engagement de cette empreinte.
     ///
     /// La signature ne couvre pas le `block_id` (il dérive du payload qui
     /// porte l'engagement) : sans cette comparaison, un engagement signé mais
     /// jamais ancré — donc jamais confronté à la supply par le consensus — se
     /// vérifierait aussi.
-    pub published: Option<(&'a str, &'a LiabilityCommitment)>,
+    pub published: Option<(&'a str, &'a str)>,
 }
 
 /// Solde prouvé pour un actif.
@@ -129,8 +139,10 @@ pub struct VerifyExpectations<'a> {
 pub struct VerifiedBalance {
     /// Actif (`None` = natif du ledger).
     pub asset_id: Option<String>,
-    /// Montant prouvé.
+    /// Solde prouvé : la somme de ses parts.
     pub amount: Decimal,
+    /// Nombre de parts du solde.
+    pub shares: u32,
     /// Total engagé de l'actif.
     pub total: Decimal,
 }
@@ -149,7 +161,8 @@ pub struct ProofBundle {
     pub identity: String,
     /// Engagement signé du snapshot.
     pub commitment: LiabilityCommitment,
-    /// Une preuve par actif détenu ; vide si le solde était nul partout.
+    /// Toutes les parts de chaque actif détenu ; vide si le solde était nul
+    /// partout.
     pub proofs: Vec<AssetProof>,
 }
 
@@ -169,8 +182,8 @@ impl ProofBundle {
         }
         self.commitment
             .verify(expect.coordinator_pk, expect.network_id)?;
-        if let Some((block_id, published)) = expect.published {
-            if self.block_id != block_id || &self.commitment != published {
+        if let Some((block_id, commitment_id)) = expect.published {
+            if self.block_id != block_id || !self.commitment.id().eq_ignore_ascii_case(commitment_id) {
                 return Err(LiabilityError::NotPublished);
             }
         }
@@ -179,20 +192,32 @@ impl ProofBundle {
                 return Err(LiabilityError::IdentityMismatch);
             }
         }
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(self.proofs.len());
+        // Parts groupées par actif : toutes présentes (0..shares), une fois.
+        let mut by_asset: BTreeMap<Option<&str>, Vec<&AssetProof>> = BTreeMap::new();
         for p in &self.proofs {
-            if !seen.insert(p.asset_id.clone()) {
-                return Err(LiabilityError::DuplicateProof);
+            by_asset.entry(p.asset_id.as_deref()).or_default().push(p);
+        }
+        let mut out = Vec::with_capacity(by_asset.len());
+        for (asset, parts) in by_asset {
+            let shares = parts[0].shares;
+            if parts.iter().any(|p| p.shares != shares) || parts.len() != shares as usize {
+                return Err(LiabilityError::IncompleteShares);
             }
-            let ac = self
-                .commitment
-                .asset(p.asset_id.as_deref())
-                .ok_or(LiabilityError::UnknownAsset)?;
-            let amount = p.verify_against(ac, &self.identity)?;
+            let mut seen = vec![false; shares as usize];
+            let ac = self.commitment.asset(asset).ok_or(LiabilityError::UnknownAsset)?;
+            let mut amount = Decimal::ZERO;
+            for p in parts {
+                let slot = seen.get_mut(p.share as usize).ok_or(LiabilityError::IncompleteShares)?;
+                if std::mem::replace(slot, true) {
+                    return Err(LiabilityError::DuplicateProof);
+                }
+                amount = crate::exact_add(amount, p.verify_against(ac, &self.identity)?)
+                    .ok_or(LiabilityError::Overflow)?;
+            }
             out.push(VerifiedBalance {
-                asset_id: p.asset_id.clone(),
-                amount,
+                asset_id: asset.map(str::to_owned),
+                amount: amount.normalize(),
+                shares,
                 total: parse_amount(&ac.total)?,
             });
         }

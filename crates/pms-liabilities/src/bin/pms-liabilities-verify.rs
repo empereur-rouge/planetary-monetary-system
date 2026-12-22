@@ -6,13 +6,14 @@
 //! pms-liabilities-verify snapshot <snapshot.jsonl> --coordinator <pk> [--network <id>]
 //! ```
 //!
-//! `--latest` prend la réponse de `GET /v1/liabilities/latest` : la preuve
-//! doit alors porter exactement ce bloc et cet engagement. Sans lui, le bloc
-//! de la preuve est seulement **revendiqué** par l'opérateur.
+//! `--latest` prend la réponse de `GET /v1/liabilities/latest` (`block_id` et
+//! `commitment_id`) : la preuve doit alors porter exactement ce bloc et un
+//! engagement de cette empreinte. Sans lui, le bloc de la preuve est
+//! seulement **revendiqué** par l'opérateur.
 //!
 //! Code de sortie : `0` vérifié, `1` refusé, `2` usage.
 
-use pms_liabilities::{LiabilityCommitment, LiabilitySnapshot, ProofBundle, VerifyExpectations};
+use pms_liabilities::{LiabilitySnapshot, ProofBundle, VerifyExpectations};
 use serde::Deserialize;
 use std::fs::File;
 use std::io::BufReader;
@@ -35,7 +36,7 @@ struct Args {
 #[derive(Deserialize)]
 struct Latest {
     block_id: String,
-    liabilities: LiabilityCommitment,
+    commitment_id: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -83,7 +84,7 @@ fn verify_proof(a: &Args) -> Result<(), String> {
             coordinator_pk: &a.coordinator,
             network_id: a.network.as_deref(),
             address: a.address.as_deref(),
-            published: latest.as_ref().map(|l| (l.block_id.as_str(), &l.liabilities)),
+            published: latest.as_ref().map(|l| (l.block_id.as_str(), l.commitment_id.as_str())),
         })
         .map_err(|e| format!("REFUSED: {e}"))?;
     if latest.is_some() {
@@ -104,9 +105,10 @@ fn verify_proof(a: &Args) -> Result<(), String> {
     }
     for v in verified {
         println!(
-            "  asset={} amount={} included in total={}",
+            "  asset={} amount={} ({} shares) included in total={}",
             asset_label(v.asset_id.as_deref()),
             v.amount,
+            v.shares,
             v.total
         );
     }
@@ -122,10 +124,12 @@ fn verify_snapshot(a: &Args) -> Result<(), String> {
         .map_err(|e| format!("REFUSED: {e}"))?;
     println!("VERIFIED snapshot file for block {}", snap.block_id);
     println!(
-        "  network={} ledger={} leaves={}",
+        "  network={} ledger={} balances={} leaves={} commitment_id={}",
         snap.commitment.network_id,
         snap.commitment.ledger_id,
-        snap.leaf_count()
+        snap.holder_count(),
+        snap.leaf_count(),
+        snap.commitment.id()
     );
     for ac in &snap.commitment.assets {
         println!(

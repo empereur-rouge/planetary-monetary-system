@@ -15,10 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/LIABILITIES_B5.md`, fiche [[liabilities-proof]]).
   - Chaque `ReserveSnapshot` porte un engagement signé : une racine d'arbre
     de Merkle à somme par actif, son total et son nombre de feuilles.
-  - Une feuille agrège le solde d'une `address_identity` : les formes bech32m
-    et pubkey hex d'une clé font une seule feuille, comme pour le gel.
-  - Un nonce par feuille, dérivé d'un sel privé du snapshot, cache les
-    identités voisines.
+  - Un solde agrège une `address_identity` : les formes bech32m et pubkey hex
+    d'une clé font un seul solde, comme pour le gel.
+  - **Chaque solde est découpé en 2 à 4 parts** de montants aléatoires, une
+    feuille par part, à des positions pseudo-aléatoires.
+    - Le découpage est dérivé du sel privé du snapshot.
+    - Aucune preuve ne montre le solde d'un autre utilisateur. Sur 200
+      détenteurs, aucune des 6 000 sommes de frères n'est un solde réel.
+    - Le nombre de feuilles ne donne pas le nombre de détenteurs.
+  - Un nonce par part, dérivé du même sel, cache les identités voisines.
   - Le moteur calcule `state_root`, supply et arbres dans **une seule passe**
     sur le même instantané RocksDB.
 - **feat(crate)**: nouvelle crate `pms-liabilities`, sans `pms-storage` ni
@@ -29,11 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Codes de sortie : `0` vérifié, `1` refusé (raison affichée), `2` usage.
 - **feat(api)**: deux routes, `API_VERSION` 69.
   - `GET /v1/liabilities/latest` est **toujours publique**, même sous
-    `closed_loop`. Elle répond `404/3040` tant qu'aucun snapshot ne porte
-    d'engagement.
+    `closed_loop`, et ne publie que `block_id`, `computed_at_ms`, `version`
+    et `commitment_id`, l'empreinte SHA-256 de l'engagement signé. Aucun
+    wallet, solde, total, nombre de détenteurs ni actif n'est public. Elle
+    répond `404/3040` tant qu'aucun snapshot ne porte d'engagement.
   - `GET /v1/wallet/{address}/liabilities/proof` est une lecture de
-    propriétaire sous `closed_loop`. Elle répond `proofs: []` pour un solde
-    nul.
+    propriétaire sous `closed_loop`. Elle rend l'engagement complet et les
+    preuves de toutes les parts, ou `proofs: []` pour un solde nul.
   - `/v1/reserves/latest` et `POST /admin/reserves/snapshot` renvoient aussi
     `liabilities`.
 - **feat(config)**: `[reserves] liabilities` (défaut `true`) et
@@ -56,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `dag_sandbox::test_liabilities_proof_end_to_end`.
   - `closed_loop_profile::reads_and_peers_are_gated` : racine publique,
     preuve réservée au propriétaire (`1001`, `1060`, `1050`, puis `200`).
-  - `prove-guards-red.sh` : 10 gardes `liab-*` de plus, 36 au total.
+  - `prove-guards-red.sh` : 15 gardes `liab-*` de plus, 41 au total.
 
 - **perf(B6)**: **banc de performance reproductible**.
   - Fichiers : `crates/pms-server/tests/perf_b6.rs` et
@@ -115,8 +122,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `pms-liabilities-verify proof --latest <GET /v1/liabilities/latest>`
       exige l'engagement exact (`NotPublished` sinon).
     - Sans `--latest`, le bloc est affiché comme « revendiqué ».
-  - Exception A5 assumée et documentée : `/v1/liabilities/latest` publie le
-    total et le nombre de détenteurs de chaque actif.
+  - Demande du propriétaire, avant le merge : aucun wallet public.
+    - L'endpoint public est réduit à l'empreinte de l'engagement.
+    - Les soldes sont découpés en parts.
+    - 2 gardes de plus (`liab-all-shares`, `liab-share-bounds`).
+  - **Revue de sécurité du découpage** : deux points moyens, corrigés.
+    - **Arrondi silencieux.** `rust_decimal` arrondit au lieu d'échouer
+      au-delà de 96 bits de mantisse : 7 × 10²⁸ + 0,5 donne 7 × 10²⁸. Avec
+      des parts à 8 décimales, un actif de supply ≥ 7,9 × 10²⁰ aurait fait
+      arrondir les sommes de l'arbre, et le consensus aurait refusé tous les
+      snapshots du ledger. Correctifs :
+      - l'échelle des parts est bornée par le total de l'arbre
+        (`share_scale`) ;
+      - toute somme passe par `exact_add`, qui refuse un arrondi, dans
+        l'arbre, le vérificateur et la supply ;
+      - le moteur vérifie avant de forger le bloc que chaque arbre totalise
+        la supply.
+    - **Fuite par `/v1/reserves/latest`.** Cette route servait encore les
+      racines et le nombre de feuilles aux clés API. Elle ne sert plus que
+      l'empreinte.
+    - 3 gardes de plus (`liab-exact-add`, `liab-share-scale`,
+      `liab-trees-cover-supply`).
 - **fix(reserves)**: un montant d'UTXO illisible ou une supply qui déborde
   fait échouer le snapshot. Avant, le montant comptait pour zéro dans le
   total ancré.

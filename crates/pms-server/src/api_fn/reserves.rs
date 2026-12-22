@@ -111,7 +111,9 @@ pub async fn compute_reserves(
                 break;
             };
             let total = totals.entry(uv.asset_id.clone()).or_insert(Decimal::ZERO);
-            let Some(sum) = total.checked_add(amount) else {
+            // Somme exacte : `checked_add` arrondirait au-delà de 96 bits de
+            // mantisse au lieu d'échouer (revue de sécurité B5).
+            let Some(sum) = pms_liabilities::exact_add(*total, amount) else {
                 stream_err = Some(format!("supply overflow on asset {:?}", uv.asset_id));
                 break;
             };
@@ -162,6 +164,32 @@ pub async fn compute_reserves(
     })
     .await
     .map_err(|e| format!("compute_reserves join: {e}"))?
+}
+
+/// Refuse d'ancrer des arbres dont le total n'est pas exactement la supply de
+/// chaque actif (actifs à supply nulle exclus) : le consensus refuserait le
+/// bloc. Une erreur ici dit pourquoi, au lieu d'un refus de consensus.
+fn ensure_trees_cover_supply(
+    trees: &[pms_liabilities::AssetTree],
+    supply: &[(Option<String>, String)],
+) -> Result<(), String> {
+    let nonzero: Vec<(Option<&str>, Decimal)> = supply
+        .iter()
+        .filter_map(|(a, t)| {
+            let t = Decimal::from_str(t).ok()?;
+            (!t.is_zero()).then_some((a.as_deref(), t))
+        })
+        .collect();
+    let covered = nonzero.len() == trees.len()
+        && nonzero
+            .iter()
+            .zip(trees)
+            .all(|((a, t), tree)| *a == tree.asset_id() && *t == tree.root().sum);
+    if covered {
+        Ok(())
+    } else {
+        Err("liabilities trees do not add up to the supply; snapshot not anchored".into())
+    }
 }
 
 /// Échec d'un snapshot de réserves.
@@ -215,6 +243,7 @@ pub async fn perform_reserve_snapshot(state: &AppState) -> Result<Value, Snapsho
 
     let commitment = match &computation.liabilities {
         Some((_, trees)) => {
+            ensure_trees_cover_supply(trees, &computation.total_supply)?;
             let mut c = pms_liabilities::LiabilityCommitment::unsigned(
                 &state.settings.network.network_id,
                 &state.ledger_id,
@@ -319,11 +348,24 @@ pub async fn perform_reserve_snapshot(state: &AppState) -> Result<Value, Snapsho
     Ok(snapshot)
 }
 
-/// GET /v1/reserves/latest — dernier snapshot ancré (public, lecture seule).
+/// GET /v1/reserves/latest — dernier snapshot ancré (lecture seule ; clé API
+/// sous `closed_loop`).
+///
+/// L'engagement de passif n'y figure que par son empreinte
+/// (`commitment_id`) : racines et nombre de feuilles ne sont servis qu'au
+/// propriétaire d'une preuve (0.39.0 B5, revue de sécurité).
 pub async fn get_latest_reserves(State(state): State<AppState>) -> impl IntoResponse {
     match state.store.latest_reserve_snapshot() {
         Ok(Some(json_str)) => match serde_json::from_str::<Value>(&json_str) {
-            Ok(v) => (StatusCode::OK, Json(v)),
+            Ok(mut v) => {
+                if let Some(c) = v.get("liabilities").filter(|c| !c.is_null()).cloned() {
+                    let id = serde_json::from_value::<pms_liabilities::LiabilityCommitment>(c)
+                        .map(|c| c.id())
+                        .ok();
+                    v["liabilities"] = json!({ "commitment_id": id });
+                }
+                (StatusCode::OK, Json(v))
+            }
             Err(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "corrupt reserve snapshot pointer"})),
@@ -426,4 +468,42 @@ pub async fn admin_verify_reserves(
             },
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(asset: Option<&str>, balances: &[(&str, &str)]) -> pms_liabilities::AssetTree {
+        pms_liabilities::AssetTree::build(
+            asset.map(str::to_owned),
+            &[1u8; 32],
+            balances
+                .iter()
+                .map(|(i, a)| (i.to_string(), Decimal::from_str(a).unwrap()))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Le moteur n'ancre pas des arbres que le consensus refuserait : ils
+    /// doivent couvrir exactement la supply de chaque actif non nul.
+    #[test]
+    fn trees_must_add_up_to_the_supply_before_anchoring() {
+        let trees = vec![tree(None, &[("a", "150"), ("b", "250")]), tree(Some("gold"), &[("c", "7")])];
+        let supply = |n: &str, g: &str| vec![(None, n.to_string()), (Some("gold".to_string()), g.to_string())];
+        assert_eq!(ensure_trees_cover_supply(&trees, &supply("400", "7")), Ok(()));
+        let mut with_zero = supply("400", "7.0");
+        with_zero.push((Some("silver".into()), "0".into()));
+        assert_eq!(ensure_trees_cover_supply(&trees, &with_zero), Ok(()), "zero-supply assets have no tree");
+        for (name, s) in [
+            ("native off by one unit", supply("400.00000001", "7")),
+            ("missing gold", vec![(None, "400".to_string())]),
+            ("extra asset", { let mut x = supply("400", "7"); x.push((Some("silver".into()), "1".into())); x }),
+        ] {
+            let got = ensure_trees_cover_supply(&trees, &s);
+            println!("{name:<24} → {got:?}");
+            assert!(got.is_err(), "{name}");
+        }
+    }
 }

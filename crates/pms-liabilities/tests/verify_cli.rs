@@ -46,13 +46,13 @@ fn fixture(tag: &str) -> Fixture {
     let snap = LiabilitySnapshot::new("cli-block".into(), salt, c, trees).unwrap();
 
     let bundle = snap.proof_bundle(&identity);
-    let latest = serde_json::json!({"block_id": "cli-block", "computed_at_ms": 1, "liabilities": &snap.commitment});
+    let latest = serde_json::json!({"block_id": "cli-block", "computed_at_ms": 1, "commitment_id": snap.commitment.id()});
     std::fs::write(dir.join("latest.json"), latest.to_string()).unwrap();
-    let other = serde_json::json!({"block_id": "another-block", "computed_at_ms": 1, "liabilities": &snap.commitment});
+    let other = serde_json::json!({"block_id": "another-block", "computed_at_ms": 1, "commitment_id": snap.commitment.id()});
     std::fs::write(dir.join("latest-other-block.json"), other.to_string()).unwrap();
     std::fs::write(dir.join("proof.json"), serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
     let mut tampered = bundle.clone();
-    tampered.proofs[0].amount = "420".into();
+    tampered.proofs[0].amount = "420.5".into();
     std::fs::write(dir.join("tampered.json"), serde_json::to_vec(&tampered).unwrap()).unwrap();
     let mut file = Vec::new();
     snap.write_jsonl(&mut file).unwrap();
@@ -98,7 +98,8 @@ fn the_cli_verifies_a_holder_proof_and_refuses_a_tampered_one() {
     ]);
     assert_eq!(code, 0);
     assert!(out.contains("VERIFIED snapshot block cli-block"), "{out}");
-    assert!(out.contains("asset=(native) amount=42 included in total=168"), "{out}");
+    assert!(out.contains("asset=(native) amount=42 ("), "{out}");
+    assert!(out.contains("shares) included in total=168"), "{out}");
 
     assert!(out.contains("(claimed: pass --latest"), "{out}");
 
@@ -169,7 +170,7 @@ fn the_cli_reloads_a_snapshot_file_and_refuses_an_edited_one() {
     ]);
     assert_eq!(code, 0);
     assert!(out.contains("VERIFIED snapshot file for block cli-block"), "{out}");
-    assert!(out.contains("leaves=10"), "{out}");
+    assert!(out.contains("balances=10 leaves="), "{out}");
     assert!(out.contains("total=168"), "{out}");
 
     let (code, _, err) = run(&[

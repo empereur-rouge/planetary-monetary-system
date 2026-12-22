@@ -5421,7 +5421,10 @@ async fn test_liabilities_proof_end_to_end() -> Result<()> {
     println!("   [3/7] latest: {status} block={}", latest["block_id"]);
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(latest["block_id"], json!(block_id));
-    assert_eq!(&latest["liabilities"], liab);
+    let anchored: pms_liabilities::LiabilityCommitment = serde_json::from_value(liab.clone())?;
+    assert_eq!(latest["commitment_id"], json!(anchored.id()), "public = fingerprint of the anchored commitment");
+    assert!(latest.get("liabilities").is_none(), "totals and holder counts stay private: {latest}");
+    let commitment_id = latest["commitment_id"].as_str().context("commitment_id")?.to_string();
 
     // ── 4. Preuve d'Alice, vérifiée par le vérificateur indépendant ──
     let (status, raw) = sandbox
@@ -5436,13 +5439,18 @@ async fn test_liabilities_proof_end_to_end() -> Result<()> {
             coordinator_pk: &coordinator_pk,
             network_id: Some(&network),
             address: Some(&alice_addr),
-            published: Some((&block_id, &serde_json::from_value(latest["liabilities"].clone())?)),
+            published: Some((&block_id, &commitment_id)),
         })
         .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
     println!("       verified: {verified:?}");
     assert_eq!(verified.len(), 2, "native + LGOLD");
     assert_eq!(verified[0].asset_id, None);
-    assert_eq!(verified[0].amount, Decimal::from(155), "150 bech32m + 5 hex form, one leaf");
+    assert_eq!(verified[0].amount, Decimal::from(155), "150 bech32m + 5 hex form, one balance");
+    assert!(verified[0].shares >= 2, "the balance is split into shares");
+    let native_shares: Vec<&str> =
+        bundle.proofs.iter().filter(|p| p.asset_id.is_none()).map(|p| p.amount.as_str()).collect();
+    println!("       alice's native balance as shares: {native_shares:?}");
+    assert!(!native_shares.contains(&"155"), "no share is the whole balance");
     assert_eq!(verified[1].asset_id.as_deref(), Some("liabgold"));
     assert_eq!(verified[1].amount, Decimal::from_str("7.5")?);
     // La même preuve sous la forme hex de la clé : même identité.
@@ -5487,7 +5495,15 @@ async fn test_liabilities_proof_end_to_end() -> Result<()> {
         .await;
     let still: ProofBundle = serde_json::from_value(still)?;
     assert_eq!(still.block_id, block_id, "no new snapshot yet");
-    assert_eq!(still.proofs[0].amount, "155");
+    let still_v = still
+        .verify(&VerifyExpectations {
+            coordinator_pk: &coordinator_pk,
+            network_id: Some(&network),
+            address: Some(&alice_addr),
+            published: Some((&block_id, &commitment_id)),
+        })
+        .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+    assert_eq!(still_v[0].amount, Decimal::from(155), "the old snapshot still proves 155");
 
     // ── 7a. Un snapshot à la fois : un second appel pendant le premier → 409 ──
     {

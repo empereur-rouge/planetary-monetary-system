@@ -6,7 +6,8 @@
 //! …
 //! ```
 //!
-//! Les nonces ne sont pas écrits : ils se recalculent depuis le sel. Le
+//! Une ligne par solde : le découpage en parts et les nonces ne sont pas
+//! écrits, ils se recalculent depuis le sel. Le
 //! fichier contient toutes les identités et tous les soldes ; il est aussi
 //! privé que la base.
 
@@ -104,7 +105,7 @@ impl LiabilitySnapshot {
         serde_json::to_writer(&mut w, &header)?;
         w.write_all(b"\n")?;
         for tree in &self.trees {
-            for (identity, amount) in tree.leaves() {
+            for (identity, amount) in tree.balances() {
                 let amount = crate::canonical_amount(&amount);
                 let line = LeafLineRef {
                     asset_id: tree.asset_id(),
@@ -172,12 +173,18 @@ impl LiabilitySnapshot {
                 .trees
                 .iter()
                 .filter_map(|t| t.proof_for(identity, &self.salt))
+                .flatten()
                 .collect(),
         }
     }
 
-    /// Nombre total de feuilles, tous actifs.
+    /// Nombre total de feuilles (de parts), tous actifs.
     pub fn leaf_count(&self) -> u64 {
         self.trees.iter().map(AssetTree::leaf_count).sum()
+    }
+
+    /// Nombre total de soldes non nuls (une identité par actif), tous actifs.
+    pub fn holder_count(&self) -> u64 {
+        self.trees.iter().map(AssetTree::holder_count).sum()
     }
 }

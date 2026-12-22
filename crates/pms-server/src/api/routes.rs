@@ -362,8 +362,8 @@ pub(super) fn build_ledger_scoped_routes(
             "/v1/governance/history",
             get(crate::api_fn::governance::list_history),
         )
-        // Preuve de passif (0.39.0 B5) — racine et total par actif du dernier
-        // snapshot : ce que chaque détenteur compare à sa preuve.
+        // Preuve de passif (0.39.0 B5) — empreinte de l'engagement du dernier
+        // snapshot, rien d'autre : ce que chaque détenteur compare à sa preuve.
         .route(
             "/v1/liabilities/latest",
             get(crate::api_fn::liabilities::get_latest_liabilities),

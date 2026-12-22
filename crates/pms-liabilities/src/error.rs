@@ -72,7 +72,12 @@ pub enum LiabilityError {
     /// Le lot ne porte pas le bloc et l'engagement publiés.
     #[error("proof is not for the published commitment")]
     NotPublished,
-    /// Deux preuves pour le même actif dans un même lot.
+    /// Les parts d'un solde sont incomplètes ou incohérentes (rang hors
+    /// bornes, nombre de parts différent d'une preuve à l'autre, part
+    /// manquante).
+    #[error("proof shares are incomplete or inconsistent")]
+    IncompleteShares,
+    /// Deux preuves pour la même part dans un même lot.
     #[error("duplicate asset in a proof bundle")]
     DuplicateProof,
     /// Le fichier de snapshot ne recalcule pas l'engagement de son en-tête.

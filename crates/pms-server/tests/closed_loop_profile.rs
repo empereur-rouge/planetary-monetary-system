@@ -733,9 +733,25 @@ async fn reads_and_peers_are_gated() -> Result<()> {
     println!("[liabilities] snapshot under closed_loop → {st} block={}", snap["block_id"]);
     assert_eq!(st, StatusCode::OK, "{snap}");
     let (st, latest) = key_get(&sb, "/v1/liabilities/latest", None, None).await;
-    println!("[liabilities] GET /v1/liabilities/latest (no auth) → {st} assets={}", latest["liabilities"]["assets"]);
-    assert_eq!(st, StatusCode::OK, "the published root stays public");
+    println!("[liabilities] GET /v1/liabilities/latest (no auth) → {st} {latest}");
+    assert_eq!(st, StatusCode::OK, "the published fingerprint stays public");
     assert_eq!(latest["block_id"], snap["block_id"]);
+    // Rien du ledger n'est public : ni totaux, ni nombre de détenteurs, ni actifs.
+    let keys: Vec<&str> = latest.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    assert_eq!(keys, vec!["block_id", "commitment_id", "computed_at_ms", "version"], "{latest}");
+    let snap_commitment: pms_liabilities::LiabilityCommitment = serde_json::from_value(snap["liabilities"].clone())?;
+    assert_eq!(latest["commitment_id"], json!(snap_commitment.id()));
+    for secret in [snap_commitment.assets[0].total.as_str(), snap_commitment.assets[0].root.as_str()] {
+        assert!(!latest.to_string().contains(secret), "public answer leaks {secret}");
+    }
+    // La route des réserves (clé API) ne sert que l'empreinte, elle aussi.
+    let (st, reserves) = key_get(&sb, "/v1/reserves/latest", Some(&app), None).await;
+    println!("[liabilities] GET /v1/reserves/latest (app key) → {st} liabilities={}", reserves["liabilities"]);
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reserves["liabilities"], json!({ "commitment_id": snap_commitment.id() }));
+    for secret in [snap_commitment.assets[0].root.as_str(), "leaf_count"] {
+        assert!(!reserves.to_string().contains(secret), "reserves pointer leaks {secret}");
+    }
     let path = format!("/v1/wallet/{alice_addr}/liabilities/proof");
     let (st, body) = key_get(&sb, &path, None, None).await;
     println!("[liabilities] proof (no auth) → {st} code={}", code(&body));
@@ -757,7 +773,7 @@ async fn reads_and_peers_are_gated() -> Result<()> {
             address: Some(&alice_addr),
             published: Some((
                 latest["block_id"].as_str().context("latest block_id")?,
-                &serde_json::from_value(latest["liabilities"].clone())?,
+                latest["commitment_id"].as_str().context("commitment_id")?,
             )),
         })
         .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
