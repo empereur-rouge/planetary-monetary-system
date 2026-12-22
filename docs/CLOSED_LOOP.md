@@ -121,9 +121,55 @@ Under `closed_loop`, the network's data is not public.
 | Data | Who can read it |
 |---|---|
 | Health checks, pending and past governance changes, the list of acceptors | anyone |
+| The fingerprint of the latest signed liabilities commitment (no balance, total, holder count or asset) | anyone |
 | Everything else that describes the network (supply, configuration, tokens, nodes) | holders of an API key |
 | Raw blocks and transactions | the operator, and auditors the operator gives a `ledger_read` key |
-| One address's balance, history and coins | the operator, `ledger_read` keys, or an API key together with a fresh signature from the address's own key |
+| One address's balance, history and coins, and its inclusion proof | the operator, `ledger_read` keys, or an API key together with a fresh signature from the address's own key |
+
+## Checking that your balance is counted
+
+Each reserve snapshot carries a commitment signed by the operator's key:
+
+- one Merkle sum tree per asset;
+- its root;
+- its total;
+- its number of leaves.
+
+Each balance is cut into two to four random parts, one leaf each, so no
+amount inside a proof is anyone's real balance.
+
+Each block is checked against this rule: an asset's total must equal the
+supply of that asset in the same snapshot.
+
+- `GET /v1/liabilities/latest` publishes only the block and a fingerprint of
+  the latest commitment, to anyone. No wallet, balance, total or holder
+  count is public.
+- `GET /v1/wallet/{address}/liabilities/proof` gives the full commitment and
+  the proof of each part of this address's balance. Reading it takes the
+  same rights as reading the address's balance.
+
+Checking a proof needs nothing but the proof and the operator's public key:
+
+```
+pms-liabilities-verify proof proof.json --coordinator <operator public key> \
+  --latest latest.json --address <your address>
+```
+
+`latest.json` is the response of `GET /v1/liabilities/latest`. With it, the
+proof must carry a commitment with exactly the published fingerprint.
+Without it, the block in the proof is only the one the operator claims.
+
+The check covers four things:
+
+- the signature;
+- the path from your balance to the root;
+- that no amount on the path is negative;
+- that all the parts are there and add up to your balance;
+- that the address is yours.
+
+Compare the fingerprint you get with the one others see: one commitment per
+snapshot is what keeps the operator from showing different trees to
+different people. The format is described in `docs/LIABILITIES_B5.md`.
 
 Peer nodes only receive blocks if their node key is on the network's
 allow-list and they prove they hold that key. An empty list means no peer at

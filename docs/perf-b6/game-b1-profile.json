@@ -1,0 +1,240 @@
+{
+  "extra": {},
+  "machine": "Apple M4 Pro | 14 | 25769803776",
+  "params": {
+    "clients": 256,
+    "game_batches_per_sec": 20,
+    "game_payouts_per_batch": 64,
+    "holders": 100000,
+    "lanes": 256,
+    "rates": [
+      1000,
+      4000,
+      8000
+    ],
+    "secs": 30,
+    "settle": true,
+    "spenders": 64,
+    "utxos": 1000000
+  },
+  "preload": {
+    "background_utxos": 1000000,
+    "cpu_secs": 22.266808,
+    "rocksdb_mib": 1077.0,
+    "rss_mib": 3058.0,
+    "secs": 6.199888833,
+    "spend_utxos": 391000,
+    "utxos": 1391000
+  },
+  "profile": "closed_loop",
+  "rocks": {
+    "block_cache_size_mb": 512,
+    "db_write_buffer_size_mb": 512,
+    "max_total_wal_size_mb": 1024,
+    "max_write_buffer_number": 3,
+    "write_buffer_size_mb": 16
+  },
+  "scenario": "game",
+  "software_version": "0.39.0",
+  "steps": [
+    {
+      "achieved_ratio": 1.0,
+      "achieved_tps": 1000.0,
+      "completed": 30000,
+      "disk_bytes_per_tx": 31678.0,
+      "drain_after_window_ms": 1,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 128426.0,
+        "balance_updates_per_sec": 4281.0,
+        "blocks": 30613.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 3.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 1160.0,
+          "utxo_ram": 12.0,
+          "utxo_val": 0.0
+        },
+        "tx": 30613.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0,
+        "settlements": {
+          "achieved_batches_per_sec": 20.0,
+          "errors": 0,
+          "first_refusal": null,
+          "latency_ms": {
+            "max": 10.923,
+            "p50": 5.807,
+            "p99": 7.986
+          },
+          "offered_batches_per_sec": 20,
+          "payouts_per_batch": 64,
+          "payouts_per_sec": 1280.0,
+          "rejected": 0
+        }
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 3.2,
+      "latency_ms": {
+        "max": 17.715,
+        "p50": 3.186,
+        "p99": 4.41
+      },
+      "offered_tps": 1000,
+      "planned": 30000,
+      "process": {
+        "cpu_cores_busy": 0.92,
+        "cpu_secs": 27.621278000000004,
+        "cpu_us_per_tx": 921.0,
+        "rss_mib": 4102.0
+      },
+      "rejected": 0,
+      "rocksdb_mib_after": 10990.0,
+      "rocksdb_mib_by_kind": {
+        "log": 876.0,
+        "other": 4.0,
+        "sst": 10111.0
+      },
+      "rocksdb_settle_ms_before": 46650,
+      "scenario_note": "achieved_tps = wallet transfers; engine.balance_updates counts both transfers and game payouts"
+    },
+    {
+      "achieved_ratio": 1.0,
+      "achieved_tps": 4000.0,
+      "completed": 120000,
+      "disk_bytes_per_tx": 5550.0,
+      "drain_after_window_ms": 1,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 398428.0,
+        "balance_updates_per_sec": 13281.0,
+        "blocks": 120614.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 50.0,
+        "stage_us_per_block": {
+          "dag_insert": 10.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 1119.0,
+          "utxo_ram": 8.0,
+          "utxo_val": 0.0
+        },
+        "tx": 120614.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 51,
+        "settlements": {
+          "achieved_batches_per_sec": 20.0,
+          "errors": 0,
+          "first_refusal": null,
+          "latency_ms": {
+            "max": 19.742,
+            "p50": 4.12,
+            "p99": 6.234
+          },
+          "offered_batches_per_sec": 20,
+          "payouts_per_batch": 64,
+          "payouts_per_sec": 1280.0,
+          "rejected": 0
+        }
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 11.4,
+      "latency_ms": {
+        "max": 29.712,
+        "p50": 2.846,
+        "p99": 4.438
+      },
+      "offered_tps": 4000,
+      "planned": 120000,
+      "process": {
+        "cpu_cores_busy": 2.71,
+        "cpu_secs": 81.230055,
+        "cpu_us_per_tx": 677.0,
+        "rss_mib": 4446.0
+      },
+      "rejected": 0,
+      "rocksdb_mib_after": 11626.0,
+      "rocksdb_mib_by_kind": {
+        "log": 765.0,
+        "other": 5.0,
+        "sst": 10856.0
+      },
+      "rocksdb_settle_ms_before": 1505,
+      "scenario_note": "achieved_tps = wallet transfers; engine.balance_updates counts both transfers and game payouts"
+    },
+    {
+      "achieved_ratio": 1.0,
+      "achieved_tps": 7999.0,
+      "completed": 240000,
+      "disk_bytes_per_tx": 6001.0,
+      "drain_after_window_ms": 2,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 758430.0,
+        "balance_updates_per_sec": 25281.0,
+        "blocks": 240615.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 8.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 1190.0,
+          "utxo_ram": 8.0,
+          "utxo_val": 0.0
+        },
+        "tx": 240615.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0,
+        "settlements": {
+          "achieved_batches_per_sec": 20.0,
+          "errors": 0,
+          "first_refusal": null,
+          "latency_ms": {
+            "max": 27.226,
+            "p50": 5.268,
+            "p99": 16.119
+          },
+          "offered_batches_per_sec": 20,
+          "payouts_per_batch": 64,
+          "payouts_per_sec": 1280.0,
+          "rejected": 0
+        }
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 27.3,
+      "latency_ms": {
+        "max": 38.295,
+        "p50": 3.416,
+        "p99": 9.909
+      },
+      "offered_tps": 8000,
+      "planned": 240000,
+      "process": {
+        "cpu_cores_busy": 5.31,
+        "cpu_secs": 159.422502,
+        "cpu_us_per_tx": 664.0,
+        "rss_mib": 5025.0
+      },
+      "rejected": 0,
+      "rocksdb_mib_after": 12999.0,
+      "rocksdb_mib_by_kind": {
+        "log": 906.0,
+        "other": 5.0,
+        "sst": 12088.0
+      },
+      "rocksdb_settle_ms_before": 1505,
+      "scenario_note": "achieved_tps = wallet transfers; engine.balance_updates counts both transfers and game payouts"
+    }
+  ],
+  "timestamp": "2026-12-22T13:19:32.263660+01:00"
+}

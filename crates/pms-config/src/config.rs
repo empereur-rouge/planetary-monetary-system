@@ -51,6 +51,10 @@ fn default_max_open_files() -> i32 {
     512
 }
 
+fn default_max_total_wal_size_mb() -> u64 {
+    1024
+}
+
 /// Intervalle entre deux checkpoints RocksDB quand
 /// `[rocks] checkpoint_interval_secs` est absent : 24 heures.
 pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 24 * 3600;
@@ -127,6 +131,19 @@ pub struct Rocks {
     /// Recommended: 512 for 8 GB VPS. Default: 512.
     #[serde(default = "default_max_open_files")]
     pub max_open_files: i32,
+
+    /// Plafond du journal d'écriture (WAL) de RocksDB, en MB
+    /// (`max_total_wal_size`). Au-delà, RocksDB force le flush des familles de
+    /// colonnes qui retiennent le plus vieux fichier de WAL.
+    ///
+    /// Défaut : 1024. `0` = la valeur de RocksDB : 4 × la somme des
+    /// memtables de toutes les familles (`num_CFs × max_write_buffer_number ×
+    /// write_buffer_size_mb × 4`), soit ≈ 8,6 GB sur le testnet (67 CFs ×
+    /// 16 MB × 2 × 4). Mesuré en 0.39.0 B6 : sans plafond, 20 Gio de WAL
+    /// sous charge (reprise après arrêt rallongée d'autant) ; à 1024,
+    /// ≤ 750 Mio, débit inchangé (`docs/PERF_B6.md`).
+    #[serde(default = "default_max_total_wal_size_mb")]
+    pub max_total_wal_size_mb: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -392,10 +409,28 @@ pub struct ReservesSettings {
     /// Intervalle entre deux snapshots (secondes). Défaut : 3600 (1 h).
     #[serde(default = "default_reserves_interval_secs")]
     pub interval_secs: u64,
+    /// Preuve de passif (0.39.0 B5) : chaque snapshot porte aussi l'engagement
+    /// signé d'un arbre de Merkle à somme par actif, et écrit le fichier de
+    /// snapshot qui sert les preuves d'inclusion. Défaut : `true`.
+    #[serde(default = "default_true_liabilities")]
+    pub liabilities: bool,
+    /// Nombre de fichiers de snapshot de passif gardés sur disque (le plus
+    /// récent sert les preuves, les autres restent pour l'audit). Défaut : 3,
+    /// minimum 1.
+    #[serde(default = "default_liabilities_retain")]
+    pub liabilities_retain: usize,
 }
 
 fn default_reserves_interval_secs() -> u64 {
     3600
+}
+
+fn default_true_liabilities() -> bool {
+    true
+}
+
+fn default_liabilities_retain() -> usize {
+    3
 }
 
 impl Default for ReservesSettings {
@@ -403,6 +438,8 @@ impl Default for ReservesSettings {
         Self {
             enabled: false,
             interval_secs: default_reserves_interval_secs(),
+            liabilities: default_true_liabilities(),
+            liabilities_retain: default_liabilities_retain(),
         }
     }
 }

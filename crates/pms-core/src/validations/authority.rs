@@ -43,6 +43,66 @@ fn require_coordinator(
     }
 }
 
+/// Règles de consensus d'un engagement de passif (0.39.0 B5, DAG 3.37.0).
+///
+/// - forme : version, racines en hex, totaux canoniques > 0, actifs triés et
+///   uniques ([`pms_liabilities::LiabilityCommitment::check_structure`]) ;
+/// - réseau du bloc ;
+/// - signé par le signataire du **bloc**, signature valide (high-S refusée) ;
+/// - mêmes actifs et mêmes totaux que `total_supply`, actifs à supply nulle
+///   exclus. Les deux viennent de la même passe sur le même instantané : un
+///   écart prouve un arbre qui ne couvre pas toute la supply.
+fn validate_liability_commitment(
+    commitment: &pms_liabilities::LiabilityCommitment,
+    total_supply: &[(Option<String>, String)],
+    signer_pk: Option<&str>,
+    policy: &ValidatePolicy,
+) -> Result<(), ValidationError> {
+    commitment
+        .check_structure()
+        .map_err(|_| ValidationError::Other("ReserveSnapshot: malformed liabilities commitment"))?;
+    if commitment.network_id != policy.network_id {
+        return Err(ValidationError::Other(
+            "ReserveSnapshot: liabilities commitment is for another network",
+        ));
+    }
+    match signer_pk {
+        Some(spk) if spk.eq_ignore_ascii_case(&commitment.signer_pk) => {}
+        _ => {
+            return Err(ValidationError::InvalidSignature(
+                "ReserveSnapshot: liabilities commitment not signed by the block signer".into(),
+            ));
+        }
+    }
+    commitment.verify_signature().map_err(|_| {
+        ValidationError::InvalidSignature(
+            "ReserveSnapshot: invalid liabilities commitment signature".into(),
+        )
+    })?;
+
+    let mut supply: Vec<(Option<&str>, rust_decimal::Decimal)> = Vec::with_capacity(total_supply.len());
+    for (asset, amount) in total_supply {
+        let d = rust_decimal::Decimal::from_str_exact(amount).map_err(|_| {
+            ValidationError::Other("ReserveSnapshot: total_supply amounts must be decimals")
+        })?;
+        if !d.is_zero() {
+            supply.push((asset.as_deref(), d));
+        }
+    }
+    supply.sort_by(|a, b| a.0.cmp(&b.0));
+    let matches = supply.len() == commitment.assets.len()
+        && supply.iter().zip(&commitment.assets).all(|((asset, total), ac)| {
+            *asset == ac.asset_id.as_deref()
+                && pms_liabilities::parse_amount(&ac.total).is_ok_and(|t| t == *total)
+        });
+    if !matches {
+        return Err(ValidationError::Other(
+            "ReserveSnapshot: liabilities totals differ from total_supply",
+        ));
+    }
+    Ok(())
+}
+
 /// Valide l'AUTORITÉ et la structure minimale d'un payload sensible.
 ///
 /// Couvre tous les types de payload réservés au Coordinator :
@@ -258,6 +318,7 @@ pub fn validate_payload_authority(
         PlainPayload::ReserveSnapshot {
             state_root,
             total_supply,
+            liabilities,
             ..
         } => {
             require_coordinator(signer_pk, policy, "ReserveSnapshot")?;
@@ -273,6 +334,9 @@ pub fn validate_payload_authority(
                         "ReserveSnapshot: total_supply amounts must be decimals",
                     ));
                 }
+            }
+            if let Some(commitment) = liabilities {
+                validate_liability_commitment(commitment, total_supply, signer_pk, policy)?;
             }
             Ok(())
         }

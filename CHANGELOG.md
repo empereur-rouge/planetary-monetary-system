@@ -7,6 +7,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.39.0] - 2026-12-22 — Preuve de passif (B5) et performance (B6)
+
+### Added
+
+- **feat(liabilities, B5)**: **preuve de passif** (note
+  `docs/LIABILITIES_B5.md`, fiche [[liabilities-proof]]).
+  - Chaque `ReserveSnapshot` porte un engagement signé : une racine d'arbre
+    de Merkle à somme par actif, son total et son nombre de feuilles.
+  - Un solde agrège une `address_identity` : les formes bech32m et pubkey hex
+    d'une clé font un seul solde, comme pour le gel.
+  - **Chaque solde est découpé en 2 à 4 parts** de montants aléatoires, une
+    feuille par part, à des positions pseudo-aléatoires.
+    - Le découpage est dérivé du sel privé du snapshot.
+    - Aucune preuve ne montre le solde d'un autre utilisateur. Sur 200
+      détenteurs, aucune des 6 000 sommes de frères n'est un solde réel.
+    - Le nombre de feuilles ne donne pas le nombre de détenteurs.
+  - Un nonce par part, dérivé du même sel, cache les identités voisines.
+  - Le moteur calcule `state_root`, supply et arbres dans **une seule passe**
+    sur le même instantané RocksDB.
+- **feat(crate)**: nouvelle crate `pms-liabilities`, sans `pms-storage` ni
+  `pms-core`.
+  - Contenu : format versionné, arbre, engagement, preuves, fichier JSON
+    Lines, et le binaire `pms-liabilities-verify` (`proof` pour un
+    détenteur, `snapshot` pour un auditeur).
+  - Codes de sortie : `0` vérifié, `1` refusé (raison affichée), `2` usage.
+- **feat(api)**: deux routes, `API_VERSION` 69.
+  - `GET /v1/liabilities/latest` est **toujours publique**, même sous
+    `closed_loop`, et ne publie que `block_id`, `computed_at_ms`, `version`
+    et `commitment_id`, l'empreinte SHA-256 de l'engagement signé. Aucun
+    wallet, solde, total, nombre de détenteurs ni actif n'est public. Elle
+    répond `404/3040` tant qu'aucun snapshot ne porte d'engagement.
+  - `GET /v1/wallet/{address}/liabilities/proof` est une lecture de
+    propriétaire sous `closed_loop`. Elle rend l'engagement complet et les
+    preuves de toutes les parts, ou `proofs: []` pour un solde nul.
+  - `/v1/reserves/latest` et `POST /admin/reserves/snapshot` renvoient aussi
+    `liabilities`.
+- **feat(config)**: `[reserves] liabilities` (défaut `true`) et
+  `liabilities_retain` (défaut 3), déclarés dans les configs testnet et
+  mainnet. `enabled` reste `false`.
+- **feat(storage)**: fichiers de snapshot dans
+  `<données>/liabilities/<prefix>/<block_id>.jsonl`, sur le volume des
+  données, via `RocksStore::data_sibling_dir`, partagé avec `backups/`.
+  - Le fichier est écrit **avant** l'ancrage. S'il ne s'écrit pas, rien n'est
+    ancré. Si l'ancrage est refusé, le fichier temporaire est supprimé.
+  - Les `.tmp` orphelins sont nettoyés à la publication suivante.
+  - Le dernier arbre reste en cache. Après un redémarrage, il est rechargé
+    depuis le fichier une seule fois, et revérifié contre l'engagement ancré.
+- **test(liabilities)**: `scripts/liabilities-reference.py`, une
+  implémentation de référence indépendante, écrite depuis la spécification.
+  Elle fournit les racines attendues des tests.
+  - `pms-liabilities` : 11 tests, dont un proptest, plus 2 tests qui lancent
+    le vrai binaire.
+  - `liabilities_consensus_test` : 4 tests sur le vrai `persist_block`.
+  - `dag_sandbox::test_liabilities_proof_end_to_end`.
+  - `closed_loop_profile::reads_and_peers_are_gated` : racine publique,
+    preuve réservée au propriétaire (`1001`, `1060`, `1050`, puis `200`).
+  - `prove-guards-red.sh` : 15 gardes `liab-*` de plus, 41 au total.
+
+- **perf(B6)**: **banc de performance reproductible**.
+  - Fichiers : `crates/pms-server/tests/perf_b6.rs` et
+    `scripts/perf-b6.sh`.
+  - Le moteur est complet, en process, en profil `closed_loop`, sur 1 à 4 M
+    d'UTXOs préchargés (64 adresses chaudes, jusqu'à 1 M de détenteurs).
+  - La charge est en boucle ouverte : la latence se compte depuis l'heure
+    prévue.
+  - Scénarios :
+    - `engine` : `persist_block` ;
+    - `http` : `POST /wallet/tx/send` avec une clé API ;
+    - `game` : profil B1, lots `prepare` et `settle` plus les transferts ;
+    - `snapshot` : la preuve de passif B5.
+  - Rapport : `docs/PERF_B6.md`. Rapports bruts dans `docs/perf-b6/`.
+  - Chiffres sur un M4 Pro :
+    - moteur : ≈ 25 000 tx/s, limité par l'écriture RocksDB de fond ;
+    - HTTP : ≈ 14 500 à 15 000 tx/s, limité par le CPU ;
+    - 4 000 tx/s tiennent sur les trois chemins ;
+    - **le disque est le vrai plafond d'un débit soutenu** : ≈ 4,1 Ko par
+      transfert sur le chemin de production (2,7 Ko en clair), jamais
+      élagués ; 4 000 tx/s, c'est ≈ 1,4 To par jour.
+- **feat(storage, B6)**: `[rocks] max_total_wal_size_mb`, le plafond du WAL
+  de RocksDB.
+  - Défaut : **1024 MB**, dans le code et en clair dans `config.testnet.toml`
+    et `config.mainnet.toml`. Toute config qui ne le précise pas (`prod`,
+    `vps-test`, le modèle d'opérateur) reçoit donc aussi le plafond.
+  - `0` rend la valeur de RocksDB, le comportement d'avant.
+  - Mesuré : 20 Gio de WAL sans plafond, ≤ 750 Mio avec, débit inchangé.
+  - Garde : `wal_cap_defaults_to_1024_and_is_set_in_deployed_configs`.
+  - Le banc le fait varier avec `PERF_WAL_MB` (champ `SandboxOptions::max_total_wal_size_mb`).
+
+### Changed
+
+- **feat(consensus, B5)**: `DAG_VERSION` 3.37.0 (MINOR, sans effacement,
+  sans changement de schéma).
+  - Le champ optionnel `ReserveSnapshot.liabilities` est absent du JSON quand
+    il vaut `None` : les anciens blocs gardent leur id.
+  - Quand il est présent, le consensus exige :
+    - une forme valide (version 1, racines en hex minuscule, totaux
+      canoniques > 0, actifs triés et uniques) ;
+    - le réseau du bloc ;
+    - une signature par le signataire du bloc (high-S refusée) ;
+    - des totaux égaux à `total_supply`, hors actifs à supply nulle.
+- **fix(security, B5 review)**: la revue de sécurité de B5 a relevé deux
+  points, corrigés avant la version.
+  - **Deux snapshots simultanés pouvaient ancrer une racine sans fichier.**
+    Le cas : la tâche périodique et `POST /admin/reserves/snapshot` en même
+    temps ; la publication de l'un effaçait le fichier en cours de l'autre.
+    Corrigé :
+    - un verrou par ledger, l'appel admin concurrent reçoit `409` ;
+    - le pointeur n'avance qu'avec un fichier publié ;
+    - un `.tmp` orphelin dont le bloc est ancré est récupéré, sinon il est
+      supprimé.
+  - **Une preuve n'était pas liée à la racine publiée.** Le `block_id` n'est
+    pas signé : un engagement signé mais jamais ancré se vérifiait.
+    - `pms-liabilities-verify proof --latest <GET /v1/liabilities/latest>`
+      exige l'engagement exact (`NotPublished` sinon).
+    - Sans `--latest`, le bloc est affiché comme « revendiqué ».
+  - Demande du propriétaire, avant le merge : aucun wallet public.
+    - L'endpoint public est réduit à l'empreinte de l'engagement.
+    - Les soldes sont découpés en parts.
+    - 2 gardes de plus (`liab-all-shares`, `liab-share-bounds`).
+  - **Revue de sécurité du découpage** : deux points moyens, corrigés.
+    - **Arrondi silencieux.** `rust_decimal` arrondit au lieu d'échouer
+      au-delà de 96 bits de mantisse : 7 × 10²⁸ + 0,5 donne 7 × 10²⁸. Avec
+      des parts à 8 décimales, un actif de supply ≥ 7,9 × 10²⁰ aurait fait
+      arrondir les sommes de l'arbre, et le consensus aurait refusé tous les
+      snapshots du ledger. Correctifs :
+      - l'échelle des parts est bornée par le total de l'arbre
+        (`share_scale`) ;
+      - toute somme passe par `exact_add`, qui refuse un arrondi, dans
+        l'arbre, le vérificateur et la supply ;
+      - le moteur vérifie avant de forger le bloc que chaque arbre totalise
+        la supply.
+    - **Fuite par `/v1/reserves/latest`.** Cette route servait encore les
+      racines et le nombre de feuilles aux clés API. Elle ne sert plus que
+      l'empreinte.
+    - 3 gardes de plus (`liab-exact-add`, `liab-share-scale`,
+      `liab-trees-cover-supply`).
+- **fix(reserves)**: un montant d'UTXO illisible ou une supply qui déborde
+  fait échouer le snapshot. Avant, le montant comptait pour zéro dans le
+  total ancré.
+- **docs**:
+  - `docs/CLOSED_LOOP.md` : nouvelle section « Checking that your balance is
+    counted », et la racine ajoutée aux lectures publiques ;
+  - `trust-model` : ce qu'un détenteur vérifie seul sous `closed_loop` ;
+  - fiches `launch-profile`, `protocol-primitives`, `error-codes` ;
+  - nouveau parcours `verify-balance-is-counted` dans `journey-map.html`.
+
 ## [0.38.0] - 2026-12-21 — Sécurité (B7)
 
 ### Added
@@ -7054,6 +7200,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.39.0 | 2026-12-22 | Proof of liabilities (B5): Merkle sum tree per asset anchored in ReserveSnapshot and checked at consensus (DAG 3.37.0), balances split into 2–4 random shares, public endpoint reduced to a fingerprint, owner-gated proof per wallet (API 69), offline verifier `pms-liabilities-verify`, exact sums (no silent Decimal rounding); performance (B6): reproducible open-loop benchmark (engine ≈25K tx/s, HTTP ≈15K tx/s, 4K tx/s held on every path), RocksDB WAL cap `max_total_wal_size_mb`; 41 guards proven red |
 | 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |
 | 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |
 | 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |

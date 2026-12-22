@@ -82,7 +82,7 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3010` | 422 | `AlreadySpent { txid, index }` | `Operation failed` | `output already spent: <txid>#<i>` |
 | `3020` | 404 | `UnknownLedger(id)` | `Resource not found` | `unknown ledger: <id>` |
 | `3030` | 422 | `ContractDisabled(id)` | `Operation unavailable` | `contract disabled: <id>` |
-| `3040` | 404 | `NotFound { kind, id }` | `<kind> not found` | `<kind> not found: <id>` |
+| `3040` | 404 | `NotFound { kind, id }` | `<kind> not found` | `<kind> not found: <id>` — aussi `liabilities snapshot not found` (`GET /v1/liabilities/latest` et `…/liabilities/proof` sans snapshot qui porte un engagement, 0.39.0 B5) |
 | `3050` | 409 | `AlreadyExists { kind, id }` | `<kind> already exists` | `<kind> already exists: <id>` |
 | `3060` | 422 | `AddressFrozen(addr)` | `Operation forbidden` | `address frozen: <addr>` |
 | `3070` | 409 | `Conflict(reason)` | `Operation conflict` | (reason) |

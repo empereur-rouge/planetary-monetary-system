@@ -28,6 +28,10 @@ max_write_buffer_number = 2
 block_cache_size_mb = 256
 db_write_buffer_size_mb = 256
 max_open_files = 4096
+# Plafond du journal d'écriture (0.39.0 B6, docs/PERF_B6.md) : sans lui, le WAL
+# grossit jusqu'à 4 × la somme des memtables (≈ 8,6 GB ici) avant de forcer un
+# flush. Mesuré : 20 Gio de WAL sans plafond, ≤ 750 Mio à 1024, débit inchangé.
+max_total_wal_size_mb = 1024
 
 [network]
 mode = "mainnet"
@@ -194,6 +198,12 @@ coordinator_x25519_public_key = ""
 [reserves]
 enabled = false
 interval_secs = 3600
+# Preuve de passif (0.39.0 B5) : chaque snapshot porte l'engagement signé d'un
+# arbre de Merkle à somme par actif (racine publique sur GET /v1/liabilities/latest)
+# et écrit le fichier qui sert les preuves, à côté du dossier rocks
+# (liabilities/<prefix>/<block_id>.jsonl). Coût mesuré en B6 : docs/PERF_B6.md.
+liabilities = true
+liabilities_retain = 3
 
 # ── Profil de lancement (0.35.0) ────────────────────────────────────────────
 # Ce que le moteur ATTEND du DAG. L'état réel est gouverné (blocs DAG

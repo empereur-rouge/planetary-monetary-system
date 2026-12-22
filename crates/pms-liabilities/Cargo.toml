@@ -1,0 +1,26 @@
+[package]
+name = "pms-liabilities"
+version.workspace = true
+edition = "2024"
+description = "Preuve de passif PMS : format de snapshot versionné, arbre de Merkle à somme, vérificateur indépendant du moteur (0.39.0 B5)."
+
+# Volontairement léger : ni pms-storage, ni pms-core. Un détenteur ou un
+# auditeur doit pouvoir vérifier une preuve sans le moteur.
+[dependencies]
+pms-types-transaction = { path = "../pms-types-transaction" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.143"
+sha2 = "0.10.9"
+hex = "0.4.3"
+base64 = "0.22.1"
+k256 = { version = "0.13.4", features = ["ecdsa", "sha256"] }
+rust_decimal = "1.39.0"
+thiserror = "2.0.16"
+
+[dev-dependencies]
+proptest = { workspace = true }
+pms-wallet = { path = "../pms-wallet" }
+
+[[bin]]
+name = "pms-liabilities-verify"
+path = "src/bin/pms-liabilities-verify.rs"

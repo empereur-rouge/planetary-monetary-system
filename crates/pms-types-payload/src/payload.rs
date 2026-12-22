@@ -733,6 +733,16 @@ pub enum PlainPayload {
         utxo_count: u64,
         /// Horodatage du calcul (UNIX ms), informatif.
         computed_at_ms: u64,
+        /// Engagement de passif (0.39.0 B5) : racine d'un arbre de Merkle à
+        /// somme par actif, signée par le Coordinator
+        /// ([`pms_liabilities::LiabilityCommitment`], `docs/LIABILITIES_B5.md`).
+        ///
+        /// Absent du JSON si `None` : les snapshots ancrés avant 0.39.0 gardent
+        /// leur id. Quand il est présent, le consensus (DAG 3.37.0) exige des
+        /// totaux égaux à `total_supply`, le réseau du bloc et une signature du
+        /// signataire du bloc.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        liabilities: Option<pms_liabilities::LiabilityCommitment>,
     },
     /// **Jour du DAG** (0.35.0 A6) : le Coordinator annonce que le jour UTC
     /// `day` (jours depuis l'époque Unix) a commencé. Coordinator seulement.

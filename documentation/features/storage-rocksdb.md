@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure]
 created: 2026-03-14
-updated: 2026-12-18
-version: v0.7.1
+updated: 2026-12-22
+version: v0.39.0
 ---
 
 # Storage / RocksDB
@@ -159,6 +159,7 @@ Un CF present dans l'une mais absent de l'autre provoque un crash RocksDB au dem
 | `block_cache_size_mb` | `usize` | `512` | Cache LRU partage entre toutes les CFs, en MB. **Seul cache de lecture avec Direct I/O (v0.5.21)** |
 | `db_write_buffer_size_mb` | `usize` | `512` | Declencheur de flush global (toutes CFs). 0 = desactive. **N'est PAS un cap memoire dur** — les memtables immutables en attente de flush depassent cette limite (v0.5.22) |
 | `max_open_files` | `i32` | `512` | Limite FD RocksDB. -1 = illimite (dangereux). **Critique pour VPS avec ulimit=1024 et 66+ CFs** (v0.5.8) |
+| `max_total_wal_size_mb` | `u64` | `1024` | Plafond du WAL (`max_total_wal_size`). `0` = valeur de RocksDB (4 × la somme des memtables, ≈ 8,6 GB sur le testnet). Défaut 1024, écrit aussi dans les configs testnet/mainnet : mesuré en 0.39.0 B6, 20 Gio de WAL sans plafond contre ≤ 750 Mio, débit inchangé (`docs/PERF_B6.md`) |
 
 ### RocksMemoryConfig (v0.5.7, FD limit v0.5.8)
 
@@ -171,6 +172,7 @@ pub struct RocksMemoryConfig {
     pub block_cache_size_mb: usize,      // Shared LRU cache
     pub db_write_buffer_size_mb: usize,  // Global memtable budget
     pub max_open_files: i32,             // FD limit (v0.5.8)
+    pub max_total_wal_size_mb: u64,      // WAL cap, default 1024, 0 = RocksDB default (0.39.0 B6)
 }
 ```
 
@@ -206,6 +208,7 @@ Ces parametres sont appliques uniformement a `new()` et `open_db_multi_prefix()`
 | `level_zero_stop_writes_trigger` | `120` | Non | Seuil d'arret total (v0.5.20: 56→120, 5x defaut RocksDB) |
 | `max_subcompactions` | `4` | Non | Parallelise chaque job de compaction (v0.5.20: 3→4) |
 | `max_open_files` | `512` | **Oui** (`max_open_files`) | Limite FD RocksDB. Empêche FD exhaustion sur VPS (v0.5.8) |
+| `max_total_wal_size` | `1024 MB` | **Oui** (`max_total_wal_size_mb`) | Plafond du WAL, `0` = valeur de RocksDB (0.39.0 B6) |
 | `use_direct_reads` | `true` | Non | **Direct I/O (v0.5.21)** : bypasse le page cache kernel entierement. Toutes les lectures SST passent par le block cache RocksDB uniquement. Elimine 4-10 GB de memoire cgroup invisible qui causait les OOM Docker. |
 | `use_direct_io_for_flush_and_compaction` | `true` | Non | **Direct I/O (v0.5.21)** : bypasse le page cache pour flush et compaction. Avec `use_direct_reads`, le moteur a un usage memoire 100% deterministe. |
 | `compaction_readahead_size` | `2 MB` | Non | Readahead sequentiel interne a RocksDB pour les jobs de compaction. Necessaire avec Direct I/O car pas de readahead kernel. |
@@ -523,3 +526,19 @@ Toutes les valeurs structurees sont serialisees en **JSON** (via `serde_json`) p
 - [[token-registry]] : CF `token_registry` — multi-asset support
 - [[bridge]] : CFs `bridge_consumed`, `bridge_links` — transferts cross-ledger
 - [[runtime-config]] : CFs `runtime_config`, `config_history` — configuration hot-swappable
+
+## Coût disque mesuré (0.39.0 B6)
+
+Mesuré par `scripts/perf-b6.sh` (`docs/PERF_B6.md` §4) :
+
+- **≈ 4,1 Ko de SST** par transfert de 1 entrée vers 2 sorties sur le chemin
+  de production (`/wallet/tx/send`, bloc chiffré), **≈ 2,7 Ko** en clair,
+  après compaction, avec la compression Snappy par défaut.
+- **Ce volume est permanent.** L'élagage ([[dag-pruning]]) ne touche que la
+  RAM ; les blocs restent dans RocksDB.
+- **Un débit soutenu est borné par le disque** bien avant le CPU : 4 000 tx/s
+  écrivent ≈ 1,4 To par jour.
+- **Une grosse écriture laisse une dette de compaction** (§5 du rapport) :
+  92 à 220 s de compaction après 3 à 7 Go écrits. Pendant ce temps, la
+  contre-pression ralentit l'écriture.
+

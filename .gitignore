@@ -42,6 +42,7 @@ etc/pms/api-keys.json
 etc/config/config.dev.toml
 etc/config/config.bench.toml
 etc/config/config.closed-loop-sandbox.toml
+etc/config/config.perf-b6.toml
 etc/config/config.edenite-e2e-sandbox.toml
 benchmark_results/
 

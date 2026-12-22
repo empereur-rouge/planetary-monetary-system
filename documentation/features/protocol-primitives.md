@@ -1,7 +1,7 @@
 ---
 tags: [feature]
 created: 2026-06-12
-updated: 2026-06-12
+updated: 2026-12-22
 version: v0.11.0
 ---
 
@@ -45,6 +45,8 @@ Tous les champs sont **optionnels + serde-compatibles** : aucun changement de
 |---|---|---|
 | `[reserves].enabled` | `false` | Active la tâche périodique ReserveSnapshot |
 | `[reserves].interval_secs` | `3600` | Intervalle entre snapshots |
+| `[reserves].liabilities` | `true` | Engagement de passif dans chaque snapshot (0.39.0 B5, [[liabilities-proof]]) |
+| `[reserves].liabilities_retain` | `3` | Fichiers de snapshot de passif gardés |
 | `POST /admin/tokens/create` → `demurrage_bps_per_day` | absent | Décote/jour de l'asset (≤ 10000) |
 | `POST /admin/tokens/create` → `max_supply` | absent | Cap de supply enforced au mint |
 | `POST /admin/tokens/create` → `collateral_address` + `collateral_ratio_bps` (+ `collateral_asset_id`) | absent | Mint adossé à une réserve time-lockée (2.3 v2) |

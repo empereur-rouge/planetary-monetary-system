@@ -361,6 +361,12 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/governance/history",
             get(crate::api_fn::governance::list_history),
+        )
+        // Preuve de passif (0.39.0 B5) — empreinte de l'engagement du dernier
+        // snapshot, rien d'autre : ce que chaque détenteur compare à sa preuve.
+        .route(
+            "/v1/liabilities/latest",
+            get(crate::api_fn::liabilities::get_latest_liabilities),
         );
 
     let token_routes = Router::new()
@@ -425,6 +431,12 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/wallet/{address}/activity/stream",
             get(stream_wallet_activity),
+        )
+        // Preuves d'inclusion de `{address}` dans le dernier snapshot de
+        // passif (0.39.0 B5).
+        .route(
+            "/v1/wallet/{address}/liabilities/proof",
+            get(crate::api_fn::liabilities::get_liability_proof),
         );
 
     // NFT write endpoints — produce blocks, gated.

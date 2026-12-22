@@ -175,11 +175,7 @@ async fn try_send(
 
 /// Crée une clé API avec `scopes` ; renvoie la clé.
 async fn api_key(sb: &Sandbox, label: &str, scopes: &[&str]) -> Result<String> {
-    let (st, body) = sb
-        .admin_post("/admin/api-keys", json!({ "label": label, "scopes": scopes }))
-        .await;
-    anyhow::ensure!(st == StatusCode::CREATED, "api key {label}: {st} {body}");
-    Ok(body["key"].as_str().context("key")?.to_string())
+    sb.create_api_key(label, scopes).await
 }
 
 /// GET avec une clé API (et, en option, une preuve du propriétaire).
@@ -731,6 +727,59 @@ async fn reads_and_peers_are_gated() -> Result<()> {
     let (st, body) = key_get(&sb, &path, Some(&app), Some(&OwnerProof::sign(&sb, &mallory, "GET", &path, b""))).await;
     println!("[owner] mallory's proof for alice's utxos → {st} code={}", code(&body));
     assert_eq!((st, code(&body)), (StatusCode::FORBIDDEN, 1050));
+
+    // ── preuve de passif (0.39.0 B5) : racine publique, preuve au propriétaire ──
+    let (st, snap) = sb.admin_post("/admin/reserves/snapshot", json!({})).await;
+    println!("[liabilities] snapshot under closed_loop → {st} block={}", snap["block_id"]);
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let (st, latest) = key_get(&sb, "/v1/liabilities/latest", None, None).await;
+    println!("[liabilities] GET /v1/liabilities/latest (no auth) → {st} {latest}");
+    assert_eq!(st, StatusCode::OK, "the published fingerprint stays public");
+    assert_eq!(latest["block_id"], snap["block_id"]);
+    // Rien du ledger n'est public : ni totaux, ni nombre de détenteurs, ni actifs.
+    let keys: Vec<&str> = latest.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    assert_eq!(keys, vec!["block_id", "commitment_id", "computed_at_ms", "version"], "{latest}");
+    let snap_commitment: pms_liabilities::LiabilityCommitment = serde_json::from_value(snap["liabilities"].clone())?;
+    assert_eq!(latest["commitment_id"], json!(snap_commitment.id()));
+    for secret in [snap_commitment.assets[0].total.as_str(), snap_commitment.assets[0].root.as_str()] {
+        assert!(!latest.to_string().contains(secret), "public answer leaks {secret}");
+    }
+    // La route des réserves (clé API) ne sert que l'empreinte, elle aussi.
+    let (st, reserves) = key_get(&sb, "/v1/reserves/latest", Some(&app), None).await;
+    println!("[liabilities] GET /v1/reserves/latest (app key) → {st} liabilities={}", reserves["liabilities"]);
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reserves["liabilities"], json!({ "commitment_id": snap_commitment.id() }));
+    for secret in [snap_commitment.assets[0].root.as_str(), "leaf_count"] {
+        assert!(!reserves.to_string().contains(secret), "reserves pointer leaks {secret}");
+    }
+    let path = format!("/v1/wallet/{alice_addr}/liabilities/proof");
+    let (st, body) = key_get(&sb, &path, None, None).await;
+    println!("[liabilities] proof (no auth) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::UNAUTHORIZED, 1001));
+    let (st, body) = key_get(&sb, &path, Some(&app), None).await;
+    println!("[liabilities] proof (app key, no owner proof) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::UNAUTHORIZED, 1060));
+    let (st, body) = key_get(&sb, &path, Some(&app), Some(&OwnerProof::sign(&sb, &mallory, "GET", &path, b""))).await;
+    println!("[liabilities] proof (mallory's owner proof) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::FORBIDDEN, 1050));
+    let (st, body) = key_get(&sb, &path, Some(&app), Some(&OwnerProof::sign(&sb, &alice, "GET", &path, b""))).await;
+    println!("[liabilities] proof (alice's owner proof) → {st}");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let bundle: pms_liabilities::ProofBundle = serde_json::from_value(body)?;
+    let verified = bundle
+        .verify(&pms_liabilities::VerifyExpectations {
+            coordinator_pk: sb.state.node_wallet.public_key_hex(),
+            network_id: Some(&sb.state.settings.network.network_id),
+            address: Some(&alice_addr),
+            published: Some((
+                latest["block_id"].as_str().context("latest block_id")?,
+                latest["commitment_id"].as_str().context("commitment_id")?,
+            )),
+        })
+        .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+    println!("[liabilities] alice verifies her proof against the public root → {verified:?}");
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].amount, d("25"));
 
     // ── P2P : liste d'autorisation + preuve de clé ──
     let p2p = sb.p2p_addr.clone().context("P2P listener")?;

@@ -151,6 +151,10 @@ pub struct RocksMemoryConfig {
     pub db_write_buffer_size_mb: usize,
     /// Maximum open file descriptors for RocksDB. -1 = unlimited. Default: 512.
     pub max_open_files: i32,
+    /// WAL cap in MB (`max_total_wal_size`). Default: 1024. `0` = RocksDB's
+    /// own default (4 × the sum of all memtables). See
+    /// `pms_config::Rocks::max_total_wal_size_mb`.
+    pub max_total_wal_size_mb: u64,
 }
 
 impl Default for RocksMemoryConfig {
@@ -161,11 +165,23 @@ impl Default for RocksMemoryConfig {
             block_cache_size_mb: 1024,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
         }
     }
 }
 
 impl RocksStore {
+    /// Dossier frère du dossier rocks, sur le même volume que les données
+    /// (en Docker, seul le dossier de données est monté) :
+    /// `/home/pms/data/rocks` → `/home/pms/data/<name>`. Sert à `backups/`
+    /// et à `liabilities/` (0.39.0 B5).
+    pub fn data_sibling_dir(&self, name: &str) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or(&self.db_path)
+            .join(name)
+    }
+
     /// Common DB-level tuning applied to BOTH `new()` and `open_db_multi_prefix()`.
     /// Centralised here to guarantee identical settings on every code path.
     pub(crate) fn apply_db_tuning(db_opts: &mut Options, mem: &RocksMemoryConfig) {
@@ -202,6 +218,13 @@ impl RocksStore {
         // File descriptor limit: prevents FD exhaustion with many CFs + deep LSM trees.
         // Default OS ulimit is typically 1024. With 66+ CFs, unlimited FDs can crash.
         db_opts.set_max_open_files(mem.max_open_files);
+
+        // WAL cap (0.39.0 B6): without it, a WAL file stays alive until every
+        // CF holding data in it has flushed — the default cap is 4 × the sum
+        // of all memtables, several GB with 33 CFs per ledger.
+        if mem.max_total_wal_size_mb > 0 {
+            db_opts.set_max_total_wal_size(mem.max_total_wal_size_mb * 1024 * 1024);
+        }
 
         // === WRITE PIPELINE (v0.5.20) ===
         //

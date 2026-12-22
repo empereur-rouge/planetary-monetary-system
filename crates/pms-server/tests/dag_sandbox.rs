@@ -5350,6 +5350,229 @@ async fn test_reserve_snapshot_anchor_and_verify() -> Result<()> {
     Ok(())
 }
 
+/// Preuve de passif de bout en bout (0.39.0 B5) : snapshot ancré avec son
+/// engagement, racine publique, preuve d'une adresse vérifiée par le
+/// vérificateur indépendant, fichier rechargé sans le moteur, puis un second
+/// snapshot après un transfert.
+#[tokio::test]
+#[ignore]
+async fn test_liabilities_proof_end_to_end() -> Result<()> {
+    use pms_liabilities::{LiabilitySnapshot, ProofBundle, VerifyExpectations};
+
+    let sandbox = boot_sandbox().await?;
+    println!("\n╔═══════════════════════════════════════════════════════════╗");
+    println!("║  TEST: Liabilities proof (0.39.0 B5)                      ║");
+    println!("╚═══════════════════════════════════════════════════════════╝\n");
+
+    let coordinator_pk = sandbox.state.node_wallet.public_key_hex().to_string();
+    let network = sandbox.state.settings.network.network_id.clone();
+    let alice = Wallet::generate();
+    let bob = Wallet::generate();
+    let alice_addr = alice.get_address("8e");
+    let bob_addr = bob.get_address("8e");
+    sandbox.faucet_mint(None, &alice_addr, "150").await?;
+    sandbox.faucet_mint(None, &bob_addr, "250").await?;
+    // Alice reçoit aussi sous sa forme pubkey hex : une seule feuille.
+    sandbox.faucet_mint(None, &alice.public_key_hex, "5").await?;
+    sandbox
+        .create_and_mint_token("main", "liabgold", "LGOLD", &alice_addr, "7.5")
+        .await?;
+    sleep(Duration::from_millis(400)).await;
+
+    // ── 1. Avant tout snapshot : 404/3040 ──
+    let (status, body) = sandbox.public_get("/v1/liabilities/latest").await;
+    println!("   [1/7] latest before any snapshot: {status} {body}");
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], json!(3040));
+
+    // ── 2. Snapshot : engagement présent, totaux = supply ──
+    let (status, snap) = sandbox
+        .admin_post("/admin/reserves/snapshot", json!({}))
+        .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "snapshot failed: {snap}");
+    let block_id = snap["block_id"].as_str().unwrap().to_string();
+    let liab = &snap["liabilities"];
+    println!(
+        "   [2/7] snapshot {}: liabilities={}",
+        &block_id[..16],
+        serde_json::to_string_pretty(liab)?
+    );
+    assert_eq!(liab["network_id"], json!(network));
+    assert_eq!(liab["signer_pk"], json!(coordinator_pk));
+    let supply: Vec<(Option<String>, String)> = serde_json::from_value(snap["total_supply"].clone())?;
+    let assets = liab["assets"].as_array().unwrap();
+    let nonzero: Vec<_> = supply
+        .iter()
+        .filter(|(_, t)| Decimal::from_str(t).unwrap() != Decimal::ZERO)
+        .collect();
+    assert_eq!(assets.len(), nonzero.len(), "one tree per asset with supply");
+    for ((asset, total), ac) in nonzero.iter().zip(assets) {
+        println!("       asset={asset:?} supply={total} tree_total={} leaves={}", ac["total"], ac["leaf_count"]);
+        assert_eq!(ac["asset_id"], json!(asset));
+        assert_eq!(
+            Decimal::from_str(ac["total"].as_str().unwrap())?,
+            Decimal::from_str(total)?,
+            "tree total = supply"
+        );
+    }
+
+    // ── 3. Racine publique ──
+    let (status, latest) = sandbox.public_get("/v1/liabilities/latest").await;
+    println!("   [3/7] latest: {status} block={}", latest["block_id"]);
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(latest["block_id"], json!(block_id));
+    let anchored: pms_liabilities::LiabilityCommitment = serde_json::from_value(liab.clone())?;
+    assert_eq!(latest["commitment_id"], json!(anchored.id()), "public = fingerprint of the anchored commitment");
+    assert!(latest.get("liabilities").is_none(), "totals and holder counts stay private: {latest}");
+    let commitment_id = latest["commitment_id"].as_str().context("commitment_id")?.to_string();
+
+    // ── 4. Preuve d'Alice, vérifiée par le vérificateur indépendant ──
+    let (status, raw) = sandbox
+        .public_get(&format!("/v1/wallet/{alice_addr}/liabilities/proof"))
+        .await;
+    println!("   [4/7] alice's proof: {status} {}", serde_json::to_string_pretty(&raw)?);
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let bundle: ProofBundle = serde_json::from_value(raw)?;
+    assert_eq!(bundle.block_id, block_id);
+    let verified = bundle
+        .verify(&VerifyExpectations {
+            coordinator_pk: &coordinator_pk,
+            network_id: Some(&network),
+            address: Some(&alice_addr),
+            published: Some((&block_id, &commitment_id)),
+        })
+        .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+    println!("       verified: {verified:?}");
+    assert_eq!(verified.len(), 2, "native + LGOLD");
+    assert_eq!(verified[0].asset_id, None);
+    assert_eq!(verified[0].amount, Decimal::from(155), "150 bech32m + 5 hex form, one balance");
+    assert!(verified[0].shares >= 2, "the balance is split into shares");
+    let native_shares: Vec<&str> =
+        bundle.proofs.iter().filter(|p| p.asset_id.is_none()).map(|p| p.amount.as_str()).collect();
+    println!("       alice's native balance as shares: {native_shares:?}");
+    assert!(!native_shares.contains(&"155"), "no share is the whole balance");
+    assert_eq!(verified[1].asset_id.as_deref(), Some("liabgold"));
+    assert_eq!(verified[1].amount, Decimal::from_str("7.5")?);
+    // La même preuve sous la forme hex de la clé : même identité.
+    let (_, raw_hex) = sandbox
+        .public_get(&format!("/v1/wallet/{}/liabilities/proof", alice.public_key_hex))
+        .await;
+    let by_hex: ProofBundle = serde_json::from_value(raw_hex)?;
+    assert_eq!(by_hex.identity, bundle.identity);
+    // Une adresse sans solde : aucune preuve, pas d'erreur.
+    let nobody = Wallet::generate().get_address("8e");
+    let (status, empty) = sandbox
+        .public_get(&format!("/v1/wallet/{nobody}/liabilities/proof"))
+        .await;
+    println!("       empty address: {status} proofs={}", empty["proofs"]);
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(empty["proofs"], json!([]));
+
+    // ── 5. Le fichier se recharge sans le moteur et recalcule l'engagement ──
+    let dir = pms_server::api_fn::liabilities::liabilities_dir(&sandbox.state.store);
+    let path = pms_server::api_fn::liabilities::snapshot_path(&dir, &block_id);
+    let file = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let loaded = LiabilitySnapshot::read_jsonl(std::io::BufReader::new(file))
+        .map_err(|e| anyhow::anyhow!("reload: {e}"))?;
+    loaded
+        .commitment
+        .verify(&coordinator_pk, Some(&network))
+        .map_err(|e| anyhow::anyhow!("file commitment: {e}"))?;
+    println!(
+        "   [5/7] file {} reloaded: {} leaves, commitment verified",
+        path.display(),
+        loaded.leaf_count()
+    );
+    assert_eq!(serde_json::to_value(&loaded.commitment)?, *liab);
+
+    // ── 6. Après un transfert, l'ancien snapshot ne bouge pas ──
+    sandbox
+        .send_simple(None, &alice.private_key_b64, &bob_addr, "50")
+        .await?;
+    sleep(Duration::from_millis(400)).await;
+    let (_, still) = sandbox
+        .public_get(&format!("/v1/wallet/{alice_addr}/liabilities/proof"))
+        .await;
+    let still: ProofBundle = serde_json::from_value(still)?;
+    assert_eq!(still.block_id, block_id, "no new snapshot yet");
+    let still_v = still
+        .verify(&VerifyExpectations {
+            coordinator_pk: &coordinator_pk,
+            network_id: Some(&network),
+            address: Some(&alice_addr),
+            published: Some((&block_id, &commitment_id)),
+        })
+        .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+    assert_eq!(still_v[0].amount, Decimal::from(155), "the old snapshot still proves 155");
+
+    // ── 7a. Un snapshot à la fois : un second appel pendant le premier → 409 ──
+    {
+        let lock = pms_server::api_fn::liabilities::snapshot_lock(&dir);
+        let _running = lock.lock().await;
+        let (status, body) = sandbox
+            .admin_post("/admin/reserves/snapshot", json!({}))
+            .await;
+        println!("   [7a] snapshot while another runs: {status} {body}");
+        assert_eq!(status, reqwest::StatusCode::CONFLICT);
+        assert_eq!(body["error"], json!("a reserve snapshot is already running"));
+    }
+    // ── 7b. Orphelins d'un arrêt : récupéré si son bloc est ancré, supprimé sinon ──
+    let anchored_orphan = dir.join(format!("{block_id}.jsonl.tmp"));
+    std::fs::rename(&path, &anchored_orphan)?;
+    let ghost = dir.join(format!("{}.jsonl.tmp", "0".repeat(64)));
+    std::fs::write(&ghost, b"never anchored")?;
+
+    // ── 7. Second snapshot : nouveaux soldes, nouvelle racine ──
+    let (status, snap2) = sandbox
+        .admin_post("/admin/reserves/snapshot", json!({}))
+        .await;
+    println!(
+        "   [7b] after the snapshot: anchored orphan recovered={} ghost removed={}",
+        path.exists() && !anchored_orphan.exists(),
+        !ghost.exists()
+    );
+    assert!(path.exists() && !anchored_orphan.exists(), "the anchored block keeps its file");
+    assert!(!ghost.exists(), "a .tmp whose block was never anchored is removed");
+    assert_eq!(status, reqwest::StatusCode::OK, "{snap2}");
+    let block2 = snap2["block_id"].as_str().unwrap().to_string();
+    assert_ne!(block2, block_id);
+    // Le solde HTTP se lit par forme d'adresse ; la preuve agrège l'identité
+    // (les 5 reçus sous la forme hex n'ont pas été dépensés).
+    let alice_bech = sandbox.get_balance("main", &alice_addr).await?;
+    let alice_hex = sandbox.get_balance("main", &alice.public_key_hex).await?;
+    let alice_now = alice_bech + alice_hex;
+    let bob_now = sandbox.get_balance("main", &bob_addr).await?;
+    println!("       alice by form: bech32m={alice_bech} hex={alice_hex}");
+    assert_eq!(alice_hex, Decimal::from(5), "hex-form UTXO untouched by send-simple");
+    let mut proved = Vec::new();
+    for (who, addr) in [("alice", &alice_addr), ("bob", &bob_addr)] {
+        let (_, raw) = sandbox
+            .public_get(&format!("/v1/wallet/{addr}/liabilities/proof"))
+            .await;
+        let b: ProofBundle = serde_json::from_value(raw)?;
+        assert_eq!(b.block_id, block2);
+        let v = b
+            .verify(&VerifyExpectations {
+                coordinator_pk: &coordinator_pk,
+                network_id: Some(&network),
+                address: Some(addr),
+                published: None,
+            })
+            .map_err(|e| anyhow::anyhow!("{who}: {e}"))?;
+        println!("   [7/7] {who}: proved native {} (total {})", v[0].amount, v[0].total);
+        proved.push(v[0].amount);
+    }
+    println!("       balances now: alice={alice_now} bob={bob_now}");
+    assert_eq!(proved[0], alice_now, "alice's proof = her balance at snapshot 2");
+    assert_eq!(proved[1], bob_now, "bob's proof = his balance at snapshot 2");
+    assert_eq!(bob_now, Decimal::from(300));
+    assert!(path.exists(), "previous file kept (retain = 3)");
+    assert!(pms_server::api_fn::liabilities::snapshot_path(&dir, &block2).exists());
+
+    println!("\n   TEST PASSED: liabilities anchored, served, verified and reloaded.");
+    Ok(())
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Mint collatéralisé (protocole 2.3 v2, v0.11.0)
 // ═══════════════════════════════════════════════════════════════════════════
