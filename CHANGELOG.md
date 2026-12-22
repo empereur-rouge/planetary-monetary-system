@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.39.0] - Unreleased — Preuve de passif (B5) et performance (B6)
+## [0.39.0] - 2026-12-22 — Preuve de passif (B5) et performance (B6)
 
 ### Added
 
@@ -7200,6 +7200,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.39.0 | 2026-12-22 | Proof of liabilities (B5): Merkle sum tree per asset anchored in ReserveSnapshot and checked at consensus (DAG 3.37.0), balances split into 2–4 random shares, public endpoint reduced to a fingerprint, owner-gated proof per wallet (API 69), offline verifier `pms-liabilities-verify`, exact sums (no silent Decimal rounding); performance (B6): reproducible open-loop benchmark (engine ≈25K tx/s, HTTP ≈15K tx/s, 4K tx/s held on every path), RocksDB WAL cap `max_total_wal_size_mb`; 41 guards proven red |
 | 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |
 | 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |
 | 0.36.1 | 2026-12-20 | Testnet simulator config: `[[simulation.games]]` header restored (the simulator was starting without its game); shipped-config test |
