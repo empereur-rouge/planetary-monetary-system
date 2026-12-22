@@ -2686,6 +2686,7 @@ dependencies = [
  "pms-errors",
  "pms-event",
  "pms-interface",
+ "pms-liabilities",
  "pms-network",
  "pms-storage",
  "pms-testkit",
@@ -2811,6 +2812,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pms-liabilities"
+version = "0.38.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "k256",
+ "pms-types-transaction",
+ "pms-wallet",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.17",
+]
+
+[[package]]
 name = "pms-network"
 version = "0.1.0"
 dependencies = [
@@ -2870,6 +2888,7 @@ dependencies = [
  "pms-event",
  "pms-interface",
  "pms-ledger",
+ "pms-liabilities",
  "pms-network",
  "pms-storage",
  "pms-testkit",
@@ -3056,6 +3075,7 @@ dependencies = [
  "hex",
  "hkdf",
  "pms-config",
+ "pms-liabilities",
  "pms-types-contract",
  "pms-types-mint",
  "pms-types-nft",

@@ -392,10 +392,28 @@ pub struct ReservesSettings {
     /// Intervalle entre deux snapshots (secondes). Défaut : 3600 (1 h).
     #[serde(default = "default_reserves_interval_secs")]
     pub interval_secs: u64,
+    /// Preuve de passif (0.39.0 B5) : chaque snapshot porte aussi l'engagement
+    /// signé d'un arbre de Merkle à somme par actif, et écrit le fichier de
+    /// snapshot qui sert les preuves d'inclusion. Défaut : `true`.
+    #[serde(default = "default_true_liabilities")]
+    pub liabilities: bool,
+    /// Nombre de fichiers de snapshot de passif gardés sur disque (le plus
+    /// récent sert les preuves, les autres restent pour l'audit). Défaut : 3,
+    /// minimum 1.
+    #[serde(default = "default_liabilities_retain")]
+    pub liabilities_retain: usize,
 }
 
 fn default_reserves_interval_secs() -> u64 {
     3600
+}
+
+fn default_true_liabilities() -> bool {
+    true
+}
+
+fn default_liabilities_retain() -> usize {
+    3
 }
 
 impl Default for ReservesSettings {
@@ -403,6 +421,8 @@ impl Default for ReservesSettings {
         Self {
             enabled: false,
             interval_secs: default_reserves_interval_secs(),
+            liabilities: default_true_liabilities(),
+            liabilities_retain: default_liabilities_retain(),
         }
     }
 }

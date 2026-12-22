@@ -201,6 +201,12 @@ coordinator_x25519_public_key = ""
 [reserves]
 enabled = false
 interval_secs = 3600
+# Preuve de passif (0.39.0 B5) : chaque snapshot porte l'engagement signé d'un
+# arbre de Merkle à somme par actif (racine publique sur GET /v1/liabilities/latest)
+# et écrit le fichier qui sert les preuves, à côté du dossier rocks
+# (liabilities/<prefix>/<block_id>.jsonl). Coût mesuré en B6 : docs/PERF_B6.md.
+liabilities = true
+liabilities_retain = 3
 
 # ── Profil de lancement (0.35.0) ────────────────────────────────────────────
 # Obligatoire hors mode dev. "open" = comportement actuel. Passer à "closed_loop"

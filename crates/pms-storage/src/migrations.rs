@@ -303,7 +303,16 @@ pub const CURRENT_VER: i64 = 18;
 // sortie `0x0x<pk>` n'appartient plus à `pk` (sinon une identité gelée s'y
 // faisait payer puis la dépensait) ; une sortie `0X<pk>`, jusque-là
 // indépensable, revient à `pk`. Aucun wallet ni SDK ne produit ces formes.
-pub const DAG_VERSION: &str = "3.36.0";
+//
+// 3.37.0 (0.39.0 phase B5) : `ReserveSnapshot` porte un champ optionnel
+// `liabilities` (engagement de passif : racine d'un arbre de Merkle à somme par
+// actif, `pms-liabilities`). Absent, le bloc est inchangé (même id, même
+// verdict). Présent, le consensus exige : forme valide, réseau du bloc,
+// signature par le signataire du bloc, et des totaux par actif égaux à
+// `total_supply` (actifs à supply nulle exclus). MINOR, pas de wipe, pas de
+// changement de schéma ; un nœud 3.36.x ignore le champ : upgrade coordonné
+// avant d'activer `[reserves] liabilities` sur un réseau à plusieurs nœuds.
+pub const DAG_VERSION: &str = "3.37.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

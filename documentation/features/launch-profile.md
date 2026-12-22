@@ -1,7 +1,7 @@
 ---
 tags: [feature, governance, security]
 created: 2026-12-16
-updated: 2026-12-19
+updated: 2026-12-22
 version: v0.35.0
 ---
 
@@ -93,7 +93,7 @@ une **classe**, posée une seule fois dans `build_ledger_scoped_routes` /
 
 | Classe | Routes | Qui passe | Refus |
 |---|---|---|---|
-| publique | `/livez`, `/live`, `/healthz`, `/ready`, `/v1/governance/{pending,history}`, `/v1/acceptors` | tout le monde | — |
+| publique | `/livez`, `/live`, `/healthz`, `/ready`, `/v1/governance/{pending,history}`, `/v1/acceptors`, `/v1/liabilities/latest` (0.39.0 B5) | tout le monde | — |
 | clé API | tout le reste : `/v1/supply`, `/v1/config`, `/v1/version`, `/v1/tokens*`, `/v1/sft/*`, `/v1/sponsor/*`, `/v1/dag/*`, `/v1/estimate-fee`, `/v1/nodes`, `/v1/peers`, `/v1/ledgers`, `/v1/bridge/*`, `/v1/coordinator/info`, `/v1/nft/{id}`, les `…/prepare` | token admin ou clé valide (scope de la route) | `1001` / `1002` / `1040` |
 | registre brut | `/v1/blocks/{id}`, `/v1/blocks/range`, `/v1/transaction/{id}`, `/blocks/stream`, `/v1/history/{plain,encrypted}`, `/v1/nft/{id}` (propriétaire d'un token) | token admin ou clé portant **aussi** `ledger_read` | `1040` (`scope_required: ledger_read`) |
 | adresse | `/v1/wallet/{a}/{utxos,nfts,activity,activity/stream}`, `/v1/activity/stream?addresses=`, `/v1/balance`, `/wallet/balance`, `/wallet/history`, `/v1/tx/prepare`, `/v1/nft/transfer/prepare` (`from_address`, qui doit aussi être le propriétaire du token) | token admin, clé `ledger_read`, ou clé + **preuve du propriétaire** de chaque adresse | `1060` sans preuve, `4001` signature, `4002` périmée/rejouée, `1050` clé étrangère |

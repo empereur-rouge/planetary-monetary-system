@@ -918,6 +918,96 @@
       ]
     },
     {
+      "id": "verify-balance-is-counted",
+      "title": "Holder checks that their balance is counted",
+      "actor": "wallet-holder",
+      "category": "everyday",
+      "scenario": "On a closed_loop network the ledger is private; a holder (or their app) wants proof that the operator counts their balance in the published total, without trusting the operator's word.",
+      "goal": "Verify, with nothing but the proof and the Coordinator's public key, that their balance is in the signed total.",
+      "stages": [
+        {
+          "title": "Get the proof",
+          "moments": [
+            {
+              "id": "liab-public-root",
+              "title": "Reads the published root",
+              "doing": "Calls GET /v1/liabilities/latest, with no key at all, even under closed_loop.",
+              "thinking": "[Assumption] Is this the same root everyone else sees?",
+              "feeling": 4,
+              "pain": "[Assumption] Nothing yet compares roots across holders for them: they must ask others or a public channel; 404 code 3040 until the operator's first snapshot carries a commitment. The answer also makes each asset's total and holder count public under closed_loop (accepted A5 exception).",
+              "opportunity": "[Assumption] Publish each root on a channel the operator does not control (status page, mirror).",
+              "evidence": "",
+              "frontstage": "200 {block_id, computed_at_ms, liabilities: {assets: [{asset_id, root, total, leaf_count}], signer_pk, signature}}.",
+              "backstage": "get_latest_liabilities (api_fn/liabilities.rs) reads the reserve snapshot pointer; the commitment is the one anchored in the ReserveSnapshot block (consensus DAG 3.37.0: totals equal total_supply, block signer, valid signature).",
+              "support": "Route in always_public (api/routes.rs); perform_reserve_snapshot (api_fn/reserves.rs), hourly with [reserves] enabled."
+            },
+            {
+              "id": "liab-fetch-proof",
+              "title": "Fetches their inclusion proof",
+              "doing": "Calls GET /v1/wallet/{address}/liabilities/proof with an API key and an owner proof signed by the address's key.",
+              "thinking": "[Assumption] Why does my proof show someone else's amount?",
+              "feeling": 3,
+              "pain": "[Assumption] The first sibling on the path reveals one other holder's balance (not who). The proof is for the latest snapshot only: a payment made after it does not show until the next snapshot.",
+              "opportunity": "[Assumption] Show the snapshot time next to the proof in the wallet UI.",
+              "evidence": "",
+              "frontstage": "200 ProofBundle {block_id, identity, commitment, proofs: [{asset_id, amount, nonce, path}]}; proofs [] for a zero balance; 401 1060 without owner proof, 403 1050 for a foreign key.",
+              "backstage": "get_liability_proof: address_identity(address) (both forms of one key = one leaf), tree from the in-RAM cache or reloaded from <data>/liabilities/<prefix>/<block_id>.jsonl and checked against the anchored commitment.",
+              "support": "closed_loop_read_gate (OwnerSubject::WalletPath); pms-liabilities AssetTree::proof_for."
+            }
+          ]
+        },
+        {
+          "title": "Verify",
+          "moments": [
+            {
+              "id": "liab-verify-ok",
+              "title": "Verifies the proof offline",
+              "doing": "Runs pms-liabilities-verify proof proof.json --coordinator <pk> --latest latest.json --address <their address> (latest.json = the response of GET /v1/liabilities/latest).",
+              "thinking": "[Assumption] My balance is in the total, and the operator signed it.",
+              "feeling": 5,
+              "pain": "[Assumption] They must get the Coordinator public key from somewhere other than the proof itself (GET /v1/coordinator/info, published docs).",
+              "opportunity": "[Assumption] Build the verifier into the wallet and the SDK.",
+              "evidence": "",
+              "frontstage": "VERIFIED snapshot block … (the published one) ... asset=(native) amount=… included in total=… (exit 0); without --latest the block is shown as claimed.",
+              "backstage": "ProofBundle::verify: commitment structure, signer, network, ECDSA signature (high-S refused), identity of the address, path from leaf to root with every sum >= 0.",
+              "support": "Crate pms-liabilities (no pms-storage, no pms-core); reference implementation scripts/liabilities-reference.py."
+            },
+            {
+              "id": "liab-verify-refused",
+              "title": "A proof does not verify",
+              "doing": "Runs the verifier on a proof that was altered, or for another address, or with another key.",
+              "thinking": "[Assumption] Is the operator lying, or is my file wrong?",
+              "feeling": 1,
+              "pain": "[Assumption] The verifier says what failed but there is no public channel to report a bad proof.",
+              "opportunity": "[Assumption] A documented way to report and publish a failing proof.",
+              "evidence": "",
+              "frontstage": "REFUSED: recomputed root does not match the commitment | commitment is not signed by the expected key | proof identity does not match the address | proof is not for the published commitment (exit 1).",
+              "backstage": "LiabilityError variants; no identity or amount in the messages.",
+              "support": "tests/verify_cli.rs runs the real binary."
+            }
+          ]
+        },
+        {
+          "title": "Audit",
+          "moments": [
+            {
+              "id": "liab-audit-file",
+              "title": "Auditor reloads a full snapshot",
+              "doing": "Receives <block_id>.jsonl from the operator and runs pms-liabilities-verify snapshot <file> --coordinator <pk>.",
+              "thinking": "[Assumption] Do these balances add up to what was signed?",
+              "feeling": 4,
+              "pain": "[Assumption] Linking each leaf back to the UTXO set still needs database access (state_root recomputed with keys).",
+              "opportunity": "[Assumption] Export the UTXO set alongside the leaves for a full offline audit.",
+              "evidence": "",
+              "frontstage": "VERIFIED snapshot file ... root=… total=… leaves=… (exit 0); any edited, added or dropped line is refused.",
+              "backstage": "LiabilitySnapshot::read_jsonl rebuilds every tree from the leaves and the salt and requires the header's commitment.",
+              "support": "Files kept: [reserves] liabilities_retain (default 3), on the data volume."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "play-cubes-earn-edn",
       "title": "Play the cube game and earn EDN",
       "actor": "wallet-holder",

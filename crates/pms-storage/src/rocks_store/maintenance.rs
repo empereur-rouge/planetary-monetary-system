@@ -385,10 +385,7 @@ impl RocksStore {
         let backup_root = std::env::var("PMS_BACKUP_ROOT").unwrap_or_else(|_| {
             // Place backups as a sibling of the rocks directory:
             //   db_path = /home/pms/data/rocks  →  backup = /home/pms/data/backups/pms
-            self.db_path
-                .parent()
-                .unwrap_or(&self.db_path)
-                .join("backups")
+            self.data_sibling_dir("backups")
                 .join("pms")
                 .to_string_lossy()
                 .into_owned()

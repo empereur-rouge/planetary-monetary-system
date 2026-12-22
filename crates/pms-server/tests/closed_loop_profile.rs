@@ -732,6 +732,43 @@ async fn reads_and_peers_are_gated() -> Result<()> {
     println!("[owner] mallory's proof for alice's utxos → {st} code={}", code(&body));
     assert_eq!((st, code(&body)), (StatusCode::FORBIDDEN, 1050));
 
+    // ── preuve de passif (0.39.0 B5) : racine publique, preuve au propriétaire ──
+    let (st, snap) = sb.admin_post("/admin/reserves/snapshot", json!({})).await;
+    println!("[liabilities] snapshot under closed_loop → {st} block={}", snap["block_id"]);
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let (st, latest) = key_get(&sb, "/v1/liabilities/latest", None, None).await;
+    println!("[liabilities] GET /v1/liabilities/latest (no auth) → {st} assets={}", latest["liabilities"]["assets"]);
+    assert_eq!(st, StatusCode::OK, "the published root stays public");
+    assert_eq!(latest["block_id"], snap["block_id"]);
+    let path = format!("/v1/wallet/{alice_addr}/liabilities/proof");
+    let (st, body) = key_get(&sb, &path, None, None).await;
+    println!("[liabilities] proof (no auth) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::UNAUTHORIZED, 1001));
+    let (st, body) = key_get(&sb, &path, Some(&app), None).await;
+    println!("[liabilities] proof (app key, no owner proof) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::UNAUTHORIZED, 1060));
+    let (st, body) = key_get(&sb, &path, Some(&app), Some(&OwnerProof::sign(&sb, &mallory, "GET", &path, b""))).await;
+    println!("[liabilities] proof (mallory's owner proof) → {st} code={}", code(&body));
+    assert_eq!((st, code(&body)), (StatusCode::FORBIDDEN, 1050));
+    let (st, body) = key_get(&sb, &path, Some(&app), Some(&OwnerProof::sign(&sb, &alice, "GET", &path, b""))).await;
+    println!("[liabilities] proof (alice's owner proof) → {st}");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let bundle: pms_liabilities::ProofBundle = serde_json::from_value(body)?;
+    let verified = bundle
+        .verify(&pms_liabilities::VerifyExpectations {
+            coordinator_pk: sb.state.node_wallet.public_key_hex(),
+            network_id: Some(&sb.state.settings.network.network_id),
+            address: Some(&alice_addr),
+            published: Some((
+                latest["block_id"].as_str().context("latest block_id")?,
+                &serde_json::from_value(latest["liabilities"].clone())?,
+            )),
+        })
+        .map_err(|e| anyhow::anyhow!("verify: {e}"))?;
+    println!("[liabilities] alice verifies her proof against the public root → {verified:?}");
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].amount, d("25"));
+
     // ── P2P : liste d'autorisation + preuve de clé ──
     let p2p = sb.p2p_addr.clone().context("P2P listener")?;
     let stranger = Wallet::generate();

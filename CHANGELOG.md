@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.39.0] - Unreleased — Preuve de passif (B5) et performance (B6)
+
+### Added
+
+- **feat(liabilities, B5)**: **preuve de passif** (note
+  `docs/LIABILITIES_B5.md`, fiche [[liabilities-proof]]).
+  - Chaque `ReserveSnapshot` porte un engagement signé : une racine d'arbre
+    de Merkle à somme par actif, son total et son nombre de feuilles.
+  - Une feuille agrège le solde d'une `address_identity` : les formes bech32m
+    et pubkey hex d'une clé font une seule feuille, comme pour le gel.
+  - Un nonce par feuille, dérivé d'un sel privé du snapshot, cache les
+    identités voisines.
+  - Le moteur calcule `state_root`, supply et arbres dans **une seule passe**
+    sur le même instantané RocksDB.
+- **feat(crate)**: nouvelle crate `pms-liabilities`, sans `pms-storage` ni
+  `pms-core`.
+  - Contenu : format versionné, arbre, engagement, preuves, fichier JSON
+    Lines, et le binaire `pms-liabilities-verify` (`proof` pour un
+    détenteur, `snapshot` pour un auditeur).
+  - Codes de sortie : `0` vérifié, `1` refusé (raison affichée), `2` usage.
+- **feat(api)**: deux routes, `API_VERSION` 69.
+  - `GET /v1/liabilities/latest` est **toujours publique**, même sous
+    `closed_loop`. Elle répond `404/3040` tant qu'aucun snapshot ne porte
+    d'engagement.
+  - `GET /v1/wallet/{address}/liabilities/proof` est une lecture de
+    propriétaire sous `closed_loop`. Elle répond `proofs: []` pour un solde
+    nul.
+  - `/v1/reserves/latest` et `POST /admin/reserves/snapshot` renvoient aussi
+    `liabilities`.
+- **feat(config)**: `[reserves] liabilities` (défaut `true`) et
+  `liabilities_retain` (défaut 3), déclarés dans les configs testnet et
+  mainnet. `enabled` reste `false`.
+- **feat(storage)**: fichiers de snapshot dans
+  `<données>/liabilities/<prefix>/<block_id>.jsonl`, sur le volume des
+  données, via `RocksStore::data_sibling_dir`, partagé avec `backups/`.
+  - Le fichier est écrit **avant** l'ancrage. S'il ne s'écrit pas, rien n'est
+    ancré. Si l'ancrage est refusé, le fichier temporaire est supprimé.
+  - Les `.tmp` orphelins sont nettoyés à la publication suivante.
+  - Le dernier arbre reste en cache. Après un redémarrage, il est rechargé
+    depuis le fichier une seule fois, et revérifié contre l'engagement ancré.
+- **test(liabilities)**: `scripts/liabilities-reference.py`, une
+  implémentation de référence indépendante, écrite depuis la spécification.
+  Elle fournit les racines attendues des tests.
+  - `pms-liabilities` : 11 tests, dont un proptest, plus 2 tests qui lancent
+    le vrai binaire.
+  - `liabilities_consensus_test` : 4 tests sur le vrai `persist_block`.
+  - `dag_sandbox::test_liabilities_proof_end_to_end`.
+  - `closed_loop_profile::reads_and_peers_are_gated` : racine publique,
+    preuve réservée au propriétaire (`1001`, `1060`, `1050`, puis `200`).
+  - `prove-guards-red.sh` : 10 gardes `liab-*` de plus, 36 au total.
+
+### Changed
+
+- **feat(consensus, B5)**: `DAG_VERSION` 3.37.0 (MINOR, sans effacement,
+  sans changement de schéma).
+  - Le champ optionnel `ReserveSnapshot.liabilities` est absent du JSON quand
+    il vaut `None` : les anciens blocs gardent leur id.
+  - Quand il est présent, le consensus exige :
+    - une forme valide (version 1, racines en hex minuscule, totaux
+      canoniques > 0, actifs triés et uniques) ;
+    - le réseau du bloc ;
+    - une signature par le signataire du bloc (high-S refusée) ;
+    - des totaux égaux à `total_supply`, hors actifs à supply nulle.
+- **fix(security, B5 review)**: la revue de sécurité de B5 a relevé deux
+  points, corrigés avant la version.
+  - **Deux snapshots simultanés pouvaient ancrer une racine sans fichier.**
+    Le cas : la tâche périodique et `POST /admin/reserves/snapshot` en même
+    temps ; la publication de l'un effaçait le fichier en cours de l'autre.
+    Corrigé :
+    - un verrou par ledger, l'appel admin concurrent reçoit `409` ;
+    - le pointeur n'avance qu'avec un fichier publié ;
+    - un `.tmp` orphelin dont le bloc est ancré est récupéré, sinon il est
+      supprimé.
+  - **Une preuve n'était pas liée à la racine publiée.** Le `block_id` n'est
+    pas signé : un engagement signé mais jamais ancré se vérifiait.
+    - `pms-liabilities-verify proof --latest <GET /v1/liabilities/latest>`
+      exige l'engagement exact (`NotPublished` sinon).
+    - Sans `--latest`, le bloc est affiché comme « revendiqué ».
+  - Exception A5 assumée et documentée : `/v1/liabilities/latest` publie le
+    total et le nombre de détenteurs de chaque actif.
+- **fix(reserves)**: un montant d'UTXO illisible ou une supply qui déborde
+  fait échouer le snapshot. Avant, le montant comptait pour zéro dans le
+  total ancré.
+- **docs**:
+  - `docs/CLOSED_LOOP.md` : nouvelle section « Checking that your balance is
+    counted », et la racine ajoutée aux lectures publiques ;
+  - `trust-model` : ce qu'un détenteur vérifie seul sous `closed_loop` ;
+  - fiches `launch-profile`, `protocol-primitives`, `error-codes` ;
+  - nouveau parcours `verify-balance-is-counted` dans `journey-map.html`.
+
 ## [0.38.0] - 2026-12-21 — Sécurité (B7)
 
 ### Added

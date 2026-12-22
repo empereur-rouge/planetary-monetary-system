@@ -72,7 +72,7 @@ async fn fingerprint(
     store: Arc<RocksStore>,
 ) -> Result<(String, Vec<(Option<String>, String)>, u64, u64)> {
     let blocks = store.block_count().await?;
-    let r = compute_reserves(store).await.map_err(anyhow::Error::msg)?;
+    let r = compute_reserves(store, false).await.map_err(anyhow::Error::msg)?;
     Ok((r.state_root, r.total_supply, r.utxo_count, blocks))
 }
 

@@ -204,9 +204,12 @@ pub fn spawn_reserve_snapshot_task(state: AppState) {
             }
 
             // perform_reserve_snapshot logge déjà l'ancrage (block, root, count)
-            if let Err(e) = crate::api_fn::reserves::perform_reserve_snapshot(&state_reserves).await
-            {
-                tracing::error!("❌ Reserve snapshot failed: {}", e);
+            match crate::api_fn::reserves::perform_reserve_snapshot(&state_reserves).await {
+                Ok(_) => {}
+                Err(crate::api_fn::reserves::SnapshotError::Busy) => {
+                    tracing::info!("reserve snapshot skipped: another one is running");
+                }
+                Err(e) => tracing::error!("❌ Reserve snapshot failed: {}", e),
             }
         }
     });

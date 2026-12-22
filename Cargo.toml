@@ -32,6 +32,7 @@ members = [
     "crates/pms-types-economics",
     "crates/pms-economics",
     "crates/pms-contracts",
+    "crates/pms-liabilities",
 ]
 
 resolver = "2"

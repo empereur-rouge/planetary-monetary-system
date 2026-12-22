@@ -25,6 +25,8 @@ thiserror = "2.0.16"
 hex = "0.4.3"
 sha2 = "0.10.9"
 rust_decimal = "1.39.0"
+# Engagement de passif vérifié au consensus (0.39.0 B5).
+pms-liabilities = { path = "../pms-liabilities" }
 num-traits = "0.2"
 tracing = "0.1"
 # Prometheus metrics for the persist pipeline (item 4, v0.7.4). Counters

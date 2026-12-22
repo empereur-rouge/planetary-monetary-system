@@ -11,8 +11,9 @@
 //! | [`ReadClass::Owner`] | token admin, clé `ledger_read`, ou clé API **+ preuve de propriétaire** fraîche |
 //!
 //! Hors classe, restent publiques : `/livez`, `/live`, `/healthz`, `/ready`,
-//! `/v1/governance/{pending,history}` et `/v1/acceptors` (le droit de sortie
-//! informée et la composition du réseau).
+//! `/v1/governance/{pending,history}`, `/v1/acceptors` (le droit de sortie
+//! informée et la composition du réseau) et `/v1/liabilities/latest` (la
+//! racine de passif publiée, 0.39.0 B5).
 //!
 //! **Fail-closed.** Le profil est lu sur le ledger **main**
 //! ([`AppState::launch_profile`]) : une config illisible vaut `closed_loop`,

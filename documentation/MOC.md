@@ -1,6 +1,6 @@
 ---
 tags: [index]
-updated: 2026-12-20
+updated: 2026-12-22
 ---
 
 # PMS Engine — Map of Content
@@ -14,6 +14,7 @@ updated: 2026-12-20
 | Fiche | Description |
 |-------|-------------|
 | [[trust-model]] | Modèle de confiance : **custody de la surface API (3 familles)**, ce que le Coordinator peut/ne peut pas, ce que le moteur vérifie sur chaque transaction (0.38.0), SPOF, RTO/RPO, comparaison Bitcoin/Ethereum, résumé pour CGV |
+| [[liabilities-proof]] | Preuve de passif (0.39.0 B5) : arbre de Merkle à somme par actif dans chaque `ReserveSnapshot`, racine signée publique même sous `closed_loop`, preuve d'inclusion par adresse, vérificateur `pms-liabilities-verify` sans le moteur |
 | Audit B7 (0.38.0) | Note `docs/SECURITY_B7.md` : inventaire des failles ouvertes au 2026-12-20, correctif et test rouge de chacune, gardes prouvées par `scripts/prove-guards-red.sh`, ce qui reste ouvert (§5) |
 | [[gouvernance-timelock]] | Gouvernance timelock : propose→timelock→enact ancré DAG, paliers 7/15/45 j, annonce publique, délai inviolable au protocole |
 | [[restricted-mode]] | Mode restreint « boucle fermée » (2.10) : surface custodiale + bridge fermés, transferts limités aux accepteurs inscrits au CONSENSUS, et politique de transfert **irréversible** par actif |
@@ -127,9 +128,9 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 |---------|---------|-----------------|
 | Software | `Cargo.toml` (workspace) | `0.38.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
-| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.36.0` |
+| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.37.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `68` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `69` |
 
 > Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
 > `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,

@@ -1,8 +1,8 @@
 ---
 tags: [security, governance, trust-model]
 created: 2026-04-25
-updated: 2026-12-20
-version: v0.38.0
+updated: 2026-12-22
+version: v0.39.0
 ---
 
 # Trust Model — PMS Engine
@@ -24,9 +24,10 @@ version: v0.38.0
 PMS est un **moteur monétaire centralisé sur un seul opérateur (le Coordinator)**
 dont les actes sont **vérifiables** dans un DAG signé — publiquement en profil
 `open` ; sous `closed_loop` (0.35.0 A5), par l'opérateur et les auditeurs munis
-d'une clé `ledger_read` (une preuve de passif publiée est prévue en B5, pas
-encore construite), seules les
-annonces de gouvernance et les accepteurs restant publics. Ce n'est pas
+d'une clé `ledger_read`, seules les annonces de gouvernance, les accepteurs et
+la **racine de passif signée** restant publics. Sous ce profil, chaque détenteur
+vérifie seul que son solde est compté dans le total publié (preuve de passif,
+0.39.0 B5 : [[liabilities-proof]]). Ce n'est pas
 une blockchain décentralisée : le Coordinator peut faire défaut, mais il ne peut
 pas mentir sans laisser de trace. **La majorité de la surface API est
 custodiale** : le client y transmet sa clé privée et le serveur signe pour lui

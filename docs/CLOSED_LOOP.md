@@ -121,9 +121,50 @@ Under `closed_loop`, the network's data is not public.
 | Data | Who can read it |
 |---|---|
 | Health checks, pending and past governance changes, the list of acceptors | anyone |
+| The latest signed liabilities root, with the total held per asset and the number of holders | anyone |
 | Everything else that describes the network (supply, configuration, tokens, nodes) | holders of an API key |
 | Raw blocks and transactions | the operator, and auditors the operator gives a `ledger_read` key |
-| One address's balance, history and coins | the operator, `ledger_read` keys, or an API key together with a fresh signature from the address's own key |
+| One address's balance, history and coins, and its inclusion proof | the operator, `ledger_read` keys, or an API key together with a fresh signature from the address's own key |
+
+## Checking that your balance is counted
+
+Each reserve snapshot carries a commitment signed by the operator's key:
+
+- one Merkle sum tree per asset;
+- its root;
+- its total;
+- its number of balances.
+
+Each block is checked against this rule: an asset's total must equal the
+supply of that asset in the same snapshot.
+
+- `GET /v1/liabilities/latest` publishes the latest commitment, to anyone.
+- `GET /v1/wallet/{address}/liabilities/proof` gives the proof that this
+  address's balance is in the tree. Reading it takes the same rights as
+  reading the address's balance.
+
+Checking a proof needs nothing but the proof and the operator's public key:
+
+```
+pms-liabilities-verify proof proof.json --coordinator <operator public key> \
+  --latest latest.json --address <your address>
+```
+
+`latest.json` is the response of `GET /v1/liabilities/latest`. With it, the
+proof must carry exactly the published commitment. Without it, the block in
+the proof is only the one the operator claims.
+
+The check covers four things:
+
+- the signature;
+- the path from your balance to the root;
+- that no amount on the path is negative;
+- that the address is yours.
+
+The proof also shows the balance of one other holder, without saying who
+holds it. Compare the root you get with the one others see: one root per
+snapshot is what keeps the operator from showing different trees to
+different people. The format is described in `docs/LIABILITIES_B5.md`.
 
 Peer nodes only receive blocks if their node key is on the network's
 allow-list and they prove they hold that key. An empty list means no peer at

@@ -9,6 +9,8 @@ pms-types-mint = { path = "../pms-types-mint" }
 pms-types-nft = { path = "../pms-types-nft" }
 pms-types-contract = { path = "../pms-types-contract" }
 pms-config = { path = "../pms-config" }
+# Engagement de passif porté par ReserveSnapshot (0.39.0 B5).
+pms-liabilities = { path = "../pms-liabilities" }
 serde = { version = "1.0.219", features = ["derive"] }
 # Validation des montants de sponsorisation (protocole 2.9) au plus près du type
 # qu'ils décorent. Déjà tiré transitivement via `pms-config` — coût de compilation nul.

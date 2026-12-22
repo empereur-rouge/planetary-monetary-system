@@ -113,6 +113,17 @@ GUARDS=(
             .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
   "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
   "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --test freeze_identity_test a_frozen_key_cannot_spend_through_a_repeated_0x_prefix"
+  # ── 0.39.0 B5 : preuve de passif ──
+  "liab-consensus-totals~crates/pms-core/src/validations/authority.rs~    if !matches {~    if false {~-p pms-core --test liabilities_consensus_test a_commitment_that_does_not_cover_the_supply_is_refused"
+  "liab-consensus-signer~crates/pms-core/src/validations/authority.rs~        Some(spk) if spk.eq_ignore_ascii_case(&commitment.signer_pk) => {}~        Some(_) => {}~-p pms-core --test liabilities_consensus_test a_commitment_not_signed_by_the_block_signer_is_refused"
+  "liab-consensus-signature~crates/pms-core/src/validations/authority.rs~    commitment.verify_signature().map_err(|_| {~    Ok::<(), pms_liabilities::LiabilityError>(()).map_err(|_| {~-p pms-core --test liabilities_consensus_test a_commitment_not_signed_by_the_block_signer_is_refused"
+  "liab-consensus-network~crates/pms-core/src/validations/authority.rs~    if commitment.network_id != policy.network_id {~    if false {~-p pms-core --test liabilities_consensus_test a_malformed_or_foreign_network_commitment_is_refused"
+  "liab-negative-sum~crates/pms-liabilities/src/encoding.rs~    if d.is_sign_negative() && !d.is_zero() {~    if false {~-p pms-liabilities --test liabilities_tree tampered_proofs_are_refused_with_the_right_reason"
+  "liab-total-matches-root~crates/pms-liabilities/src/proof.rs~    if parse_amount(&commitment.total)? != root.sum {~    if false {~-p pms-liabilities --test liabilities_tree tampered_proofs_are_refused_with_the_right_reason"
+  "liab-expected-signer~crates/pms-liabilities/src/commitment.rs~        if !self.signer_pk.eq_ignore_ascii_case(expected_signer) {~        if false {~-p pms-liabilities --test liabilities_tree commitment_signature_binds_every_field"
+  "liab-address-identity~crates/pms-liabilities/src/proof.rs~            if pms_types_transaction::address_identity(addr) != self.identity {~            if false {~-p pms-liabilities --test liabilities_tree bundle_binds_the_address_identity_under_both_forms"
+  "liab-file-recomputes~crates/pms-liabilities/src/snapshot.rs~        if recomputed != commitment.assets {~        if false {~-p pms-liabilities --test liabilities_tree snapshot_file_round_trips_and_detects_any_edit"
+  "liab-published-match~crates/pms-liabilities/src/proof.rs~            if self.block_id != block_id || &self.commitment != published {~            if false {~-p pms-liabilities --test liabilities_tree bundle_binds_the_address_identity_under_both_forms"
 )
 
 BACKUP=""

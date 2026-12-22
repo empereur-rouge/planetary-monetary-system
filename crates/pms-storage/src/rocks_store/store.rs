@@ -166,6 +166,17 @@ impl Default for RocksMemoryConfig {
 }
 
 impl RocksStore {
+    /// Dossier frère du dossier rocks, sur le même volume que les données
+    /// (en Docker, seul le dossier de données est monté) :
+    /// `/home/pms/data/rocks` → `/home/pms/data/<name>`. Sert à `backups/`
+    /// et à `liabilities/` (0.39.0 B5).
+    pub fn data_sibling_dir(&self, name: &str) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or(&self.db_path)
+            .join(name)
+    }
+
     /// Common DB-level tuning applied to BOTH `new()` and `open_db_multi_prefix()`.
     /// Centralised here to guarantee identical settings on every code path.
     pub(crate) fn apply_db_tuning(db_opts: &mut Options, mem: &RocksMemoryConfig) {

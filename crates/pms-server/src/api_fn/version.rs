@@ -258,7 +258,15 @@ use crate::api::AppState;
 /// (il faisait paniquer le calcul des frais : `500`) ; un frais de contrat
 /// incalculable pour ce montant aussi. `POST /admin/consolidate-utxos` borne
 /// `max_inputs` au plafond du consensus (au lieu de 256).
-pub const API_VERSION: u32 = 68;
+///
+/// v69 (0.39.0 phase B5) : preuve de passif. `GET /v1/liabilities/latest`
+/// (toujours publique, même sous `closed_loop`) rend le dernier engagement
+/// signé (racine, total et nombre de feuilles par actif) ; `404/3040` sans
+/// snapshot qui en porte un. `GET /v1/wallet/{address}/liabilities/proof`
+/// (lecture de propriétaire sous `closed_loop`) rend les preuves d'inclusion
+/// de l'adresse. `/v1/reserves/latest` et `POST /admin/reserves/snapshot`
+/// renvoient aussi le champ `liabilities`.
+pub const API_VERSION: u32 = 69;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -436,6 +444,7 @@ mod tests {
         // v0.37.0: 65 → 66 (B4b : admin_balance réel, coordinator/info sur la clé en vigueur).
         // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
         // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
-        assert_eq!(parsed.api_version, 68);
+        // v0.39.0: 68 → 69 (B5 : /v1/liabilities/latest, …/liabilities/proof).
+        assert_eq!(parsed.api_version, 69);
     }
 }
