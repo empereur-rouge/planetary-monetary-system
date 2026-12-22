@@ -15,6 +15,7 @@ updated: 2026-12-22
 |-------|-------------|
 | [[trust-model]] | Modèle de confiance : **custody de la surface API (3 familles)**, ce que le Coordinator peut/ne peut pas, ce que le moteur vérifie sur chaque transaction (0.38.0), SPOF, RTO/RPO, comparaison Bitcoin/Ethereum, résumé pour CGV |
 | [[liabilities-proof]] | Preuve de passif (0.39.0 B5) : arbre de Merkle à somme par actif dans chaque `ReserveSnapshot`, racine signée publique même sous `closed_loop`, preuve d'inclusion par adresse, vérificateur `pms-liabilities-verify` sans le moteur |
+| Performance B6 (0.39.0) | Note `docs/PERF_B6.md` : plafond tenu du moteur (≈ 25 000 tx/s) et du chemin HTTP (≈ 14 500 tx/s) sur la machine de dev, limite de chacun, profil de jeu B1, coût du snapshot de passif, **disque ≈ 4,1 Ko/transfert (chemin de production) jamais élagué** (le vrai plafond d'un débit soutenu), plafond du WAL. Banc : `scripts/perf-b6.sh` |
 | Audit B7 (0.38.0) | Note `docs/SECURITY_B7.md` : inventaire des failles ouvertes au 2026-12-20, correctif et test rouge de chacune, gardes prouvées par `scripts/prove-guards-red.sh`, ce qui reste ouvert (§5) |
 | [[gouvernance-timelock]] | Gouvernance timelock : propose→timelock→enact ancré DAG, paliers 7/15/45 j, annonce publique, délai inviolable au protocole |
 | [[restricted-mode]] | Mode restreint « boucle fermée » (2.10) : surface custodiale + bridge fermés, transferts limités aux accepteurs inscrits au CONSENSUS, et politique de transfert **irréversible** par actif |
@@ -126,7 +127,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.38.0` |
+| Software | `Cargo.toml` (workspace) | `0.39.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
 | DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.37.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |

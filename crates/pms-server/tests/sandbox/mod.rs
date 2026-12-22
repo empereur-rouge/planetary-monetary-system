@@ -205,6 +205,18 @@ impl Sandbox {
         (status, json)
     }
 
+    /// Crée une clé API (`POST /admin/api-keys`, token opérateur) et rend la
+    /// clé en clair. Attention : un magasin de clés non vide ferme les routes
+    /// à clé aux requêtes sans en-tête ; voir [`Self::use_api_key`].
+    #[allow(dead_code)]
+    pub async fn create_api_key(&self, label: &str, scopes: &[&str]) -> Result<String> {
+        let (st, body) = self
+            .admin_post("/admin/api-keys", json!({ "label": label, "scopes": scopes }))
+            .await;
+        anyhow::ensure!(st == reqwest::StatusCode::CREATED, "api key {label}: {st} {body}");
+        Ok(body["key"].as_str().context("api key in response")?.to_string())
+    }
+
     /// Fait envoyer `X-API-Key: key` à chaque requête du client HTTP de la
     /// sandbox, comme une application déployée. Nécessaire dès que le store de
     /// clés n'est plus vide : en mode Dev, seul un store VIDE laisse passer les
@@ -441,6 +453,9 @@ pub struct SandboxOptions {
     /// (exercice de restauration, B4b : un checkpoint recopié dans un dossier
     /// vide). `None` = base neuve.
     pub rocks_path: Option<PathBuf>,
+    /// Plafond du WAL de RocksDB (`[rocks] max_total_wal_size_mb`, 0.39.0
+    /// B6), quand le test le fait varier ; `None` = la config.
+    pub max_total_wal_size_mb: Option<u64>,
     /// Charge la clé du nœud depuis cette enveloppe chiffrée par la VRAIE
     /// politique de démarrage (`pms_server::node_identity::load_node_identity_with`)
     /// au lieu de reprendre le wallet admin en mémoire. La clé doit être celle
@@ -656,6 +671,9 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
 
     // Override rocks.path BEFORE LedgerManager::bootstrap reads it
     settings.rocks.path = db_path.to_string_lossy().into();
+    if let Some(mb) = opts.max_total_wal_size_mb {
+        settings.rocks.max_total_wal_size_mb = mb;
+    }
 
     // ── 5. Bootstrap LedgerManager (multi-prefix, creates "main") ────
     let mgr = pms_ledger::LedgerManager::bootstrap(&settings)

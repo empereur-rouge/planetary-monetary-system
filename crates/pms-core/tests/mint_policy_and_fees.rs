@@ -244,6 +244,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
             block_cache_size_mb: 512,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
             auto_reindex_activity_items: false,
         },
         network: Network {
@@ -402,6 +403,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
             block_cache_size_mb: 512,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
             auto_reindex_activity_items: false,
         },
         network: Network {
@@ -565,6 +567,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
             block_cache_size_mb: 512,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
             auto_reindex_activity_items: false,
         },
         network: Network {
@@ -728,6 +731,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
             block_cache_size_mb: 512,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
             auto_reindex_activity_items: false,
         },
         network: Network {

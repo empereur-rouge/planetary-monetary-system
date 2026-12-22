@@ -36,6 +36,10 @@ max_write_buffer_number = 2      # Per-CF immutable memtables (v0.7.1: 3→2)
 block_cache_size_mb = 256        # Shared LRU cache (v0.7.1: 512→256)
 db_write_buffer_size_mb = 256    # Global memtable flush trigger (v0.7.1: 512→256)
 max_open_files = 4096            # FD limit (ulimit=65536 in docker-compose)
+# Plafond du journal d'écriture (0.39.0 B6, docs/PERF_B6.md) : sans lui, le WAL
+# grossit jusqu'à 4 × la somme des memtables (≈ 8,6 GB ici) avant de forcer un
+# flush. Mesuré : 20 Gio de WAL sans plafond, ≤ 750 Mio à 1024, débit inchangé.
+max_total_wal_size_mb = 1024
 
 [network]
 mode = "testnet"

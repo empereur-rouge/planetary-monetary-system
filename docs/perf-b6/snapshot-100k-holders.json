@@ -1,0 +1,43 @@
+{
+  "extra": {
+    "cold_load_ms": 102,
+    "file_mib": 8.2,
+    "leaves": 100129,
+    "proof_http_ms": {
+      "p50": 0.114,
+      "p99": 0.174
+    },
+    "rss_after_mib": 3542.0,
+    "rss_before_mib": 3398.0,
+    "snapshot_ms": 2385,
+    "utxos": 1001001
+  },
+  "machine": "Apple M4 Pro | 14 | 25769803776",
+  "params": {
+    "clients": 256,
+    "game_batches_per_sec": 20,
+    "game_payouts_per_batch": 64,
+    "holders": 100000,
+    "lanes": 256,
+    "rates": [
+      1
+    ],
+    "secs": 1,
+    "spenders": 64,
+    "utxos": 1000000
+  },
+  "preload": {
+    "background_utxos": 1000000,
+    "cpu_secs": 15.979999999999999,
+    "rocksdb_mib": 1425.0,
+    "rss_mib": 2447.0,
+    "secs": 4.841710625,
+    "spend_utxos": 1001,
+    "utxos": 1001001
+  },
+  "profile": "closed_loop",
+  "scenario": "snapshot",
+  "software_version": "0.38.0",
+  "steps": [],
+  "timestamp": "2026-12-22T12:38:53.865470+01:00"
+}

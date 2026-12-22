@@ -55,6 +55,7 @@ impl LedgerManager {
             block_cache_size_mb: settings.rocks.block_cache_size_mb,
             db_write_buffer_size_mb: settings.rocks.db_write_buffer_size_mb,
             max_open_files: settings.rocks.max_open_files,
+            max_total_wal_size_mb: settings.rocks.max_total_wal_size_mb,
         };
 
         let shared_db =

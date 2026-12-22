@@ -151,6 +151,10 @@ pub struct RocksMemoryConfig {
     pub db_write_buffer_size_mb: usize,
     /// Maximum open file descriptors for RocksDB. -1 = unlimited. Default: 512.
     pub max_open_files: i32,
+    /// WAL cap in MB (`max_total_wal_size`). Default: 1024. `0` = RocksDB's
+    /// own default (4 × the sum of all memtables). See
+    /// `pms_config::Rocks::max_total_wal_size_mb`.
+    pub max_total_wal_size_mb: u64,
 }
 
 impl Default for RocksMemoryConfig {
@@ -161,6 +165,7 @@ impl Default for RocksMemoryConfig {
             block_cache_size_mb: 1024,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
         }
     }
 }
@@ -213,6 +218,13 @@ impl RocksStore {
         // File descriptor limit: prevents FD exhaustion with many CFs + deep LSM trees.
         // Default OS ulimit is typically 1024. With 66+ CFs, unlimited FDs can crash.
         db_opts.set_max_open_files(mem.max_open_files);
+
+        // WAL cap (0.39.0 B6): without it, a WAL file stays alive until every
+        // CF holding data in it has flushed — the default cap is 4 × the sum
+        // of all memtables, several GB with 33 CFs per ledger.
+        if mem.max_total_wal_size_mb > 0 {
+            db_opts.set_max_total_wal_size(mem.max_total_wal_size_mb * 1024 * 1024);
+        }
 
         // === WRITE PIPELINE (v0.5.20) ===
         //

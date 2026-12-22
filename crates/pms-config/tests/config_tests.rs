@@ -64,6 +64,30 @@ fn test_rocks_default_tip_limit() {
     assert_eq!(rocks_custom.tip_limit, 500);
 }
 
+/// Plafond du WAL de RocksDB (0.39.0 B6) : absent = 1024 MB, la valeur
+/// mesurée dans `docs/PERF_B6.md` (WAL ≤ 750 Mio au lieu de 20 Gio, débit
+/// inchangé) ; `0` rend explicitement la valeur de RocksDB ; les configs
+/// testnet et mainnet le portent en clair. Lit les VRAIS fichiers.
+#[test]
+fn wal_cap_defaults_to_1024_and_is_set_in_deployed_configs() {
+    use pms_config::Rocks;
+    let absent: Rocks = serde_json::from_str(r#"{"path": "/tmp/test"}"#).unwrap();
+    println!("[wal] absent → max_total_wal_size_mb = {}", absent.max_total_wal_size_mb);
+    assert_eq!(absent.max_total_wal_size_mb, 1024);
+    let off: Rocks =
+        serde_json::from_str(r#"{"path": "/tmp/test", "max_total_wal_size_mb": 0}"#).unwrap();
+    println!("[wal] explicit 0 → {} (RocksDB's own default)", off.max_total_wal_size_mb);
+    assert_eq!(off.max_total_wal_size_mb, 0);
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../etc/config");
+    for name in ["config.testnet.toml", "config.mainnet.toml"] {
+        let text = std::fs::read_to_string(format!("{dir}/{name}")).expect("shipped config");
+        let val: toml::Value = toml::from_str(&text).expect("toml");
+        let rocks: Rocks = val["rocks"].clone().try_into().expect("[rocks] deserializes");
+        println!("[wal] {name}: max_total_wal_size_mb = {}", rocks.max_total_wal_size_mb);
+        assert_eq!(rocks.max_total_wal_size_mb, 1024, "{name}");
+    }
+}
+
 #[test]
 fn test_validation_settings_defaults() {
     use pms_config::ValidationSettings;
@@ -290,6 +314,8 @@ const NON_DEPLOYED_CONFIGS: &[&str] = &[
     "config.edenite-e2e-sandbox.toml",
     // Écrit (git-ignoré) par l'exercice de restauration `recovery_drill` (0.37.0 B4b).
     "config.recovery-drill-sandbox.toml",
+    // Écrit (git-ignoré) par le banc de performance `perf_b6` (0.39.0 B6).
+    "config.perf-b6.toml",
 ];
 
 /// Garde anti re-desserrage (durcissement anti-DoS v0.30.2) : TOUTE config

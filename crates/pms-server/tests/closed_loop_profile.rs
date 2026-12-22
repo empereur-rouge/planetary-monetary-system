@@ -175,11 +175,7 @@ async fn try_send(
 
 /// Crée une clé API avec `scopes` ; renvoie la clé.
 async fn api_key(sb: &Sandbox, label: &str, scopes: &[&str]) -> Result<String> {
-    let (st, body) = sb
-        .admin_post("/admin/api-keys", json!({ "label": label, "scopes": scopes }))
-        .await;
-    anyhow::ensure!(st == StatusCode::CREATED, "api key {label}: {st} {body}");
-    Ok(body["key"].as_str().context("key")?.to_string())
+    sb.create_api_key(label, scopes).await
 }
 
 /// GET avec une clé API (et, en option, une preuve du propriétaire).

@@ -58,6 +58,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     preuve réservée au propriétaire (`1001`, `1060`, `1050`, puis `200`).
   - `prove-guards-red.sh` : 10 gardes `liab-*` de plus, 36 au total.
 
+- **perf(B6)**: **banc de performance reproductible**.
+  - Fichiers : `crates/pms-server/tests/perf_b6.rs` et
+    `scripts/perf-b6.sh`.
+  - Le moteur est complet, en process, en profil `closed_loop`, sur 1 à 4 M
+    d'UTXOs préchargés (64 adresses chaudes, jusqu'à 1 M de détenteurs).
+  - La charge est en boucle ouverte : la latence se compte depuis l'heure
+    prévue.
+  - Scénarios :
+    - `engine` : `persist_block` ;
+    - `http` : `POST /wallet/tx/send` avec une clé API ;
+    - `game` : profil B1, lots `prepare` et `settle` plus les transferts ;
+    - `snapshot` : la preuve de passif B5.
+  - Rapport : `docs/PERF_B6.md`. Rapports bruts dans `docs/perf-b6/`.
+  - Chiffres sur un M4 Pro :
+    - moteur : ≈ 25 000 tx/s, limité par l'écriture RocksDB de fond ;
+    - HTTP : ≈ 14 500 à 15 000 tx/s, limité par le CPU ;
+    - 4 000 tx/s tiennent sur les trois chemins ;
+    - **le disque est le vrai plafond d'un débit soutenu** : ≈ 4,1 Ko par
+      transfert sur le chemin de production (2,7 Ko en clair), jamais
+      élagués ; 4 000 tx/s, c'est ≈ 1,4 To par jour.
+- **feat(storage, B6)**: `[rocks] max_total_wal_size_mb`, le plafond du WAL
+  de RocksDB.
+  - Défaut : **1024 MB**, dans le code et en clair dans `config.testnet.toml`
+    et `config.mainnet.toml`. Toute config qui ne le précise pas (`prod`,
+    `vps-test`, le modèle d'opérateur) reçoit donc aussi le plafond.
+  - `0` rend la valeur de RocksDB, le comportement d'avant.
+  - Mesuré : 20 Gio de WAL sans plafond, ≤ 750 Mio avec, débit inchangé.
+  - Garde : `wal_cap_defaults_to_1024_and_is_set_in_deployed_configs`.
+  - Le banc le fait varier avec `PERF_WAL_MB` (champ `SandboxOptions::max_total_wal_size_mb`).
+
 ### Changed
 
 - **feat(consensus, B5)**: `DAG_VERSION` 3.37.0 (MINOR, sans effacement,

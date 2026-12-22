@@ -167,6 +167,7 @@ async fn test_automated_fee_distribution() {
             block_cache_size_mb: 512,
             db_write_buffer_size_mb: 512,
             max_open_files: 512,
+            max_total_wal_size_mb: 1024,
             auto_reindex_activity_items: false,
         },
         network: Network {

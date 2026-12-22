@@ -1,0 +1,211 @@
+{
+  "extra": {},
+  "machine": "Apple M4 Pro | 14 | 25769803776",
+  "params": {
+    "clients": 256,
+    "game_batches_per_sec": 20,
+    "game_payouts_per_batch": 64,
+    "holders": 100000,
+    "lanes": 256,
+    "rates": [
+      20000,
+      30000,
+      40000,
+      60000
+    ],
+    "secs": 20,
+    "spenders": 64,
+    "utxos": 1000000
+  },
+  "preload": {
+    "background_utxos": 1000000,
+    "cpu_secs": 69.12,
+    "rocksdb_mib": 6828.0,
+    "rss_mib": 5348.0,
+    "secs": 13.610309167,
+    "spend_utxos": 3001000,
+    "utxos": 4001000
+  },
+  "profile": "closed_loop",
+  "scenario": "engine",
+  "software_version": "0.38.0",
+  "steps": [
+    {
+      "achieved_ratio": 0.979,
+      "achieved_tps": 19586.0,
+      "completed": 400000,
+      "drain_after_window_ms": 304,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 1200000.0,
+        "balance_updates_per_sec": 60000.0,
+        "blocks": 400000.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 7.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 3678.0,
+          "utxo_ram": 19.0,
+          "utxo_val": 133.0
+        },
+        "tx": 400000.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 67.5,
+      "latency_ms": {
+        "max": 874.362,
+        "p50": 3.447,
+        "p99": 725.664
+      },
+      "offered_tps": 20000,
+      "planned": 400000,
+      "process": {
+        "cpu_cores_busy": 4.83,
+        "cpu_secs": 96.53999999999996,
+        "cpu_us_per_tx": 241.0,
+        "rss_mib": 6581.0
+      },
+      "rejected": 0,
+      "rocksdb_settle_ms_before": 220667
+    },
+    {
+      "achieved_ratio": 0.834,
+      "achieved_tps": 25022.0,
+      "completed": 600000,
+      "drain_after_window_ms": 4029,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 1800000.0,
+        "balance_updates_per_sec": 90000.0,
+        "blocks": 600000.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 5.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 9755.0,
+          "utxo_ram": 18.0,
+          "utxo_val": 95.0
+        },
+        "tx": 600000.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 42487.7,
+      "latency_ms": {
+        "max": 4333.279,
+        "p50": 1697.995,
+        "p99": 4062.15
+      },
+      "offered_tps": 30000,
+      "planned": 600000,
+      "process": {
+        "cpu_cores_busy": 7.73,
+        "cpu_secs": 154.5200000000001,
+        "cpu_us_per_tx": 258.0,
+        "rss_mib": 7226.0
+      },
+      "rejected": 0,
+      "rocksdb_settle_ms_before": 1503
+    },
+    {
+      "achieved_ratio": 0.64,
+      "achieved_tps": 25619.0,
+      "completed": 800000,
+      "drain_after_window_ms": 12733,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 2400000.0,
+        "balance_updates_per_sec": 120000.0,
+        "blocks": 800000.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 5.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 9951.0,
+          "utxo_ram": 21.0,
+          "utxo_val": 107.0
+        },
+        "tx": 800000.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 143485.3,
+      "latency_ms": {
+        "max": 12955.482,
+        "p50": 5600.662,
+        "p99": 12433.245
+      },
+      "offered_tps": 40000,
+      "planned": 800000,
+      "process": {
+        "cpu_cores_busy": 10.73,
+        "cpu_secs": 214.64999999999998,
+        "cpu_us_per_tx": 268.0,
+        "rss_mib": 7811.0
+      },
+      "rejected": 0,
+      "rocksdb_settle_ms_before": 4011
+    },
+    {
+      "achieved_ratio": 0.396,
+      "achieved_tps": 23773.0,
+      "completed": 1127323,
+      "drain_after_window_ms": 30242,
+      "engine": {
+        "back_pressure_events": 0.0,
+        "balance_updates": 3381969.0,
+        "balance_updates_per_sec": 169098.0,
+        "blocks": 1127323.0,
+        "persist_stall_secs": 0.0,
+        "rocksdb_lag_blocks_at_end": 0.0,
+        "stage_us_per_block": {
+          "dag_insert": 5.0,
+          "dag_val": 0.0,
+          "parents": 0.0,
+          "send": 10882.0,
+          "utxo_ram": 22.0,
+          "utxo_val": 102.0
+        },
+        "tx": 1127323.0
+      },
+      "errors": 0,
+      "extra": {
+        "rocksdb_drain_ms_after_step": 0
+      },
+      "first_refusal": null,
+      "inflight_littles_law": 346091.1,
+      "latency_ms": {
+        "max": 31572.878,
+        "p50": 14558.372,
+        "p99": 30928.88
+      },
+      "offered_tps": 60000,
+      "planned": 1200000,
+      "process": {
+        "cpu_cores_busy": 16.24,
+        "cpu_secs": 324.80999999999995,
+        "cpu_us_per_tx": 288.0,
+        "rss_mib": 7196.0
+      },
+      "rejected": 0,
+      "rocksdb_settle_ms_before": 2507
+    }
+  ],
+  "timestamp": "2026-12-22T12:26:31.482791+01:00"
+}
