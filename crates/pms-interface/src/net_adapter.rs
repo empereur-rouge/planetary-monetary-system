@@ -455,4 +455,17 @@ pub trait NetDagAdapter: Send + Sync {
     fn game_emitted(&self, _day: u64, _asset_id: &str) -> Result<rust_decimal::Decimal> {
         Err(anyhow::anyhow!("adapter without consensus state"))
     }
+
+    /// Calendrier de la politique de récompense de `asset_id` (`None` = PMS
+    /// natif, 0.40.0 B3), lu dans l'état RAM autoritaire. `Err` pour les
+    /// adapters de test sans état de consensus, ou si l'état est indisponible.
+    fn holder_reward_schedule(&self, _asset_id: Option<&str>) -> Result<Option<pms_config::HolderRewardSchedule>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Blocages indexés de `asset_id` (`None` = PMS natif, 0.40.0 B3c), lus
+    /// dans l'état RAM autoritaire.
+    fn holder_reward_locks(&self, _asset_id: Option<&str>) -> Result<Vec<pms_config::HolderRewardLock>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
 }

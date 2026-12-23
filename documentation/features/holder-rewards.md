@@ -25,7 +25,7 @@ profil `open`.
 |---|---|---|
 | B3a | Note de conception, choix du propriétaire | fait |
 | B3b | Politiques et couloir (ce que décrit cette fiche) | fait |
-| B3c | Index des blocages (RAM + RocksDB) | à faire |
+| B3c | Index des blocages (RAM + RocksDB) | fait |
 | B3d | Clôture au `ChainDay`, `HolderRewardPayout` au consensus | à faire |
 | B3e | Tâche de versement, routes de lecture des blocages, e2e | à faire |
 
@@ -72,6 +72,17 @@ Exemple (testé) : hebdomadaire inscrite au jour D, en vigueur D+1..D+7 ; un
 taux plus bas inscrit à D+3 s'applique à D+8 ; un retrait inscrit à D+9 laisse
 courir la période D+8..D+14.
 
+### État RAM et index des blocages (B3c)
+
+La RAM du moteur fait autorité (comme le règlement de jeu) : calendriers et
+index des blocages, écrits dans le `WriteBatch` du bloc qui les change et
+rechargés au démarrage. L'index retient tout output créé avec `locked_until`
+et sans condition de dépense (ou `PubKey`), dans tout actif, même interrupteur
+éteint : une politique inscrite plus tard compte un blocage pris avant elle.
+Un `ChainDay` retire ce qui ne peut plus compter (dépensé, ou débloqué avant
+le jour). Rechargement illisible au démarrage ⇒ toute opération de récompense
+est refusée.
+
 ## Configuration
 
 - `RuntimeConfig.features.holder_rewards` (défaut `false`).
@@ -86,7 +97,8 @@ courir la période D+8..D+14.
 | `pms-config` | `src/holder_rewards.rs` | `HolderRewardPolicy`, `HolderRewardCorridor`, `HolderRewardSchedule` (règles pures) |
 | `pms-config` | `src/runtime.rs`, `src/governance_policy.rs` | champs de config, `ConfigUpdate`, paliers et sens |
 | `pms-types-payload` | `src/payload.rs` | `PlainPayload::HolderRewardPolicySet`, `holder_reward_policy_signing_message` |
-| `pms-storage` | `src/holder_reward_store.rs`, `src/rocks_store/holder_reward_storage.rs` | calendrier par actif, préfixe `h` du CF `transfer_limits` |
+| `pms-storage` | `src/holder_reward_store.rs`, `src/rocks_store/holder_reward_storage.rs` | calendriers (`h`) et blocages (`l`) du CF `transfer_limits`, `HolderRewardWrites` du batch |
+| `pms-core` | `src/net_adapter/holder_reward_state.rs` | état RAM autoritaire : calendriers, index des blocages, purge |
 | `pms-core` | `src/net_adapter/holder_rewards.rs` | arm de consensus, crochet de la politique native |
 | `pms-core` | `src/net_adapter/persist.rs` | appels de l'arm et du crochet (`ConfigUpdate` brut, `GovernanceEnact`) |
 | `pms-server` | `src/api_fn/holder_rewards.rs` | routes |
@@ -103,6 +115,9 @@ courir la période D+8..D+14.
 | `holder_reward_policy_signing_message` | `pms-types-payload/src/payload.rs` | message signé par le `creator` (réseau, ledger, actif, politique, version) |
 | `CoreAdapter::apply_holder_reward_policy_set` | `pms-core/src/net_adapter/holder_rewards.rs` | arm du payload signé |
 | `NativeHolderRewardHook` | idem | planifie le calendrier natif sous le verrou d'écriture de config |
+| `HolderRewardState::note_delta` | `pms-core/src/net_adapter/holder_reward_state.rs` | crochet de l'index au commit-point du delta UTXO |
+| `HolderRewardState::purge` | idem | retire au `ChainDay` les blocages qui ne peuvent plus compter |
+| `HolderRewardLock::outlives` | `pms-config/src/holder_rewards.rs` | règle de rétention d'une entrée d'index |
 | `RuntimeConfig::needs_chain_day` | `pms-config/src/runtime.rs` | quand un ledger a besoin d'un jour du DAG (limites, jeu, récompenses) |
 
 ## Endpoints API

@@ -36,6 +36,10 @@ pub struct BlockWrite<'a> {
     /// Approbation de l'autorité froide consommée par ce bloc (0.37.0 B4e) :
     /// anti-rejeu permanent, écrit dans le batch du bloc.
     pub authority_request: Option<&'a crate::AuthorityRequestWrite>,
+    /// Mutations des récompenses aux détenteurs causées par ce bloc (0.40.0
+    /// B3) : calendriers, blocages indexés. Calculées au commit-point, écrites
+    /// en absolu.
+    pub holder_rewards: Option<&'a crate::HolderRewardWrites>,
 }
 
 #[async_trait]

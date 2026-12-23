@@ -1240,6 +1240,11 @@ where
         // jusqu'après `apply_diff` ; ses mutations vont dans le `WriteBatch`.
         let mut game_plan: Option<super::game_settlement::GameSettlePlan> = None;
         let mut game_settlement_writes: Option<pms_storage::GameSettlementWrites> = None;
+        // Récompenses aux détenteurs (0.40.0 B3) : inscription admise (verrous
+        // du calendrier tenus jusqu'au commit-point), puis mutations du bloc
+        // (calendriers, index des blocages) pour son `WriteBatch`.
+        let mut holder_reward_plan: Option<super::holder_rewards::HolderRewardPolicyPlan> = None;
+        let mut holder_reward_writes = pms_storage::HolderRewardWrites::default();
         // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
@@ -1597,9 +1602,7 @@ where
                     return Ok(PutResult::Rejected(reason));
                 }
                 Ok(new_config) => {
-                    if let Err(reason) = native_hr.commit(self, &wb.id) {
-                        return Ok(PutResult::Rejected(reason));
-                    }
+                    native_hr.commit(self, &wb.id, &mut holder_reward_writes);
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -1817,9 +1820,7 @@ where
                 &notice_ok,
             ) {
                 Ok(new_config) => {
-                    if let Err(reason) = native_hr.commit(self, &wb.id) {
-                        return Ok(PutResult::Rejected(reason));
-                    }
+                    native_hr.commit(self, &wb.id, &mut holder_reward_writes);
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -2346,9 +2347,9 @@ where
                 auth_pubkey_hex,
                 auth_signature_b64,
             };
-            if let Err(reason) = self.apply_holder_reward_policy_set(input, &wb.id).await
-            {
-                return Ok(PutResult::Rejected(reason));
+            match self.apply_holder_reward_policy_set(input, &wb.id).await {
+                Ok(plan) => holder_reward_plan = Some(plan),
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
 
@@ -4322,11 +4323,28 @@ where
                 transfer_limit_writes.first_seen.extend(credits);
             }
 
+            // ── Index des blocages (0.40.0 B3c) — sous le verrou du jour en
+            // lecture (le plan des limites le tient) : le jour de création
+            // est stable. Même crochet pour les payloads clairs et chiffrés.
+            self.holder_rewards.note_delta(
+                &spends,
+                &creates,
+                self.transfer_limits.chain_day(),
+                &mut holder_reward_writes,
+            );
+
             self.utxos.apply_diff(&spends, &creates).await;
         }
         // Le verrou du jour tombe APRÈS `apply_diff` : l'instantané d'activation
         // du délai (verrou en écriture) voit les soldes de ce bloc appliqués.
         drop(limit_plan);
+
+        // ── Politique de récompense (0.40.0 B3b) — commit-point, là où plus
+        // aucun refus n'est possible : calendrier en RAM et dans le batch du
+        // bloc, verrous du calendrier rendus.
+        if let Some(plan) = holder_reward_plan {
+            self.commit_holder_reward_policy(plan, &wb.id, &mut holder_reward_writes);
+        }
 
         // ── Jour du DAG (0.35.0 A6) — application ───────────────────────
         if let Some((guard, day)) = chain_day_guard.take() {
@@ -4338,6 +4356,12 @@ where
             transfer_limit_writes.chain_day = Some(day);
             // Les totaux de jeu des jours révolus disparaissent avec eux.
             self.game_settlement.advance_day(day);
+            // Index des blocages (0.40.0 B3c) : ce qui ne peut plus compter
+            // pour une période ouverte sort de l'index.
+            let purged = self.holder_rewards.purge(day, &mut holder_reward_writes);
+            if purged > 0 {
+                tracing::info!(target: "pms_holder_rewards", day, purged, "holder reward locks purged");
+            }
             tracing::info!(target = "pms_limits", day, "chain day advanced");
             drop(guard);
         }
@@ -4553,6 +4577,7 @@ where
                 .then_some(transfer_limit_writes),
             game_settlement_writes,
             authority_request_write,
+            holder_reward_writes: (!holder_reward_writes.is_empty()).then_some(holder_reward_writes),
             sponsor_pool_updates,
             block: sb,
             delta,

@@ -25,11 +25,12 @@
 //! verrous : calendrier, puis jour — une tâche qui prend le jour en écriture
 //! (un `ChainDay`) ne doit jamais prendre ensuite le verrou du calendrier.
 //!
-//! **Durabilité.** Même modèle que le registre des actifs : l'arm écrit le
-//! calendrier en valeur absolue, après toutes ses vérifications
-//! (cf. [`pms_storage::holder_reward_store`]).
+//! **Durabilité.** La RAM fait autorité (`holder_reward_state`) ; l'arm
+//! rend un plan, appliqué au commit-point du bloc (RAM + `WriteBatch` du bloc,
+//! cf. [`pms_storage::holder_reward_store`]).
 
 use pms_config::{ConfigUpdate, Feature, HolderRewardPolicy, HolderRewardSchedule, RuntimeConfig};
+use pms_storage::HolderRewardWrites;
 use rust_decimal::Decimal;
 
 use crate::CoreAdapter;
@@ -70,6 +71,14 @@ pub struct HolderRewardPolicyInput<'a> {
     pub auth_signature_b64: &'a str,
 }
 
+/// Inscription admise par l'arm, appliquée au commit-point du bloc ; tient les
+/// verrous du calendrier jusque-là.
+pub struct HolderRewardPolicyPlan {
+    _guard: ScheduleGuard,
+    asset_id: String,
+    next: HolderRewardSchedule,
+}
+
 /// Verrous tenus pendant la mutation d'un calendrier (cf. la doc du module).
 pub struct ScheduleGuard {
     _schedule: tokio::sync::OwnedMutexGuard<()>,
@@ -105,15 +114,6 @@ where
         }
     }
 
-    /// Calendrier de `asset_id` (`None` = PMS natif), vide s'il n'existe pas.
-    /// Fail-closed : une lecture illisible est un refus.
-    fn load_holder_reward_schedule(&self, asset_id: Option<&str>) -> Result<HolderRewardSchedule, String> {
-        self.store
-            .holder_reward_schedule(asset_id)
-            .map(Option::unwrap_or_default)
-            .map_err(|e| rej(format!("schedule unavailable: {e}")))
-    }
-
     /// Jour courant du DAG, refus s'il n'y en a pas encore.
     fn holder_reward_day(&self) -> Result<u64, String> {
         match self.transfer_limits.chain_day() {
@@ -123,8 +123,9 @@ where
     }
 
     /// Valide et inscrit la politique d'un actif custom signée par son
-    /// `creator` (cf. la doc du module). `Err` : raison du refus, préfixée
-    /// [`HOLDER_REWARD_REJECTION`] ; rien n'est écrit.
+    /// `creator` (cf. la doc du module). Rend le plan à appliquer au
+    /// commit-point ([`Self::commit_holder_reward_policy`]). `Err` : raison du
+    /// refus, préfixée [`HOLDER_REWARD_REJECTION`] ; rien n'est écrit.
     ///
     /// La config est lue **sous** le verrou du calendrier : toute mise à jour
     /// de config prend le même verrou ([`NativeHolderRewardHook`]), donc
@@ -134,7 +135,7 @@ where
         &self,
         input: HolderRewardPolicyInput<'_>,
         block_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<HolderRewardPolicyPlan, String> {
         let asset_id = input.asset_id;
         if asset_id.is_empty() || asset_id.trim() != asset_id {
             return Err(rej("asset_id must be a non-empty, trimmed custom asset id"));
@@ -148,7 +149,7 @@ where
             Err(e) => return Err(rej(format!("asset lookup: {e}"))),
         };
 
-        let _guard = self.lock_holder_reward_schedule().await;
+        let guard = self.lock_holder_reward_schedule().await;
         let cfg = self
             .store
             .get_runtime_config()
@@ -171,7 +172,7 @@ where
                 input.valid_until_day
             )));
         }
-        let schedule = self.load_holder_reward_schedule(Some(asset_id))?;
+        let schedule = self.holder_rewards.schedule(Some(asset_id))?;
 
         // Signature du `creator` sur EXACTEMENT ce changement, à la version
         // courante (anti-rejeu), avant toute lecture d'état propre à l'actif.
@@ -203,20 +204,32 @@ where
         let next = schedule
             .with_change(input.policy, day, block_id)
             .ok_or_else(|| rej("nothing to change"))?;
-        self.store
-            .put_holder_reward_schedule(Some(asset_id), &next)
-            .map_err(|e| rej(format!("schedule store: {e}")))?;
+        Ok(HolderRewardPolicyPlan { _guard: guard, asset_id: asset_id.to_string(), next })
+    }
+
+    /// Commit-point d'une inscription admise : calendrier en RAM et dans le
+    /// `WriteBatch` du bloc, puis verrous rendus.
+    pub(super) fn commit_holder_reward_policy(
+        &self,
+        plan: HolderRewardPolicyPlan,
+        block_id: &str,
+        writes: &mut HolderRewardWrites,
+    ) {
+        let HolderRewardPolicyPlan { _guard, asset_id, next } = plan;
         tracing::info!(
             target: "pms_holder_rewards",
-            asset_id,
-            day,
+            asset_id = %asset_id,
             version = next.version,
             effective_day = next.pending.as_ref().map(|p| p.effective_day),
-            policy = input.policy.map(HolderRewardPolicy::summary).unwrap_or_else(|| "removed".into()),
+            policy = next
+                .pending
+                .as_ref()
+                .map(|p| p.policy.as_ref().map(HolderRewardPolicy::summary).unwrap_or_else(|| "removed".into()))
+                .unwrap_or_else(|| "pending change cancelled".into()),
             block_id,
             "holder reward policy set by the asset creator"
         );
-        Ok(())
+        self.holder_rewards.set_schedule(Some(asset_id), next, writes);
     }
 
     /// Calendrier du PMS natif après `update`, si `update` change sa politique
@@ -244,7 +257,7 @@ where
             return Ok(None);
         };
         if next.is_closed_loop() && !current.is_closed_loop() {
-            return Ok(self.load_holder_reward_schedule(None)?.stopped());
+            return Ok(self.holder_rewards.schedule(None)?.stopped());
         }
         if next.native_holder_rewards == current.native_holder_rewards {
             return Ok(None);
@@ -257,7 +270,8 @@ where
         }
         let day = self.holder_reward_day()?;
         Ok(self
-            .load_holder_reward_schedule(None)?
+            .holder_rewards
+            .schedule(None)?
             .with_change(next.native_holder_rewards.as_ref(), day, block_id))
     }
 }
@@ -302,23 +316,16 @@ impl NativeHolderRewardHook {
         Ok(())
     }
 
-    /// Étape 3 : écrit le calendrier planifié, s'il y en a un, puis rend les
-    /// verrous (à la sortie, `guard` est relâché).
+    /// Étape 3 : écrit le calendrier planifié, s'il y en a un (RAM + `writes`,
+    /// le `WriteBatch` du bloc), puis rend les verrous.
     pub(super) fn commit<S: pms_storage::EngineStorage>(
         self,
         adapter: &CoreAdapter<S>,
         block_id: &str,
-    ) -> Result<(), String> {
+        writes: &mut HolderRewardWrites,
+    ) {
         let Self { guard, planned, .. } = self;
-        let Some(schedule) = planned.into_inner() else {
-            return Ok(());
-        };
-        let result = adapter
-            .store
-            .put_holder_reward_schedule(None, &schedule)
-            .map_err(|e| rej(format!("schedule store: {e}")));
-        drop(guard);
-        if result.is_ok() {
+        if let Some(schedule) = planned.into_inner() {
             tracing::info!(
                 target: "pms_holder_rewards",
                 version = schedule.version,
@@ -326,7 +333,8 @@ impl NativeHolderRewardHook {
                 block_id,
                 "native PMS holder reward policy scheduled"
             );
+            adapter.holder_rewards.set_schedule(None, schedule, writes);
         }
-        result
+        drop(guard);
     }
 }

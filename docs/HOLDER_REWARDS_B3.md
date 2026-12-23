@@ -208,6 +208,31 @@ couloir, ligne invalide).
   `3073`, `3074`, `3085` (couloir), `3086` (autre refus), `4001`, `1050`.
 - **Versions** : DAG 3.39.0, API 71, `CURRENT_VER` inchangé.
 
+## 4ter. Ce que B3c a livré (2026-12-23)
+
+- **État RAM autoritaire** (`pms-core/src/net_adapter/holder_reward_state.rs`,
+  modèle B1) : calendriers et index des blocages. Chaque mutation part en
+  valeur absolue dans le `WriteBatch` du bloc qui la cause
+  (`HolderRewardWrites`), et l'état est rechargé de RocksDB à la construction
+  de l'adapter. Rechargement illisible ⇒ état indisponible, toute opération de
+  récompense refusée (fail-closed).
+- **Calendriers** : ils passent aussi par ce modèle (ils s'écrivaient hors du
+  batch en B3b) ; l'inscription signée par le `creator` est appliquée au
+  commit-point du bloc, verrous du calendrier tenus jusque-là. Le point de
+  durabilité du §9 est fermé.
+- **Index** : tout output créé avec `locked_until` et sans condition (ou
+  `PubKey`), tout actif, interrupteur allumé ou non. Entrée
+  `{txid, index, asset_id, address, amount, locked_until, created_day,
+  spent}`, clé `l ‖ txid ‖ 0x00 ‖ index`. Crochet unique à l'application du
+  delta UTXO dans `persist_block` (payloads clairs et chiffrés), sous le
+  verrou du jour en lecture : le jour de création est stable.
+- **Purge au `ChainDay` du jour `d`** (après les clôtures de ce jour, B3d) :
+  sort de l'index toute entrée dépensée ou débloquée avant le début de `d`
+  (`HolderRewardLock::outlives`) — aucune période encore ouverte ne peut la
+  compter.
+- **Lecture** : `NetDagAdapter::holder_reward_schedule` et
+  `holder_reward_locks` (état RAM) ; les routes lisent la RAM, plus RocksDB.
+
 ## 5. Ce qui ne change pas
 
 - Aucune règle de dépense ne change : le blocage est celui de `locked_until`.
@@ -228,7 +253,7 @@ couloir, ligne invalide).
 |---|---|
 | B3a | Cette note, et l'accord du propriétaire sur le §8 |
 | B3b | Politique et couloir : payload signé par le creator, gouvernance du couloir, routes policy — **fait** (§4bis) |
-| B3c | Index des blocages (RAM + RocksDB, crochet d'application, rechargement au boot) |
+| B3c | Index des blocages (RAM + RocksDB, crochet d'application, rechargement au boot) — **fait** (§4ter) |
 | B3d | Clôture au `ChainDay` et `HolderRewardPayout` au consensus |
 | B3e | Tâche de versement, routes de lecture, e2e sandbox (profil `open`), gardes prouvées, docs |
 
@@ -278,8 +303,7 @@ Versions touchées :
   pas de jour du DAG) garde sa validité tant que la version n'a pas avancé ;
   qui la détient (le Coordinator, un journal de passerelle) peut la soumettre
   plus tard, quand le couloir s'élargit. Tranché (§8bis.5) : `valid_until_day`.
-- **Durabilité du calendrier** : écrit hors du `WriteBatch` du bloc, comme le
-  registre des actifs et la config. Une panne entre l'écriture et la
-  persistance du bloc laisse l'état en avance sur le DAG (même classe que le
-  registre). Le passer dans le `WriteBatch` exige une autorité RAM (modèle
-  B1) : à faire avec l'index de B3c, qui en a besoin de toute façon ?
+- ~~Durabilité du calendrier~~ : fermé en B3c (RAM autoritaire + `WriteBatch`
+  du bloc). Reste la config, écrite directement : un arrêt entre elle et le
+  batch laisse la politique native votée sans calendrier, ce que le crochet
+  idempotent absorbe.

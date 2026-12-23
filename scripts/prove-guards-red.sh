@@ -157,6 +157,12 @@ GUARDS=(
   "hr-payload-day~crates/pms-core/src/net_adapter/holder_rewards.rs~        if input.day != day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
   "hr-closed-loop-stop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if next.is_closed_loop() && !current.is_closed_loop() {~        if false {~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
   "hr-valid-until~crates/pms-core/src/net_adapter/holder_rewards.rs~        if day > input.valid_until_day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-index-create~crates/pms-core/src/net_adapter/holder_reward_state.rs~        for (op, out) in creates.iter().filter(|(_, o)| is_indexed_lock(o)) {~        for (op, out) in creates.iter().filter(|_| false) {~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-condition~crates/pms-core/src/net_adapter/holder_reward_state.rs~    out.locked_until.is_some() && matches!(out.spend_condition, None | Some(SpendCondition::PubKey))~    out.locked_until.is_some()~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-spent~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    lock.spent = true;~                    lock.spent = false;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-purge~crates/pms-core/src/net_adapter/holder_reward_state.rs~                let keep = l.outlives(day);~                let keep = true;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-state-reload~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    state.locks.entry(lock.txid.clone()).or_default().push(lock);~                    let _ = lock;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-schedule-reload~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    state.schedules.insert(asset, schedule);~                    let _ = (asset, schedule);~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
   "hr-native-closed-loop~crates/pms-config/src/runtime.rs~            .or_else(|| {
                 self.native_holder_rewards
                     .is_some()

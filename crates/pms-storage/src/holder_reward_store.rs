@@ -1,26 +1,32 @@
-//! Calendrier des politiques de récompense aux détenteurs (0.40.0 B3).
+//! État de consensus des récompenses aux détenteurs (0.40.0 B3).
 //!
-//! Une clé par actif, logée dans le column family des limites de transfert
-//! ([`CF_TRANSFER_LIMITS`]) comme l'état du règlement de jeu : le préfixe `h`
-//! est disjoint de ceux déjà pris (`d`, `c`, `f` des limites ; `b`, `e`, `w` du
-//! jeu ; `r` des approbations de l'autorité froide).
+//! Logé dans le column family des limites de transfert
+//! ([`CF_TRANSFER_LIMITS`]) comme l'état du règlement de jeu. Les préfixes
+//! `h` et `l` sont disjoints de ceux déjà pris (`d`, `c`, `f` des limites ;
+//! `b`, `e`, `w` du jeu ; `r` des approbations de l'autorité froide).
 //!
 //! | Clé | Valeur | Rôle |
 //! |-----|--------|------|
-//! | `b'h'` | JSON [`HolderRewardSchedule`] | PMS natif (ledger main) |
-//! | `b'h' ‖ 0x01 ‖ asset_id` | JSON [`HolderRewardSchedule`] | actif custom |
+//! | `b'h'` | JSON [`HolderRewardSchedule`] | calendrier du PMS natif (ledger main) |
+//! | `b'h' ‖ 0x01 ‖ asset_id` | JSON [`HolderRewardSchedule`] | calendrier d'un actif custom |
+//! | `b'l' ‖ txid ‖ 0x00 ‖ index (u32 BE)` | JSON [`HolderRewardLock`] | blocage indexé (B3c) |
 //!
-//! **Même modèle de durabilité que le registre des actifs et la config** :
-//! l'arm de consensus qui inscrit un changement (`HolderRewardPolicySet`, ou la
-//! mise à jour de config qui change la politique native) écrit le calendrier en
-//! valeur absolue, sous le verrou du calendrier du ledger, après toutes ses
-//! vérifications. Une lecture illisible est une erreur, jamais un calendrier
-//! vide : le consensus refuse alors le bloc (fail-closed).
+//! Un outpoint n'appartient qu'à un actif : l'actif est dans la valeur, pas
+//! dans la clé d'un blocage.
+//!
+//! **Aucune écriture hors du bloc qui la cause** (modèle B1) : la RAM du
+//! moteur fait autorité, les mutations partent en valeur absolue dans le
+//! `WriteBatch` du bloc ([`HolderRewardWrites`]), et l'état est rechargé de
+//! RocksDB au démarrage. Une lecture illisible est une erreur, jamais un état
+//! vide (fail-closed).
 
 use anyhow::Result;
-use pms_config::HolderRewardSchedule;
+use pms_config::{HolderRewardLock, HolderRewardSchedule};
 
 pub use crate::transfer_limit_store::CF_TRANSFER_LIMITS;
+
+/// Préfixe de l'espace des calendriers.
+pub const SCHEDULE_PREFIX: u8 = b'h';
 
 /// Clé du calendrier de `asset_id` (`None` = PMS natif).
 ///
@@ -28,10 +34,10 @@ pub use crate::transfer_limit_store::CF_TRANSFER_LIMITS;
 /// `asset_id` vide ne peut pas collisionner avec elle.
 pub fn holder_reward_schedule_key(asset_id: Option<&str>) -> Vec<u8> {
     match asset_id {
-        None => vec![b'h'],
+        None => vec![SCHEDULE_PREFIX],
         Some(a) => {
             let mut k = Vec::with_capacity(2 + a.len());
-            k.push(b'h');
+            k.push(SCHEDULE_PREFIX);
             k.push(0x01);
             k.extend_from_slice(a.as_bytes());
             k
@@ -39,14 +45,66 @@ pub fn holder_reward_schedule_key(asset_id: Option<&str>) -> Vec<u8> {
     }
 }
 
-/// Lecture et écriture du calendrier des récompenses d'un ledger.
+/// Préfixe de l'espace des blocages.
+pub const LOCK_PREFIX: u8 = b'l';
+
+/// Clé d'un blocage indexé.
+pub fn holder_reward_lock_key(txid: &str, index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(6 + txid.len());
+    k.push(LOCK_PREFIX);
+    k.extend_from_slice(txid.as_bytes());
+    k.push(0);
+    k.extend_from_slice(&index.to_be_bytes());
+    k
+}
+
+/// L'actif d'une clé de calendrier (`None` = natif) ; `None` (externe) si la
+/// clé n'en est pas une.
+pub fn schedule_asset_of_key(key: &[u8]) -> Option<Option<String>> {
+    match key {
+        [SCHEDULE_PREFIX] => Some(None),
+        [SCHEDULE_PREFIX, 0x01, asset @ ..] => std::str::from_utf8(asset).ok().map(|a| Some(a.to_string())),
+        _ => None,
+    }
+}
+
+/// Mutations des récompenses causées par UN bloc, écrites dans son
+/// `WriteBatch` en valeur absolue (cf. [`crate::BlockWrite`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HolderRewardWrites {
+    /// Calendriers écrits (`None` = PMS natif).
+    pub schedules: Vec<(Option<String>, HolderRewardSchedule)>,
+    /// Blocages écrits (créés, ou marqués dépensés).
+    pub locks: Vec<HolderRewardLock>,
+    /// Blocages retirés de l'index `(txid, index)`.
+    pub locks_removed: Vec<(String, u32)>,
+}
+
+impl HolderRewardWrites {
+    /// `true` si le bloc n'écrit rien.
+    pub fn is_empty(&self) -> bool {
+        self.schedules.is_empty() && self.locks.is_empty() && self.locks_removed.is_empty()
+    }
+}
+
+/// Lecture de l'état des récompenses d'un ledger (les écritures du consensus
+/// passent par le `WriteBatch` du bloc, cf. [`HolderRewardWrites`]).
 pub trait HolderRewardStorage: Send + Sync {
     /// Calendrier de `asset_id` (`None` = PMS natif), s'il existe. `Err` si la
     /// valeur stockée est illisible.
     fn holder_reward_schedule(&self, asset_id: Option<&str>) -> Result<Option<HolderRewardSchedule>>;
 
-    /// Écrit le calendrier de `asset_id` (valeur absolue). Réservé à l'arm de
-    /// consensus qui l'a calculé.
+    /// Tous les calendriers (rechargement au démarrage). `Err` si l'un est
+    /// illisible.
+    fn holder_reward_schedules(&self) -> Result<Vec<(Option<String>, HolderRewardSchedule)>>;
+
+    /// Tous les blocages indexés (rechargement au démarrage). `Err` si l'un
+    /// est illisible.
+    fn holder_reward_locks(&self) -> Result<Vec<HolderRewardLock>>;
+
+    /// Écrit le calendrier de `asset_id` hors de tout bloc. **Jamais** par le
+    /// consensus (qui passe par le `WriteBatch`) : outillage de test et de
+    /// réparation seulement.
     fn put_holder_reward_schedule(
         &self,
         asset_id: Option<&str>,
@@ -72,5 +130,16 @@ mod tests {
         // Les clés existantes n'entrent pas dans l'espace `h`.
         assert_ne!(crate::batch_key("02ab", "x")[0], b'h');
         assert_ne!(crate::authority_request_key("x")[0], b'h');
+        assert_eq!(schedule_asset_of_key(&native), Some(None));
+        assert_eq!(schedule_asset_of_key(&eden), Some(Some("edenite".into())));
+        assert_eq!(schedule_asset_of_key(b"hx"), None);
+
+        // Blocages : préfixe `l`, un outpoint par clé, sans ambiguïté.
+        let l0 = holder_reward_lock_key("ab", 1);
+        let l1 = holder_reward_lock_key("ab", 256);
+        println!("lock(ab,1)={l0:?} lock(ab,256)={l1:?}");
+        assert_eq!(l0[0], b'l');
+        assert_ne!(l0, l1);
+        assert!(!matches!(l0[0], b'd' | b'c' | b'f' | b'b' | b'e' | b'w' | b'r' | b'h'));
     }
 }

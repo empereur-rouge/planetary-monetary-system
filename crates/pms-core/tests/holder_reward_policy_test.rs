@@ -112,12 +112,13 @@ fn dag_day(e: &ConsensusEngine) -> u64 {
     e.adapter.chain_day().unwrap_or(0)
 }
 
+/// Calendrier de `gold` dans l'état RAM du moteur (celui que lit le consensus).
 fn schedule(e: &ConsensusEngine) -> HolderRewardSchedule {
-    e.store.holder_reward_schedule(Some(ASSET)).unwrap().unwrap_or_default()
+    e.adapter.holder_reward_schedule(Some(ASSET)).unwrap().unwrap_or_default()
 }
 
 fn native_schedule(e: &ConsensusEngine) -> HolderRewardSchedule {
-    e.store.holder_reward_schedule(None).unwrap().unwrap_or_default()
+    e.adapter.holder_reward_schedule(None).unwrap().unwrap_or_default()
 }
 
 /// Moteur avec l'actif `gold` (creator = graine 5, émis par le Coordinator)
@@ -228,6 +229,11 @@ async fn a_creator_policy_takes_effect_at_the_next_period_only() -> anyhow::Resu
     println!("removal again         → {again:?}");
     assert!(rejected_for(&again, "nothing to change"), "{again:?}");
     assert_eq!(schedule(&e), s3);
+
+    // Le calendrier est écrit par le batch des blocs et rechargé au démarrage.
+    e.restart().await?;
+    println!("after restart         → {:?}", schedule(&e));
+    assert_eq!(schedule(&e), s3, "reloaded from RocksDB");
     Ok(())
 }
 
@@ -408,9 +414,11 @@ async fn the_native_policy_is_governed_and_scheduled_like_any_policy() -> anyhow
     Ok(())
 }
 
-/// Config et calendrier désaccordés (écriture du calendrier perdue) : le
-/// retrait de la politique native et l'entrée en `closed_loop` passent quand
-/// même — un resserrage n'est jamais bloqué par « rien à changer ».
+/// Config et calendrier désaccordés — la config s'écrit directement, le
+/// calendrier par le batch du bloc : un arrêt entre les deux laisse la config
+/// en avance. Après redémarrage, le retrait de la politique native et l'entrée
+/// en `closed_loop` passent quand même : un resserrage n'est jamais bloqué par
+/// « rien à changer ».
 #[tokio::test]
 async fn a_lost_schedule_write_never_blocks_a_tightening() -> anyhow::Result<()> {
     let mut e = engine("hr-desync").await?;
@@ -423,8 +431,15 @@ async fn a_lost_schedule_write_never_blocks_a_tightening() -> anyhow::Result<()>
         46,
     )
     .await?;
-    // Le calendrier écrit par l'enact est « perdu » : on remet l'état vide.
+    // Le calendrier écrit par l'enact est « perdu » (arrêt avant le batch) :
+    // on remet l'état vide dans RocksDB, puis on redémarre.
+    e.wait_store("native schedule persisted", |st| {
+        st.holder_reward_schedule(None).ok().flatten().is_some_and(|s| s.version == 1)
+    })
+    .await;
     e.store.put_holder_reward_schedule(None, &HolderRewardSchedule::default())?;
+    e.restart().await?;
+    assert_eq!(native_schedule(&e), HolderRewardSchedule::default(), "reloaded without the schedule");
     let r = e.raw_config(ConfigUpdate::SetNativeHolderRewardPolicy { policy: None }).await?;
     println!("removal with a lost schedule write → {r:?} ; schedule = {:?}", native_schedule(&e));
     assert!(matches!(r, PutResult::Inserted), "{r:?}");

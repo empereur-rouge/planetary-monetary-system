@@ -17,7 +17,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use pms_config::{Feature, HolderRewardPolicy, HolderRewardSchedule, RuntimeConfig};
-use pms_storage::{ConfigStorage, HolderRewardStorage};
+use pms_storage::ConfigStorage;
 use pms_types::{PlainPayload, TokenMetadata};
 use serde::Deserialize;
 use serde_json::json;
@@ -110,10 +110,12 @@ fn require_switch(cfg: &RuntimeConfig) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Calendrier stocké de `asset_id` (vide s'il n'existe pas).
+/// Calendrier de `asset_id` dans l'état RAM du moteur, celui que le consensus
+/// lit (RocksDB peut être en retard) ; vide s'il n'existe pas.
 fn stored_schedule(state: &AppState, asset_id: &str) -> Result<HolderRewardSchedule, ApiError> {
     state
-        .store
+        .srv
+        .adapter_arc()
         .holder_reward_schedule(Some(asset_id))
         .map(Option::unwrap_or_default)
         .map_err(|e| ApiError::StorageError {

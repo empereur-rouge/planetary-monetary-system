@@ -7,6 +7,7 @@ edition = "2024"
 async-trait = "0.1.89"
 anyhow = "1.0.99"
 pms-types = { path = "../pms-types" }
+pms-config = { path = "../pms-config" }
 pms-wire = { path = "../pms-wire" }
 pms-storage = { path = "../pms-storage" }
 pms-types-economics = { path = "../pms-types-economics" }

@@ -908,6 +908,26 @@ impl DagStorage for RocksStore {
                 }
             }
 
+            // Récompenses aux détenteurs (0.40.0 B3) — même règle : dans le
+            // batch du bloc, dans le CF des limites de transfert.
+            if let Some(hr) = w.holder_rewards.filter(|hr| !hr.is_empty()) {
+                use crate::holder_reward_store as hrs;
+                let cf_hr = self.cf(hrs::CF_TRANSFER_LIMITS);
+                for (asset, schedule) in &hr.schedules {
+                    let bytes = serde_json::to_vec(schedule)
+                        .map_err(|e| anyhow::anyhow!("holder reward schedule encode: {e}"))?;
+                    batch.put_cf(&cf_hr, hrs::holder_reward_schedule_key(asset.as_deref()), bytes);
+                }
+                for lock in &hr.locks {
+                    let bytes = serde_json::to_vec(lock)
+                        .map_err(|e| anyhow::anyhow!("holder reward lock encode: {e}"))?;
+                    batch.put_cf(&cf_hr, hrs::holder_reward_lock_key(&lock.txid, lock.index), bytes);
+                }
+                for (txid, index) in &hr.locks_removed {
+                    batch.delete_cf(&cf_hr, hrs::holder_reward_lock_key(txid, *index));
+                }
+            }
+
             // Approbation de l'autorité froide consommée (0.37.0 B4e) — même
             // règle : dans le batch du bloc.
             if let Some(ar) = w.authority_request {

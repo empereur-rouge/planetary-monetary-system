@@ -161,6 +161,7 @@ fn make_job(id: &str) -> PersistJob {
         transfer_limit_writes: None,
         game_settlement_writes: None,
         authority_request_write: None,
+        holder_reward_writes: None,
     }
 }
 

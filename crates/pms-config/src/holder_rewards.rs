@@ -396,6 +396,47 @@ impl HolderRewardSchedule {
     }
 }
 
+/// Un output bloqué, tel que l'index des blocages le retient (0.40.0 B3c).
+///
+/// L'index retient **tout** output créé avec `locked_until` et sans condition
+/// de dépense (ou `PubKey`), dans tout actif, interrupteur allumé ou non : une
+/// politique inscrite plus tard doit pouvoir compter un blocage pris avant
+/// elle. Un output ne peut pas être dépensé avant `locked_until`, donc un
+/// blocage indexé est resté en place jusque-là.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRewardLock {
+    /// Bloc qui a créé l'output.
+    pub txid: String,
+    /// Index de l'output dans ce bloc.
+    pub index: u32,
+    /// Actif (`None` = PMS natif).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    /// Adresse propriétaire.
+    pub address: String,
+    /// Montant (décimal normalisé, unités de l'actif).
+    pub amount: String,
+    /// Fin du blocage (ms UNIX).
+    pub locked_until: u64,
+    /// Jour du DAG à la création de l'output.
+    pub created_day: u64,
+    /// L'output a été dépensé (il peut encore compter pour une période qui a
+    /// commencé avant, tant qu'elle n'est pas clôturée).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spent: bool,
+}
+
+impl HolderRewardLock {
+    /// `true` si l'entrée peut encore compter pour une période non clôturée
+    /// au `ChainDay` du jour `day`, une fois les clôtures de ce jour faites :
+    /// pas dépensée, et bloquée au-delà du début de `day`. Toute période encore
+    /// ouverte finit après `day`, et un output dépensé ou débloqué avant ne
+    /// peut plus l'être jusqu'à sa fin.
+    pub fn outlives(&self, day: u64) -> bool {
+        !self.spent && self.locked_until >= day.saturating_mul(crate::DAY_MS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +624,37 @@ mod tests {
         let s6 = s5.with_change(Some(&weekly), 120, "b8").unwrap();
         assert_eq!(s6.effective_on(121).map(|a| a.start_day), Some(121));
         assert_eq!(s6.active, None, "the removal was settled");
+    }
+
+    /// Une entrée d'index sert tant qu'elle n'est ni dépensée ni débloquée
+    /// avant le jour considéré.
+    #[test]
+    fn a_lock_outlives_a_day_until_spent_or_unlocked() {
+        let day = 100u64;
+        let lock = |locked_until: u64, spent: bool| HolderRewardLock {
+            txid: "t".into(),
+            index: 0,
+            asset_id: None,
+            address: "a".into(),
+            amount: "1".into(),
+            locked_until,
+            created_day: 90,
+            spent,
+        };
+        let start = day * crate::DAY_MS;
+        let cases = [
+            ("locked past the day", lock(start + 1, false), true),
+            ("locked exactly to the day's start", lock(start, false), true),
+            ("unlocked before the day", lock(start - 1, false), false),
+            ("spent", lock(start + 10 * crate::DAY_MS, true), false),
+        ];
+        for (label, l, want) in cases {
+            println!("{label:34} → outlives({day}) = {}", l.outlives(day));
+            assert_eq!(l.outlives(day), want, "{label}");
+        }
+        let json = serde_json::to_string(&lock(start, false)).unwrap();
+        println!("{json}");
+        assert!(!json.contains("spent") && !json.contains("asset_id"), "compact encoding");
     }
 
     /// Le calendrier encodé est lisible tel quel au redémarrage.

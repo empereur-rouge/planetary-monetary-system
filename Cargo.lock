@@ -2778,6 +2778,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "pms-config",
  "pms-event",
  "pms-storage",
  "pms-types",

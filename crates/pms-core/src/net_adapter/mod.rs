@@ -24,7 +24,9 @@ pub use game_settlement::{
     GAME_MINT_DISABLED, GAME_SETTLE_REJECTION, GAME_SWITCH_OFF, GAME_WALLET_CAP_REACHED,
     GameSettlementState,
 };
+mod holder_reward_state;
 mod holder_rewards;
+pub use holder_reward_state::HolderRewardState;
 pub use holder_rewards::{
     HOLDER_REWARD_BAD_SIGNATURE, HOLDER_REWARD_FORBIDDEN, HOLDER_REWARD_NOT_CREATOR,
     HOLDER_REWARD_OUTSIDE_CORRIDOR, HOLDER_REWARD_REJECTION, HOLDER_REWARD_SWITCH_OFF,
@@ -162,6 +164,14 @@ where
 
     fn game_emitted(&self, day: u64, asset_id: &str) -> Result<rust_decimal::Decimal> {
         CoreAdapter::game_emitted(self, day, asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_schedule(&self, asset_id: Option<&str>) -> Result<Option<pms_config::HolderRewardSchedule>> {
+        self.holder_rewards.stored_schedule(asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_locks(&self, asset_id: Option<&str>) -> Result<Vec<pms_config::HolderRewardLock>> {
+        self.holder_rewards.locks_of_asset(asset_id).map_err(anyhow::Error::msg)
     }
 
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {

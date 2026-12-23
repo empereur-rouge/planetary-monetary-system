@@ -56,6 +56,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     vigueur, période courante, couloir, interrupteur.
   - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
     `3086` (autre refus, nouveau), `4001`, `1050`.
+- **feat(consensus, B3c)**: **index des blocages** et état RAM autoritaire
+  des récompenses.
+  - Tout output créé avec `locked_until` et sans condition de dépense (ou
+    `PubKey`) est indexé, dans tout actif, interrupteur allumé ou non :
+    `{txid, index, actif, adresse, montant, locked_until, jour de création,
+    dépensé}`. Crochet unique à l'application du delta UTXO dans
+    `persist_block` (payloads clairs et chiffrés), sous le verrou du jour.
+  - Un `ChainDay` retire ce qui ne peut plus compter pour une période ouverte
+    (dépensé, ou débloqué avant le jour).
+  - Calendriers et index : RAM autoritaire, mutations dans le `WriteBatch` du
+    bloc (`HolderRewardWrites`), rechargement au démarrage ; rechargement
+    illisible ⇒ toute opération de récompense refusée. Les calendriers de B3b
+    ne s'écrivent plus hors du batch : l'inscription s'applique au
+    commit-point du bloc.
+  - `NetDagAdapter::holder_reward_schedule` / `holder_reward_locks` ; les
+    routes lisent la RAM.
+  - `ConsensusEngine::restart` (testkit) : vrai chemin de redémarrage sur le
+    même RocksDB.
 - **feat(consensus, B3b)**: **les autorisations du `creator` expirent**
   (décision du propriétaire, §8bis.5 de la note). Le payload et le message
   signé portent `valid_until_day` ; au-delà de ce jour du DAG, l'autorisation
@@ -140,6 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `pms-server/tests/holder_rewards_e2e.rs` (sandbox, routes réelles, vraie
     tâche du jour du DAG) ; helper sandbox `govern_tier_on` ;
   - 12 gardes de plus dans `scripts/prove-guards-red.sh` (63).
+  - B3c : `pms-core/tests/holder_reward_index_test.rs` (indexation, MultiSig
+    exclu, dépense, purge, actif custom, blocage expiré, redémarrage) ; le
+    calendrier passe un redémarrage ; 6 gardes de plus (70).
   - Revue de sécurité de la phase : config périmée sous course, arrêt à
     l'entrée en `closed_loop`, idempotence du crochet natif, jour porté par le
     bloc, `ChainDay` avec une politique native — corrigés ; expiration des
