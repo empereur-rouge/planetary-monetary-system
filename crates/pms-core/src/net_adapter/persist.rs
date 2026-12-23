@@ -2332,6 +2332,7 @@ where
         if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPolicySet {
             asset_id,
             day,
+            valid_until_day,
             policy,
             auth_pubkey_hex,
             auth_signature_b64,
@@ -2340,6 +2341,7 @@ where
             let input = super::holder_rewards::HolderRewardPolicyInput {
                 asset_id,
                 day: *day,
+                valid_until_day: *valid_until_day,
                 policy: policy.as_ref(),
                 auth_pubkey_hex,
                 auth_signature_b64,

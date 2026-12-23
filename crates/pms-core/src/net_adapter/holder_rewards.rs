@@ -60,6 +60,8 @@ pub struct HolderRewardPolicyInput<'a> {
     pub asset_id: &'a str,
     /// Jour du DAG de l'inscription déclaré par le bloc.
     pub day: u64,
+    /// Dernier jour du DAG où l'autorisation vaut (signé).
+    pub valid_until_day: u64,
     /// Nouvelle politique (`None` = retrait).
     pub policy: Option<&'a HolderRewardPolicy>,
     /// Clé publique de l'autorisateur.
@@ -163,6 +165,12 @@ where
         if input.day != day {
             return Err(rej(format!("day {} is not the current DAG day {day}", input.day)));
         }
+        if day > input.valid_until_day {
+            return Err(rej(format!(
+                "authorization expired (valid until DAG day {}, now {day})",
+                input.valid_until_day
+            )));
+        }
         let schedule = self.load_holder_reward_schedule(Some(asset_id))?;
 
         // Signature du `creator` sur EXACTEMENT ce changement, à la version
@@ -172,6 +180,7 @@ where
             self.ledger_label(),
             asset_id,
             input.policy,
+            input.valid_until_day,
             schedule.version,
         );
         if crate::validations::signature::verify_detached_signature(

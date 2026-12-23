@@ -172,9 +172,10 @@ couloir, ligne invalide).
   clôture d'une période (B3d) a lieu au `ChainDay` qui la termine, avant toute
   inscription du jour suivant.
 - **Actif custom** : `PlainPayload::HolderRewardPolicySet { asset_id, day,
-  policy, auth_* }`, signé par le `creator` sur
+  valid_until_day, policy, auth_* }`, signé par le `creator` sur
   `holder_reward_policy_signing_message(network, ledger, actif, politique,
-  version)`. `day` est le jour du DAG de l'inscription, posé par le
+  valid_until_day, version)` ; au-delà de `valid_until_day` (jour du DAG),
+  l'autorisation est morte (§8bis.5 ; la route propose 7 jours par défaut). `day` est le jour du DAG de l'inscription, posé par le
   Coordinator et égal au jour courant : le jour d'effet ne dépend que du bloc.
   La config est relue sous le verrou du calendrier (toute mise à jour de
   config le prend aussi). Le couloir est vérifié sur la supply
@@ -253,15 +254,20 @@ Versions touchées :
 4. **Changement de taux : effet à la période suivante**, jamais en cours de
    période.
 
-## 9. Point ouvert pour B3d
+## 8bis. Décisions du propriétaire (2026-12-23, après B3b)
 
-- **Couloir resserré après l'inscription.** Le couloir est vérifié quand une
-  politique s'inscrit. Si la gouvernance le resserre ensuite (instantané), une
-  politique déjà en vigueur peut en sortir. Deux lectures possibles à la
-  clôture : (a) borner le taux et le budget de la période au couloir en
-  vigueur — le resserrage agit à la clôture suivante, y compris sur une période
-  commencée ; (b) ne l'appliquer qu'aux périodes qui commencent après le
-  resserrage, comme un changement de taux. À trancher avant B3d.
+5. **Expiration des autorisations : oui.** Le message signé par le `creator`
+   porte un `valid_until_day` ; au-delà de ce jour du DAG, l'autorisation est
+   morte.
+6. **Couloir resserré : borné à la clôture.** Le taux et le budget de la
+   période clôturée sont bornés au couloir en vigueur à la clôture, y compris
+   pour une période commencée (« resserrer, c'est maintenant »).
+7. **Portée** : B3c, B3d et B3e enchaînés, un commit par phase.
+
+## 9. Points ouverts (état après B3b)
+
+- ~~Couloir resserré après l'inscription~~ : tranché (§8bis.6), borné à la
+  clôture.
 - **Clôture et versement sous `closed_loop` ou interrupteur éteint** : refusés
   au consensus (B3d), quel que soit le calendrier.
 - **Ordre des verrous** : la clôture au `ChainDay` tient le verrou du jour en
@@ -271,8 +277,7 @@ Versions touchées :
 - **Expiration d'une autorisation** : une signature refusée (hors couloir,
   pas de jour du DAG) garde sa validité tant que la version n'a pas avancé ;
   qui la détient (le Coordinator, un journal de passerelle) peut la soumettre
-  plus tard, quand le couloir s'élargit. Ajouter un `valid_until_day` au
-  message signé ? Change le format signé (SDK) : à décider.
+  plus tard, quand le couloir s'élargit. Tranché (§8bis.5) : `valid_until_day`.
 - **Durabilité du calendrier** : écrit hors du `WriteBatch` du bloc, comme le
   registre des actifs et la config. Une panne entre l'écriture et la
   persistance du bloc laisse l'état en avance sur le DAG (même classe que le

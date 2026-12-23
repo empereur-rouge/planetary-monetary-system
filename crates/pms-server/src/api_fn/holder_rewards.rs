@@ -49,7 +49,15 @@ pub struct HolderRewardPolicyChangeRequest {
     /// période en cours.
     #[serde(default)]
     pub policy: Option<HolderRewardPolicyInput>,
+    /// Dernier jour du DAG où l'autorisation vaudra (signé). Absent = le jour
+    /// du DAG courant + [`DEFAULT_VALIDITY_DAYS`] ; `policy` doit reprendre la
+    /// valeur que `prepare` a renvoyée.
+    #[serde(default)]
+    pub valid_until_day: Option<u64>,
 }
+
+/// Validité par défaut d'une autorisation, en jours du DAG.
+pub const DEFAULT_VALIDITY_DAYS: u64 = 7;
 
 /// Corps de `POST /v1/holder-rewards/policy` : le changement et son
 /// autorisation — la clé privée custodiée du `creator` (le serveur signe ;
@@ -78,6 +86,7 @@ struct Resolved {
     policy: Option<HolderRewardPolicy>,
     schedule: HolderRewardSchedule,
     chain_day: u64,
+    valid_until_day: u64,
     message_hex: String,
 }
 
@@ -168,12 +177,22 @@ async fn resolve(state: &AppState, req: &HolderRewardPolicyChangeRequest) -> Res
             });
         }
     };
+    let valid_until_day = req
+        .valid_until_day
+        .unwrap_or_else(|| chain_day.saturating_add(DEFAULT_VALIDITY_DAYS));
+    if valid_until_day < chain_day {
+        return Err(ApiError::InvalidField {
+            field: "valid_until_day",
+            reason: format!("must be >= the current DAG day {chain_day}"),
+        });
+    }
     let schedule = stored_schedule(state, &req.asset_id)?;
     let message_hex = pms_types::holder_reward_policy_signing_message(
         &state.settings.network.network_id,
         &state.ledger_id,
         &req.asset_id,
         policy.as_ref(),
+        valid_until_day,
         schedule.version,
     );
     Ok(Resolved {
@@ -181,6 +200,7 @@ async fn resolve(state: &AppState, req: &HolderRewardPolicyChangeRequest) -> Res
         policy,
         schedule,
         chain_day,
+        valid_until_day,
         message_hex,
     })
 }
@@ -201,6 +221,7 @@ pub async fn policy_prepare(
             "current_version": r.schedule.version,
             "policy": r.policy,
             "chain_day": r.chain_day,
+            "valid_until_day": r.valid_until_day,
             "effective_day": r.schedule.next_boundary(r.chain_day),
             "message_hex": r.message_hex,
         })),
@@ -239,6 +260,7 @@ pub async fn policy_set(
     let payload = PlainPayload::HolderRewardPolicySet {
         asset_id: req.change.asset_id.clone(),
         day: r.chain_day,
+        valid_until_day: r.valid_until_day,
         policy: r.policy.clone(),
         auth_pubkey_hex,
         auth_signature_b64,

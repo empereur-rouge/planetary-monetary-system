@@ -124,8 +124,10 @@ async fn holder_reward_policy_end_to_end() -> Result<()> {
         "main",
         ASSET,
         Some(&weekly_canon()),
+        today + 7,
         0,
     );
+    assert_eq!(prep["valid_until_day"].as_u64(), Some(today + 7), "a week by default");
     assert_eq!(message, expected, "the route hands out the consensus message");
 
     // ── Inscription pré-signée (la clé ne quitte pas l'émetteur) ────────────
@@ -156,6 +158,7 @@ async fn holder_reward_policy_end_to_end() -> Result<()> {
     let raw = pms_types::PlainPayload::HolderRewardPolicySet {
         asset_id: ASSET.into(),
         day: today,
+        valid_until_day: today + 7,
         policy: Some(weekly_canon()),
         auth_pubkey_hex: creator.public_key_hex.clone(),
         auth_signature_b64: sig_v0.clone(),
@@ -216,6 +219,7 @@ async fn holder_reward_policy_end_to_end() -> Result<()> {
     let raw = pms_types::PlainPayload::HolderRewardPolicySet {
         asset_id: ASSET.into(),
         day: today,
+        valid_until_day: today,
         policy: None,
         auth_pubkey_hex: creator.public_key_hex.clone(),
         auth_signature_b64: creator.sign(&pms_types::holder_reward_policy_signing_message(
@@ -223,6 +227,7 @@ async fn holder_reward_policy_end_to_end() -> Result<()> {
             "main",
             ASSET,
             None,
+            today,
             2,
         ))?,
     };

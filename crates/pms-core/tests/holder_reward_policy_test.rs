@@ -67,10 +67,12 @@ fn signed_set(
     carried: Option<HolderRewardPolicy>,
     version: u64,
 ) -> PlainPayload {
-    let msg = pms_types::holder_reward_policy_signing_message(&e.meta.network_id, ledger, ASSET, signed, version);
+    let until = dag_day(e) + 7;
+    let msg = pms_types::holder_reward_policy_signing_message(&e.meta.network_id, ledger, ASSET, signed, until, version);
     PlainPayload::HolderRewardPolicySet {
         asset_id: ASSET.into(),
         day: dag_day(e),
+        valid_until_day: until,
         policy: carried,
         auth_pubkey_hex: signer.public_key_hex.clone(),
         auth_signature_b64: signer.sign(&msg).unwrap(),
@@ -81,6 +83,20 @@ fn signed_set(
 fn honest(e: &ConsensusEngine, p: Option<HolderRewardPolicy>) -> PlainPayload {
     let version = schedule(e).version;
     signed_set(e, &creator(), "main", p.as_ref(), p.clone(), version)
+}
+
+/// Autorisation honnête du `creator`, mais signée valable jusqu'à hier.
+fn expired(e: &ConsensusEngine, p: &HolderRewardPolicy) -> PlainPayload {
+    let until = dag_day(e) - 1;
+    let msg = pms_types::holder_reward_policy_signing_message(&e.meta.network_id, "main", ASSET, Some(p), until, schedule(e).version);
+    PlainPayload::HolderRewardPolicySet {
+        asset_id: ASSET.into(),
+        day: dag_day(e),
+        valid_until_day: until,
+        policy: Some(p.clone()),
+        auth_pubkey_hex: creator().public_key_hex.clone(),
+        auth_signature_b64: creator().sign(&msg).unwrap(),
+    }
 }
 
 /// `p` déclarant la veille du jour du DAG.
@@ -257,6 +273,7 @@ async fn only_the_creator_within_the_corridor_sets_a_policy() -> anyhow::Result<
         ("rate of 0", honest(&e, Some(policy(0, 7, "1000"))), "rate_bps must be in 1..=10000"),
         ("nothing to remove", honest(&e, None), "nothing to change"),
         ("declares yesterday", yesterday(honest(&e, Some(good.clone()))), "is not the current DAG day"),
+        ("authorization expired", expired(&e, &good), "authorization expired"),
     ];
     for (label, payload, needle) in cases {
         let (r, _) = e.persist(payload).await?;
@@ -266,11 +283,12 @@ async fn only_the_creator_within_the_corridor_sets_a_policy() -> anyhow::Result<
     }
 
     // Un actif inconnu.
-    let msg = pms_types::holder_reward_policy_signing_message(&e.meta.network_id, "main", "nope", Some(&good), 0);
+    let msg = pms_types::holder_reward_policy_signing_message(&e.meta.network_id, "main", "nope", Some(&good), dag_day(&e), 0);
     let (unknown, _) = e
         .persist(PlainPayload::HolderRewardPolicySet {
             asset_id: "nope".into(),
             day: dag_day(&e),
+            valid_until_day: dag_day(&e),
             policy: Some(good.clone()),
             auth_pubkey_hex: creator().public_key_hex.clone(),
             auth_signature_b64: creator().sign(&msg).unwrap(),

@@ -804,6 +804,7 @@ pub enum PlainPayload {
     ///   [`holder_reward_policy_signing_message`] à la version COURANTE du
     ///   calendrier de l'actif (anti-rejeu), et `auth_pubkey_hex` dérive le
     ///   `creator` ;
+    /// - `day ≤ valid_until_day` (l'autorisation n'a pas expiré) ;
     /// - l'effet est au début de la période suivante comptée depuis `day`
     ///   ([`pms_config::HolderRewardSchedule::with_change`]).
     HolderRewardPolicySet {
@@ -814,6 +815,9 @@ pub enum PlainPayload {
         /// d'effet est une fonction du bloc seul, identique sur tout nœud
         /// qui le rejoue, quel que soit l'ordre d'un `ChainDay` frère.
         day: u64,
+        /// Dernier jour du DAG où l'autorisation vaut (signé) : au-delà, elle
+        /// est morte, même si la version n'a pas avancé.
+        valid_until_day: u64,
         /// Nouvelle politique ; `None` = l'arrêter à la fin de la période.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<pms_config::HolderRewardPolicy>,
@@ -1579,13 +1583,15 @@ pub fn game_settle_signing_message(
 /// `network_id` ET au ledger (une signature d'un ledger ne vaut pas sur un
 /// autre où le même `creator` aurait un actif homonyme), et à la version
 /// COURANTE du calendrier de l'actif (`current_version`) : une autorisation
-/// capturée sur le DAG est morte dès qu'un changement a été inscrit. La
+/// capturée sur le DAG est morte dès qu'un changement a été inscrit — et au
+/// plus tard après `valid_until_day`, dernier jour du DAG où elle vaut. La
 /// politique entière est signée ; `None` (retrait) est signé comme tel.
 pub fn holder_reward_policy_signing_message(
     network_id: &str,
     ledger_id: &str,
     asset_id: &str,
     policy: Option<&pms_config::HolderRewardPolicy>,
+    valid_until_day: u64,
     current_version: u64,
 ) -> String {
     use sha2::{Digest, Sha256};
@@ -1596,6 +1602,7 @@ pub fn holder_reward_policy_signing_message(
         ledger_id: &'a str,
         asset_id: &'a str,
         policy: Option<&'a pms_config::HolderRewardPolicy>,
+        valid_until_day: u64,
         current_version: u64,
     }
     let canon = Canon {
@@ -1604,6 +1611,7 @@ pub fn holder_reward_policy_signing_message(
         ledger_id,
         asset_id,
         policy,
+        valid_until_day,
         current_version,
     };
     let bytes = serde_json::to_vec(&canon).expect("canonical holder reward message is infallible");
@@ -2792,38 +2800,40 @@ mod holder_reward_tests {
     /// v1 = `{"domain":"pms-holder-reward-policy-v1","network_id":"pms-dev-v1",
     ///   "ledger_id":"main","asset_id":"edenite","policy":{"rate_bps":100,
     ///   "period_days":7,"period_budget":"1000","min_lock_amount":"10"},
-    ///   "current_version":0}`
+    ///   "valid_until_day":20817,"current_version":0}`
     ///
     /// v2 = `{"domain":"pms-holder-reward-policy-v1","network_id":"pms-dev-v1",
-    ///   "ledger_id":"eden","asset_id":"col:cls","policy":null,"current_version":3}`
+    ///   "ledger_id":"eden","asset_id":"col:cls","policy":null,
+    ///   "valid_until_day":5,"current_version":3}`
     #[test]
     fn holder_reward_policy_signing_message_golden() {
         let p = policy();
-        let v1 = holder_reward_policy_signing_message("pms-dev-v1", "main", "edenite", Some(&p), 0);
-        let v2 = holder_reward_policy_signing_message("pms-dev-v1", "eden", "col:cls", None, 3);
+        let v1 = holder_reward_policy_signing_message("pms-dev-v1", "main", "edenite", Some(&p), 20817, 0);
+        let v2 = holder_reward_policy_signing_message("pms-dev-v1", "eden", "col:cls", None, 5, 3);
         println!("GOLDEN holder_reward_policy v1 = {v1}");
         println!("GOLDEN holder_reward_policy v2 = {v2}");
-        assert_eq!(v1, "ae09c719a5539c554060f2e8edf835ac868fb7f780f039f4a0dbef6247baa46b");
-        assert_eq!(v2, "83a992cb983448dd31cd9a95f755711d0ee6f9f346ac69e37b7e34467acbf190");
+        assert_eq!(v1, "8169df0b69223fb29066e74c277ed4ae6ac56877fb7f649338b51b9758e19530");
+        assert_eq!(v2, "695d0bea8d9141cde94fa9a7be14e9a1372380e6d78ceffd342cb4457f883cfe");
     }
 
-    /// Chaque champ lié change le message : réseau, ledger, actif, version,
-    /// retrait, et chacun des quatre champs de la politique.
+    /// Chaque champ lié change le message : réseau, ledger, actif, expiration,
+    /// version, retrait, et chacun des quatre champs de la politique.
     #[test]
     fn holder_reward_policy_message_binds_every_field() {
         let p = policy();
-        let base = holder_reward_policy_signing_message("n", "main", "a", Some(&p), 0);
+        let base = holder_reward_policy_signing_message("n", "main", "a", Some(&p), 9, 0);
         let with = |f: &dyn Fn(&mut pms_config::HolderRewardPolicy)| {
             let mut q = policy();
             f(&mut q);
-            holder_reward_policy_signing_message("n", "main", "a", Some(&q), 0)
+            holder_reward_policy_signing_message("n", "main", "a", Some(&q), 9, 0)
         };
         let variants = [
-            ("network", holder_reward_policy_signing_message("n2", "main", "a", Some(&p), 0)),
-            ("ledger", holder_reward_policy_signing_message("n", "eden", "a", Some(&p), 0)),
-            ("asset", holder_reward_policy_signing_message("n", "main", "b", Some(&p), 0)),
-            ("version", holder_reward_policy_signing_message("n", "main", "a", Some(&p), 1)),
-            ("removal", holder_reward_policy_signing_message("n", "main", "a", None, 0)),
+            ("network", holder_reward_policy_signing_message("n2", "main", "a", Some(&p), 9, 0)),
+            ("ledger", holder_reward_policy_signing_message("n", "eden", "a", Some(&p), 9, 0)),
+            ("asset", holder_reward_policy_signing_message("n", "main", "b", Some(&p), 9, 0)),
+            ("valid until", holder_reward_policy_signing_message("n", "main", "a", Some(&p), 10, 0)),
+            ("version", holder_reward_policy_signing_message("n", "main", "a", Some(&p), 9, 1)),
+            ("removal", holder_reward_policy_signing_message("n", "main", "a", None, 9, 0)),
             ("rate", with(&|q| q.rate_bps = 101)),
             ("period", with(&|q| q.period_days = 8)),
             ("budget", with(&|q| q.period_budget = "1001".into())),
@@ -2842,6 +2852,7 @@ mod holder_reward_tests {
         let payload = |policy| PlainPayload::HolderRewardPolicySet {
             asset_id: "a".into(),
             day: 1,
+            valid_until_day: 1,
             policy,
             auth_pubkey_hex: String::new(),
             auth_signature_b64: String::new(),

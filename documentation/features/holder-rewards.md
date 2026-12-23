@@ -49,6 +49,7 @@ rien n'est versé.
 | Interrupteur éteint | `3074` |
 | Pas de couloir, ou politique hors couloir (taux, période, budget > part de la supply en circulation) | `3085` |
 | Signature invalide, rejouée, d'une autre version ou d'un autre ledger | `4001` |
+| Autorisation expirée (jour du DAG > `valid_until_day` signé) | `3086` |
 | Clé qui n'est pas le `creator` | `1050` |
 | Forme (taux 1–10 000 bps, période 1–366 j, montants canoniques > 0 et ≤ 10^18), rien à changer, pas de jour du DAG, actif inconnu | `3086` |
 | `day` du bloc ≠ jour courant du DAG | `3086` |
@@ -108,7 +109,7 @@ courir la période D+8..D+14.
 
 | Méthode | Path | Description |
 |---|---|---|
-| `POST` | `/v1/holder-rewards/policy/prepare` | message que le `creator` signe, version engagée, jour d'effet (aucun bloc) |
+| `POST` | `/v1/holder-rewards/policy/prepare` | message que le `creator` signe, version engagée, `valid_until_day` (défaut : jour courant + 7), jour d'effet (aucun bloc) |
 | `POST` | `/v1/holder-rewards/policy` | inscrit la politique : signature pré-calculée, ou clé custodiale (refusée en mode restreint) |
 | `GET` | `/v1/holder-rewards/{asset_id}` | public : calendrier, politique en vigueur, période courante, couloir, interrupteur |
 

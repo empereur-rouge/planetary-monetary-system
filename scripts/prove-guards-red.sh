@@ -143,8 +143,10 @@ GUARDS=(
             msg.as_bytes(),
             input.auth_pubkey_hex,~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
   "hr-signature-version~crates/pms-core/src/net_adapter/holder_rewards.rs~            input.policy,
+            input.valid_until_day,
             schedule.version,
         );~            input.policy,
+            input.valid_until_day,
             0,
         );~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
   "hr-creator-binding~crates/pms-core/src/net_adapter/holder_rewards.rs~        if !crate::validations::ownership::unlock_matches_address(input.auth_pubkey_hex, &meta.creator) {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
@@ -154,6 +156,7 @@ GUARDS=(
   "hr-native-corridor~crates/pms-core/src/net_adapter/holder_rewards.rs~            check_corridor(p, next.holder_rewards_corridor.as_ref(), native_supply)?;~            let _ = (p, native_supply);~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
   "hr-payload-day~crates/pms-core/src/net_adapter/holder_rewards.rs~        if input.day != day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
   "hr-closed-loop-stop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if next.is_closed_loop() && !current.is_closed_loop() {~        if false {~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
+  "hr-valid-until~crates/pms-core/src/net_adapter/holder_rewards.rs~        if day > input.valid_until_day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
   "hr-native-closed-loop~crates/pms-config/src/runtime.rs~            .or_else(|| {
                 self.native_holder_rewards
                     .is_some()

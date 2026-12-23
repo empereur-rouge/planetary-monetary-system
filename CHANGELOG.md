@@ -56,6 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     vigueur, période courante, couloir, interrupteur.
   - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
     `3086` (autre refus, nouveau), `4001`, `1050`.
+- **feat(consensus, B3b)**: **les autorisations du `creator` expirent**
+  (décision du propriétaire, §8bis.5 de la note). Le payload et le message
+  signé portent `valid_until_day` ; au-delà de ce jour du DAG, l'autorisation
+  est refusée (`3086`), même si la version du calendrier n'a pas avancé. La
+  route `prepare` propose le jour courant + 7 par défaut. Vecteurs golden
+  recalculés hors de Rust ; garde `hr-valid-until` (64).
 
 ### Fixed
 
