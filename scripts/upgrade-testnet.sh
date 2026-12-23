@@ -128,6 +128,18 @@ else
     UPDATE_CONFIG=false
 fi
 
+# Pré-vol (avant tout build) : refuse d'envoyer une config Prometheus sans
+# token / règles / alerting, ou un compose qui ne monterait pas
+# prometheus.testnet.yml.
+if [ "$UPDATE_CONFIG" = "true" ]; then
+    if ! _prom_check=$(scripts/check-prometheus-config.sh 2>&1); then
+        echo "$_prom_check"
+        echo -e "${RED}   Prometheus config check failed — nothing built or uploaded.${NC}"
+        exit 1
+    fi
+    echo -e "   ${GREEN}Prometheus config OK.${NC}"
+fi
+
 if [ "$BUILD_ENGINE" = "false" ] && [ "$BUILD_GATEWAY" = "false" ] && [ "$BUILD_SIMULATOR" = "false" ] && [ "$BUILD_EDENITE" = "false" ] && [ "$UPDATE_CONFIG" = "false" ]; then
     echo -e "   ${YELLOW}Nothing selected — exiting.${NC}"
     exit 0
@@ -234,13 +246,11 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
 
     echo -e "   ${GREEN}Saved: coordinator_key, x25519_key, wallet_addresses, treasury_addresses, signer_pubkeys${NC}"
 
-    # Upload fresh config + compose + simulator config + prometheus
-    # scrape config (the v0.7.5 update flips /metrics → /metrics/all and
-    # adds bearer-token auth, otherwise the new per-stage persist counters
-    # never make it into Prometheus).
+    # Upload fresh config + compose + simulator config + Prometheus bundle
+    # (prometheus.testnet.yml, rules, alertmanager.yml).
     scp -q $SSH_OPTS "$COMPOSE_FILE" "$VPS_USER@$VPS_IP:$REMOTE_DIR/$COMPOSE_FILE"
     scp -q $SSH_OPTS "$CONFIG_FILE" "$VPS_USER@$VPS_IP:$REMOTE_DIR/$CONFIG_FILE"
-    scp -q $SSH_OPTS etc/prometheus/prometheus.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/prometheus.yml"
+    scp -q $SSH_OPTS etc/prometheus/prometheus.testnet.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/prometheus.testnet.yml"
     scp -q $SSH_OPTS etc/prometheus/alerting_rules.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/alerting_rules.yml"
     # Alertmanager config — placeholder webhook URLs are safe to ship as
     # a default; alerts get silently dropped until the operator wires
@@ -635,6 +645,42 @@ for i in \$(seq 1 15); do
     sleep 2
 done
 echo ""
+
+# --- Monitoring (Prometheus + Alertmanager + cAdvisor) ---
+# Hors de \$SERVICES_TO_RECREATE (recréer Prometheus coupe sa collecte).
+# up -d sans --force-recreate ne les recrée que si leur définition compose a
+# changé ; /-/reload fait relire les fichiers que l'upload vient d'écraser.
+# Puis l'état de chaque cible, en rouge si l'une n'est pas up (401 = token).
+if [ "$UPDATE_CONFIG" = "true" ]; then
+    echo -e "\${YELLOW}   Applying monitoring config...\${NC}"
+    docker compose -f $COMPOSE_FILE up -d prometheus alertmanager cadvisor 2>&1 || true
+    for _mon in pms-prometheus-testnet:9090 pms-alertmanager-testnet:9093; do
+        _c="\${_mon%%:*}"; _p="\${_mon#*:}"
+        for i in \$(seq 1 30); do
+            docker exec "\$_c" wget -qO- "http://127.0.0.1:\$_p/-/ready" >/dev/null 2>&1 && break
+            sleep 1
+        done
+        docker exec "\$_c" wget -qO- --post-data='' "http://127.0.0.1:\$_p/-/reload" >/dev/null 2>&1 \
+            && echo -e "   \${GREEN}\$_c config reloaded\${NC}" \
+            || echo -e "   \${RED}\$_c reload failed (check: docker logs \$_c)\${NC}"
+    done
+    echo -e "\${YELLOW}   Prometheus targets (waiting for a first scrape of each):\${NC}"
+    for i in \$(seq 1 45); do
+        _targets=\$(curl -s http://127.0.0.1:9091/api/v1/targets 2>/dev/null || echo '{}')
+        echo "\$_targets" | grep -q '"health":"unknown"' || break
+        sleep 1
+    done
+    echo "\$_targets" | python3 -c '
+import json, sys
+try:
+    targets = json.load(sys.stdin)["data"]["activeTargets"]
+except Exception as e:
+    print("   cannot read targets:", e); sys.exit(1)
+for t in targets:
+    print("   %-14s %-7s %s" % (t["labels"].get("job", "?"), t["health"], t.get("lastError") or ""))
+sys.exit(0 if all(t["health"] == "up" for t in targets) else 1)
+' || echo -e "   \${RED}WARNING: some Prometheus targets are not up — monitoring is blind on them.\${NC}"
+fi
 
 # Prune old images
 echo -e "\${YELLOW}   Pruning old Docker images...\${NC}"

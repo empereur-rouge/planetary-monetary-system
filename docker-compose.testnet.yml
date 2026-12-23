@@ -208,8 +208,9 @@ services:
         max-size: "10m"
         max-file: "3"
     volumes:
-      - ./etc/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      # Alerting rules — referenced by `rule_files:` in prometheus.yml.
+      # Fichier propre au testnet ; prometheus.yml est celui des compose locaux.
+      - ./etc/prometheus/prometheus.testnet.yml:/etc/prometheus/prometheus.yml:ro
+      # Alerting rules — referenced by `rule_files:` in prometheus.testnet.yml.
       # Without this mount the rules silently never load (groups: []
       # in the API response) and no alerts ever fire. Bit us
       # 2026-04-29 right after wiring cAdvisor.

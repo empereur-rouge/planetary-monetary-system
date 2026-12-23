@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, ops]
 created: 2026-03-14
-updated: 2026-12-20
-version: v0.37.0
+updated: 2026-12-23
+version: v0.40.1
 ---
 
 # Deployment & Operations
@@ -330,7 +330,8 @@ Le `Caddyfile.prod` est genere dynamiquement par `deploy.sh` :
   |   |   +-- treasury-keys/             # Cles privees treasury
   |   |   +-- api-keys.json              # Store cles API SDK
   |   +-- prometheus/
-  |       +-- prometheus.yml             # Config Prometheus
+  |       +-- prometheus.testnet.yml     # Config Prometheus du testnet (0.40.1)
+  |       +-- alerting_rules.yml         # Règles d'alerte
   +-- secrets/
   |   +-- tls/
   |       +-- cert.pem                   # Certificat auto-signe
@@ -369,32 +370,18 @@ Le `Caddyfile.prod` est genere dynamiquement par `deploy.sh` :
 
 ### Prometheus
 
-Configuration du scraping (`etc/prometheus/prometheus.yml`) :
+| Fichier | Monté par | Contenu |
+|---|---|---|
+| `etc/prometheus/prometheus.testnet.yml` | `docker-compose.testnet.yml` | engine (`/metrics/all`) et gateway (`/metrics`) avec le token admin (`credentials_file: /etc/prometheus/admin_token`), simulateur, alertmanager, cAdvisor ; `rule_files` + `alerting` |
+| `etc/prometheus/prometheus.mainnet.yml` | `docker-compose.mainnet.yml` | idem sans simulateur |
+| `etc/prometheus/prometheus.yml` | compose locaux (`docker-compose.test.yml`, `docker-compose.yml`, `docker-compose.vps.yml`) | engine et gateway sur `/metrics`, sans token ni alerting |
 
-```yaml
-global:
-  scrape_interval: 15s
-  evaluation_interval: 15s
+- **Auth** : l'engine et le gateway servent leurs métriques derrière `require_local_or_admin`. Prometheus n'est pas en loopback : sans le token admin, les deux cibles répondent **401**. Le token est le fichier `secrets/prometheus_admin_token` du VPS, réécrit à chaque `upgrade-testnet.sh` à partir de `PMS_ADMIN_TOKEN`.
+- **Un fichier par stack déployée** (0.40.1) : le testnet partageait `prometheus.yml` avec le compose de test. Sa réduction pour ce dernier (commit `dcb109a`, 2026-07-09) avait retiré au testnet le token, les règles et l'alerting : de juillet à 0.40.1, Prometheus testnet n'a rien collecté (401) et aucune alerte n'a pu partir.
+- **Contrôle** : `scripts/check-prometheus-config.sh` passe les fichiers testnet et mainnet dans `promtool check config` (règles comprises), exige le token sur les jobs `pms-engine` et `pms-gateway` ainsi que `rule_files` et `alerting`, et vérifie que chaque compose monte son fichier et que les scripts de déploiement l'envoient.
+- **Application** : `scripts/upgrade-testnet.sh` envoie le fichier puis, quand la config est mise à jour, lance `docker compose up -d prometheus alertmanager cadvisor` (recréation seulement si leur définition a changé), recharge Prometheus et l'alertmanager (`/-/reload`, après `/-/ready`) et affiche l'état de chaque cible après son premier scrape (avertissement rouge si l'une n'est pas `up`). `deploy-testnet.sh` démarre l'alertmanager et cAdvisor avec les services de cœur. Les deux scripts lancent `check-prometheus-config.sh` en pré-vol.
 
-scrape_configs:
-  - job_name: 'pms-engine'
-    scheme: https
-    tls_config:
-      insecure_skip_verify: true
-    static_configs:
-      - targets: ['pms-engine:8080']
-    metrics_path: /metrics
-
-  - job_name: 'pms-gateway'
-    scheme: https
-    tls_config:
-      insecure_skip_verify: true
-    static_configs:
-      - targets: ['pms-gateway:8443']
-    metrics_path: /metrics
-```
-
-Les deux services sont scrapes en HTTPS avec `insecure_skip_verify: true` (certificats auto-signes internes).
+Détail : [[metrics-monitoring]].
 
 ## Volumes Docker
 
@@ -532,7 +519,8 @@ docker compose start pms-engine
 | Debug Logs | `scripts/debug_logs.sh` |
 | Check Caddy | `scripts/check_caddy_logs.sh` |
 | Runbook Ops | `runbook_ops.md` |
-| Prometheus Config | `etc/prometheus/prometheus.yml` |
+| Prometheus Config | `etc/prometheus/prometheus.testnet.yml` (testnet), `prometheus.mainnet.yml` (mainnet), `prometheus.yml` (compose locaux) |
+| Check Prometheus | `scripts/check-prometheus-config.sh` |
 
 ## Service de jeu `edenite-pms` (0.36.0 B1e)
 
