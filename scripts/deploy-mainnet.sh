@@ -103,6 +103,15 @@ if [ "$AUTO_YES" = "true" ]; then
 fi
 echo ""
 
+# Pré-vol : refuse de déployer une config Prometheus sans token / règles /
+# alerting, ou un compose qui ne monterait pas prometheus.mainnet.yml.
+if ! _prom_check=$(scripts/check-prometheus-config.sh 2>&1); then
+    echo "$_prom_check"
+    echo -e "${RED}Prometheus config check failed — nothing deployed.${NC}"
+    exit 1
+fi
+echo -e "${GREEN}Prometheus config OK.${NC}"
+
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------

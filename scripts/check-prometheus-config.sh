@@ -10,15 +10,16 @@
 #      `require_local_or_admin`, sans token → 401), et le fichier a
 #      `rule_files` et `alerting`.
 # Sans argument, vérifie aussi le câblage de chaque stack <env> : son compose
-# docker-compose.<env>.yml monte etc/prometheus/prometheus.<env>.yml, et
-# scripts/{deploy,upgrade}-<env>.sh l'envoient (historique : CHANGELOG 0.40.1).
+# docker-compose.<env>.yml monte etc/prometheus/prometheus.<env>.yml,
+# scripts/{deploy,upgrade}-<env>.sh l'envoient, et upgrade-<env>.sh envoie et
+# lance scripts/remote/apply-monitoring.sh (historique : CHANGELOG 0.40.1).
 #
 # Usage :
 #   scripts/check-prometheus-config.sh                 # testnet + mainnet
 #   scripts/check-prometheus-config.sh <fichier.yml>…  # fichiers donnés
 #
 # Code de sortie non nul si un contrôle échoue. Docker requis. Lancé en
-# pré-vol par scripts/{deploy,upgrade}-testnet.sh.
+# pré-vol par scripts/{deploy,upgrade}-{testnet,mainnet}.sh.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -116,6 +117,16 @@ if [ "$#" -eq 0 ]; then
                 failed=1
             fi
         done
+        # L'upgrade doit aussi faire relire la config envoyée (sinon elle
+        # n'est prise qu'au prochain redémarrage manuel de Prometheus).
+        up="scripts/upgrade-$env.sh"
+        if grep -q "scp .*scripts/remote/apply-monitoring.sh" "$up" \
+            && grep -q "bash scripts/apply-monitoring.sh $env" "$up"; then
+            echo "   OK : $up envoie et lance apply-monitoring.sh $env"
+        else
+            echo "   ÉCHEC : $up n'envoie pas ou ne lance pas apply-monitoring.sh $env"
+            failed=1
+        fi
     done
 fi
 

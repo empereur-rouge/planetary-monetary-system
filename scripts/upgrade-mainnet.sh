@@ -123,6 +123,18 @@ else
     UPDATE_CONFIG=false
 fi
 
+# Pré-vol (avant tout build) : refuse d'envoyer une config Prometheus sans
+# token / règles / alerting, ou un compose qui ne monterait pas
+# prometheus.mainnet.yml.
+if [ "$UPDATE_CONFIG" = "true" ]; then
+    if ! _prom_check=$(scripts/check-prometheus-config.sh 2>&1); then
+        echo "$_prom_check"
+        echo -e "${RED}   Prometheus config check failed — nothing built or uploaded.${NC}"
+        exit 1
+    fi
+    echo -e "   ${GREEN}Prometheus config OK.${NC}"
+fi
+
 if [ "$BUILD_ENGINE" = "false" ] && [ "$BUILD_GATEWAY" = "false" ] && [ "$UPDATE_CONFIG" = "false" ]; then
     echo -e "   ${YELLOW}Nothing selected — exiting.${NC}"
     exit 0
@@ -212,6 +224,8 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
     scp -q $SSH_OPTS etc/prometheus/alerting_rules.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/alerting_rules.yml"
     ssh -T -q $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/etc/alertmanager"
     scp -q $SSH_OPTS etc/alertmanager/alertmanager.mainnet.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/alertmanager/alertmanager.mainnet.yml"
+    ssh -T -q $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/scripts"
+    scp -q $SSH_OPTS scripts/remote/apply-monitoring.sh "$VPS_USER@$VPS_IP:$REMOTE_DIR/scripts/apply-monitoring.sh"
 
     # Caddyfile (v0.30.2 XFF overwrite) — l'upgrade DOIT régénérer+scp le Caddyfile
     # comme deploy-mainnet.sh, sinon il livre le gateway (qui forwarde XFF) SANS
@@ -496,6 +510,14 @@ for i in \$(seq 1 30); do
     sleep 1
 done
 echo ""
+
+# --- Monitoring (Prometheus + Alertmanager + cAdvisor) ---
+# scripts/remote/apply-monitoring.sh, envoyé avec la config : up -d sans
+# recréation forcée, /-/reload de Prometheus et de l'alertmanager, état des
+# cibles. Son code non nul (cible pas up) ne doit pas arrêter l'upgrade.
+if [ "$UPDATE_CONFIG" = "true" ]; then
+    bash scripts/apply-monitoring.sh mainnet || true
+fi
 
 # Prune old images
 echo -e "\${YELLOW}   Pruning old Docker images...\${NC}"
