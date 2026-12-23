@@ -1157,6 +1157,78 @@
       ]
     },
     {
+      "id": "set-a-holder-reward-policy",
+      "title": "Set the holder reward policy of an asset",
+      "actor": "integrator",
+      "category": "game-market",
+      "scenario": "The issuer of a custom asset (its creator key) on a ledger in the open profile wants to pay holders who lock the asset, at a rate it chooses within the corridor the ledger governs. Rewards are not paid yet: B3b stores and schedules the policy, B3c–B3e compute and pay.",
+      "goal": "Publish a policy that only the asset's creator could have set, that takes effect at the next period, and that holders can read before they lock.",
+      "stages": [
+        {
+          "title": "Prepare",
+          "moments": [
+            {
+              "id": "hr-policy-prepare",
+              "title": "Prepares the policy and gets the message to sign",
+              "doing": "POST /v1/holder-rewards/policy/prepare {asset_id, policy: {rate_bps, period_days, period_budget, min_lock_amount}} (or null to stop it); signs message_hex with the creator key, off the server.",
+              "thinking": "[Assumption] What will holders see, and from which day?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "[Assumption] An SDK helper that recomputes message_hex locally before signing, as edenite-pms does for game batches.",
+              "evidence": "",
+              "frontstage": "200 {creator, current_version, policy (amounts normalised), chain_day, effective_day, message_hex}.",
+              "backstage": "holder_rewards.rs resolve: switch (3073/3074), asset (404), HolderRewardPolicy::validate, HolderRewardCorridor::admits on the asset's circulating supply (3085), DAG day (3086), holder_reward_policy_signing_message bound to network, ledger, asset, policy and the schedule version.",
+              "support": "pms-config holder_rewards.rs; pms-types-payload payload.rs (signing message); schedule in CF transfer_limits, prefix h."
+            },
+            {
+              "id": "hr-policy-refused-gate",
+              "title": "The ledger does not allow holder rewards",
+              "doing": "Calls prepare on a ledger whose switch is off, that has no corridor, or that runs closed_loop.",
+              "thinking": "[Assumption] Is this my asset's problem or the network's?",
+              "feeling": 2,
+              "pain": "[Assumption] Turning the switch on and posing a corridor take 45 days of public notice each; an issuer has no way to see a pending proposal from this route.",
+              "opportunity": "[Assumption] Return the pending governance proposals that would open holder rewards alongside 3074/3085.",
+              "evidence": "",
+              "frontstage": "403 3073 (closed_loop), 403 3074 (switch off), 422 3085 (no corridor or outside it).",
+              "backstage": "require_switch, checked_policy in api_fn/holder_rewards.rs; the consensus refuses the same block for the same reasons (HOLDER_REWARD_FORBIDDEN / SWITCH_OFF / OUTSIDE_CORRIDOR).",
+              "support": "RuntimeConfig.features.holder_rewards, holder_rewards_corridor (SetHolderRewardCorridor, Constitution tier); api_error.rs from_consensus_rejection."
+            }
+          ]
+        },
+        {
+          "title": "Publish",
+          "moments": [
+            {
+              "id": "hr-policy-set",
+              "title": "Publishes the signed policy",
+              "doing": "POST /v1/holder-rewards/policy {asset_id, policy, auth_pubkey_hex, auth_signature_b64} (or authorizer_private_key_b64, refused in restricted mode).",
+              "thinking": "[Assumption] Did it land, and when does it start?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "",
+              "evidence": "",
+              "frontstage": "200 {version, effective_day, block_id}; a replayed or stale signature is 401 4001, a key that is not the creator 403 1050.",
+              "backstage": "policy_set pre-checks the signature on the current message, forges HolderRewardPolicySet; persist_block → apply_holder_reward_policy_set under the schedule lock and the day share: config re-read under the lock, switch, form, the block's day = current DAG day, signature at the schedule version, creator binding, corridor, HolderRewardSchedule::with_change (effect at the next period).",
+              "support": "pms-core net_adapter/holder_rewards.rs; pms-storage holder_reward_store.rs."
+            },
+            {
+              "id": "hr-policy-read",
+              "title": "Holders read the policy before locking",
+              "doing": "GET /v1/holder-rewards/{asset_id} (public).",
+              "thinking": "[Assumption] What rate applies this period, and is a change coming?",
+              "feeling": 4,
+              "pain": "[Assumption] Nothing is paid until B3c–B3e ship; a holder who locks now earns nothing yet.",
+              "opportunity": "[Assumption] Show the first payable period once payouts exist.",
+              "evidence": "",
+              "frontstage": "200 {switch, forbidden_by_profile, corridor, chain_day, version, active, pending, in_force, current_period}.",
+              "backstage": "HolderRewardSchedule::effective_on(chain_day), period_of.",
+              "support": "api_fn/holder_rewards.rs get_policy."
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "sell-item-on-market",
       "title": "Sell an item on the marketplace",
       "actor": "wallet-holder",

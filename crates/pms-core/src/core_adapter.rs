@@ -198,6 +198,9 @@ pub struct CoreAdapter<S: pms_storage::EngineStorage> {
     /// (0.37.0 B4e) — couvre les blocs admis mais pas encore écrits ; le
     /// registre permanent est dans RocksDB (`authority_request_store`).
     pub(crate) authority_requests: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Verrou des calendriers de récompense aux détenteurs du ledger (0.40.0
+    /// B3), de la lecture à l'écriture — cf. `net_adapter::holder_rewards`.
+    pub(crate) holder_reward_lock: Arc<tokio::sync::Mutex<()>>,
     /// Verrou des mouvements de PMS natif soumis à la règle `closed_loop`
     /// (mints natifs, entrée en boucle, bridge natif), 0.35.0 A3. Tenu de la
     /// règle jusqu'à l'insertion du bloc dans le DAG.
@@ -288,6 +291,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             asset_supply_locks: dashmap::DashMap::new(),
             game_settlement: Default::default(),
             authority_requests: Default::default(),
+            holder_reward_lock: Default::default(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),
@@ -416,6 +420,7 @@ impl<S: pms_storage::EngineStorage> CoreAdapter<S> {
             asset_supply_locks: dashmap::DashMap::new(),
             game_settlement: Default::default(),
             authority_requests: Default::default(),
+            holder_reward_lock: Default::default(),
             native_mint_lock: Arc::new(tokio::sync::Mutex::new(())),
             sponsor_pool_locks: dashmap::DashMap::new(),
             sponsor_quota: Arc::new(crate::sponsor_quota::SponsorQuota::new()),

@@ -324,7 +324,17 @@ pub const CURRENT_VER: i64 = 18;
 // pas de changement de schéma : un bloc refusé par 3.38.0 l'était déjà par les
 // routes HTTP, aucun producteur du moteur n'en écrit ; un nœud 3.37.x accepte
 // davantage, upgrade coordonné sur un réseau à plusieurs nœuds.
-pub const DAG_VERSION: &str = "3.38.0";
+//
+// 3.39.0 (0.40.0 phase B3b) : récompenses aux détenteurs, politiques.
+// `PlainPayload::HolderRewardPolicySet` (politique d'un actif custom signée par
+// son `creator`, sous le couloir du ledger, effet au début de la période
+// suivante) et deux `ConfigUpdate` palier Constitution :
+// `SetHolderRewardCorridor` et `SetNativeHolderRewardPolicy` (ledger main,
+// refusée sous `closed_loop`). Calendrier par actif sous le préfixe `h` du CF
+// `transfer_limits` (pas de CF neuf : `CURRENT_VER` inchangé). MINOR, pas de
+// wipe : un nœud 3.38.x refuse le nouveau payload (variante inconnue) et ne
+// connaît pas les deux mises à jour — upgrade coordonné avant d'en émettre.
+pub const DAG_VERSION: &str = "3.39.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

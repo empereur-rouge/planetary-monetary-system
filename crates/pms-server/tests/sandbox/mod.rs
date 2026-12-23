@@ -1304,17 +1304,34 @@ pub async fn propose_due_on(
     id: &str,
     update: pms_config::ConfigUpdate,
 ) -> Result<()> {
-    let announced = pms_utils::ts_ms() - 16 * pms_config::DAY_MS;
+    propose_tier_due_on(sb, ledger, id, update, pms_config::GovernanceTier::Policy).await
+}
+
+/// [`propose_due_on`] puis son application immédiate (desserrage gouverné en test).
+pub async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: pms_config::ConfigUpdate) -> Result<()> {
+    govern_tier_on(sb, ledger, id, update, pms_config::GovernanceTier::Policy).await
+}
+
+/// Proposition au palier `tier`, antidatée de la durée du palier plus un jour :
+/// le préavis d'un desserrage est écoulé.
+pub async fn propose_tier_due_on(
+    sb: &Sandbox,
+    ledger: &str,
+    id: &str,
+    update: pms_config::ConfigUpdate,
+    tier: pms_config::GovernanceTier,
+) -> Result<()> {
+    let announced = pms_utils::ts_ms() - tier.default_duration_ms() - pms_config::DAY_MS;
     let (st, r) = submit_raw_plain_on(
         sb,
         Some(ledger),
         pms_types::PlainPayload::GovernanceProposal {
             proposal_id: id.into(),
             update,
-            tier: pms_config::GovernanceTier::Policy,
+            tier,
             reason: "sandbox".into(),
             announced_at_ms: announced,
-            enact_after_ms: announced + 15 * pms_config::DAY_MS,
+            enact_after_ms: announced + tier.default_duration_ms(),
             authorization: None,
         },
     )
@@ -1323,9 +1340,16 @@ pub async fn propose_due_on(
     Ok(())
 }
 
-/// [`propose_due_on`] puis son application immédiate (desserrage gouverné en test).
-pub async fn govern_on(sb: &Sandbox, ledger: &str, id: &str, update: pms_config::ConfigUpdate) -> Result<()> {
-    propose_due_on(sb, ledger, id, update).await?;
+/// [`propose_tier_due_on`] puis l'enact — pour un changement de palier
+/// `Constitution` (45 jours), comme les récompenses aux détenteurs (0.40.0 B3).
+pub async fn govern_tier_on(
+    sb: &Sandbox,
+    ledger: &str,
+    id: &str,
+    update: pms_config::ConfigUpdate,
+    tier: pms_config::GovernanceTier,
+) -> Result<()> {
+    propose_tier_due_on(sb, ledger, id, update, tier).await?;
     let (st, r) = submit_raw_plain_on(
         sb,
         Some(ledger),

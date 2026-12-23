@@ -386,6 +386,7 @@ pub fn validate_block(
             | PlainPayload::SftClassCreate(_)
             | PlainPayload::RoyaltyUpdate { .. }
             | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::HolderRewardPolicySet { .. }
             | PlainPayload::SponsorAllowlistUpdate { .. }
             | PlainPayload::AcceptorUpdate { .. }
             | PlainPayload::AssetTransferPolicySet { .. }

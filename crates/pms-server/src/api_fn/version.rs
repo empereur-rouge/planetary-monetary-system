@@ -273,7 +273,18 @@ use crate::api::AppState;
 /// du handler ; `/wallet/tx/send` répond `2010` pour une adresse de sortie de ce
 /// genre. Un gel atteint aussi les clés d'un ensemble MultiSig et les clés qui
 /// signent (`3060`).
-pub const API_VERSION: u32 = 70;
+///
+/// v71 (0.40.0 phase B3b) : politiques de récompense aux détenteurs.
+/// `POST /v1/holder-rewards/policy/prepare` (message que le `creator` signe,
+/// version engagée, jour d'effet), `POST /v1/holder-rewards/policy` (forge un
+/// `HolderRewardPolicySet` ; clé custodiale ou signature pré-calculée) et
+/// `GET /v1/holder-rewards/{asset_id}` (public : calendrier, politique en
+/// vigueur, couloir, interrupteur). Codes : `3073` sous `closed_loop`, `3074`
+/// interrupteur éteint, `3085` hors couloir ou sans couloir, `3086` autre refus
+/// (pas de jour du DAG, rien à changer), `4001` signature, `1050` pas le
+/// `creator`. `GET /v1/config` porte `holder_rewards_corridor` et
+/// `native_holder_rewards` quand ils sont posés.
+pub const API_VERSION: u32 = 71;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -452,6 +463,8 @@ mod tests {
         // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
         // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
         // v0.39.0: 68 → 69 (B5 : /v1/liabilities/latest, …/liabilities/proof).
-        assert_eq!(parsed.api_version, 70);
+        // v0.40.0: 69 → 70 (B7h : 2010/2020 au consensus) ; 70 → 71 (B3b :
+        //          /v1/holder-rewards/*, 3085/3086).
+        assert_eq!(parsed.api_version, 71);
     }
 }

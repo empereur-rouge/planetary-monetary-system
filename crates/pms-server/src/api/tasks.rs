@@ -322,10 +322,9 @@ pub fn spawn_ledger_profile_sync_task(state: AppState) {
 /// plus tard une minute après minuit UTC.
 pub const CHAIN_DAY_SECS: u64 = 60;
 
-/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger dont les
-/// limites de transfert dépendent du jour (`TransferLimits::needs_chain_day`)
-/// ou qui a une politique de jeu (budget du jour, 0.36.0 B1),
-/// forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
+/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger qui en a
+/// besoin (`RuntimeConfig::needs_chain_day` : limites journalières, politique de jeu,
+/// récompenses aux détenteurs), forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
 /// Coordinator seulement (un suiveur reçoit les blocs par la synchro).
 ///
 /// Sans elle, le jour du DAG ne change pas et les compteurs journaliers
@@ -371,8 +370,8 @@ pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)>
     let mut advanced = Vec::new();
     for st in targets {
         match st.store.get_runtime_config() {
-            // Limites journalières (A6) ou règlement de jeu (B1, budget du jour).
-            Ok(cfg) if cfg.transfer_limits.needs_chain_day() || !cfg.game_settlement.is_empty() => {}
+            // Cf. `RuntimeConfig::needs_chain_day` (limites, jeu, récompenses).
+            Ok(cfg) if cfg.needs_chain_day() => {}
             Ok(_) => continue,
             Err(e) => {
                 tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: config unreadable: {e}");

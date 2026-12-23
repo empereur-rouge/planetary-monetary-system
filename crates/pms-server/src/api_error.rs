@@ -209,6 +209,15 @@ pub enum ApiError {
     /// 3084 — The transaction is refused by another rule (0.38.0 B7b). Vague
     /// public message, the consensus reason is logged.
     TransactionRejected { reason: String },
+    /// 3085 — Une politique de récompense aux détenteurs sort du couloir du
+    /// ledger, ou le ledger n'a pas de couloir (0.40.0 B3). Le couloir est
+    /// public (`GET /v1/config`) ; la raison (bornes, supply) reste interne.
+    HolderRewardPolicyOutsideCorridor { reason: String },
+    /// 3086 — Politique de récompense refusée au consensus pour une autre
+    /// raison que l'interrupteur (3073/3074), le couloir (3085), la signature
+    /// (4001) ou la clé (1050) : forme, rien à changer, pas de jour du DAG,
+    /// actif inconnu (0.40.0 B3). Public vague ; `reason` porte la cause.
+    HolderRewardPolicyRejected { reason: String },
 
     // ── 4xxx crypto / security (vague public, anti-enumeration) ───
     /// 4001 — Signature verification failed. Internal logs which
@@ -323,6 +332,8 @@ impl ApiError {
             ApiError::RecipientNotAcceptor { .. } => 3082,
             ApiError::InsufficientFee { .. } => 3083,
             ApiError::TransactionRejected { .. } => 3084,
+            ApiError::HolderRewardPolicyOutsideCorridor { .. } => 3085,
+            ApiError::HolderRewardPolicyRejected { .. } => 3086,
             ApiError::SignatureMismatch { .. } => 4001,
             ApiError::ReplayDetected { .. } => 4002,
             ApiError::CryptoFailure { .. } => 4010,
@@ -392,7 +403,9 @@ impl ApiError {
             | ApiError::TransferLimitExceeded { .. }
             | ApiError::GameBudgetExhausted { .. }
             | ApiError::GameWalletCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
-            ApiError::GameSettleRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::GameSettleRejected { .. }
+            | ApiError::HolderRewardPolicyOutsideCorridor { .. }
+            | ApiError::HolderRewardPolicyRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             // L'acte attend une action humaine (approbations), pas une erreur client.
             ApiError::AuthorityApprovalRequired { .. } => StatusCode::CONFLICT,
             ApiError::AuthorityRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
@@ -488,6 +501,10 @@ impl ApiError {
                 "the faucet is not available on mainnet or under closed_loop".into()
             }
             ApiError::GameSettleRejected { .. } => "Game settlement refused".into(),
+            ApiError::HolderRewardPolicyOutsideCorridor { .. } => {
+                "holder reward policy outside the ledger's governed corridor".into()
+            }
+            ApiError::HolderRewardPolicyRejected { .. } => "holder reward policy refused".into(),
             ApiError::AuthorityApprovalRequired { request_id, .. } => format!(
                 "cold authority approval required: request {request_id} \
                  (GET /admin/authority/requests/{request_id})"
@@ -599,6 +616,8 @@ impl ApiError {
                 reason,
             } => format!("bridge mint for lock {lock_block_id} failed: {reason}"),
             ApiError::GameSettleRejected { reason } => reason.clone(),
+            ApiError::HolderRewardPolicyOutsideCorridor { reason }
+            | ApiError::HolderRewardPolicyRejected { reason } => reason.clone(),
             ApiError::AuthorityApprovalRequired { reason, .. } => reason.clone(),
             ApiError::AuthorityRejected { reason } => reason.clone(),
             ApiError::UnbalancedTransaction { reason }
@@ -724,6 +743,30 @@ impl ApiError {
         }
         if reason.starts_with(na::GAME_SETTLE_REJECTION) {
             return Some(ApiError::GameSettleRejected { reason: r });
+        }
+        // Politique de récompense (0.40.0 B3) : interrupteur, couloir,
+        // signature, clé, puis tout autre refus préfixé.
+        if reason.starts_with(na::HOLDER_REWARD_FORBIDDEN) {
+            return Some(ApiError::FeatureForbidden {
+                feature: pms_config::Feature::HolderRewards.as_str(),
+            });
+        }
+        if reason.starts_with(na::HOLDER_REWARD_SWITCH_OFF) {
+            return Some(ApiError::FeatureDisabled {
+                feature: pms_config::Feature::HolderRewards.as_str(),
+            });
+        }
+        if reason.starts_with(na::HOLDER_REWARD_OUTSIDE_CORRIDOR) {
+            return Some(ApiError::HolderRewardPolicyOutsideCorridor { reason: r });
+        }
+        if reason.starts_with(na::HOLDER_REWARD_BAD_SIGNATURE) {
+            return Some(ApiError::SignatureMismatch { reason: r });
+        }
+        if reason.starts_with(na::HOLDER_REWARD_NOT_CREATOR) {
+            return Some(ApiError::Forbidden { reason: r });
+        }
+        if reason.starts_with(na::HOLDER_REWARD_REJECTION) {
+            return Some(ApiError::HolderRewardPolicyRejected { reason: r });
         }
         // An input lost to a concurrent spend, or no longer in the UTXO set
         // (0.38.0 B7b): state divergence for the client.
@@ -930,6 +973,8 @@ mod tests {
             }
             .code(),
             ApiError::TransactionRejected { reason: "x".into() }.code(),
+            ApiError::HolderRewardPolicyOutsideCorridor { reason: "x".into() }.code(),
+            ApiError::HolderRewardPolicyRejected { reason: "x".into() }.code(),
             ApiError::SignatureMismatch { reason: "x".into() }.code(),
             ApiError::ReplayDetected { reason: "x".into() }.code(),
             ApiError::CryptoFailure { reason: "x".into() }.code(),
@@ -986,6 +1031,30 @@ mod tests {
         // 0.38.0 B7b: a lost race on an input is a stable 3080.
         assert_eq!(race.map(|e| e.code()), Some(3080));
         assert!(other.is_none());
+    }
+
+    /// Chaque refus d'une politique de récompense (0.40.0 B3) a son code
+    /// stable ; les raisons viennent des constantes du consensus, et le
+    /// message public ne répète pas la raison interne.
+    #[test]
+    fn holder_reward_rejections_map_to_their_codes() {
+        use pms_core::net_adapter as na;
+        let cases = [
+            (na::HOLDER_REWARD_FORBIDDEN.to_string(), 3073),
+            (na::HOLDER_REWARD_SWITCH_OFF.to_string(), 3074),
+            (format!("{} (no corridor governed)", na::HOLDER_REWARD_OUTSIDE_CORRIDOR), 3085),
+            (na::HOLDER_REWARD_BAD_SIGNATURE.to_string(), 4001),
+            (na::HOLDER_REWARD_NOT_CREATOR.to_string(), 1050),
+            ("holder rewards: no DAG day yet (ChainDay)".to_string(), 3086),
+            ("holder rewards: nothing to change".to_string(), 3086),
+        ];
+        for (reason, want) in cases {
+            let e = ApiError::from_consensus_rejection(&reason).expect("mapped");
+            println!("{reason:70} → {} {:?}", e.code(), e.public_message());
+            assert_eq!(e.code(), want, "{reason}");
+        }
+        let forbidden = ApiError::from_consensus_rejection(na::HOLDER_REWARD_FORBIDDEN).unwrap();
+        assert!(forbidden.public_message().contains("holder_rewards"));
     }
 
     /// Chaque refus d'un lot de jeu a son code stable ; un refus inconnu du
@@ -1081,6 +1150,14 @@ mod tests {
             },
             ApiError::GameSettleRejected {
                 reason: "game settle: recipient address is frozen: 8e1secretaddr".into(),
+            },
+            // Récompenses (0.40.0 B3) : bornes, supply et nom d'actif restent
+            // internes (la partie sensible de la raison du consensus).
+            ApiError::HolderRewardPolicyOutsideCorridor {
+                reason: "(period_budget 5000.01 above maximum 5000, 50 bps of supply 1000000)".into(),
+            },
+            ApiError::HolderRewardPolicyRejected {
+                reason: "asset not found: secret-asset-xyz".into(),
             },
             // Forbidden: the internal reason may name the current royalty
             // beneficiary address — it MUST NOT leak into the public message.

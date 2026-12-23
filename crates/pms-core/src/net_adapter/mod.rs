@@ -24,6 +24,11 @@ pub use game_settlement::{
     GAME_MINT_DISABLED, GAME_SETTLE_REJECTION, GAME_SWITCH_OFF, GAME_WALLET_CAP_REACHED,
     GameSettlementState,
 };
+mod holder_rewards;
+pub use holder_rewards::{
+    HOLDER_REWARD_BAD_SIGNATURE, HOLDER_REWARD_FORBIDDEN, HOLDER_REWARD_NOT_CREATOR,
+    HOLDER_REWARD_OUTSIDE_CORRIDOR, HOLDER_REWARD_REJECTION, HOLDER_REWARD_SWITCH_OFF,
+};
 pub use native_emission::closed_loop_admit;
 
 /// Prefix of the commit-point refusal of an input already claimed by another

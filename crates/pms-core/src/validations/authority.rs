@@ -403,6 +403,11 @@ pub fn validate_payload_authority(
         // déjà gravé.
         | PlainPayload::AssetTransferPolicySet { .. }
         | PlainPayload::SponsorPolicyUpdate { .. }
+        // HolderRewardPolicySet (0.40.0 B3) : même modèle que
+        // SponsorPolicyUpdate — la politique de récompense d'un actif appartient
+        // à son `creator`, pas au coordinateur. Signature, couloir et
+        // calendrier vérifiés au persist (`net_adapter::holder_rewards`).
+        | PlainPayload::HolderRewardPolicySet { .. }
         // SponsorAllowlistUpdate : même modèle d'autorité que SponsorPolicyUpdate
         // — l'allowlist décide QUI dépense la réserve, donc elle appartient au
         // `creator`, pas au coordinateur. Signature vérifiée au persist.

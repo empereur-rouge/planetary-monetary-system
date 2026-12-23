@@ -131,6 +131,34 @@ GUARDS=(
   "p2p-tips-cap~crates/pms-server/src/server/peer.rs~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.
                             let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.~-p pms-server --test p2p_limits inv_and_tips_read_at_most_4096_distinct_ids"
   "p2p-write-deadline~crates/pms-server/src/server/peer.rs~                                if !written_within(write_deadline, write, &sa).await {~                                if !written_within(Duration::from_secs(3600), write, &sa).await {~-p pms-server --test p2p_limits a_peer_that_never_reads_loses_its_slot"
+  "hr-switch~crates/pms-core/src/net_adapter/holder_rewards.rs~        if !cfg.features.get(Feature::HolderRewards) {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~        if false {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-closed-loop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if cfg.is_closed_loop() {
+            return Err(HOLDER_REWARD_FORBIDDEN.to_string());~        if false {
+            return Err(HOLDER_REWARD_FORBIDDEN.to_string());~-p pms-core --test holder_reward_policy_test closed_loop_refuses_every_holder_reward_policy"
+  "hr-creator-signature~crates/pms-core/src/net_adapter/holder_rewards.rs~        if crate::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            input.auth_pubkey_hex,~        if false && crate::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            input.auth_pubkey_hex,~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-signature-version~crates/pms-core/src/net_adapter/holder_rewards.rs~            input.policy,
+            schedule.version,
+        );~            input.policy,
+            0,
+        );~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-creator-binding~crates/pms-core/src/net_adapter/holder_rewards.rs~        if !crate::validations::ownership::unlock_matches_address(input.auth_pubkey_hex, &meta.creator) {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-corridor~crates/pms-core/src/net_adapter/holder_rewards.rs~            check_corridor(p, cfg.holder_rewards_corridor.as_ref(), supply)?;~            let _ = (p, supply);~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-next-period~crates/pms-config/src/holder_rewards.rs~        let effective_day = Self::boundary_after(s.active.as_ref(), day);~        let effective_day = day;~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-native-main-only~crates/pms-core/src/net_adapter/holder_rewards.rs~            if !self.is_main_ledger() {~            if false {~-p pms-core --test holder_reward_policy_test a_custom_ledger_has_no_native_policy_but_signs_for_itself"
+  "hr-native-corridor~crates/pms-core/src/net_adapter/holder_rewards.rs~            check_corridor(p, next.holder_rewards_corridor.as_ref(), native_supply)?;~            let _ = (p, native_supply);~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
+  "hr-payload-day~crates/pms-core/src/net_adapter/holder_rewards.rs~        if input.day != day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-closed-loop-stop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if next.is_closed_loop() && !current.is_closed_loop() {~        if false {~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
+  "hr-native-closed-loop~crates/pms-config/src/runtime.rs~            .or_else(|| {
+                self.native_holder_rewards
+                    .is_some()
+                    .then_some(crate::Feature::HolderRewards)
+            })~            .or(None)~-p pms-config --lib runtime::tests::native_holder_reward_policy_follows_the_launch_profile"
 )
 
 BACKUP=""

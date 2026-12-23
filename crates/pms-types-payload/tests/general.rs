@@ -67,6 +67,7 @@ fn mvp_encrypt_decrypt_confidential_type_only() {
         PlainPayload::ReserveSnapshot { .. } => println!("Type = ReserveSnapshot"),
         PlainPayload::ChainDay { .. } => println!("Type = ChainDay"),
         PlainPayload::GameSettle { .. } => println!("Type = GameSettle"),
+        PlainPayload::HolderRewardPolicySet { .. } => println!("Type = HolderRewardPolicySet"),
     }
 
     // Vérif : bien du bon type

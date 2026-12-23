@@ -1564,6 +1564,9 @@ where
             let tier = pms_config::min_tier(update);
             let was_closed = std::sync::atomic::AtomicBool::new(false);
             let cooldown_before = std::sync::atomic::AtomicU32::new(0);
+            // Politique native des récompenses (0.40.0 B3b) : calendrier planifié
+            // sous le verrou d'écriture de config, écrit après l'application.
+            let native_hr = super::holder_rewards::NativeHolderRewardHook::prepare(self).await;
             let tighten_only = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
@@ -1579,7 +1582,8 @@ where
                          GovernanceProposal + timelock + GovernanceEnact",
                         update.description()
                     )
-                })
+                })?;
+                native_hr.plan(self, current, update, &wb.id)
             };
             // L'historique de config est horodaté avec la même horloge que le
             // reste de la validation de ce bloc (les blocs ne portent pas de ts).
@@ -1593,6 +1597,9 @@ where
                     return Ok(PutResult::Rejected(reason));
                 }
                 Ok(new_config) => {
+                    if let Err(reason) = native_hr.commit(self, &wb.id) {
+                        return Ok(PutResult::Rejected(reason));
+                    }
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -1761,6 +1768,7 @@ where
             // d'écriture, sur la valeur exacte que l'enact modifie.
             let was_closed = std::sync::atomic::AtomicBool::new(false);
             let cooldown_before = std::sync::atomic::AtomicU32::new(0);
+            let native_hr = super::holder_rewards::NativeHolderRewardHook::prepare(self).await;
             let notice_ok = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
@@ -1799,7 +1807,8 @@ where
                             short.required_ms, short.due_ms
                         )
                     }
-                })
+                })?;
+                native_hr.plan(self, current, &record.update, &wb.id)
             };
             match self.store.apply_config_update_checked(
                 &record.update,
@@ -1808,6 +1817,9 @@ where
                 &notice_ok,
             ) {
                 Ok(new_config) => {
+                    if let Err(reason) = native_hr.commit(self, &wb.id) {
+                        return Ok(PutResult::Rejected(reason));
+                    }
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -2310,6 +2322,31 @@ where
                 Err(e) => {
                     return Ok(PutResult::Rejected(format!("sponsor policy lookup: {e}")));
                 }
+            }
+        }
+
+        // 1.holder) Politique de récompense aux détenteurs d'un actif custom
+        // (0.40.0 B3b) — autorisée par la signature du `creator`, sous le
+        // couloir du ledger, effet au début de la période suivante. Cf.
+        // `net_adapter::holder_rewards`.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPolicySet {
+            asset_id,
+            day,
+            policy,
+            auth_pubkey_hex,
+            auth_signature_b64,
+        })) = &payload
+        {
+            let input = super::holder_rewards::HolderRewardPolicyInput {
+                asset_id,
+                day: *day,
+                policy: policy.as_ref(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            };
+            if let Err(reason) = self.apply_holder_reward_policy_set(input, &wb.id).await
+            {
+                return Ok(PutResult::Rejected(reason));
             }
         }
 

@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.40.0] - Unreleased — Restes de sécurité B7 et récompenses aux détenteurs (B3)
 
+### Added
+
+- **feat(consensus, B3b)**: **politiques de récompense aux détenteurs**
+  (DAG 3.39.0). Rien n'est encore versé (B3c→B3e) ; tout est interdit sous
+  `closed_loop`.
+  - `PlainPayload::HolderRewardPolicySet` : la politique d'un actif custom
+    (`rate_bps`, `period_days`, `period_budget`, `min_lock_amount`) et le jour
+    du DAG de l'inscription (`day`, égal au jour courant : le jour d'effet ne
+    dépend que du bloc), signée
+    par son `creator` sur `holder_reward_policy_signing_message` (réseau,
+    ledger, actif, politique, version du calendrier). Le Coordinator forge le
+    bloc mais ne peut pas fixer la politique d'un actif qui n'est pas le sien.
+  - Le consensus exige l'interrupteur `holder_rewards`, un jour du DAG, la
+    signature à la version courante (un rejeu est mort), le `creator`, et le
+    couloir du ledger, vérifié sur la supply en circulation de l'actif. La
+    config est relue sous le verrou du calendrier, que prend aussi toute mise à
+    jour de config (brute ou enact — rares, aucune liste à tenir) : une inscription concurrente d'une entrée en `closed_loop` ne
+    passe pas sur une copie périmée de la config.
+  - **Effet au début de la période suivante**, jamais pendant une période
+    commencée (`HolderRewardSchedule`) ; une politique compte ses périodes
+    depuis son premier jour, un retrait laisse courir la période en cours.
+  - `ConfigUpdate::SetHolderRewardCorridor` (palier Constitution) : bornes du
+    taux, du budget en part de la supply, de la longueur de période. Sans
+    couloir, aucune politique n'est admise.
+  - `ConfigUpdate::SetNativeHolderRewardPolicy` (palier Constitution) : la
+    politique du PMS natif, sur le ledger main seulement, refusée sous
+    `closed_loop` (entrer en `closed_loop` la retire **et l'arrête
+    sur-le-champ**, période en cours comprise). Sinon son effet suit le même
+    calendrier, planifié sous le verrou d'écriture de config par l'enact ou le
+    `ConfigUpdate` brut ; un enact hors couloir est refusé ; un calendrier qui
+    porte déjà la cible n'est pas un refus (un désaccord config/calendrier ne
+    bloque jamais un resserrage).
+  - Calendrier par actif sous le préfixe `h` du CF `transfer_limits`
+    (`CURRENT_VER` inchangé).
+  - La tâche du jour du DAG tourne aussi sur les ledgers dont l'interrupteur
+    est allumé, qui ont un couloir ou une politique native
+    (`RuntimeConfig::needs_chain_day`, qui réunit aussi les conditions des
+    limites et du jeu).
+- **feat(api, B3b)**: routes des politiques (API 71).
+  - `POST /v1/holder-rewards/policy/prepare` : message à signer, version
+    engagée, jour d'effet.
+  - `POST /v1/holder-rewards/policy` : signature pré-calculée (vérifiée avant
+    de forger) ou clé custodiale (refusée en mode restreint).
+  - `GET /v1/holder-rewards/{asset_id}` (public) : calendrier, politique en
+    vigueur, période courante, couloir, interrupteur.
+  - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
+    `3086` (autre refus, nouveau), `4001`, `1050`.
+
 ### Fixed
 
 - **fix(consensus, B7h)**: **montants bornés au consensus** (DAG 3.38.0).
@@ -72,6 +120,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Format des messages inchangé (`protocol_version` inchangé).
 
 ### Changed
+
+- **test(B3b)**:
+  - `pms-config` : forme, couloir, sens de gouvernance, calendrier (P+1,
+    remplacement, retrait, nouvelle longueur de période), invariant
+    `closed_loop` de la politique native ;
+  - `pms-types-payload` : message canonique (vecteurs golden calculés hors de
+    Rust), chaque champ lié ;
+  - `pms-core/tests/holder_reward_policy_test.rs` (7 tests sur le vrai
+    `persist_block`) : calendrier, rejeu, intrus, falsification, autre ledger,
+    jour déclaré, couloir, `closed_loop`, politique native gouvernée et arrêtée
+    à l'entrée en `closed_loop`, écriture de calendrier perdue, ledger custom ;
+  - `pms-server/tests/holder_rewards_e2e.rs` (sandbox, routes réelles, vraie
+    tâche du jour du DAG) ; helper sandbox `govern_tier_on` ;
+  - 12 gardes de plus dans `scripts/prove-guards-red.sh` (63).
+  - Revue de sécurité de la phase : config périmée sous course, arrêt à
+    l'entrée en `closed_loop`, idempotence du crochet natif, jour porté par le
+    bloc, `ChainDay` avec une politique native — corrigés ; expiration des
+    autorisations, durabilité hors `WriteBatch`, ordre des verrous pour B3d —
+    notés au §9 de la note.
+- **docs(B3b)**: `docs/HOLDER_REWARDS_B3.md` §4bis (livré) et §9 (point ouvert
+  pour B3d : couloir resserré après l'inscription), fiche
+  `documentation/features/holder-rewards.md`, codes `3085`/`3086` dans
+  `documentation/api/error-codes.md`, `journey-map.html` (parcours « inscrire la
+  politique de récompense d'un actif »).
+- **docs(config)**: la doc de `ConfigUpdate::SetGamePolicy` était collée sur
+  `SetAuthority` ; remise à sa place.
 
 - **test(security, B7h)**:
   - `output_form_test.rs` (4 tests sur le vrai `persist_block` et la

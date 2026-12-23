@@ -100,6 +100,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3082` | 422 | `RecipientNotAcceptor { reason }` | `payment destination refused by the closed loop` | Sortie vers une adresse non inscrite comme accepteur (mode restreint ou actif `AcceptorsOnly`, 0.38.0 B7b) |
 | `3083` | 400 | `InsufficientFee { provided, expected }` | `fee below the protocol minimum (GET /v1/estimate-fee)` | Frais brûlé (`in − out` natif) sous le minimum ; montants internes, `GET /v1/estimate-fee` donne le frais (0.38.0 B7b) |
 | `3084` | 422 | `TransactionRejected { reason }` | `transaction rejected` | Transaction refusée par une autre règle (validation ou `persist_block`) ; raison du consensus dans les logs (0.38.0 B7b) |
+| `3085` | 422 | `HolderRewardPolicyOutsideCorridor { reason }` | `holder reward policy outside the ledger's governed corridor` | Politique de récompense aux détenteurs hors du couloir du ledger (taux, longueur de période, budget au-delà de sa part de la supply), ou ledger sans couloir (0.40.0 B3b). Le couloir est public (`GET /v1/config`) ; bornes et supply restent dans les logs |
+| `3086` | 422 | `HolderRewardPolicyRejected { reason }` | `holder reward policy refused` | `holder rewards: <cause>` — politique refusée au consensus pour une autre raison : forme, rien à changer, pas de jour du DAG, actif inconnu (0.40.0 B3b). L'interrupteur (`3073` sous `closed_loop`, `3074` éteint), la signature (`4001`) et la clé qui n'est pas le `creator` (`1050`) ont leur propre code |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une

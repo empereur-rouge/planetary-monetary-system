@@ -78,9 +78,14 @@ HolderRewardPolicy {
 
 ### 4.2 Éligibilité d'un blocage à la période `P`
 
-- `P = ⌊jour / period_days⌋`. La période couvre les jours du DAG
-  `[P·period_days, (P+1)·period_days)` ; sa fin en ms est
-  `fin(P) = (P+1)·period_days·86 400 000`, une constante, sans horloge.
+- Une politique compte ses périodes depuis son **premier jour** `start` (le
+  jour où elle prend effet, B3b) : `P = ⌊(jour − start) / period_days⌋`. La
+  période couvre les jours du DAG `[start + P·period_days, start +
+  (P+1)·period_days)` ; sa fin en ms est `fin(P) = (start +
+  (P+1)·period_days)·86 400 000`, une constante, sans horloge
+  (`ActiveHolderRewardPolicy::period_end_ms`). Ancrer sur `start` plutôt que
+  sur le jour 0 évite qu'une nouvelle longueur de période coupe une période en
+  deux.
 - Un output compte pour `P` s'il :
   1. est dans l'actif, sans condition de dépense (ou `PubKey`) ;
   2. existait **avant le début** de `P` (jour du DAG à sa création
@@ -151,6 +156,57 @@ Codes stables : `3073` si l'interrupteur est interdit par le profil, `3074` s'il
 est éteint, et de nouveaux codes à partir de `3085` (budget, politique hors
 couloir, ligne invalide).
 
+## 4bis. Ce que B3b a livré (2026-12-23)
+
+- **Types** (`pms-config/src/holder_rewards.rs`) : `HolderRewardPolicy`
+  (montants en forme canonique, `"1000.5"` et non `"1000.50"`, car la
+  signature porte la chaîne), `HolderRewardCorridor`
+  (`{max_rate_bps, max_budget_supply_bps, min_period_days, max_period_days}`),
+  `HolderRewardSchedule` (politique en vigueur + un changement en attente).
+- **Calendrier** : un changement inscrit au jour `d` prend effet au début de la
+  période suivante de la politique en vigueur, sinon à `d + 1`. Un second
+  changement avant l'échéance remplace le premier ; revenir à la politique en
+  vigueur l'annule ; un changement identique est refusé (« rien à changer »).
+  Deux emplacements suffisent : un changement échu devient la politique en
+  vigueur dès qu'on lit le calendrier à un jour postérieur (`settled_at`), et la
+  clôture d'une période (B3d) a lieu au `ChainDay` qui la termine, avant toute
+  inscription du jour suivant.
+- **Actif custom** : `PlainPayload::HolderRewardPolicySet { asset_id, day,
+  policy, auth_* }`, signé par le `creator` sur
+  `holder_reward_policy_signing_message(network, ledger, actif, politique,
+  version)`. `day` est le jour du DAG de l'inscription, posé par le
+  Coordinator et égal au jour courant : le jour d'effet ne dépend que du bloc.
+  La config est relue sous le verrou du calendrier (toute mise à jour de
+  config le prend aussi). Le couloir est vérifié sur la supply
+  en circulation de l'actif au moment de l'inscription. Un retrait (`None`) ne
+  dépend pas du couloir.
+- **PMS natif** : `ConfigUpdate::SetNativeHolderRewardPolicy` (Constitution),
+  ledger main seulement, refusée sous `closed_loop` (entrer en `closed_loop` la
+  retire). La config porte la politique **votée** ; le calendrier porte son
+  effet. Le crochet `NativeHolderRewardHook` planifie le calendrier sous le
+  verrou d'écriture de config (enact et `ConfigUpdate` brut) et refuse le bloc
+  si la politique sort du couloir ou si le ledger n'a pas de jour du DAG. Il
+  est idempotent : un calendrier qui porte déjà la cible n'est pas un refus,
+  donc un désaccord config/calendrier ne bloque jamais un resserrage.
+- **Entrée en `closed_loop`** : seule exception à l'effet à la période
+  suivante — le calendrier natif s'arrête sur-le-champ, période en cours
+  comprise. Les calendriers custom restent écrits mais inertes : B3d doit
+  refuser toute clôture et tout versement sous `closed_loop` ou interrupteur
+  éteint.
+- **Couloir** : `ConfigUpdate::SetHolderRewardCorridor` (Constitution). Le
+  retirer ou le resserrer est instantané ; le poser ou l'élargir prend 45 jours.
+- **Stockage** : une clé par actif sous le préfixe `h` du CF `transfer_limits`
+  (`h` = PMS natif, `h 0x01 actif` = custom). Même modèle de durabilité que le
+  registre des actifs et la config : l'arm écrit en valeur absolue après toutes
+  ses vérifications, sous le verrou du calendrier du ledger et le verrou du
+  jour en lecture.
+- **Jour du DAG** : la tâche `ChainDay` tourne sur tout ledger dont
+  l'interrupteur est allumé, qui a un couloir ou une politique native.
+- **Routes** (API 71) : `POST /v1/holder-rewards/policy/prepare`,
+  `POST /v1/holder-rewards/policy`, `GET /v1/holder-rewards/{asset_id}`. Codes
+  `3073`, `3074`, `3085` (couloir), `3086` (autre refus), `4001`, `1050`.
+- **Versions** : DAG 3.39.0, API 71, `CURRENT_VER` inchangé.
+
 ## 5. Ce qui ne change pas
 
 - Aucune règle de dépense ne change : le blocage est celui de `locked_until`.
@@ -170,7 +226,7 @@ couloir, ligne invalide).
 | Phase | Contenu |
 |---|---|
 | B3a | Cette note, et l'accord du propriétaire sur le §8 |
-| B3b | Politique et couloir : payload signé par le creator, gouvernance du couloir, routes policy |
+| B3b | Politique et couloir : payload signé par le creator, gouvernance du couloir, routes policy — **fait** (§4bis) |
 | B3c | Index des blocages (RAM + RocksDB, crochet d'application, rechargement au boot) |
 | B3d | Clôture au `ChainDay` et `HolderRewardPayout` au consensus |
 | B3e | Tâche de versement, routes de lecture, e2e sandbox (profil `open`), gardes prouvées, docs |
@@ -196,3 +252,29 @@ Versions touchées :
    cours de période rapporte à partir de la suivante.
 4. **Changement de taux : effet à la période suivante**, jamais en cours de
    période.
+
+## 9. Point ouvert pour B3d
+
+- **Couloir resserré après l'inscription.** Le couloir est vérifié quand une
+  politique s'inscrit. Si la gouvernance le resserre ensuite (instantané), une
+  politique déjà en vigueur peut en sortir. Deux lectures possibles à la
+  clôture : (a) borner le taux et le budget de la période au couloir en
+  vigueur — le resserrage agit à la clôture suivante, y compris sur une période
+  commencée ; (b) ne l'appliquer qu'aux périodes qui commencent après le
+  resserrage, comme un changement de taux. À trancher avant B3d.
+- **Clôture et versement sous `closed_loop` ou interrupteur éteint** : refusés
+  au consensus (B3d), quel que soit le calendrier.
+- **Ordre des verrous** : la clôture au `ChainDay` tient le verrou du jour en
+  écriture ; elle ne doit pas prendre ensuite le verrou du calendrier (ordre
+  documenté : calendrier, puis jour). Lire le calendrier sans son verrou, ou le
+  prendre avant `lock_day`.
+- **Expiration d'une autorisation** : une signature refusée (hors couloir,
+  pas de jour du DAG) garde sa validité tant que la version n'a pas avancé ;
+  qui la détient (le Coordinator, un journal de passerelle) peut la soumettre
+  plus tard, quand le couloir s'élargit. Ajouter un `valid_until_day` au
+  message signé ? Change le format signé (SDK) : à décider.
+- **Durabilité du calendrier** : écrit hors du `WriteBatch` du bloc, comme le
+  registre des actifs et la config. Une panne entre l'écriture et la
+  persistance du bloc laisse l'état en avance sur le DAG (même classe que le
+  registre). Le passer dans le `WriteBatch` exige une autorité RAM (modèle
+  B1) : à faire avec l'index de B3c, qui en a besoin de toute façon ?

@@ -309,6 +309,20 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub game_settlement: std::collections::BTreeMap<String, crate::GamePolicy>,
 
+    /// Couloir des récompenses aux détenteurs du ledger (0.40.0 B3) : bornes de
+    /// toute politique qui s'y inscrit. `None` = aucune politique admise.
+    /// Changé par `ConfigUpdate::SetHolderRewardCorridor` (palier Constitution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_rewards_corridor: Option<crate::HolderRewardCorridor>,
+
+    /// Politique de récompense du PMS natif votée sur le ledger main (0.40.0
+    /// B3). C'est la valeur gouvernée ; son effet suit le calendrier du
+    /// consensus (début de la période suivante). Changée par
+    /// `ConfigUpdate::SetNativeHolderRewardPolicy` (palier Constitution),
+    /// refusée hors du main et sous `closed_loop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_holder_rewards: Option<crate::HolderRewardPolicy>,
+
     /// Autorité froide du ledger (0.37.0 B4e) : l'ensemble M-of-N dont les
     /// approbations sont exigées au consensus pour les actes privilégiés.
     /// `None` = pas d'autorité froide (la clé Coordinator suffit). Changée par
@@ -406,6 +420,8 @@ impl Default for RuntimeConfig {
             genesis_supply: None,
             transfer_limits: crate::TransferLimits::default(),
             game_settlement: std::collections::BTreeMap::new(),
+            holder_rewards_corridor: None,
+            native_holder_rewards: None,
             authority: None,
             updated_at_block: String::new(),
             updated_at_timestamp: 0,
@@ -439,6 +455,19 @@ impl RuntimeConfig {
         Ok(result)
     }
 
+    /// `true` si ce ledger a besoin d'un jour du DAG (`ChainDay`) : limites
+    /// journalières (0.35.0 A6), politique de jeu (0.36.0 B1), ou récompenses
+    /// aux détenteurs (0.40.0 B3 — interrupteur allumé, couloir ou politique
+    /// native posé : une politique ne s'inscrit qu'à un jour du DAG, et ses
+    /// périodes s'y comptent).
+    pub fn needs_chain_day(&self) -> bool {
+        self.transfer_limits.needs_chain_day()
+            || !self.game_settlement.is_empty()
+            || self.features.get(crate::Feature::HolderRewards)
+            || self.holder_rewards_corridor.is_some()
+            || self.native_holder_rewards.is_some()
+    }
+
     /// Le réseau est-il en profil `closed_loop` ?
     pub fn is_closed_loop(&self) -> bool {
         self.launch_profile == crate::LaunchProfile::ClosedLoop
@@ -465,6 +494,13 @@ impl RuntimeConfig {
         crate::Feature::ALL
             .into_iter()
             .find(|f| f.forbidden_by_closed_loop() && self.features.get(*f))
+            // Une politique de récompense du PMS natif EST une rémunération des
+            // avoirs, même interrupteur éteint : le profil l'interdit aussi.
+            .or_else(|| {
+                self.native_holder_rewards
+                    .is_some()
+                    .then_some(crate::Feature::HolderRewards)
+            })
     }
 
     /// L'interrupteur que `update` allumerait en violation du profil, évalué
@@ -627,6 +663,7 @@ impl RuntimeConfig {
                             new_config.features.set(f, false);
                         }
                     }
+                    new_config.native_holder_rewards = None;
                 }
             }
             ConfigUpdate::SetFeature { feature, enabled } => {
@@ -655,6 +692,18 @@ impl RuntimeConfig {
                         new_config.game_settlement.remove(asset_id);
                     }
                 }
+            }
+            ConfigUpdate::SetHolderRewardCorridor { corridor } => {
+                if let Some(c) = corridor {
+                    c.validate()?;
+                }
+                new_config.holder_rewards_corridor = corridor.clone();
+            }
+            ConfigUpdate::SetNativeHolderRewardPolicy { policy } => {
+                if let Some(p) = policy {
+                    p.validate()?;
+                }
+                new_config.native_holder_rewards = policy.clone();
             }
             ConfigUpdate::BatchUpdate(updates) => {
                 for u in updates {
@@ -832,11 +881,6 @@ pub enum ConfigUpdate {
     /// retirer une limite, ajouter une exemption = desserrage (15 jours).
     SetTransferLimits { limits: crate::TransferLimits },
 
-    /// Poser, remplacer (`Some`) ou retirer (`None`) la **politique de jeu**
-    /// d'un actif custom (0.36.0 B1, cf. [`crate::GamePolicy`]). Palier
-    /// `Policy`. Retirer, ôter une clé ou baisser une borne = resserrage
-    /// (instantané) ; créer, ajouter une clé ou monter une borne = desserrage
-    /// (15 jours).
     /// Installe, remplace ou retire l'autorité froide du ledger (0.37.0 B4e).
     /// Palier Constitution. Installer resserre (instantané) ; changer ou
     /// retirer desserre (45 jours + quorum de l'ensemble courant). Toute
@@ -846,9 +890,30 @@ pub enum ConfigUpdate {
         /// Le nouvel ensemble, ou `None` pour retirer l'autorité.
         authority: Option<crate::AuthoritySet>,
     },
+    /// Poser, remplacer (`Some`) ou retirer (`None`) la **politique de jeu**
+    /// d'un actif custom (0.36.0 B1, cf. [`crate::GamePolicy`]). Palier
+    /// `Policy`. Retirer, ôter une clé ou baisser une borne = resserrage
+    /// (instantané) ; créer, ajouter une clé ou monter une borne = desserrage
+    /// (15 jours).
     SetGamePolicy {
         asset_id: String,
         policy: Option<crate::GamePolicy>,
+    },
+
+    /// Poser, remplacer (`Some`) ou retirer (`None`) le **couloir des
+    /// récompenses aux détenteurs** du ledger (0.40.0 B3, cf.
+    /// [`crate::HolderRewardCorridor`]). Palier `Constitution`. Retirer ou
+    /// resserrer = instantané ; poser ou élargir = 45 jours.
+    SetHolderRewardCorridor {
+        corridor: Option<crate::HolderRewardCorridor>,
+    },
+
+    /// Poser, remplacer (`Some`) ou retirer (`None`) la **politique de
+    /// récompense du PMS natif** (0.40.0 B3, cf. [`crate::HolderRewardPolicy`]),
+    /// sur le ledger main seulement. Palier `Constitution`. L'effet suit le
+    /// calendrier du consensus : début de la période suivante.
+    SetNativeHolderRewardPolicy {
+        policy: Option<crate::HolderRewardPolicy>,
     },
 
     /// Appliquer plusieurs updates en une transaction
@@ -935,6 +1000,14 @@ impl ConfigUpdate {
             Self::SetGamePolicy { asset_id, policy } => match policy {
                 Some(p) => format!("SetGamePolicy({asset_id}: {})", p.summary()),
                 None => format!("SetGamePolicy({asset_id}: removed)"),
+            },
+            Self::SetHolderRewardCorridor { corridor } => match corridor {
+                Some(c) => format!("SetHolderRewardCorridor({})", c.summary()),
+                None => "SetHolderRewardCorridor(removed)".to_string(),
+            },
+            Self::SetNativeHolderRewardPolicy { policy } => match policy {
+                Some(p) => format!("SetNativeHolderRewardPolicy({})", p.summary()),
+                None => "SetNativeHolderRewardPolicy(removed)".to_string(),
             },
             Self::BatchUpdate(updates) => {
                 format!("BatchUpdate({} items)", updates.len())
@@ -1493,5 +1566,63 @@ mod tests {
             100,
         );
         assert!(result.is_err());
+    }
+    /// 0.40.0 B3 — la politique de récompense du PMS natif est une
+    /// rémunération des avoirs : refusée sous `closed_loop` (directement, et à
+    /// l'annonce d'une proposition), effacée en y entrant ; ses deux mises à
+    /// jour sont au palier Constitution, et le crochet du calendrier les voit.
+    #[test]
+    fn native_holder_reward_policy_follows_the_launch_profile() {
+        let p = crate::HolderRewardPolicy {
+            rate_bps: 10,
+            period_days: 7,
+            period_budget: "100".into(),
+            min_lock_amount: "1".into(),
+        };
+        let set = ConfigUpdate::SetNativeHolderRewardPolicy { policy: Some(p.clone()) };
+        let enter = ConfigUpdate::SetLaunchProfile {
+            profile: crate::LaunchProfile::ClosedLoop,
+            genesis_supply: None,
+        };
+        let open = RuntimeConfig::default().apply_update(&set, "b1", 1).unwrap();
+        println!("open: native policy = {:?}", open.native_holder_rewards);
+        assert_eq!(open.native_holder_rewards.as_ref(), Some(&p));
+
+        let closed = open.apply_update(&enter, "b2", 2).unwrap();
+        println!("after entering closed_loop: native policy = {:?}", closed.native_holder_rewards);
+        assert_eq!(closed.native_holder_rewards, None, "entering closed_loop removes it");
+
+        let refused = closed.apply_update(&set, "b3", 3);
+        println!("SetNativeHolderRewardPolicy under closed_loop → {refused:?}");
+        assert_eq!(
+            refused.unwrap_err(),
+            "feature 'holder_rewards' is forbidden by the closed_loop launch profile"
+        );
+        assert_eq!(closed.feature_forbidden_by(&set), Some(crate::Feature::HolderRewards));
+        // Un corridor reste posable sous closed_loop (inerte sans politique).
+        let corridor = ConfigUpdate::SetHolderRewardCorridor {
+            corridor: Some(crate::HolderRewardCorridor {
+                max_rate_bps: 100,
+                max_budget_supply_bps: 10,
+                min_period_days: 1,
+                max_period_days: 30,
+            }),
+        };
+        assert!(closed.apply_update(&corridor, "b4", 4).is_ok());
+
+        for u in [&set, &corridor] {
+            println!("{} → tier {:?}", u.description(), crate::min_tier(u));
+            assert_eq!(crate::min_tier(u), crate::GovernanceTier::Constitution);
+        }
+        let mut needs = RuntimeConfig::default();
+        assert!(!needs.needs_chain_day());
+        needs.holder_rewards_corridor = Some(crate::HolderRewardCorridor {
+            max_rate_bps: 1,
+            max_budget_supply_bps: 1,
+            min_period_days: 1,
+            max_period_days: 1,
+        });
+        assert!(needs.needs_chain_day(), "a corridor needs DAG days");
+        assert!(open.needs_chain_day(), "a native policy needs DAG days");
     }
 }
