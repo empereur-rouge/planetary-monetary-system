@@ -25,6 +25,8 @@ pub(super) fn plain_payload_type_str(p: &PlainPayload) -> &'static str {
         PlainPayload::SftClassCreate(_) => "SftClassCreate",
         PlainPayload::RoyaltyUpdate { .. } => "RoyaltyUpdate",
         PlainPayload::SponsorPolicyUpdate { .. } => "SponsorPolicyUpdate",
+        PlainPayload::HolderRewardPolicySet { .. } => "HolderRewardPolicySet",
+        PlainPayload::HolderRewardPayout { .. } => "HolderRewardPayout",
         PlainPayload::SponsorAllowlistUpdate { .. } => "SponsorAllowlistUpdate",
         PlainPayload::AcceptorUpdate { .. } => "AcceptorUpdate",
         PlainPayload::AssetTransferPolicySet { .. } => "AssetTransferPolicySet",

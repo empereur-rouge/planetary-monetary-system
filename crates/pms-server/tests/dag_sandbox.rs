@@ -3112,6 +3112,8 @@ async fn boot_one_engine(
         spawn_sponsor_settlement_task(state.clone());
         spawn_ledger_profile_sync_task(state.clone());
         spawn_chain_day_task(state.clone());
+        // Versement des récompenses aux détenteurs (0.40.0 B3e), comme en prod.
+        pms_server::api::spawn_holder_reward_payout_task(state.clone());
         if let Some(bus) = main_event_bus {
             // Invalidation du cache d'activité (cf. `run_cache_invalidation_loop`).
             // Sans elle, la 2e requête d'activité sur une adresse renvoie la
@@ -11631,7 +11633,8 @@ async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> 
             amount: "1".into(),
             asset_id: None,
             dest_ledger_id: "some-outside-chain".into(),
-            dest_address: "0xdeadbeef".into(),
+            // A spendable address (0.40.0): the internal-bridge rule is what refuses.
+            dest_address: pms_testkit::test_addr("outside"),
             change: vec![],
         },
     )

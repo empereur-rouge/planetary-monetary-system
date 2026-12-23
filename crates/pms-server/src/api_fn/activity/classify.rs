@@ -458,6 +458,12 @@ pub(crate) async fn classify_activity(
 
         PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
         PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
+        PlainPayload::HolderRewardPayout { lines, .. } => credited_items(
+            plain,
+            &pms_types::HolderRewardPayoutLine::outputs(lines),
+            addr,
+            "holder_reward",
+        ),
 
         PlainPayload::Freeze {
             address, reason, ..
@@ -891,6 +897,12 @@ pub(crate) fn classify_activity_sync(plain: &PlainPayload, addr: &str) -> Vec<Ac
 
         PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
         PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
+        PlainPayload::HolderRewardPayout { lines, .. } => credited_items(
+            plain,
+            &pms_types::HolderRewardPayoutLine::outputs(lines),
+            addr,
+            "holder_reward",
+        ),
 
         PlainPayload::MarketSettle { .. } => market_settle_items(plain, addr),
 

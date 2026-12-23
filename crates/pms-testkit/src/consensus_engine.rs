@@ -67,6 +67,9 @@ pub struct ConsensusEngine {
     pub tip: String,
     /// Nonce du dernier bloc forgé (rend chaque bloc unique).
     pub nonce: u64,
+    /// Politique de validation déclarée (Coordinator), reprise par
+    /// [`Self::restart`]. `None` = politique dev du moteur.
+    policy: Option<pms_core::ValidatePolicy>,
 }
 
 impl ConsensusEngine {
@@ -110,16 +113,15 @@ impl ConsensusEngine {
         let genesis = Block::genesis(compute_block_id);
         let tip = genesis.id.clone();
         let dag = Arc::new(ConcurrentDag::new_with_genesis(genesis));
-        let adapter: Arc<dyn NetDagAdapter> = if declare_coordinator {
+        let policy = declare_coordinator.then(|| {
             let mut policy = pms_core::ValidatePolicy::from_global_config();
             policy.coordinator_public_key = Some(coord.wallet.encoded_public_key());
             if single_writer {
                 policy.enforce_single_writer = true;
             }
-            CoreAdapter::new_with_policy(dag, store.clone(), policy, 0, None)
-        } else {
-            CoreAdapter::new(dag, store.clone(), 0, None)
-        };
+            policy
+        });
+        let adapter: Arc<dyn NetDagAdapter> = build_adapter(dag, &store, &policy);
         Ok(Self {
             adapter,
             store,
@@ -127,7 +129,39 @@ impl ConsensusEngine {
             coord,
             tip,
             nonce: 0,
+            policy,
         })
+    }
+
+    /// Redémarre le moteur sur son RocksDB par le vrai chemin de redémarrage
+    /// (cf. `pms-ledger/src/instance.rs`) : attend que le dernier bloc accepté
+    /// soit écrit, puis reconstruit le DAG depuis le store, un adapter neuf (qui
+    /// recharge ses états de consensus) et le set UTXO depuis la CF `utxo`. La
+    /// RAM de l'ancien adapter est perdue, comme à un arrêt.
+    ///
+    /// L'attente de l'écriture est heuristique (le dernier bloc lu dans
+    /// RocksDB, puis 200 ms pour le lot en cours) : il n'existe pas d'API pour
+    /// vider la file de persistance.
+    pub async fn restart(&mut self) -> anyhow::Result<()> {
+        use pms_storage::DagStorage;
+        for _ in 0..200 {
+            if self.store.get_block(&self.tip).await?.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        anyhow::ensure!(self.store.get_block(&self.tip).await?.is_some(), "tip never persisted");
+        // Laisse le consommateur finir le lot en cours d'écriture.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.store.flush_wal().await?;
+        let dag = Arc::new(ConcurrentDag::bootstrap_from_store::<RocksStore>(&self.store).await?);
+        let adapter = build_adapter(dag, &self.store, &self.policy);
+        for (txid, index, uv) in self.store.iter_all_utxos()? {
+            adapter.utxos.add(OutputId { txid, index }, uv.into_tx_output()).await;
+        }
+        adapter.utxos.rebuild_indexes().await;
+        self.adapter = adapter;
+        Ok(())
     }
 
     /// Forge, au-dessus du dernier bloc accepté, un bloc signé Coordinator
@@ -318,6 +352,18 @@ impl ConsensusEngine {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("RocksDB never reflected: {label}");
+    }
+}
+
+/// Adapter réel sur `store`, avec la politique déclarée s'il y en a une.
+fn build_adapter(
+    dag: Arc<ConcurrentDag>,
+    store: &Arc<RocksStore>,
+    policy: &Option<pms_core::ValidatePolicy>,
+) -> Arc<CoreAdapter<RocksStore>> {
+    match policy {
+        Some(p) => CoreAdapter::new_with_policy(dag, store.clone(), p.clone(), 0, None),
+        None => CoreAdapter::new(dag, store.clone(), 0, None),
     }
 }
 

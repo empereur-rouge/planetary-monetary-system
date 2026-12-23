@@ -1,8 +1,8 @@
 ---
 tags: [api, reference, security]
 created: 2026-05-01
-updated: 2026-05-01
-version: v0.7.24
+updated: 2026-12-23
+version: v0.40.0
 ---
 
 # API Error Codes
@@ -63,8 +63,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | Code | HTTP | Variant | Message public | Détail interne |
 |------|------|---------|----------------|-----------------|
 | `2001` | 400 | `MalformedJson(reason)` | `Malformed JSON: <reason>` | (reason) |
-| `2010` | 400 | `InvalidAddress { addr }` | `Invalid address format` | `address=<addr>` |
-| `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason) |
+| `2010` | 400 | `InvalidAddress { addr }` | `Invalid address format` | `address=<addr>`. Aussi un bloc ou une transaction refusé au consensus pour un output qu'aucune clé ne dépense (`output form: unspendable address:`, 0.40.0) |
+| `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason). Aussi un bloc refusé au consensus pour un montant au-delà de 10^18 ou mal formé (`output form: amount:`, 0.40.0) |
 | `2030` | 400 | `InvalidField { field, reason }` | `Invalid field '<field>': <reason>` | `field=<f> reason=<r>` |
 | `2040` | 413 | `TooLarge { kind, limit }` | `<kind> exceeds limit of <limit> bytes` | `<kind> > <limit> bytes` |
 | `2041` | 413 | `TransactionTooLarge { reason }` | `transaction exceeds the protocol size limits (inputs, outputs, bytes)` | Plus de `max_inputs` inputs, de `max_outputs` outputs ou de `max_tx_bytes` octets (64 / 64 / 64 Kio livrés). Vérifié avant toute signature sur le chemin chiffré (0.38.0 B7d) |
@@ -100,6 +100,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | `3082` | 422 | `RecipientNotAcceptor { reason }` | `payment destination refused by the closed loop` | Sortie vers une adresse non inscrite comme accepteur (mode restreint ou actif `AcceptorsOnly`, 0.38.0 B7b) |
 | `3083` | 400 | `InsufficientFee { provided, expected }` | `fee below the protocol minimum (GET /v1/estimate-fee)` | Frais brûlé (`in − out` natif) sous le minimum ; montants internes, `GET /v1/estimate-fee` donne le frais (0.38.0 B7b) |
 | `3084` | 422 | `TransactionRejected { reason }` | `transaction rejected` | Transaction refusée par une autre règle (validation ou `persist_block`) ; raison du consensus dans les logs (0.38.0 B7b) |
+| `3085` | 422 | `HolderRewardPolicyOutsideCorridor { reason }` | `holder reward policy outside the ledger's governed corridor` | Politique de récompense aux détenteurs hors du couloir du ledger (taux, longueur de période, budget au-delà de sa part de la supply), ou ledger sans couloir (0.40.0 B3b). Le couloir est public (`GET /v1/config`) ; bornes et supply restent dans les logs |
+| `3086` | 422 | `HolderRewardPolicyRejected { reason }` | `holder reward policy refused` | `holder rewards: <cause>` — politique refusée au consensus pour une autre raison : forme, rien à changer, pas de jour du DAG, actif inconnu (0.40.0 B3b). L'interrupteur (`3073` sous `closed_loop`, `3074` éteint), la signature (`4001`) et la clé qui n'est pas le `creator` (`1050`) ont leur propre code |
 
 > **Pourquoi `3072 RestrictedMode` est explicite et en 403.** Contrairement aux
 > autres `3xxx`, il ne décrit pas un état financier à ne pas divulguer mais une

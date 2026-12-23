@@ -65,6 +65,15 @@ pub struct Server {
     /// Créneaux des connexions P2P entrantes (`max_connections`) : chaque
     /// connexion admise en tient un jusqu'à sa fin (0.38.0 B7e).
     pub(super) conn_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Connexions entrantes tenues par adresse IP (0.40.0) : au plus
+    /// `max_connections_per_ip`, rendues avec le créneau
+    /// ([`listener::InboundSlot`]).
+    pub(super) inbound_per_ip: Arc<DashMap<std::net::IpAddr, usize>>,
+    /// Plafond de connexions entrantes par adresse IP. Default: 8.
+    pub(super) max_connections_per_ip: usize,
+    /// Délai d'une écriture vers un pair (`[p2p] peer_write_timeout_ms`,
+    /// 0.40.0). Default: 30 000 ms.
+    pub(super) peer_write_timeout_ms: u64,
     /// Numéro de la prochaine connexion ([`PeerState::conn_id`]).
     pub(super) next_conn_id: std::sync::atomic::AtomicU64,
 
@@ -146,6 +155,9 @@ impl Server {
             auth_status_cache: parking_lot::Mutex::new(None),
             ledger_mgr,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+            inbound_per_ip: Arc::new(DashMap::new()),
+            max_connections_per_ip: p2p_config.max_connections_per_ip,
+            peer_write_timeout_ms: p2p_config.peer_write_timeout_ms,
             max_connections,
             next_conn_id: std::sync::atomic::AtomicU64::new(0),
             per_peer_queue_cap: p2p_config.per_peer_queue_cap,
@@ -201,6 +213,9 @@ impl Server {
             auth_status_cache: parking_lot::Mutex::new(None),
             ledger_mgr: None,
             conn_semaphore: Arc::new(tokio::sync::Semaphore::new(defaults.max_connections)),
+            inbound_per_ip: Arc::new(DashMap::new()),
+            max_connections_per_ip: defaults.max_connections_per_ip,
+            peer_write_timeout_ms: defaults.peer_write_timeout_ms,
             max_connections: defaults.max_connections,
             next_conn_id: std::sync::atomic::AtomicU64::new(0),
             per_peer_queue_cap: defaults.per_peer_queue_cap,

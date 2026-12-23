@@ -199,12 +199,8 @@ where
             return Err(GAME_BAD_SIGNATURE.to_string());
         }
 
-        for out in g.outputs {
-            match self.store.is_frozen(&out.address) {
-                Ok(false) => {}
-                Ok(true) => return reject(format!("recipient address is frozen: {}", out.address)),
-                Err(e) => return reject(format!("compliance check failed (fail-closed): {e}")),
-            }
+        if let Some(party) = self.frozen_party_among(g.outputs) {
+            return reject(format!("recipient address is frozen: {party}"));
         }
         let meta = match self.resolve_asset_metadata_strict(asset_id) {
             Ok(Some(m)) => m,

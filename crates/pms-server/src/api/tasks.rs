@@ -322,10 +322,9 @@ pub fn spawn_ledger_profile_sync_task(state: AppState) {
 /// plus tard une minute après minuit UTC.
 pub const CHAIN_DAY_SECS: u64 = 60;
 
-/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger dont les
-/// limites de transfert dépendent du jour (`TransferLimits::needs_chain_day`)
-/// ou qui a une politique de jeu (budget du jour, 0.36.0 B1),
-/// forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
+/// Spawns la tâche du **jour du DAG** (0.35.0 A6) : sur chaque ledger qui en a
+/// besoin (`RuntimeConfig::needs_chain_day` : limites journalières, politique de jeu,
+/// récompenses aux détenteurs), forge un `PlainPayload::ChainDay` dès que le jour UTC dépasse celui du DAG.
 /// Coordinator seulement (un suiveur reçoit les blocs par la synchro).
 ///
 /// Sans elle, le jour du DAG ne change pas et les compteurs journaliers
@@ -355,10 +354,9 @@ pub fn spawn_chain_day_task(state: AppState) {
     });
 }
 
-/// Un passage de [`spawn_chain_day_task`] à l'instant `now_ms` : forge le
-/// `ChainDay` de chaque ledger en retard. Renvoie `(ledger, jour)` des blocs
-/// acceptés. `pub` pour être testable sans attendre le tick.
-pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)> {
+/// L'état de `state` et celui de chaque autre ledger du moteur : les tâches
+/// du Coordinator qui forgent un bloc par ledger les parcourent tous.
+fn ledger_targets(state: &AppState) -> Vec<AppState> {
     let mut targets = vec![state.clone()];
     if let Some(mgr) = &state.ledger_mgr {
         for instance in mgr.list_all() {
@@ -367,12 +365,20 @@ pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)>
             }
         }
     }
+    targets
+}
+
+/// Un passage de [`spawn_chain_day_task`] à l'instant `now_ms` : forge le
+/// `ChainDay` de chaque ledger en retard. Renvoie `(ledger, jour)` des blocs
+/// acceptés. `pub` pour être testable sans attendre le tick.
+pub async fn chain_day_tick(state: &AppState, now_ms: u64) -> Vec<(String, u64)> {
+    let targets = ledger_targets(state);
     let today = pms_config::utc_day(now_ms);
     let mut advanced = Vec::new();
     for st in targets {
         match st.store.get_runtime_config() {
-            // Limites journalières (A6) ou règlement de jeu (B1, budget du jour).
-            Ok(cfg) if cfg.transfer_limits.needs_chain_day() || !cfg.game_settlement.is_empty() => {}
+            // Cf. `RuntimeConfig::needs_chain_day` (limites, jeu, récompenses).
+            Ok(cfg) if cfg.needs_chain_day() => {}
             Ok(_) => continue,
             Err(e) => {
                 tracing::warn!(target = "pms_limits", ledger = %st.ledger_id, "chain day: config unreadable: {e}");
@@ -1546,4 +1552,145 @@ async fn settle_sponsor_pools(state: &AppState) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Période de la tâche de versement des récompenses aux détenteurs (0.40.0
+/// B3e).
+pub const HOLDER_REWARD_PAYOUT_SECS: u64 = 30;
+
+/// Plus de blocs de versement forgés par ledger et par passage : la file se
+/// vide en plusieurs passages, sans monopoliser le Coordinator.
+pub const MAX_HOLDER_REWARD_PAYOUTS_PER_TICK: usize = 16;
+
+/// Un versement forgé par [`holder_reward_payout_tick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderRewardPayoutDone {
+    /// Ledger du versement.
+    pub ledger_id: String,
+    /// Actif versé (`None` = PMS natif).
+    pub asset_id: Option<String>,
+    /// Premier jour de la période réglée.
+    pub start_day: u64,
+    /// Nombre de lignes.
+    pub lines: usize,
+    /// Bloc du versement.
+    pub block_id: String,
+}
+
+/// Spawns la tâche de **versement des récompenses aux détenteurs** (0.40.0
+/// B3e) : à chaque passage, sur chaque ledger, forge des blocs
+/// `HolderRewardPayout` pour les dus des périodes clôturées (au plus 250 lignes
+/// d'une même période par bloc). Coordinator seulement.
+///
+/// CRITICAL: produit des blocs → check `read_only.is_armed()` à chaque passage.
+pub fn spawn_holder_reward_payout_task(state: AppState) {
+    if !state.is_coordinator() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(HOLDER_REWARD_PAYOUT_SECS));
+        loop {
+            interval.tick().await;
+            if state.read_only.is_armed() {
+                tracing::debug!(
+                    target: "pms_holder_rewards",
+                    reason = state.read_only.reason().as_str(),
+                    "skipping holder reward payouts: engine is read-only"
+                );
+                continue;
+            }
+            holder_reward_payout_tick(&state, pms_utils::ts_ms()).await;
+        }
+    });
+}
+
+/// Un passage de [`spawn_holder_reward_payout_task`] à l'instant `now_ms` :
+/// verse ce qui est dû sur chaque ledger. `pub` pour être testable sans
+/// attendre le tick. Ne fait rien quand le moteur est en lecture seule.
+///
+/// - Le consensus revérifie chaque ligne contre les dus : la tâche ne choisit
+///   aucun montant.
+/// - **PMS natif** (ledger main seulement) : le montant du lot est réservé
+///   dans le budget d'émission partagé (`EmissionGate`, voie
+///   `HolderReward`) AVANT de forger, et relâché si le bloc n'est pas inscrit.
+///   Budget épuisé : rien n'est versé, les dus attendent la période
+///   d'émission suivante.
+/// - Un lot refusé (budget épuisé, gel concurrent, `max_supply` atteint…)
+///   reste dû et réessaie au prochain passage ; la tâche passe aux autres
+///   périodes du ledger — un budget natif épuisé ne bloque pas les actifs
+///   custom.
+pub async fn holder_reward_payout_tick(state: &AppState, now_ms: u64) -> Vec<HolderRewardPayoutDone> {
+    if state.read_only.is_armed() {
+        return Vec::new();
+    }
+    let mut done = Vec::new();
+    for st in ledger_targets(state) {
+        let adapter = st.srv.adapter_arc();
+        // Dernière période que ce passage n'a pas pu verser : on reprend après
+        // elle (les dus sont triés par actif puis période).
+        let mut after: Option<(Option<String>, u64)> = None;
+        for _ in 0..MAX_HOLDER_REWARD_PAYOUTS_PER_TICK {
+            let Some((asset_id, start_day, lines)) =
+                adapter.holder_reward_payable(pms_types::MAX_HOLDER_REWARD_PAYOUT_LINES, after.as_ref())
+            else {
+                break;
+            };
+            let reserved = match &asset_id {
+                Some(_) => rust_decimal::Decimal::ZERO,
+                None => match reserve_native_payout(&st, &lines, now_ms).await {
+                    Ok(amount) => amount,
+                    Err(reason) => {
+                        tracing::warn!(target: "pms_holder_rewards", ledger = %st.ledger_id, start_day, "native payout not reserved: {reason}");
+                        after = Some((None, start_day));
+                        continue;
+                    }
+                },
+            };
+            let count = lines.len();
+            let payload = pms_types::PlainPayload::HolderRewardPayout { asset_id: asset_id.clone(), start_day, lines };
+            match crate::api_fn::market::forge_persist_plain(&st, payload, "holder reward payout").await {
+                Ok(block_id) => {
+                    tracing::info!(target: "pms_holder_rewards", ledger = %st.ledger_id, asset_id = ?asset_id, start_day, lines = count, block_id = %block_id, "holder rewards paid");
+                    done.push(HolderRewardPayoutDone { ledger_id: st.ledger_id.clone(), asset_id, start_day, lines: count, block_id });
+                }
+                Err(e) => {
+                    if !reserved.is_zero() {
+                        st.emission_gate.release(&st.store, reserved).await;
+                    }
+                    tracing::warn!(target: "pms_holder_rewards", ledger = %st.ledger_id, asset_id = ?asset_id, start_day, "holder reward payout refused: {e:?}");
+                    after = Some((asset_id, start_day));
+                }
+            }
+        }
+    }
+    done
+}
+
+/// Réserve dans le budget d'émission natif le montant d'un lot de PMS natif.
+/// `Err` : rien n'est réservé (ledger custom, budget épuisé, kill-switch,
+/// config illisible).
+async fn reserve_native_payout(
+    st: &AppState,
+    lines: &[pms_types::HolderRewardPayoutLine],
+    now_ms: u64,
+) -> Result<rust_decimal::Decimal, String> {
+    if st.ledger_id != pms_config::MAIN_LEDGER_ID {
+        return Err("native holder rewards are paid on the main ledger only".into());
+    }
+    let mut total = rust_decimal::Decimal::ZERO;
+    for l in lines {
+        let amount = rust_decimal::Decimal::from_str_exact(&l.output.amount).map_err(|e| format!("amount: {e}"))?;
+        total = total.checked_add(amount).ok_or("amount overflow")?;
+    }
+    let runtime = st.store.get_runtime_config().map_err(|e| format!("runtime config: {e}"))?;
+    let params = crate::emission_mint::params_from_runtime(&st.settings, &runtime);
+    let (supply, _) = st.srv.adapter_arc().circulating_supply().await;
+    // Tout ou rien : pour un montant explicite, le gate réserve `total` ou
+    // refuse (budget épuisé, kill-switch).
+    let reservation = st
+        .emission_gate
+        .reserve(&st.store, now_ms, supply, params, crate::emission::Voie::HolderReward, Some(total))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(reservation.amount)
 }

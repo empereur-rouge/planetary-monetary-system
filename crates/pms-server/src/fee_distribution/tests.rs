@@ -256,10 +256,29 @@ fn validate_treasury_ok_when_percent_is_zero_and_no_addresses() {
 
 #[test]
 fn validate_treasury_ok_when_percent_positive_and_address_present() {
-    let addrs = vec!["8e1treasury".to_string()];
+    use pms_wallet::{SignerBackend, Wallet};
+    let treasury = Wallet::from_seed(&[11u8; 32], None).expect("wallet").get_address("8e");
+    let addrs = vec![treasury];
     let r = super::validate_treasury_config(35, &addrs, 0);
-    println!("percent=35, 1 address in settings → {:?}", r);
+    println!("percent=35, 1 address in settings ({}) → {:?}", addrs[0], r);
     assert!(r.is_ok());
+}
+
+/// 0.40.0: the consensus refuses an output to an address no key can spend, so
+/// a treasury entry of that kind is reported at boot and skipped at runtime.
+#[test]
+fn validate_treasury_reports_an_unspendable_address_and_runtime_skips_it() {
+    use pms_wallet::{SignerBackend, Wallet};
+    let good = Wallet::from_seed(&[12u8; 32], None).expect("wallet").get_address("8e");
+    let addrs = vec!["8e1treasury".to_string(), good.clone()];
+    let r = super::validate_treasury_config(35, &addrs, 0);
+    println!("treasury_addresses={addrs:?} → {r:?}");
+    let err = r.expect_err("an unspendable treasury address must be reported");
+    assert!(err.contains("'8e1treasury'"), "{err}");
+    let picked = super::first_spendable(&addrs);
+    println!("first_spendable → {picked:?}");
+    assert_eq!(picked, Some(&good), "the runtime pays the first spendable address");
+    assert_eq!(super::first_spendable(&["8e1treasury".to_string()]), None);
 }
 
 #[test]

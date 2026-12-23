@@ -240,6 +240,12 @@ pub struct TlsConfig {
 fn default_max_connections() -> usize {
     256
 }
+fn default_max_connections_per_ip() -> usize {
+    8
+}
+fn default_peer_write_timeout_ms() -> u64 {
+    30_000
+}
 fn default_per_peer_queue_cap() -> usize {
     2_000
 }
@@ -286,6 +292,20 @@ pub struct P2pConfig {
     /// Increase for horizontal scaling (more peers). Default: 256.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+
+    /// Maximum concurrent inbound P2P connections from one IP address
+    /// (0.40.0): a single host cannot take every `max_connections` slot.
+    /// Counted with `max_connections`, held until the connection ends.
+    /// Default: 8.
+    #[serde(default = "default_max_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+
+    /// Delay given to one write towards a peer, in ms (0.40.0). A peer that
+    /// stops reading blocks our writes; past this delay the connection ends
+    /// and gives its slot back. Long enough for a 10 MiB message on a slow
+    /// link. Default: 30 000.
+    #[serde(default = "default_peer_write_timeout_ms")]
+    pub peer_write_timeout_ms: u64,
 
     /// Per-peer outbound message queue capacity.
     /// Slow peers that exceed this limit will have messages dropped.
@@ -335,6 +355,8 @@ impl Default for P2pConfig {
             strict_whitelist: false,
             allowed_node_keys: Vec::new(),
             max_connections: default_max_connections(),
+            max_connections_per_ip: default_max_connections_per_ip(),
+            peer_write_timeout_ms: default_peer_write_timeout_ms(),
             per_peer_queue_cap: default_per_peer_queue_cap(),
             max_orphans: default_max_orphans(),
             max_inflight_requests: default_max_inflight_requests(),

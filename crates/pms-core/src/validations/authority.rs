@@ -349,6 +349,12 @@ pub fn validate_payload_authority(
         // la clé de service enregistrée — est vérifiée dans le hot path, avec la
         // politique, le budget et les plafonds.
         PlainPayload::GameSettle { .. } => require_coordinator(signer_pk, policy, "GameSettle"),
+        // Versement des récompenses (0.40.0 B3d) : coordinator-only — les
+        // montants ne se choisissent pas, ils sont recalculés à la clôture ;
+        // chaque ligne est confrontée au registre des dus dans le hot path.
+        PlainPayload::HolderRewardPayout { .. } => {
+            require_coordinator(signer_pk, policy, "HolderRewardPayout")
+        }
         PlainPayload::CoordinatorKeyRotate { old_pk, new_pk, .. } => {
             // Le hot path applique en plus une règle plus stricte (signé par
             // la clé COURANTE + old_pk == courante) dans son handler dédié.
@@ -403,6 +409,11 @@ pub fn validate_payload_authority(
         // déjà gravé.
         | PlainPayload::AssetTransferPolicySet { .. }
         | PlainPayload::SponsorPolicyUpdate { .. }
+        // HolderRewardPolicySet (0.40.0 B3) : même modèle que
+        // SponsorPolicyUpdate — la politique de récompense d'un actif appartient
+        // à son `creator`, pas au coordinateur. Signature, couloir et
+        // calendrier vérifiés au persist (`net_adapter::holder_rewards`).
+        | PlainPayload::HolderRewardPolicySet { .. }
         // SponsorAllowlistUpdate : même modèle d'autorité que SponsorPolicyUpdate
         // — l'allowlist décide QUI dépense la réserve, donc elle appartient au
         // `creator`, pas au coordinateur. Signature vérifiée au persist.

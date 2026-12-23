@@ -65,7 +65,7 @@ async fn mint_policy_enforced_on_admin_vs_non_admin() -> anyhow::Result<()> {
 
     // 4) Prépare un payload Mint simple
     let outputs = vec![TxOutput::new(
-        "dummy-address-for-test".to_string(),
+        pms_testkit::test_addr("dummy"),
         "10".to_string(),
         None,
     )];
@@ -200,7 +200,7 @@ async fn dev_mode_mint_signed_by_admin_is_accepted() -> anyhow::Result<()> {
 
     // 4) Prépare un payload Mint simple
     let outputs = vec![TxOutput::new(
-        "dummy-address-for-test".to_string(),
+        pms_testkit::test_addr("dummy"),
         "10".to_string(),
         None,
     )];
@@ -344,19 +344,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
             cross_ledger_fee_multiplier: 2.0,
             ledger_annual_fee_pms: None,
         },
-        p2p: P2pConfig {
-            known_peers: String::new(),
-            bind_addr: None,
-            allowed_peer_ips: vec![],
-            strict_whitelist: false,
-            allowed_node_keys: Vec::new(),
-            max_connections: 256,
-            per_peer_queue_cap: 2_000,
-            max_orphans: 2_000,
-            max_inflight_requests: 10_000,
-            max_parent_deps: 5_000,
-            max_peer_retries: 20,
-        },
+        p2p: P2pConfig::default(),
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
@@ -377,7 +365,7 @@ fn mint_policy_rejects_non_admin_in_mainnet() {
         metadata: None,
     };
 
-    let outputs = vec![TxOutput::new("any", "1", None)];
+    let outputs = vec![TxOutput::new(pms_testkit::test_addr("any"), "1", None)];
 
     let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
@@ -502,19 +490,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
             cross_ledger_fee_multiplier: 2.0,
             ledger_annual_fee_pms: None,
         },
-        p2p: P2pConfig {
-            known_peers: String::new(),
-            bind_addr: None,
-            allowed_peer_ips: vec![],
-            strict_whitelist: false,
-            allowed_node_keys: Vec::new(),
-            max_connections: 256,
-            per_peer_queue_cap: 2_000,
-            max_orphans: 2_000,
-            max_inflight_requests: 10_000,
-            max_parent_deps: 5_000,
-            max_peer_retries: 20,
-        },
+        p2p: P2pConfig::default(),
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
@@ -534,7 +510,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_testnet() {
         metadata: None,
     };
 
-    let outputs = vec![TxOutput::new("any", "1", None)];
+    let outputs = vec![TxOutput::new(pms_testkit::test_addr("any"), "1", None)];
 
     let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
@@ -666,19 +642,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
             cross_ledger_fee_multiplier: 2.0,
             ledger_annual_fee_pms: None,
         },
-        p2p: P2pConfig {
-            known_peers: String::new(),
-            bind_addr: None,
-            allowed_peer_ips: vec![],
-            strict_whitelist: false,
-            allowed_node_keys: Vec::new(),
-            max_connections: 256,
-            per_peer_queue_cap: 2_000,
-            max_orphans: 2_000,
-            max_inflight_requests: 10_000,
-            max_parent_deps: 5_000,
-            max_peer_retries: 20,
-        },
+        p2p: P2pConfig::default(),
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
@@ -698,7 +662,7 @@ fn mint_policy_rejects_empty_signer_pubkeys_in_mainnet() {
         metadata: None,
     };
 
-    let outputs = vec![TxOutput::new("any", "1", None)];
+    let outputs = vec![TxOutput::new(pms_testkit::test_addr("any"), "1", None)];
 
     let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     match res {
@@ -830,19 +794,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
             cross_ledger_fee_multiplier: 2.0,
             ledger_annual_fee_pms: None,
         },
-        p2p: P2pConfig {
-            known_peers: String::new(),
-            bind_addr: None,
-            allowed_peer_ips: vec![],
-            strict_whitelist: false,
-            allowed_node_keys: Vec::new(),
-            max_connections: 256,
-            per_peer_queue_cap: 2_000,
-            max_orphans: 2_000,
-            max_inflight_requests: 10_000,
-            max_parent_deps: 5_000,
-            max_peer_retries: 20,
-        },
+        p2p: P2pConfig::default(),
         ledgers: vec![],
         health: HealthSettings::default(),
         reserves: Default::default(),
@@ -862,7 +814,7 @@ fn mint_policy_allows_empty_signer_pubkeys_in_dev() {
         metadata: None,
     };
 
-    let outputs = vec![TxOutput::new("any", "1", None)];
+    let outputs = vec![TxOutput::new(pms_testkit::test_addr("any"), "1", None)];
 
     let res = validate_mint_policy(&outputs, &wb, &settings, 1_000_000);
     assert!(

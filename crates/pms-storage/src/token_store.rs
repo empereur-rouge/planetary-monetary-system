@@ -88,6 +88,7 @@ pub trait EngineStorage:
     + crate::acceptor_store::AcceptorStorage
     + crate::transfer_limit_store::TransferLimitStorage
     + crate::game_settlement_store::GameSettlementStorage
+    + crate::holder_reward_store::HolderRewardStorage
     + crate::authority_request_store::AuthorityRequestStorage
     + AssetPolicyStorage
     + Send
@@ -112,6 +113,7 @@ impl<T> EngineStorage for T where
         + crate::acceptor_store::AcceptorStorage
         + crate::transfer_limit_store::TransferLimitStorage
         + crate::game_settlement_store::GameSettlementStorage
+        + crate::holder_reward_store::HolderRewardStorage
         + crate::authority_request_store::AuthorityRequestStorage
         + AssetPolicyStorage
         + Send

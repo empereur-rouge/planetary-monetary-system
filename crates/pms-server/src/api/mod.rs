@@ -29,5 +29,6 @@ pub use tasks::{
     spawn_activity_retention_task, spawn_consolidation_task, spawn_fee_distributor_task,
     spawn_governance_enact_task, spawn_inflation_mint_task, spawn_metrics_sampler_task,
     spawn_ledger_profile_sync_task, spawn_reserve_snapshot_task, spawn_resource_guard_task,
-    spawn_sponsor_settlement_task,
+    spawn_sponsor_settlement_task, spawn_holder_reward_payout_task, holder_reward_payout_tick,
+    HolderRewardPayoutDone, HOLDER_REWARD_PAYOUT_SECS, MAX_HOLDER_REWARD_PAYOUTS_PER_TICK,
 };

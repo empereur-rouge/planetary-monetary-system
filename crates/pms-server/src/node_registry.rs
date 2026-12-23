@@ -67,8 +67,22 @@ impl NodeRegistry {
     /// **Chemin admin uniquement** (autorisé par le token opérateur) — ne touche
     /// pas `last_auth_ts` (réservé au chemin signature). Pour l'inscription
     /// self-authentifiée d'un pair, utiliser [`try_register_authenticated`].
+    ///
+    /// Une adresse de wallet qu'aucune clé ne dépense est ignorée (0.40.0) :
+    /// le consensus refuserait tout bloc de distribution qui la paie
+    /// (`output_form`), et la part du nœud revient à la trésorerie.
     pub fn register(&mut self, node_pk: String, api_url: String, wallet_address: Option<String>) {
         self.cleanup_stale();
+        let wallet_address = wallet_address.filter(|a| {
+            let spendable = pms_core::validations::output_form::is_output_address_form(a);
+            if !spendable {
+                tracing::warn!(
+                    "⚠️ Node {} announced an unspendable wallet address, ignored",
+                    &node_pk[..10.min(node_pk.len())]
+                );
+            }
+            spendable
+        });
         let entry = self.nodes.entry(node_pk.clone()).or_insert(NodeInfo {
             node_pk: node_pk.clone(),
             api_url: api_url.clone(),

@@ -786,6 +786,91 @@ pub enum PlainPayload {
         /// [`game_settle_signing_message`].
         service_signature_b64: String,
     },
+    /// Inscrit (`Some`) ou retire (`None`) la **politique de récompense aux
+    /// détenteurs** d'un actif custom (0.40.0 B3, cf.
+    /// [`pms_config::HolderRewardPolicy`]). **Autorisé par la SIGNATURE du
+    /// `creator`** de l'actif, comme [`PlainPayload::SponsorPolicyUpdate`] :
+    /// le Coordinator forge le bloc mais ne peut pas fixer la politique d'un
+    /// actif qui n'est pas le sien.
+    ///
+    /// # Règles (consensus)
+    /// - l'interrupteur `holder_rewards` du ledger est allumé (donc pas sous
+    ///   `closed_loop`) et `day` est le jour courant du DAG du ledger ;
+    /// - la politique a sa forme ([`pms_config::HolderRewardPolicy::validate`])
+    ///   et tient dans le couloir du ledger
+    ///   ([`pms_config::HolderRewardCorridor::admits`], supply en circulation
+    ///   de l'actif) ;
+    /// - `auth_signature_b64` est une signature de `auth_pubkey_hex` sur
+    ///   [`holder_reward_policy_signing_message`] à la version COURANTE du
+    ///   calendrier de l'actif (anti-rejeu), et `auth_pubkey_hex` dérive le
+    ///   `creator` ;
+    /// - `day ≤ valid_until_day` (l'autorisation n'a pas expiré) ;
+    /// - l'effet est au début de la période suivante comptée depuis `day`
+    ///   ([`pms_config::HolderRewardSchedule::with_change`]).
+    HolderRewardPolicySet {
+        /// Actif custom (`asset_id` d'un token ou `"collection:class"`) —
+        /// jamais le PMS natif, gouverné par le ledger main.
+        asset_id: String,
+        /// Jour du DAG de l'inscription, posé par le Coordinator : le jour
+        /// d'effet est une fonction du bloc seul, identique sur tout nœud
+        /// qui le rejoue, quel que soit l'ordre d'un `ChainDay` frère.
+        day: u64,
+        /// Dernier jour du DAG où l'autorisation vaut (signé) : au-delà, elle
+        /// est morte, même si la version n'a pas avancé.
+        valid_until_day: u64,
+        /// Nouvelle politique ; `None` = l'arrêter à la fin de la période.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<pms_config::HolderRewardPolicy>,
+        /// Clé publique secp256k1 (hex SEC1) de l'autorisateur = `creator`.
+        auth_pubkey_hex: String,
+        /// Signature ECDSA (base64 DER) sur
+        /// [`holder_reward_policy_signing_message`].
+        auth_signature_b64: String,
+    },
+    /// Versement des récompenses dues pour une période clôturée (0.40.0 B3d) :
+    /// crée `lines[i].output` pour le blocage `(txid, index)`, dans l'actif
+    /// `asset_id` (`None` = PMS natif).
+    ///
+    /// # Règles (consensus)
+    /// Coordinator seulement : les montants ne se choisissent pas, ils sont
+    /// recalculés par chaque nœud à la clôture (`ChainDay`). Chaque ligne doit
+    /// correspondre exactement à un dû non réglé de `(asset_id, start_day)` :
+    /// même adresse, même montant, output sans verrou ni condition, dans
+    /// l'actif. Interrupteur `holder_rewards` allumé, pas `closed_loop`,
+    /// `mint_enabled`, aucun destinataire gelé, `max_supply` de l'actif tenu.
+    /// Un dû réglé ne peut plus l'être (anti-rejeu par le registre des dus).
+    HolderRewardPayout {
+        /// Actif versé (`None` = PMS natif).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
+        /// Premier jour de la période clôturée.
+        start_day: u64,
+        /// Lignes : au plus [`MAX_HOLDER_REWARD_PAYOUT_LINES`].
+        lines: Vec<HolderRewardPayoutLine>,
+    },
+}
+
+/// Plus de lignes d'un `HolderRewardPayout` : un payload reste sous 64 Kio
+/// (≈ 250 octets par ligne).
+pub const MAX_HOLDER_REWARD_PAYOUT_LINES: usize = 250;
+
+/// Une ligne d'un [`PlainPayload::HolderRewardPayout`] : le blocage récompensé
+/// et l'output qui le paie.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HolderRewardPayoutLine {
+    /// Bloc du blocage récompensé.
+    pub txid: String,
+    /// Index du blocage dans ce bloc.
+    pub index: u32,
+    /// Output créé (adresse du blocage, montant dû).
+    pub output: TxOutput,
+}
+
+impl HolderRewardPayoutLine {
+    /// Les outputs créés par `lines`, dans leur ordre (celui de leurs index).
+    pub fn outputs(lines: &[Self]) -> Vec<TxOutput> {
+        lines.iter().map(|l| l.output.clone()).collect()
+    }
 }
 
 /// Données de transfert d'ownership d'un ledger, sérialisées en JSON
@@ -937,6 +1022,8 @@ impl PlainPayload {
             | PlainPayload::GovernanceCancel { .. }
             | PlainPayload::GovernanceEnact { .. }
             | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::HolderRewardPolicySet { .. }
+            | PlainPayload::HolderRewardPayout { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::MarketSettle { .. }
             | PlainPayload::Milestone { .. }
@@ -995,6 +1082,8 @@ impl PlainPayload {
             PlainPayload::BridgeLock { change, .. } if !change.is_empty() => Some(change.clone()),
             // GameSettle (0.36.0 B1): create only, like Mint.
             PlainPayload::GameSettle { outputs, .. } => Some(outputs.clone()),
+            // Versement des récompenses (0.40.0 B3d) : création seule, comme Mint.
+            PlainPayload::HolderRewardPayout { lines, .. } => Some(HolderRewardPayoutLine::outputs(lines)),
             PlainPayload::Seize { outputs, .. } => Some(outputs.clone()),
             PlainPayload::Reverse { outputs, .. } => Some(outputs.clone()),
             // TokenBurn: only the CHANGE outputs are created UTXOs; the burned
@@ -1032,6 +1121,7 @@ impl PlainPayload {
             | PlainPayload::GovernanceCancel { .. }
             | PlainPayload::GovernanceEnact { .. }
             | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::HolderRewardPolicySet { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::Milestone { .. }
             | PlainPayload::Nft { .. }
@@ -1042,6 +1132,117 @@ impl PlainPayload {
             | PlainPayload::SponsorPolicyUpdate { .. }
             | PlainPayload::TokenCreate { .. }
             | PlainPayload::Unfreeze { .. } => None,
+        }
+    }
+
+    /// Every amount the payload writes **outside** its created outputs (see
+    /// [`Self::outputs`]): the fee of a wrapped transaction, a burned, locked or
+    /// withdrawn amount, a price and its item quantity. A snapshot's
+    /// `total_supply` is a sum, not an amount moved: it is checked against the
+    /// supply exactly instead. With [`Self::outputs`] it covers every amount a payload
+    /// carries, so the consensus amount bound (0.40.0) can check them all in one
+    /// place.
+    ///
+    /// Exhaustive `match` with no catch-all arm: a new variant that carries an
+    /// amount has to be listed here, or its amounts escape the bound.
+    pub fn scalar_amounts(&self) -> Vec<&str> {
+        match self {
+            PlainPayload::TxUtxo(tx) | PlainPayload::SponsorDeposit { tx, .. } => vec![&tx.fee],
+            PlainPayload::TokenBurn { tx, amount, .. } => vec![&tx.fee, amount],
+            PlainPayload::MarketSettle { tx, price, quantity, .. } => vec![&tx.fee, price, quantity],
+            PlainPayload::SponsorWithdraw { amount, .. } | PlainPayload::BridgeLock { amount, .. } => {
+                vec![amount]
+            }
+            PlainPayload::Reward { burned, .. } | PlainPayload::EncryptedReward { burned, .. } => {
+                vec![burned]
+            }
+            // Les montants d'une politique (0.40.0 B3) ne déplacent rien, mais
+            // bornent ce qui sera créé : même borne, en plus de `validate`.
+            PlainPayload::HolderRewardPolicySet { policy, .. } => policy
+                .as_ref()
+                .map(|p| vec![p.period_budget.as_str(), p.min_lock_amount.as_str()])
+                .unwrap_or_default(),
+            PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::BridgeMint { .. }
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::CustodialMint { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::GameSettle { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::HolderRewardPayout { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Mint { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::Reverse { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::Seize { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::Unfreeze { .. } => Vec::new(),
+        }
+    }
+
+    /// Every address the payload names as a future owner **outside** its
+    /// created outputs: the recipient of a `BridgeLock`, whose `BridgeMint`
+    /// will create the output on the destination ledger. With
+    /// [`Self::outputs`] it lets the consensus refuse, at the source, an
+    /// address no key can spend (0.40.0).
+    ///
+    /// Exhaustive `match` with no catch-all arm, like [`Self::scalar_amounts`].
+    pub fn scalar_addresses(&self) -> Vec<&str> {
+        match self {
+            PlainPayload::BridgeLock { dest_address, .. } => vec![dest_address],
+            PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::BridgeMint { .. }
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::CustodialMint { .. }
+            | PlainPayload::EncryptedReward { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::GameSettle { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::HolderRewardPolicySet { .. }
+            | PlainPayload::HolderRewardPayout { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::MarketSettle { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Mint { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::Reverse { .. }
+            | PlainPayload::Reward { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::Seize { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorDeposit { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::SponsorWithdraw { .. }
+            | PlainPayload::TokenBurn { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::TxUtxo { .. }
+            | PlainPayload::Unfreeze { .. } => Vec::new(),
         }
     }
 
@@ -1420,6 +1621,49 @@ pub fn game_settle_signing_message(
         outputs: &normalized,
     };
     let bytes = serde_json::to_vec(&canon).expect("canonical game settle message is infallible");
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Message canonique que le `creator` d'un actif signe pour inscrire ou retirer
+/// sa **politique de récompense aux détenteurs** (0.40.0 B3).
+///
+/// Même contrat que [`sponsor_policy_update_signing_message`] : domaine dédié,
+/// source UNIQUE partagée par le signeur (route, SDK) et le consensus, liée au
+/// `network_id` ET au ledger (une signature d'un ledger ne vaut pas sur un
+/// autre où le même `creator` aurait un actif homonyme), et à la version
+/// COURANTE du calendrier de l'actif (`current_version`) : une autorisation
+/// capturée sur le DAG est morte dès qu'un changement a été inscrit — et au
+/// plus tard après `valid_until_day`, dernier jour du DAG où elle vaut. La
+/// politique entière est signée ; `None` (retrait) est signé comme tel.
+pub fn holder_reward_policy_signing_message(
+    network_id: &str,
+    ledger_id: &str,
+    asset_id: &str,
+    policy: Option<&pms_config::HolderRewardPolicy>,
+    valid_until_day: u64,
+    current_version: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    #[derive(Serialize)]
+    struct Canon<'a> {
+        domain: &'a str,
+        network_id: &'a str,
+        ledger_id: &'a str,
+        asset_id: &'a str,
+        policy: Option<&'a pms_config::HolderRewardPolicy>,
+        valid_until_day: u64,
+        current_version: u64,
+    }
+    let canon = Canon {
+        domain: "pms-holder-reward-policy-v1",
+        network_id,
+        ledger_id,
+        asset_id,
+        policy,
+        valid_until_day,
+        current_version,
+    };
+    let bytes = serde_json::to_vec(&canon).expect("canonical holder reward message is infallible");
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -2582,5 +2826,95 @@ mod sponsor_tests {
         assert_eq!(parsed.effective_sponsor_mode(), GasSponsorMode::Disabled);
         assert_eq!(parsed.sponsor_version, 0);
         assert!(parsed.gas_rate.is_none());
+    }
+}
+
+#[cfg(test)]
+mod holder_reward_tests {
+    use super::*;
+
+    fn policy() -> pms_config::HolderRewardPolicy {
+        pms_config::HolderRewardPolicy {
+            rate_bps: 100,
+            period_days: 7,
+            period_budget: "1000".into(),
+            min_lock_amount: "10".into(),
+        }
+    }
+
+    /// Vecteurs GOLDEN (parité SDK) : SHA-256 hex du JSON compact, champs dans
+    /// l'ordre de déclaration, `None` → `null`. Les valeurs attendues ont été
+    /// calculées hors de Rust (Python `hashlib.sha256`) sur ces JSON exacts :
+    ///
+    /// v1 = `{"domain":"pms-holder-reward-policy-v1","network_id":"pms-dev-v1",
+    ///   "ledger_id":"main","asset_id":"edenite","policy":{"rate_bps":100,
+    ///   "period_days":7,"period_budget":"1000","min_lock_amount":"10"},
+    ///   "valid_until_day":20817,"current_version":0}`
+    ///
+    /// v2 = `{"domain":"pms-holder-reward-policy-v1","network_id":"pms-dev-v1",
+    ///   "ledger_id":"eden","asset_id":"col:cls","policy":null,
+    ///   "valid_until_day":5,"current_version":3}`
+    #[test]
+    fn holder_reward_policy_signing_message_golden() {
+        let p = policy();
+        let v1 = holder_reward_policy_signing_message("pms-dev-v1", "main", "edenite", Some(&p), 20817, 0);
+        let v2 = holder_reward_policy_signing_message("pms-dev-v1", "eden", "col:cls", None, 5, 3);
+        println!("GOLDEN holder_reward_policy v1 = {v1}");
+        println!("GOLDEN holder_reward_policy v2 = {v2}");
+        assert_eq!(v1, "8169df0b69223fb29066e74c277ed4ae6ac56877fb7f649338b51b9758e19530");
+        assert_eq!(v2, "695d0bea8d9141cde94fa9a7be14e9a1372380e6d78ceffd342cb4457f883cfe");
+    }
+
+    /// Chaque champ lié change le message : réseau, ledger, actif, expiration,
+    /// version, retrait, et chacun des quatre champs de la politique.
+    #[test]
+    fn holder_reward_policy_message_binds_every_field() {
+        let p = policy();
+        let base = holder_reward_policy_signing_message("n", "main", "a", Some(&p), 9, 0);
+        let with = |f: &dyn Fn(&mut pms_config::HolderRewardPolicy)| {
+            let mut q = policy();
+            f(&mut q);
+            holder_reward_policy_signing_message("n", "main", "a", Some(&q), 9, 0)
+        };
+        let variants = [
+            ("network", holder_reward_policy_signing_message("n2", "main", "a", Some(&p), 9, 0)),
+            ("ledger", holder_reward_policy_signing_message("n", "eden", "a", Some(&p), 9, 0)),
+            ("asset", holder_reward_policy_signing_message("n", "main", "b", Some(&p), 9, 0)),
+            ("valid until", holder_reward_policy_signing_message("n", "main", "a", Some(&p), 10, 0)),
+            ("version", holder_reward_policy_signing_message("n", "main", "a", Some(&p), 9, 1)),
+            ("removal", holder_reward_policy_signing_message("n", "main", "a", None, 9, 0)),
+            ("rate", with(&|q| q.rate_bps = 101)),
+            ("period", with(&|q| q.period_days = 8)),
+            ("budget", with(&|q| q.period_budget = "1001".into())),
+            ("min lock", with(&|q| q.min_lock_amount = "11".into())),
+        ];
+        for (label, m) in variants {
+            println!("{label:8} → {m}");
+            assert_ne!(m, base, "{label} must change the message");
+        }
+    }
+
+    /// Les deux montants de la politique passent la borne des montants du
+    /// consensus (`scalar_amounts`) ; un retrait n'en porte aucun.
+    #[test]
+    fn holder_reward_policy_amounts_are_scalar_amounts() {
+        let payload = |policy| PlainPayload::HolderRewardPolicySet {
+            asset_id: "a".into(),
+            day: 1,
+            valid_until_day: 1,
+            policy,
+            auth_pubkey_hex: String::new(),
+            auth_signature_b64: String::new(),
+        };
+        let (set, removal) = (payload(Some(policy())), payload(None));
+        println!("set → {:?} ; removal → {:?}", set.scalar_amounts(), removal.scalar_amounts());
+        assert_eq!(set.scalar_amounts(), vec!["1000", "10"]);
+        assert!(removal.scalar_amounts().is_empty());
+        assert!(set.outputs().is_none() && set.scalar_addresses().is_empty());
+        assert_eq!(set.value_reach(), ValueReach::WithinLedger);
+        // `policy: None` est absent du JSON (forme compacte des blocs).
+        let json = serde_json::to_string(&removal).unwrap();
+        println!("{json}");
+        assert!(!json.contains("policy"));
     }
 }

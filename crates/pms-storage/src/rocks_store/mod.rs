@@ -21,6 +21,7 @@ pub mod sponsor_pool_storage;
 pub mod store;
 pub mod token_registry;
 mod game_settlement_storage;
+mod holder_reward_storage;
 mod transfer_limit_storage;
 pub mod utxo;
 

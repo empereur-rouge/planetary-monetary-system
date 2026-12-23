@@ -1,6 +1,6 @@
 ---
 tags: [index]
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # PMS Engine — Map of Content
@@ -8,6 +8,12 @@ updated: 2026-12-22
 > Manuel d'instruction du projet DAG-PMS (Planetary Monetary System).
 > Ce vault Obsidian sert de documentation fonctionnelle haut-niveau.
 > Pour la documentation technique du code Rust, utiliser `cargo doc --no-deps --open`.
+
+## Commencer ici
+
+| Fiche | Description |
+|-------|-------------|
+| [[whitepaper]] | Vue d'ensemble du projet en une lecture : registre, cryptographie, consensus, modèle de confiance, monnaie, garde-fous de lancement, fonctionnalités, état d'avancement, glossaire |
 
 ## Gouvernance & Sécurité
 
@@ -72,6 +78,7 @@ updated: 2026-12-22
 | [[gas-sponsorship]] | Sponsorisation du gaz par l'émetteur : l'utilisateur d'un token custom ne détient jamais de PMS, l'émetteur provisionne une réserve, pool vide = refus (protocole 2.9, v0.33.0) |
 | [[budget-emission]] | Budget d'émission partagé, couloir gouverné, gate anti-double-mint (v0.12.0) |
 | [[game-settlement]] | Gains d'un service de jeu séparé, créés par lots signés sous un budget fixe par jour du DAG (`GameSettle`, v0.36.0) |
+| [[holder-rewards]] | Récompenses aux détenteurs (0.40.0 B3) : politique par actif signée par son `creator` sous le couloir du ledger, politique du PMS natif gouvernée sur main, effet à la période suivante ; interdit sous `closed_loop` |
 | [[bridge]] | Transferts cross-ledger (lock/mint) |
 | [[activity-system]] | Index par adresse/type, pré-calcul, cache LRU, SSE streaming |
 | [[fee-distribution]] | Distribution automatique des frais, encrypted reward blocks |
@@ -127,11 +134,11 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 
 | Système | Fichier | Valeur actuelle |
 |---------|---------|-----------------|
-| Software | `Cargo.toml` (workspace) | `0.39.0` |
+| Software | `Cargo.toml` (workspace) | `0.40.0` |
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
-| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.37.0` |
+| DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.39.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `69` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `72` |
 
 > Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
 > `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,

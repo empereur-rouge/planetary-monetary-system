@@ -42,7 +42,10 @@ pub use fee_accumulation::{accumulate_tx_fee, create_reward_block};
 /// any real supply at 8 decimals, and small enough that every fee formula
 /// (`amount × bps`, contract splits) and every sum the handlers make stays
 /// inside `Decimal` — an absurd amount is a `400`, never an overflow panic.
-pub const MAX_REQUEST_AMOUNT: u64 = 1_000_000_000_000_000_000;
+/// The consensus bound itself since 0.40.0
+/// ([`pms_core::validations::output_form::MAX_AMOUNT`]): a request the route
+/// accepts is never refused by the block rule for its amount.
+pub const MAX_REQUEST_AMOUNT: u64 = pms_core::validations::output_form::MAX_AMOUNT;
 
 /// `2020` if `amount` exceeds [`MAX_REQUEST_AMOUNT`].
 pub fn check_request_amount(amount: rust_decimal::Decimal) -> Result<(), crate::api_error::ApiError> {

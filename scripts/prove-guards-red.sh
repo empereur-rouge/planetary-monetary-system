@@ -41,20 +41,11 @@ GUARDS=(
   "dedup-inputs~crates/pms-core/src/validations/transactions.rs~        if !seen.insert(key) {
             return Err(ValidationError::DoubleSpend);~        if false && !seen.insert(key) {
             return Err(ValidationError::DoubleSpend);~-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
-  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: sender~            if false {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: sender~-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
-  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: recipient~            if false {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: recipient~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
+  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~        if let Some(party) = self.frozen_party_among(&tx_input_outputs) {~        if let Some(party) = None::<String> {~-p pms-core --test output_form_test a_frozen_key_neither_receives_nor_spends_under_multisig"
+  "frozen-signing-key~crates/pms-core/src/net_adapter/persist.rs~        if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+            return Err(TxRejection::new(~        if let Some(pk) = None::<String> {
+            return Err(TxRejection::new(~-p pms-core --test output_form_test a_frozen_key_cannot_spend_a_hashlock_it_knows_the_secret_of"
+  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~        if let Some(party) = self.frozen_party_among(&tx.outputs) {~        if let Some(party) = None::<String> {~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
   "time-lock~crates/pms-core/src/validations/transactions.rs~    check_input_time_locks(&input_outputs, now_ms)?;
 
     check_asset_conservation_with_demurrage~    let _ = check_input_time_locks;
@@ -112,7 +103,7 @@ GUARDS=(
             .take(0)
             .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
   "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
-  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --test freeze_identity_test a_frozen_key_cannot_spend_through_a_repeated_0x_prefix"
+  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --lib validations::ownership::tests::a_repeated_0x_prefix_belongs_to_no_key"
   # ── 0.39.0 B5 : preuve de passif ──
   "liab-consensus-totals~crates/pms-core/src/validations/authority.rs~    if !matches {~    if false {~-p pms-core --test liabilities_consensus_test a_commitment_that_does_not_cover_the_supply_is_refused"
   "liab-consensus-signer~crates/pms-core/src/validations/authority.rs~        Some(spk) if spk.eq_ignore_ascii_case(&commitment.signer_pk) => {}~        Some(_) => {}~-p pms-core --test liabilities_consensus_test a_commitment_not_signed_by_the_block_signer_is_refused"
@@ -129,6 +120,79 @@ GUARDS=(
   "liab-exact-add~crates/pms-liabilities/src/encoding.rs~    (sum.scale() >= a.scale().max(b.scale())).then_some(sum)~    Some(sum)~-p pms-liabilities --test liabilities_tree rounding_additions_are_refused_everywhere"
   "liab-share-scale~crates/pms-liabilities/src/tree.rs~    while scale > finest && mantissa_at(total, scale).is_none() {~    while false && mantissa_at(total, scale).is_none() {~-p pms-liabilities --test liabilities_tree a_huge_supply_splits_at_a_coarser_scale_and_sums_exactly"
   "liab-trees-cover-supply~crates/pms-server/src/api_fn/reserves.rs~    if covered {~    if true {~-p pms-server --lib api_fn::reserves::tests::trees_must_add_up_to_the_supply_before_anchoring"
+  "amount-bound~crates/pms-core/src/validations/output_form.rs~    if d.abs() > Decimal::from(MAX_AMOUNT) {~    if false {~-p pms-core --test output_form_test amounts_above_the_bound_are_refused_at_consensus"
+  "output-address-form~crates/pms-core/src/validations/output_form.rs~        if !is_output_address_form(&out.address) || multisig_without_condition {~        if multisig_without_condition {~-p pms-core --test output_form_test outputs_to_an_address_no_key_can_spend_are_refused"
+  "msig-needs-its-condition~crates/pms-core/src/validations/output_form.rs~            && !matches!(out.spend_condition, Some(SpendCondition::MultiSig { .. }));~            && false;~-p pms-core --test output_form_test outputs_to_an_address_no_key_can_spend_are_refused"
+  "freeze-multisig-keys~crates/pms-core/src/net_adapter/freeze.rs~            return pubkeys.iter().find(|pk| self.frozen_or_unreadable(pk)).cloned();~            let _ = pubkeys;~-p pms-core --test output_form_test a_frozen_key_neither_receives_nor_spends_under_multisig"
+  "freeze-signing-keys~crates/pms-core/src/net_adapter/freeze.rs~            .find(|pk| self.frozen_or_unreadable(pk))~            .find(|_| false)~-p pms-core --test output_form_test a_frozen_key_cannot_spend_a_hashlock_it_knows_the_secret_of"
+  "p2p-per-ip~crates/pms-server/src/server/listener.rs~            if *held >= self.max_connections_per_ip {~            if false {~-p pms-server --test p2p_limits one_ip_holds_at_most_max_connections_per_ip"
+  "p2p-inv-cap~crates/pms-server/src/server/peer.rs~                            // (0.40.0 ; nos nœuds en annoncent ≤ 100).
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);~                            // (0.40.0 ; nos nœuds en annoncent ≤ 100).~-p pms-server --test p2p_limits inv_and_tips_read_at_most_4096_distinct_ids"
+  "p2p-tips-cap~crates/pms-server/src/server/peer.rs~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.~-p pms-server --test p2p_limits inv_and_tips_read_at_most_4096_distinct_ids"
+  "p2p-write-deadline~crates/pms-server/src/server/peer.rs~                                if !written_within(write_deadline, write, &sa).await {~                                if !written_within(Duration::from_secs(3600), write, &sa).await {~-p pms-server --test p2p_limits a_peer_that_never_reads_loses_its_slot"
+  "hr-switch~crates/pms-core/src/net_adapter/holder_rewards.rs~        if !cfg.features.get(Feature::HolderRewards) {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~        if false {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-closed-loop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if cfg.is_closed_loop() {
+            return Err(HOLDER_REWARD_FORBIDDEN.to_string());~        if false {
+            return Err(HOLDER_REWARD_FORBIDDEN.to_string());~-p pms-core --test holder_reward_policy_test closed_loop_refuses_every_holder_reward_policy"
+  "hr-creator-signature~crates/pms-core/src/net_adapter/holder_rewards.rs~        if crate::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            input.auth_pubkey_hex,~        if false && crate::validations::signature::verify_detached_signature(
+            msg.as_bytes(),
+            input.auth_pubkey_hex,~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-signature-version~crates/pms-core/src/net_adapter/holder_rewards.rs~            input.policy,
+            input.valid_until_day,
+            schedule.version,
+        );~            input.policy,
+            input.valid_until_day,
+            0,
+        );~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-creator-binding~crates/pms-core/src/net_adapter/holder_rewards.rs~        if !crate::validations::ownership::unlock_matches_address(input.auth_pubkey_hex, &meta.creator) {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-corridor~crates/pms-core/src/net_adapter/holder_rewards.rs~            check_corridor(p, cfg.holder_rewards_corridor.as_ref(), supply)?;~            let _ = (p, supply);~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-next-period~crates/pms-config/src/holder_rewards.rs~        let effective_day = Self::boundary_after(s.active.as_ref(), day);~        let effective_day = day;~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-native-main-only~crates/pms-core/src/net_adapter/holder_rewards.rs~            if !self.is_main_ledger() {~            if false {~-p pms-core --test holder_reward_policy_test a_custom_ledger_has_no_native_policy_but_signs_for_itself"
+  "hr-native-corridor~crates/pms-core/src/net_adapter/holder_rewards.rs~            check_corridor(p, next.holder_rewards_corridor.as_ref(), native_supply)?;~            let _ = (p, native_supply);~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
+  "hr-payload-day~crates/pms-core/src/net_adapter/holder_rewards.rs~        if input.day != day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-closed-loop-stop~crates/pms-core/src/net_adapter/holder_rewards.rs~        if next.is_closed_loop() && !current.is_closed_loop() {~        if false {~-p pms-core --test holder_reward_policy_test the_native_policy_is_governed_and_scheduled_like_any_policy"
+  "hr-valid-until~crates/pms-core/src/net_adapter/holder_rewards.rs~        if day > input.valid_until_day {~        if false {~-p pms-core --test holder_reward_policy_test only_the_creator_within_the_corridor_sets_a_policy"
+  "hr-index-create~crates/pms-core/src/net_adapter/holder_reward_state.rs~        for (op, out) in creates.iter().filter(|(_, o)| is_indexed_lock(o)) {~        for (op, out) in creates.iter().filter(|_| false) {~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-condition~crates/pms-storage/src/holder_reward_store.rs~    out.locked_until.is_some() && matches!(out.spend_condition, None | Some(SpendCondition::PubKey))~    out.locked_until.is_some()~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-spent~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    lock.spent_day = Some(day);~                    let _ = day;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-purge~crates/pms-core/src/net_adapter/holder_reward_state.rs~                let keep = l.outlives(day);~                let keep = true;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-state-reload~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    state.locks.entry(lock.txid.clone()).or_default().push(lock);~                    let _ = lock;~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-schedule-reload~crates/pms-core/src/net_adapter/holder_reward_state.rs~                    state.schedules.insert(asset, schedule);~                    let _ = (asset, schedule);~-p pms-core --test holder_reward_policy_test a_creator_policy_takes_effect_at_the_next_period_only"
+  "hr-close-created-before~crates/pms-config/src/holder_rewards.rs~        self.created_day < period.start_day
+            && self.locked_until >= period.end_ms()~        self.locked_until >= period.end_ms()~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-close-locked-to-end~crates/pms-config/src/holder_rewards.rs~            && self.locked_until >= period.end_ms()
+            && self.spent_day~            && self.spent_day~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-close-min-lock~crates/pms-core/src/net_adapter/holder_reward_payout.rs~                        .filter(|(_, a)| min_lock.is_some_and(|m| *a >= m))~                        .filter(|_| min_lock.is_some())~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-close-frozen~crates/pms-core/src/net_adapter/holder_reward_payout.rs~                        .filter(|(l, _)| !self.frozen_or_unreadable(&l.address))~                        .filter(|(l, _)| !l.address.is_empty())~-p pms-core --test holder_reward_payout_test late_days_close_every_period_capped_by_the_corridor_in_force"
+  "hr-close-void~crates/pms-core/src/net_adapter/holder_reward_payout.rs~            Some(c) if !c.features.get(Feature::HolderRewards) => Some(\"holder_rewards switch off\".into()),~            Some(c) if false && !c.features.get(Feature::HolderRewards) => Some(\"holder_rewards switch off\".into()),~-p pms-core --test holder_reward_payout_test late_days_close_every_period_capped_by_the_corridor_in_force"
+  "hr-close-clamp~crates/pms-config/src/holder_rewards.rs~    let rate = policy.rate_bps.min(c.max_rate_bps);~    let rate = policy.rate_bps;~-p pms-core --test holder_reward_payout_test late_days_close_every_period_capped_by_the_corridor_in_force"
+  "hr-prorata~crates/pms-config/src/holder_rewards.rs~    let full = &total * &rate <= &budget_u * &bps;~    let full = true;~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-payout-match~crates/pms-core/src/net_adapter/holder_reward_payout.rs~            if out.address != due.address || out.amount != due.amount {~            if false {~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-payout-frozen~crates/pms-core/src/net_adapter/holder_reward_payout.rs~        if let Some(party) = self.frozen_party_among(&outputs) {~        if let Some(party) = None::<String> {~-p pms-core --test holder_reward_payout_test a_closed_period_pays_exactly_its_dues_once"
+  "hr-payout-switch~crates/pms-core/src/net_adapter/holder_reward_payout.rs~        if !cfg.features.get(Feature::HolderRewards) {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~        if false {
+            return Err(HOLDER_REWARD_SWITCH_OFF.to_string());~-p pms-core --test holder_reward_payout_test late_days_close_every_period_capped_by_the_corridor_in_force"
+  "hr-payout-mint~crates/pms-core/src/net_adapter/holder_reward_payout.rs~        if !cfg.mint_enabled {~        if false {~-p pms-core --test holder_reward_payout_test native_rewards_close_pay_and_survive_a_restart"
+  "hr-dues-reload~crates/pms-core/src/net_adapter/holder_reward_state.rs~                        d.insert(due);~                        let _ = due;~-p pms-core --test holder_reward_payout_test native_rewards_close_pay_and_survive_a_restart"
+  "hr-task-read-only~crates/pms-server/src/api/tasks.rs~pub async fn holder_reward_payout_tick(state: &AppState, now_ms: u64) -> Vec<HolderRewardPayoutDone> {
+    if state.read_only.is_armed() {~pub async fn holder_reward_payout_tick(state: &AppState, now_ms: u64) -> Vec<HolderRewardPayoutDone> {
+    if false {~-p pms-server --test holder_rewards_task the_payout_task_pays_dues_once_and_the_routes_show_them"
+  "hr-task-native-budget~crates/pms-server/src/api/tasks.rs~            let reserved = match &asset_id {~            let reserved = match &Some(String::new()) {~-p pms-server --test holder_rewards_task the_payout_task_pays_dues_once_and_the_routes_show_them"
+  "hr-task-skip-refused~crates/pms-server/src/api/tasks.rs~                        after = Some((None, start_day));
+                        continue;~                        break;~-p pms-server --test holder_rewards_task the_payout_task_pays_dues_once_and_the_routes_show_them"
+  "hr-spent-before-end~crates/pms-config/src/holder_rewards.rs~            && self.spent_day.is_none_or(|d| d >= period.end_day)~            && true~-p pms-config --lib holder_rewards::tests::a_lock_outlives_a_day_until_spent_or_unlocked"
+  "hr-index-no-pool~crates/pms-storage/src/holder_reward_store.rs~        && !out.address.starts_with(pms_types::SPONSOR_POOL_PREFIX)~        && true~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-index-backfill~crates/pms-storage/src/rocks_store/holder_reward_storage.rs~            batch.put_cf(&cf, key, serde_json::to_vec(&lock).context(\"holder reward lock: encode\")?);~            let _ = (key, lock);~-p pms-core --test holder_reward_index_test locks_are_indexed_marked_spent_purged_and_reloaded"
+  "hr-native-closed-loop~crates/pms-config/src/runtime.rs~            .or_else(|| {
+                self.native_holder_rewards
+                    .is_some()
+                    .then_some(crate::Feature::HolderRewards)
+            })~            .or(None)~-p pms-config --lib runtime::tests::native_holder_reward_policy_follows_the_launch_profile"
 )
 
 BACKUP=""

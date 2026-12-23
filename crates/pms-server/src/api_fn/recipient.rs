@@ -32,6 +32,8 @@ use crate::api_error::ApiError;
 use axum::Json;
 use http::StatusCode;
 use pms_core::validations::conditions::MULTISIG_ADDR_PREFIX;
+use pms_core::validations::output_form::{is_lower_hex, is_output_address_form};
+use pms_types::SPONSOR_POOL_PREFIX;
 use serde_json::{Value, json};
 
 /// Valide qu'une adresse-destinataire est une forme dépensable connue.
@@ -60,35 +62,20 @@ pub fn validate_recipient_address(to: &str) -> Result<(), ApiError> {
         });
     }
 
-    // 1) bech32m single-key (checksum + payload 52 octets validés).
-    if pms_wallet::decode_address(t).is_ok() {
-        return Ok(());
-    }
-
-    // 2) Multisig canonique : `msig1` + 40 hex minuscules (20 octets).
-    if let Some(rest) = t.strip_prefix(MULTISIG_ADDR_PREFIX) {
-        if rest.len() == 40 && is_lower_hex(rest) {
-            return Ok(());
-        }
-    }
-
-    // 3) Pubkey secp256k1 hex minuscule (33/65 octets), point valide.
-    let stripped = t.strip_prefix("0x").unwrap_or(t);
-    if is_lower_hex(stripped) && pms_wallet::is_valid_secp_pubkey_hex(stripped) {
+    // La règle du consensus (0.40.0, `output_form::is_output_address_form`),
+    // plus deux restrictions HTTP : pas de réserve de sponsorisation (`spool1`,
+    // alimentée par `SponsorDeposit`), et la forme hex en minuscules avec un
+    // `0x` minuscule au plus (la coin-selection indexe la forme minuscule).
+    // Tout ce que la route accepte, le consensus l'accepte donc aussi.
+    let hex_form = pms_wallet::decode_address(t).is_err() && !t.starts_with(MULTISIG_ADDR_PREFIX);
+    let lower_hex = || is_lower_hex(t.strip_prefix("0x").unwrap_or(t));
+    if is_output_address_form(t) && !t.starts_with(SPONSOR_POOL_PREFIX) && (!hex_form || lower_hex()) {
         return Ok(());
     }
 
     Err(ApiError::InvalidAddress {
         addr: to.to_string(),
     })
-}
-
-/// `true` si `s` est non vide et composé uniquement de `[0-9a-f]` (hex
-/// canonique minuscule — aucune majuscule tolérée, cf. contrainte de casse).
-fn is_lower_hex(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Variante « tuple » de [`validate_recipient_address`] pour les handlers legacy
@@ -188,5 +175,36 @@ mod tests {
             validate_recipient_address(&off_curve).is_err(),
             "point hors-courbe rejeté"
         );
+    }
+
+    /// 0.40.0 : la route n'accepte qu'un sous-ensemble de ce que le consensus
+    /// accepte (`output_form::is_output_address_form`) — un paiement accepté
+    /// ici n'est jamais refusé au bloc pour son adresse — et elle refuse en
+    /// plus la réserve `spool1` et la forme hex en majuscules.
+    #[test]
+    fn the_route_accepts_a_subset_of_the_consensus_forms() {
+        use pms_core::validations::output_form::is_output_address_form;
+        let w = Wallet::from_seed(&[9u8; 32], None).unwrap();
+        let pk = w.public_key_hex.clone();
+        let msig = multisig_address(1, &[pk.clone()]);
+        let spool = pms_types::sponsor_pool_address("gold");
+        let cases = [
+            (w.get_address("8e"), true, true),
+            (pk.clone(), true, true),
+            (format!("0x{pk}"), true, true),
+            (msig, true, true),
+            (pk.to_uppercase(), false, true),
+            (format!("0X{pk}"), false, true),
+            (spool, false, true),
+            (format!("0x0x{pk}"), false, false),
+            ("alice".to_string(), false, false),
+        ];
+        for (addr, route, consensus) in cases {
+            let r = validate_recipient_address(&addr).is_ok();
+            let c = is_output_address_form(&addr);
+            println!("{:.24}… route={r} consensus={c}", addr);
+            assert_eq!((r, c), (route, consensus), "{addr}");
+            assert!(!r || c, "route ⊂ consensus: {addr}");
+        }
     }
 }

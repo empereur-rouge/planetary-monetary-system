@@ -1,8 +1,8 @@
 ---
 tags: [feature, security]
 created: 2025-12-15
-updated: 2026-12-20
-version: v0.38.0
+updated: 2026-12-23
+version: v0.40.0
 ---
 
 # Validation & Consensus Rules
@@ -179,6 +179,25 @@ WireBlock recu du reseau
                 --> UTXO delta applique
                 --> Finalite mise a jour
 ```
+
+### Forme des montants et des adresses (0.40.0, DAG 3.38.0)
+
+Juste après le contrôle de l'id du bloc, avant toute lecture d'état,
+`validations::output_form::check_payload_form` applique deux règles à tout
+payload clair :
+
+- **montant borné** : chaque montant écrit est un décimal de valeur absolue
+  ≤ 10^18 (`MAX_AMOUNT`). Cela vaut pour les outputs créés
+  (`PlainPayload::outputs`) et pour les autres montants
+  (`PlainPayload::scalar_amounts` : frais, montant brûlé, bloqué ou retiré,
+  prix, quantité, `burned`). Refus `output form: amount:` → `2020` ;
+- **adresse dépensable** : chaque output créé va vers une adresse bech32m, une
+  pubkey secp256k1 hex (33/65 octets, au plus un `0x`, toute casse), `msig1…`
+  sous sa condition MultiSig, ou la réserve `spool1…`. Le destinataire d'un
+  `BridgeLock` aussi. Refus `output form: unspendable address:` → `2010`.
+
+`validate_plain_txutxo` applique les mêmes règles à la transaction déchiffrée
+du chemin chiffré (`TxRejectKind::Unbalanced` / `InvalidAddress`).
 
 ### Strategie de court-circuit
 

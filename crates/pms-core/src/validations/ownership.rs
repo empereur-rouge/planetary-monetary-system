@@ -115,6 +115,20 @@ mod tests {
         ));
     }
 
+    /// 0.38.0 B7g: one `0x` prefix at most, like `address_identity`. An output
+    /// at `0x0x<pk>` predating 0.40.0 (which refuses to create one) belongs to
+    /// no key — a frozen identity cannot spend it under its own key.
+    #[test]
+    fn a_repeated_0x_prefix_belongs_to_no_key() {
+        let wallet = Wallet::from_seed(&[7u8; 32], None).expect("wallet");
+        let pk = wallet.public_key_hex.clone();
+        let doubled = format!("0x0x{pk}");
+        println!("unlock({:.12}…) vs {:.16}… → {}", pk, doubled, unlock_matches_address(&pk, &doubled));
+        assert!(!unlock_matches_address(&pk, &doubled));
+        assert!(!unlock_matches_address(&format!("0x{pk}"), &doubled), "a prefixed key does not help");
+        assert!(unlock_matches_address(&pk, &format!("0X{pk}")), "one prefix stays the key's form");
+    }
+
     #[test]
     fn garbage_address_never_matches() {
         let wallet = Wallet::from_seed(&[6u8; 32], None).expect("wallet");

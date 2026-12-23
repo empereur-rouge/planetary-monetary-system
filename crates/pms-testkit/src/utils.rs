@@ -41,3 +41,18 @@ pub fn mk_block(id: &str, parents: Vec<BlockId>, meta: &WireMeta) -> StoredBlock
         metadata: None,
     }
 }
+
+/// Adresse bech32m **dépensable** et déterministe pour un nom de fixture
+/// (`"recipient"`, `"holder"`…) : celle d'un wallet dont la graine est
+/// `SHA-256("pms-testkit-addr" ‖ name)`. Depuis 0.40.0 le consensus refuse un
+/// output vers une adresse qu'aucune clé ne dépense (`output_form`) : les tests
+/// qui payaient `"8e1recipient"` paient désormais `test_addr("recipient")`.
+pub fn test_addr(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let seed: [u8; 32] = Sha256::new()
+        .chain_update(b"pms-testkit-addr")
+        .chain_update(name.as_bytes())
+        .finalize()
+        .into();
+    Wallet::from_seed(&seed, None).expect("fixture wallet").get_address("8e")
+}

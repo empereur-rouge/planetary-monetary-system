@@ -56,6 +56,9 @@ pub fn extract_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
+        PlainPayload::HolderRewardPayout { lines, .. } => {
+            addrs.extend(lines.iter().map(|l| l.output.address.clone()));
+        }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             addrs.push(address.clone());
         }
@@ -158,7 +161,7 @@ impl ActivityCategory {
             "mint" => Some(Self::Mint),
             "transfer_in" | "transfer_out" | "transfer_self" => Some(Self::Transfer),
             "fee_received" => Some(Self::Fee),
-            "reward" | "game_reward" => Some(Self::Reward),
+            "reward" | "game_reward" | "holder_reward" => Some(Self::Reward),
             "nft_mint" | "nft_transfer_in" | "nft_transfer_out" | "nft_burn" | "nft_use" => {
                 Some(Self::Nft)
             }
@@ -274,6 +277,11 @@ pub fn extract_involved_with_category(plain: &PlainPayload) -> Vec<(String, Acti
         PlainPayload::GameSettle { outputs, .. } => {
             for o in outputs {
                 out.push((o.address.clone(), ActivityCategory::Reward));
+            }
+        }
+        PlainPayload::HolderRewardPayout { lines, .. } => {
+            for l in lines {
+                out.push((l.output.address.clone(), ActivityCategory::Reward));
             }
         }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
@@ -775,6 +783,12 @@ pub fn classify_for_storage(
 
         PlainPayload::BridgeMint { outputs, .. } => credited_items(plain, outputs, addr, "bridge_mint"),
         PlainPayload::GameSettle { outputs, .. } => credited_items(plain, outputs, addr, "game_reward"),
+        PlainPayload::HolderRewardPayout { lines, .. } => credited_items(
+            plain,
+            &pms_types_payload::HolderRewardPayoutLine::outputs(lines),
+            addr,
+            "holder_reward",
+        ),
 
         PlainPayload::Freeze {
             address, reason, ..

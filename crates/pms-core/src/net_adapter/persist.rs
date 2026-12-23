@@ -455,22 +455,26 @@ where
                 .await
                 .map_err(utxo_rejection)?;
 
-        // Compliance : ni un input gelé, ni une sortie vers une adresse gelée.
-        for out in &tx_input_outputs {
-            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!("compliance: sender address is frozen: {}", out.address),
-                ));
-            }
+        // Compliance : ni un input gelé, ni une clé gelée qui signe, ni une sortie
+        // vers une partie gelée — adresse ou clé d'un ensemble MultiSig (0.40.0,
+        // cf. `net_adapter::freeze`).
+        if let Some(party) = self.frozen_party_among(&tx_input_outputs) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: sender address is frozen: {party}"),
+            ));
         }
-        for out in &tx.outputs {
-            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!("compliance: recipient address is frozen: {}", out.address),
-                ));
-            }
+        if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: signing key is frozen: {pk}"),
+            ));
+        }
+        if let Some(party) = self.frozen_party_among(&tx.outputs) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: recipient address is frozen: {party}"),
+            ));
         }
 
         // ── Mode restreint (protocole 2.10 P3) : boucle fermée ──────────────
@@ -815,6 +819,23 @@ where
                 return Ok(PutResult::Rejected(
                     "block id does not match canonical content hash".to_string(),
                 ));
+            }
+        }
+
+        // 1.v') FORME DES MONTANTS ET DES ADRESSES (0.40.0) — structurel, avant
+        // toute lecture d'état : chaque montant écrit est borné par `MAX_AMOUNT`
+        // et chaque output créé va vers une adresse qu'une clé peut dépenser
+        // (cf. `validations::output_form`).
+        if let Some(PayloadEnvelope::Plain(p)) = &payload {
+            if let Err(e) = crate::validations::output_form::check_payload_form(p) {
+                let prefix = match e {
+                    pms_errors::ValidationError::InvalidOutputAddress { .. }
+                    | pms_errors::ValidationError::InvalidDestinationAddress => {
+                        super::OUTPUT_ADDRESS_REJECTION
+                    }
+                    _ => super::AMOUNT_BOUND_REJECTION,
+                };
+                return Ok(PutResult::Rejected(format!("{prefix} {e}")));
             }
         }
 
@@ -1219,6 +1240,12 @@ where
         // jusqu'après `apply_diff` ; ses mutations vont dans le `WriteBatch`.
         let mut game_plan: Option<super::game_settlement::GameSettlePlan> = None;
         let mut game_settlement_writes: Option<pms_storage::GameSettlementWrites> = None;
+        // Récompenses aux détenteurs (0.40.0 B3) : inscription admise (verrous
+        // du calendrier tenus jusqu'au commit-point), puis mutations du bloc
+        // (calendriers, index des blocages) pour son `WriteBatch`.
+        let mut holder_reward_plan: Option<super::holder_rewards::HolderRewardPolicyPlan> = None;
+        let mut holder_reward_payout_plan: Option<super::holder_reward_payout::HolderRewardPayoutPlan> = None;
+        let mut holder_reward_writes = pms_storage::HolderRewardWrites::default();
         // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
         // ultérieur (double-spend) ne doit laisser aucun crédit derrière lui.
@@ -1347,21 +1374,11 @@ where
             //     défaut), pour ne pas bypasser la compliance ni forker le consensus
             //     selon la santé du store. Le rejet précède le claim du nonce (section
             //     5) → l'opérateur peut retenter sans brûler le nonce.
-            for out in outputs {
-                match self.store.is_frozen(&out.address) {
-                    Ok(true) => {
-                        return Ok(PutResult::Rejected(format!(
-                            "compliance: recipient address is frozen: {}",
-                            out.address
-                        )));
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        return Ok(PutResult::Rejected(format!(
-                            "compliance check failed (fail-closed): {e}"
-                        )));
-                    }
-                }
+            //     Une partie est l'adresse ou une clé d'un ensemble MultiSig (0.40.0).
+            if let Some(party) = self.frozen_party_among(outputs) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: recipient address is frozen: {party}"
+                )));
             }
 
             // Montants mintés par asset (checked_add anti-overflow). FONCTION PURE des
@@ -1428,6 +1445,29 @@ where
                 .await
             {
                 Ok(plan) => game_plan = Some(plan),
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
+            }
+        }
+
+        // 1.x'') Versement des récompenses aux détenteurs (0.40.0 B3d) — cf.
+        // `holder_reward_payout`. Les dus sont réglés au commit-point.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPayout { asset_id, start_day, lines })) =
+            &payload
+        {
+            // PMS natif : même verrou qu'un `Mint` natif, tenu jusqu'à
+            // l'insertion (une entrée en `closed_loop` ou un recyclage
+            // concurrent voient ce versement entièrement avant ou après).
+            if asset_id.is_none() {
+                native_mint_guard = Some(self.native_mint_lock().lock_owned().await);
+                if self.dag.contains_block(&wb.id) {
+                    return Ok(PutResult::AlreadyExists);
+                }
+            }
+            match self
+                .admit_holder_reward_payout(asset_id, *start_day, lines, now_ms_for_signers.max(0) as u64)
+                .await
+            {
+                Ok(plan) => holder_reward_payout_plan = Some(plan),
                 Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
@@ -1553,6 +1593,9 @@ where
             let tier = pms_config::min_tier(update);
             let was_closed = std::sync::atomic::AtomicBool::new(false);
             let cooldown_before = std::sync::atomic::AtomicU32::new(0);
+            // Politique native des récompenses (0.40.0 B3b) : calendrier planifié
+            // sous le verrou d'écriture de config, écrit après l'application.
+            let native_hr = super::holder_rewards::NativeHolderRewardHook::prepare(self).await;
             let tighten_only = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
@@ -1568,7 +1611,8 @@ where
                          GovernanceProposal + timelock + GovernanceEnact",
                         update.description()
                     )
-                })
+                })?;
+                native_hr.plan(self, current, update, &wb.id)
             };
             // L'historique de config est horodaté avec la même horloge que le
             // reste de la validation de ce bloc (les blocs ne portent pas de ts).
@@ -1582,6 +1626,7 @@ where
                     return Ok(PutResult::Rejected(reason));
                 }
                 Ok(new_config) => {
+                    native_hr.commit(self, &wb.id, &mut holder_reward_writes);
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -1750,6 +1795,7 @@ where
             // d'écriture, sur la valeur exacte que l'enact modifie.
             let was_closed = std::sync::atomic::AtomicBool::new(false);
             let cooldown_before = std::sync::atomic::AtomicU32::new(0);
+            let native_hr = super::holder_rewards::NativeHolderRewardHook::prepare(self).await;
             let notice_ok = |current: &pms_config::RuntimeConfig| {
                 was_closed.store(
                     current.launch_profile == pms_config::LaunchProfile::ClosedLoop,
@@ -1788,7 +1834,8 @@ where
                             short.required_ms, short.due_ms
                         )
                     }
-                })
+                })?;
+                native_hr.plan(self, current, &record.update, &wb.id)
             };
             match self.store.apply_config_update_checked(
                 &record.update,
@@ -1797,6 +1844,7 @@ where
                 &notice_ok,
             ) {
                 Ok(new_config) => {
+                    native_hr.commit(self, &wb.id, &mut holder_reward_writes);
                     self.note_launch_profile_change(
                         was_closed.load(std::sync::atomic::Ordering::Relaxed),
                         &new_config,
@@ -2299,6 +2347,33 @@ where
                 Err(e) => {
                     return Ok(PutResult::Rejected(format!("sponsor policy lookup: {e}")));
                 }
+            }
+        }
+
+        // 1.holder) Politique de récompense aux détenteurs d'un actif custom
+        // (0.40.0 B3b) — autorisée par la signature du `creator`, sous le
+        // couloir du ledger, effet au début de la période suivante. Cf.
+        // `net_adapter::holder_rewards`.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPolicySet {
+            asset_id,
+            day,
+            valid_until_day,
+            policy,
+            auth_pubkey_hex,
+            auth_signature_b64,
+        })) = &payload
+        {
+            let input = super::holder_rewards::HolderRewardPolicyInput {
+                asset_id,
+                day: *day,
+                valid_until_day: *valid_until_day,
+                policy: policy.as_ref(),
+                auth_pubkey_hex,
+                auth_signature_b64,
+            };
+            match self.apply_holder_reward_policy_set(input, &wb.id).await {
+                Ok(plan) => holder_reward_plan = Some(plan),
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
 
@@ -3490,13 +3565,9 @@ where
                     "bridge lock utxo validation failed: {e}"
                 )));
             }
-            if let Some(out) = spent
-                .iter()
-                .find(|o| self.store.is_frozen(&o.address).unwrap_or(false))
-            {
+            if let Some(party) = self.frozen_party_among(&spent) {
                 return Ok(PutResult::Rejected(format!(
-                    "compliance: sender address is frozen: {}",
-                    out.address
+                    "compliance: sender address is frozen: {party}"
                 )));
             }
         }
@@ -3603,14 +3674,16 @@ where
                 }
             };
             // Compliance : le burner (et donc le change, qui lui revient) ne
-            // doit pas être gelé.
-            for out in &burn_input_outputs {
-                if self.store.is_frozen(&out.address).unwrap_or(false) {
-                    return Ok(PutResult::Rejected(format!(
-                        "compliance: burner address is frozen: {}",
-                        out.address
-                    )));
-                }
+            // doit pas être gelé, ni aucune clé qui signe le burn (0.40.0).
+            if let Some(party) = self.frozen_party_among(&burn_input_outputs) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: burner address is frozen: {party}"
+                )));
+            }
+            if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: signing key is frozen: {pk}"
+                )));
             }
         }
 
@@ -3683,6 +3756,15 @@ where
                 Some(UtxoDelta {
                     spend: vec![],
                     create: stamped_creates(outputs),
+                })
+            }
+
+            // Versement des récompenses (0.40.0 B3d) : création seule, comme
+            // Mint ; un output par ligne, dans l'ordre des lignes.
+            Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPayout { lines, .. })) => {
+                Some(UtxoDelta {
+                    spend: vec![],
+                    create: stamped_creates(&pms_types::HolderRewardPayoutLine::outputs(lines)),
                 })
             }
 
@@ -4012,6 +4094,17 @@ where
             }
         }
 
+        // ── Versement des récompenses (0.40.0 B3d) — dus réglés atomiquement
+        // au commit-point (un rejeu ou un versement concurrent perd ici) ; le
+        // verrou d'émission d'un actif custom est tenu jusqu'après `apply_diff`.
+        if let Some(plan) = holder_reward_payout_plan.take() {
+            match self.commit_holder_reward_payout(plan, &mut holder_reward_writes) {
+                // Un bloc n'a qu'un payload : aucun autre verrou d'émission n'est pris.
+                Ok(guard) => asset_supply_guard = guard,
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
+            }
+        }
+
 
         let t0 = std::time::Instant::now();
 
@@ -4274,11 +4367,28 @@ where
                 transfer_limit_writes.first_seen.extend(credits);
             }
 
+            // ── Index des blocages (0.40.0 B3c) — sous le verrou du jour en
+            // lecture (le plan des limites le tient) : le jour de création
+            // est stable. Même crochet pour les payloads clairs et chiffrés.
+            self.holder_rewards.note_delta(
+                &spends,
+                &creates,
+                self.transfer_limits.chain_day(),
+                &mut holder_reward_writes,
+            );
+
             self.utxos.apply_diff(&spends, &creates).await;
         }
         // Le verrou du jour tombe APRÈS `apply_diff` : l'instantané d'activation
         // du délai (verrou en écriture) voit les soldes de ce bloc appliqués.
         drop(limit_plan);
+
+        // ── Politique de récompense (0.40.0 B3b) — commit-point, là où plus
+        // aucun refus n'est possible : calendrier en RAM et dans le batch du
+        // bloc, verrous du calendrier rendus.
+        if let Some(plan) = holder_reward_plan {
+            self.commit_holder_reward_policy(plan, &wb.id, &mut holder_reward_writes);
+        }
 
         // ── Jour du DAG (0.35.0 A6) — application ───────────────────────
         if let Some((guard, day)) = chain_day_guard.take() {
@@ -4290,6 +4400,19 @@ where
             transfer_limit_writes.chain_day = Some(day);
             // Les totaux de jeu des jours révolus disparaissent avec eux.
             self.game_settlement.advance_day(day);
+            // Récompenses aux détenteurs (0.40.0 B3d) : clôture des périodes
+            // finies, sur la config relue sous le verrou du jour (aucune mise à
+            // jour de config n'est en vol : elles tiennent le jour en lecture),
+            // AVANT la purge de l'index, qui en a besoin.
+            let cfg_now = self.store.get_runtime_config().ok();
+            self.close_holder_reward_periods(day, cfg_now.as_ref(), &wb.id, &mut holder_reward_writes)
+                .await;
+            // Index des blocages (0.40.0 B3c) : ce qui ne peut plus compter
+            // pour une période ouverte sort de l'index.
+            let purged = self.holder_rewards.purge(day, &mut holder_reward_writes);
+            if purged > 0 {
+                tracing::info!(target: "pms_holder_rewards", day, purged, "holder reward locks purged");
+            }
             tracing::info!(target = "pms_limits", day, "chain day advanced");
             drop(guard);
         }
@@ -4505,6 +4628,7 @@ where
                 .then_some(transfer_limit_writes),
             game_settlement_writes,
             authority_request_write,
+            holder_reward_writes: (!holder_reward_writes.is_empty()).then_some(holder_reward_writes),
             sponsor_pool_updates,
             block: sb,
             delta,
@@ -4739,6 +4863,7 @@ fn tx_reject_kind(e: &pms_errors::ValidationError) -> pms_interface::TxRejectKin
         | V::SpendConditionNotMet { .. }
         | V::InvalidSpendCondition { .. } => K::Unauthorized,
         V::AddressFrozen(_) => K::Frozen,
+        V::InvalidOutputAddress { .. } | V::InvalidDestinationAddress => K::InvalidAddress,
         V::AssetBalanceMismatch { .. }
         | V::InsufficientFunds
         | V::InvalidAmount { .. }

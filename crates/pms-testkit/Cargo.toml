@@ -33,6 +33,8 @@ tokio-rustls = { workspace = true }
 # Signatures high-S des tests (0.38.0 B7f) : `high_s.rs`.
 k256 = "0.13.4"
 base64 = "0.22.1"
+# Graine des adresses de fixture `test_addr` (0.40.0).
+sha2 = "0.10"
 hex = "0.4.3"
 # Config partagée des tests de propriétés (0.38.0 B7f) : `props.rs`.
 proptest = { workspace = true }

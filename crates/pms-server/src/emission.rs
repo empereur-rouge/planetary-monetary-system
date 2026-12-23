@@ -86,17 +86,23 @@ pub enum Voie {
     TokenConversion,
     /// Faucet (dev/testnet) : montant explicite.
     Faucet,
+    /// Récompenses aux détenteurs en PMS natif (0.40.0 B3e) : le versement
+    /// des dus d'une période clôturée, montant explicite. Ce n'est pas un
+    /// `Mint` : aucune voie n'est revendiquée dans un bloc.
+    HolderReward,
 }
 
 impl Voie {
     /// Voie revendiquée dans le bloc de mint pour la période `epoch` réservée
-    /// (règle de consensus `closed_loop`).
-    pub fn claim(self, epoch: u64) -> pms_types::MintClaim {
+    /// (règle de consensus `closed_loop`). `None` pour une voie qui ne forge
+    /// pas de `Mint` (récompenses aux détenteurs).
+    pub fn claim(self, epoch: u64) -> Option<pms_types::MintClaim> {
         match self {
-            Voie::Baseline => pms_types::MintClaim::Baseline { epoch },
-            Voie::OnRamp => pms_types::MintClaim::OnRamp { epoch },
-            Voie::TokenConversion => pms_types::MintClaim::TokenConversion { epoch },
-            Voie::Faucet => pms_types::MintClaim::Faucet,
+            Voie::Baseline => Some(pms_types::MintClaim::Baseline { epoch }),
+            Voie::OnRamp => Some(pms_types::MintClaim::OnRamp { epoch }),
+            Voie::TokenConversion => Some(pms_types::MintClaim::TokenConversion { epoch }),
+            Voie::Faucet => Some(pms_types::MintClaim::Faucet),
+            Voie::HolderReward => None,
         }
     }
 
@@ -107,6 +113,7 @@ impl Voie {
             Voie::OnRamp => "onramp",
             Voie::TokenConversion => "token_conversion",
             Voie::Faucet => "faucet",
+            Voie::HolderReward => "holder_reward",
         }
     }
 }

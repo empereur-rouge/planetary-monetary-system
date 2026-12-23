@@ -25,6 +25,14 @@ pub use distribute::{DistributeFeesResult, perform_fee_distribution};
 pub use inflation::perform_daily_inflation_mint;
 pub use rewards::{BlockRewardConfig, compute_block_reward_outputs};
 
+/// The first address of `list` that a key can spend
+/// ([`pms_core::validations::output_form::is_output_address_form`]): the only
+/// kind the consensus lets a distribution pay (0.40.0).
+pub(crate) fn first_spendable(list: &[String]) -> Option<&String> {
+    list.iter()
+        .find(|a| pms_core::validations::output_form::is_output_address_form(a))
+}
+
 /// Validate that the treasury fee configuration is internally consistent.
 ///
 /// When `treasury_fee_percent > 0` the operator wants a share of every fee
@@ -56,6 +64,16 @@ pub fn validate_treasury_config(
              treasury_wallets file). The runtime will otherwise redirect that share \
              to the node pool silently, which hides the misconfig from audit.",
             treasury_fee_percent
+        ));
+    }
+    if let Some(bad) = treasury_addresses
+        .iter()
+        .find(|a| !pms_core::validations::output_form::is_output_address_form(a))
+    {
+        return Err(format!(
+            "[fees].treasury_addresses holds '{bad}', which no key can spend: the \
+             consensus refuses an output to it (0.40.0), so the distribution skips it. \
+             Use a bech32m address or a secp256k1 public key."
         ));
     }
     Ok(())

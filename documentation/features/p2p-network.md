@@ -1,8 +1,8 @@
 ---
 tags: [feature, infrastructure, networking]
 created: 2025-12-28
-updated: 2026-12-20
-version: v0.38.0
+updated: 2026-12-23
+version: v0.40.0
 ---
 
 # P2P Network (Reseau Pair-a-Pair)
@@ -117,6 +117,8 @@ Le systeme P2P de DAG-PMS implemente un protocole de gossip pour la diffusion et
 | `allowed_peer_ips` | `Vec<String>` | `[]` | IPs autorisees pour les connexions P2P entrantes |
 | `strict_whitelist` | `bool` | `false` | Si `true`, rejette toute connexion entrante hors `allowed_peer_ips` (TCP et TLS depuis 0.38.0 ; liste vide = tout le monde) |
 | `max_connections` | `usize` | `256` | Max connexions P2P entrantes concurrentes (v0.5.9 ; appliqué en TCP et TLS depuis 0.38.0) |
+| `max_connections_per_ip` | `usize` | `8` | Max connexions entrantes d'une même adresse IP, comptées avec le créneau de `max_connections` et rendues avec lui (0.40.0) |
+| `peer_write_timeout_ms` | `u64` | `30 000` | Délai d'une écriture ou d'un flush vers un pair ; au-delà, la connexion se termine et rend son créneau (0.40.0) |
 | `per_peer_queue_cap` | `usize` | `2 000` | Capacite de la file d'envoi par pair (v0.5.9) |
 | `max_orphans` | `usize` | `2 000` | Max blocs orphelins en RAM (v0.5.9) |
 | `max_inflight_requests` | `usize` | `10 000` | Max requetes GetBlock en vol (v0.5.9) |
@@ -273,7 +275,8 @@ pub struct WireMeta {
 | `Server::run()` | Point d'entree principal : lance l'API HTTP, le listener P2P (TLS ou TCP), la maintenance RocksDB, et les taches de sync en arriere-plan. |
 | `Server::listen()` / `listen_ready()` | Listener TCP clair (`accept_plain`) : `accept_next` + `admit_inbound` + `run_peer`. |
 | `Server::listen_tls()` | Listener TLS (`TlsAcceptor` rustls) : `admit_inbound` avant la poignée de main TLS, bornée à 5 s. |
-| `Server::admit_inbound()` | Liste blanche puis créneau de `max_connections` (permis tenu par la connexion) — 0.38.0 B7e. |
+| `Server::admit_inbound()` | Liste blanche, créneau de `max_connections`, puis place parmi les `max_connections_per_ip` de l'IP ; rend un `InboundSlot` tenu par la connexion (0.38.0 B7e, 0.40.0). |
+| `listener::InboundSlot` | Créneau d'une connexion entrante (permis + place de l'IP), libéré au drop (0.40.0). |
 | `Server::handle_new_peer_from_io()` | Point d'entrée public (connexions sortantes, tests) : `run_peer` sans créneau. |
 | `Server::run_peer()` | Coeur du protocole P2P : spawn 2 taches (lecture + ecriture), handshake, `NetMsg` ; tient le créneau jusqu'à la fin de la connexion et retire le pair de `peers`. |
 | `Server::connect_to_peer()` | Connexion sortante (outbound) avec resolution DNS. Supporte TCP et TLS. |
@@ -364,6 +367,9 @@ Le serveur supporte le routage multi-ledger transparent :
 | `max_parent_deps` | 5 000 | **Oui** (`[p2p]`) | Taille max de la table de dependances parent-enfant. |
 | `max_connections` | 256 | **Oui** (`[p2p]`) | Max connexions P2P entrantes (semaphore, permis tenu toute la connexion depuis 0.38.0). |
 | `MAX_TIPS_PER_REQUEST` | 128 | Non | Tips servis au plus par ledger pour un `GetTips` (0.38.0). |
+| `MAX_ANNOUNCED_IDS` | 4 096 | Non | Ids distincts lus au plus dans un `Inv` ou un `Tips` reçu (0.40.0). |
+| `max_connections_per_ip` | 8 | **Oui** (`[p2p]`) | Connexions entrantes par IP (0.40.0). |
+| `peer_write_timeout_ms` | 30 000 ms | **Oui** (`[p2p]`) | Délai d'écriture vers un pair (0.40.0). |
 | `TLS_ACCEPT_TIMEOUT_MS` | 5 000 ms | Non | Délai de la poignée de main TLS d'un pair entrant (0.38.0). |
 | `WRITER_DRAIN_TIMEOUT_MS` | 2 000 ms | Non | Délai de vidage de la file d'écriture après la fin de lecture (0.38.0). |
 | `max_peer_retries` | 20 | **Oui** (`[p2p]`) | Max tentatives de connexion par known peer. |

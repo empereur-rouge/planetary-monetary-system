@@ -67,6 +67,9 @@ echo " run-tests.sh — PMS_CONFIG=$PMS_CONFIG"
 echo "  profil: ${PROFILE:-debug}   ignored: ${EXTRA_TEST_ARGS[*]:-non}"
 echo "════════════════════════════════════════════════════════════════"
 
+# `--no-fail-fast` (0.40.0) : sans lui, le premier binaire de test rouge d'un
+# crate arrête les suivants, et leurs échecs restent invisibles jusqu'au run
+# d'après.
 for crate in "${CRATES[@]}"; do
   printf '── %-22s ' "$crate"
   # bash 3.2 (macOS) : `"${arr[@]}"` sur tableau vide + `set -u` lève "unbound".
@@ -74,15 +77,15 @@ for crate in "${CRATES[@]}"; do
   if [ "$crate" = "pms-simulator" ]; then
     # Crate binaire hors workspace : on teste depuis son dossier.
     if [ "${#EXTRA_TEST_ARGS[@]}" -gt 0 ]; then
-      out="$(cd tools/simulator && cargo test $PROFILE -- "${EXTRA_TEST_ARGS[@]}" 2>&1)"
+      out="$(cd tools/simulator && cargo test $PROFILE --no-fail-fast -- "${EXTRA_TEST_ARGS[@]}" 2>&1)"
     else
-      out="$(cd tools/simulator && cargo test $PROFILE 2>&1)"
+      out="$(cd tools/simulator && cargo test $PROFILE --no-fail-fast 2>&1)"
     fi
   else
     if [ "${#EXTRA_TEST_ARGS[@]}" -gt 0 ]; then
-      out="$(cargo test $PROFILE -p "$crate" -- "${EXTRA_TEST_ARGS[@]}" 2>&1)"
+      out="$(cargo test $PROFILE --no-fail-fast -p "$crate" -- "${EXTRA_TEST_ARGS[@]}" 2>&1)"
     else
-      out="$(cargo test $PROFILE -p "$crate" 2>&1)"
+      out="$(cargo test $PROFILE --no-fail-fast -p "$crate" 2>&1)"
     fi
   fi
   rc=$?

@@ -1,7 +1,7 @@
 ---
 tags: [feature, reference]
 created: 2025-05-01
-updated: 2026-12-18
+updated: 2026-12-23
 version: v0.5.6
 ---
 
@@ -111,6 +111,7 @@ pub enum PayloadEnvelope {
 | 18 | `LedgerOwnershipTransfer` | `ledger_id: String`, `encrypted_transfer: EncryptedPayload` | Transfert d'ownership d'un ledger custom. Le `ledger_id` reste en clair pour le routage/validation. Les données sensibles (`OwnershipTransferData`: `new_owner_pubkey`, `reason`) sont chiffrées via X25519+AES-256-GCM pour le coordinator + l'owner actuel + le nouvel owner. Suit le pattern "embedded encryption" comme `EncryptedReward`. Voir [[multi-ledger]]. | Coordinator |
 | … | *(variantes 2.x → 0.35.0)* | — | Les variantes ajoutées après v0.5.6 (gouvernance, sponsorisation, marché, accepteurs, réserves…) sont décrites dans leurs fiches ; la liste exhaustive est le `match` sans joker de `PlainPayload::value_reach`. | — |
 | — | `ChainDay` | `day: u64` | **Jour du DAG** (0.35.0 A6) : le jour UTC qui commence. Strictement croissant, jamais en avance de plus de 5 min sur l'horloge du validateur. Horloge des limites de transfert journalières — voir [[transfer-limits]]. Ne déplace aucune valeur. | Coordinator |
+| — | `HolderRewardPolicySet` | `asset_id`, `policy: Option<HolderRewardPolicy>`, `auth_pubkey_hex`, `auth_signature_b64` | **Politique de récompense aux détenteurs** d'un actif custom (0.40.0 B3b), signée par son `creator` à la version courante du calendrier ; effet au début de la période suivante. Interdite sous `closed_loop`. Voir [[holder-rewards]]. | Coordinator (forge) + `creator` (autorité) |
 
 ### Types auxiliaires references
 

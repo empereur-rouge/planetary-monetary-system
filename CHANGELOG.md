@@ -7,6 +7,274 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.40.0] - 2026-12-23 — Restes de sécurité B7 et récompenses aux détenteurs (B3)
+
+### Added
+
+- **feat(consensus, B3b)**: **politiques de récompense aux détenteurs**
+  (DAG 3.39.0). Rien n'est encore versé (B3c→B3e) ; tout est interdit sous
+  `closed_loop`.
+  - `PlainPayload::HolderRewardPolicySet` : la politique d'un actif custom
+    (`rate_bps`, `period_days`, `period_budget`, `min_lock_amount`) et le jour
+    du DAG de l'inscription (`day`, égal au jour courant : le jour d'effet ne
+    dépend que du bloc), signée
+    par son `creator` sur `holder_reward_policy_signing_message` (réseau,
+    ledger, actif, politique, version du calendrier). Le Coordinator forge le
+    bloc mais ne peut pas fixer la politique d'un actif qui n'est pas le sien.
+  - Le consensus exige l'interrupteur `holder_rewards`, un jour du DAG, la
+    signature à la version courante (un rejeu est mort), le `creator`, et le
+    couloir du ledger, vérifié sur la supply en circulation de l'actif. La
+    config est relue sous le verrou du calendrier, que prend aussi toute mise à
+    jour de config (brute ou enact — rares, aucune liste à tenir) : une inscription concurrente d'une entrée en `closed_loop` ne
+    passe pas sur une copie périmée de la config.
+  - **Effet au début de la période suivante**, jamais pendant une période
+    commencée (`HolderRewardSchedule`) ; une politique compte ses périodes
+    depuis son premier jour, un retrait laisse courir la période en cours.
+  - `ConfigUpdate::SetHolderRewardCorridor` (palier Constitution) : bornes du
+    taux, du budget en part de la supply, de la longueur de période. Sans
+    couloir, aucune politique n'est admise.
+  - `ConfigUpdate::SetNativeHolderRewardPolicy` (palier Constitution) : la
+    politique du PMS natif, sur le ledger main seulement, refusée sous
+    `closed_loop` (entrer en `closed_loop` la retire **et l'arrête
+    sur-le-champ**, période en cours comprise). Sinon son effet suit le même
+    calendrier, planifié sous le verrou d'écriture de config par l'enact ou le
+    `ConfigUpdate` brut ; un enact hors couloir est refusé ; un calendrier qui
+    porte déjà la cible n'est pas un refus (un désaccord config/calendrier ne
+    bloque jamais un resserrage).
+  - Calendrier par actif sous le préfixe `h` du CF `transfer_limits`
+    (`CURRENT_VER` inchangé).
+  - La tâche du jour du DAG tourne aussi sur les ledgers dont l'interrupteur
+    est allumé, qui ont un couloir ou une politique native
+    (`RuntimeConfig::needs_chain_day`, qui réunit aussi les conditions des
+    limites et du jeu).
+- **feat(api, B3b)**: routes des politiques (API 71).
+  - `POST /v1/holder-rewards/policy/prepare` : message à signer, version
+    engagée, jour d'effet.
+  - `POST /v1/holder-rewards/policy` : signature pré-calculée (vérifiée avant
+    de forger) ou clé custodiale (refusée en mode restreint).
+  - `GET /v1/holder-rewards/{asset_id}` (public) : calendrier, politique en
+    vigueur, période courante, couloir, interrupteur.
+  - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
+    `3086` (autre refus, nouveau), `4001`, `1050`.
+- **fix(consensus, B3e)**: **revue de sécurité de B3c→B3e** — aucun double
+  versement trouvé ; corrigé :
+  - versement de PMS natif sous le verrou des mouvements de PMS natif jusqu'à
+    l'insertion, config relue sous ce verrou (sous le verrou d'émission pour
+    un actif custom) — plus de versement jugé sur la config d'avant une
+    entrée en `closed_loop` ou un kill-switch concurrent ;
+  - un blocage dépensé avant la fin d'une période (saisie, annulation,
+    bridge) ne compte pas pour elle : `spent_day` remplace `spent`, règle
+    unique `HolderRewardLock::eligible_for` ;
+  - index rempli depuis le set UTXO à la première ouverture d'une base
+    d'avant 0.40.0 (`ensure_holder_reward_index`, marqueur `i`) ;
+  - entrer en `closed_loop` n'est jamais bloqué par un état indisponible ;
+  - total éligible sans borne de 96 bits ;
+  - réserves `spool1…` exclues de l'index ;
+  - montant d'une ligne comparé à la chaîne du dû ;
+  - index par propriétaire des blocages et des dus ; activité (`holder_reward`)
+    et wallet SDK voient les versements.
+- **feat(server, B3e)**: **tâche de versement et lectures** (API 72).
+  - `spawn_holder_reward_payout_task` (30 s, Coordinator seulement, jamais en
+    lecture seule ; spawnée en prod et dans les deux sandbox) : par ledger,
+    jusqu'à 16 versements par passage, ≤ 250 dus d'une période chacun, sans
+    destinataire gelé.
+  - PMS natif : le lot est réservé dans le budget d'émission partagé
+    (`EmissionGate`, nouvelle voie `HolderReward`) avant de forger, relâché si
+    le bloc n'est pas inscrit ; budget épuisé, les dus attendent.
+  - Un lot refusé ne bloque pas les autres périodes (un budget natif épuisé
+    laisse verser les actifs custom).
+  - `GET /v1/holder-rewards/{asset}` ajoute les 10 dernières clôtures et les
+    dus non réglés ; `GET /v1/holder-rewards` (PMS natif, politique votée) ;
+    `GET /v1/wallet/{address}/holder-rewards` (blocages et dus de l'adresse,
+    au plus 1 000 de chaque, `truncated` sinon ; les dus sont indexés par
+    identité du destinataire, la lecture ne parcourt pas tout le registre sous
+    le verrou que le consensus prend).
+  - `Voie::claim` rend une `Option` (la voie `HolderReward` ne forge pas de
+    `Mint`).
+- **feat(consensus, B3d)**: **clôture des périodes et versement des
+  récompenses**.
+  - Au `ChainDay` qui termine une période (un `ChainDay` en retard les clôt
+    toutes, dans l'ordre), chaque nœud recalcule les dus : taux et budget
+    bornés au couloir en vigueur et à sa part de la supply à la clôture
+    (décision du propriétaire) ; éligibles : blocages créés avant le début,
+    bloqués jusqu'à la fin, d'au moins `min_lock_amount`, non gelés.
+  - Dus exacts en entiers non bornés (`num-bigint`) : taux plein si le budget
+    suffit, sinon `⌊m × budget / T⌋` ; arrondi vers le bas aux décimales de
+    l'actif ; jamais au-delà du budget. Interrupteur éteint, `closed_loop` ou
+    pas de couloir : clôture vide, raison à l'appui.
+  - `PlainPayload::HolderRewardPayout { asset_id, start_day, lines }`,
+    Coordinator seulement, ≤ 250 lignes : chaque ligne est exactement un dû non
+    réglé ; aucun destinataire gelé ; `max_supply` d'un actif custom sous son
+    verrou d'émission ; kill-switch `mint_enabled` (`5031`). Dus réglés
+    atomiquement au commit-point (anti-rejeu).
+  - Clôtures (vides comprises : la dernière d'un actif dit jusqu'où il est
+    clôturé) et dus : RAM autoritaire + `WriteBatch` du bloc, rechargés au
+    démarrage (préfixes `k`, `u` du CF `transfer_limits`).
+- **feat(consensus, B3c)**: **index des blocages** et état RAM autoritaire
+  des récompenses.
+  - Tout output créé avec `locked_until` et sans condition de dépense (ou
+    `PubKey`) est indexé, dans tout actif, interrupteur allumé ou non :
+    `{txid, index, actif, adresse, montant, locked_until, jour de création,
+    dépensé}`. Crochet unique à l'application du delta UTXO dans
+    `persist_block` (payloads clairs et chiffrés), sous le verrou du jour.
+  - Un `ChainDay` retire ce qui ne peut plus compter pour une période ouverte
+    (dépensé, ou débloqué avant le jour).
+  - Calendriers et index : RAM autoritaire, mutations dans le `WriteBatch` du
+    bloc (`HolderRewardWrites`), rechargement au démarrage ; rechargement
+    illisible ⇒ toute opération de récompense refusée. Les calendriers de B3b
+    ne s'écrivent plus hors du batch : l'inscription s'applique au
+    commit-point du bloc.
+  - `NetDagAdapter::holder_reward_schedule` / `holder_reward_locks` ; les
+    routes lisent la RAM.
+  - `ConsensusEngine::restart` (testkit) : vrai chemin de redémarrage sur le
+    même RocksDB.
+- **feat(consensus, B3b)**: **les autorisations du `creator` expirent**
+  (décision du propriétaire, §8bis.5 de la note). Le payload et le message
+  signé portent `valid_until_day` ; au-delà de ce jour du DAG, l'autorisation
+  est refusée (`3086`), même si la version du calendrier n'a pas avancé. La
+  route `prepare` propose le jour courant + 7 par défaut. Vecteurs golden
+  recalculés hors de Rust ; garde `hr-valid-until` (64).
+
+### Fixed
+
+- **fix(consensus, B7h)**: **montants bornés au consensus** (DAG 3.38.0).
+  - Tout montant écrit par un payload clair est refusé au-delà de 10^18,
+    ainsi qu'un montant mal formé :
+    - outputs créés ;
+    - frais ;
+    - montant brûlé, bloqué ou retiré ;
+    - prix et quantité d'un `MarketSettle` ;
+    - `burned` d'un `Reward`.
+  - La transaction déchiffrée du chemin chiffré passe la même règle.
+  - Seules les routes de transfert bornaient ; un bloc soumis par
+    `/submit/block` ou reçu en P2P pouvait porter jusqu'à ~7,9 × 10^28, assez
+    pour qu'une somme déborde.
+  - `PlainPayload::scalar_amounts` (nouveau, `match` exhaustif) et
+    `PlainPayload::outputs` portent la couverture.
+  - `MAX_REQUEST_AMOUNT` des routes est désormais la constante du consensus
+    (`validations::output_form::MAX_AMOUNT`).
+  - Refus `output form: amount:` → `2020`.
+- **fix(consensus, B7h)**: **plus d'outputs qu'aucune clé ne dépense**.
+  - Un output créé doit aller vers :
+    - une adresse bech32m ;
+    - une pubkey secp256k1 hex de 33 ou 65 octets (au plus un `0x`, toute
+      casse) ;
+    - `msig1…` sous sa condition MultiSig ;
+    - la réserve `spool1…`.
+  - Le destinataire d'un `BridgeLock` aussi.
+  - Avant, `0x0x<pk>`, une faute de frappe ou un `msig1…` sans condition
+    créaient des fonds perdus.
+  - Refus `output form: unspendable address:` → `2010` ; `/wallet/tx/send` →
+    `2010`.
+  - Les producteurs du moteur n'écrivent plus de telles adresses :
+    - le registre des nœuds ignore une adresse de wallet indépensable, et la
+      part du nœud revient à la trésorerie ;
+    - la distribution des frais et les blocs `Reward` ne retiennent que les
+      adresses de trésorerie dépensables ;
+    - `validate_treasury_config` signale au boot une adresse de trésorerie
+      indépensable.
+  - La validation HTTP d'un destinataire (`api_fn::recipient`) est désormais
+    la règle du consensus plus ses deux restrictions (pas de `spool1`, hex en
+    minuscules) : tout ce que la route accepte, le bloc l'accepte. Un test
+    l'épingle.
+- **fix(compliance, B7h)**: **le gel couvre les clés MultiSig et HashLock**.
+  - Une partie est gelée si son adresse l'est ou si une clé de son ensemble
+    MultiSig l'est.
+  - Une dépense est refusée si une clé qui la signe (principale ou
+    cosignataire) est gelée : la clé gelée qui connaît le secret d'un HashLock
+    ne dépense plus, et le membre gelé d'un ensemble bloque la sortie.
+  - S'applique aux transferts clairs et chiffrés, au mint custodial, au
+    `BridgeLock`, au burn et au `GameSettle`.
+  - Registre lu fail-closed (`net_adapter::freeze`).
+- **fix(p2p, B7h)**: **réception et connexions bornées**.
+  - `Inv` et `Tips` reçus : au plus 4 096 ids distincts lus par message
+    (`MAX_ANNOUNCED_IDS`).
+  - Chaque écriture et chaque flush vers un pair est borné par
+    `[p2p] peer_write_timeout_ms` (défaut 30 s) : un pair qui ne lit plus perd
+    sa connexion et son créneau.
+  - `[p2p] max_connections_per_ip` (défaut 8) est appliqué : compté avec le
+    créneau de `max_connections`, rendu avec lui (`InboundSlot`). La
+    constante `MAX_CONN_PER_IP`, jamais appliquée, est retirée.
+  - Format des messages inchangé (`protocol_version` inchangé).
+
+### Changed
+
+- **test(B3b)**:
+  - `pms-config` : forme, couloir, sens de gouvernance, calendrier (P+1,
+    remplacement, retrait, nouvelle longueur de période), invariant
+    `closed_loop` de la politique native ;
+  - `pms-types-payload` : message canonique (vecteurs golden calculés hors de
+    Rust), chaque champ lié ;
+  - `pms-core/tests/holder_reward_policy_test.rs` (7 tests sur le vrai
+    `persist_block`) : calendrier, rejeu, intrus, falsification, autre ledger,
+    jour déclaré, couloir, `closed_loop`, politique native gouvernée et arrêtée
+    à l'entrée en `closed_loop`, écriture de calendrier perdue, ledger custom ;
+  - `pms-server/tests/holder_rewards_e2e.rs` (sandbox, routes réelles, vraie
+    tâche du jour du DAG) ; helper sandbox `govern_tier_on` ;
+  - 12 gardes de plus dans `scripts/prove-guards-red.sh` (63).
+  - B3c : `pms-core/tests/holder_reward_index_test.rs` (indexation, MultiSig
+    exclu, dépense, purge, actif custom, blocage expiré, redémarrage) ; le
+    calendrier passe un redémarrage ; 6 gardes de plus (70).
+  - B3d : `pms-config` (dus exacts au-delà de 96 bits, prorata, arrondi,
+    couloir à la clôture, périodes à clôturer) ;
+    `pms-core/tests/holder_reward_payout_test.rs` (3 tests : prorata ½, blocage
+    pris en cours de période, débloqué avant la fin, sous le minimum, gelé ;
+    versement exact, refus, rejeu ; `ChainDay` en retard ; couloir resserré ;
+    clôture vide ; PMS natif ; kill-switch ; redémarrage) ; 12 gardes de plus
+    (82).
+  - B3e : `pms-server/tests/holder_rewards_task.rs` (non ignoré : la vraie
+    tâche, les vraies routes, le vrai budget d'émission — versement exact une
+    fois, lecture seule, budget natif réservé puis épuisé, actif custom versé
+    quand même) ; e2e sandbox `holder_rewards_are_paid_by_the_running_task`
+    (la tâche de fond verse, sans appel direct) ; revue de sécurité : règle
+    d'éligibilité testée (saisie le dernier jour), réserve non indexée,
+    remplissage de l'index depuis le set UTXO ; 6 gardes de plus (88).
+  - Revue de sécurité de la phase : config périmée sous course, arrêt à
+    l'entrée en `closed_loop`, idempotence du crochet natif, jour porté par le
+    bloc, `ChainDay` avec une politique native — corrigés ; expiration des
+    autorisations, durabilité hors `WriteBatch`, ordre des verrous pour B3d —
+    notés au §9 de la note.
+- **docs(B3b)**: `docs/HOLDER_REWARDS_B3.md` §4bis (livré) et §9 (point ouvert
+  pour B3d : couloir resserré après l'inscription), fiche
+  `documentation/features/holder-rewards.md`, codes `3085`/`3086` dans
+  `documentation/api/error-codes.md`, `journey-map.html` (parcours « inscrire la
+  politique de récompense d'un actif »).
+- **docs(config)**: la doc de `ConfigUpdate::SetGamePolicy` était collée sur
+  `SetAuthority` ; remise à sa place.
+
+- **test(security, B7h)**:
+  - `output_form_test.rs` (4 tests sur le vrai `persist_block` et la
+    validation du chemin chiffré) ;
+  - 4 tests P2P sur le vrai `Server::run` dans `p2p_limits.rs` ;
+  - le test B7g `0x0x` asserte le refus à la création, et la règle de dépense
+    à préfixe unique passe dans un test unitaire d'`ownership` ;
+  - la saisie à `2 × Decimal::MAX` est refusée par la borne.
+  - `prove-guards-red.sh` : 10 gardes de plus, `frozen-sender` et
+    `frozen-recipient` recalées sur le nouveau code, 51 gardes. L'expéditeur
+    gelé est désormais refusé deux fois (adresse de l'input et clé qui
+    signe) ; chaque garde a son test qui ne passe que par elle (dépense
+    MultiSig par un membre non gelé, HashLock signé par une clé gelée).
+- **test(fixtures, B7h)**:
+  - `pms_testkit::test_addr(name)` donne une adresse bech32m dépensable et
+    déterministe ;
+  - les tests qui payaient des adresses inventées (`"8e1recipient"`,
+    `"dummy-address-for-test"`, `"0xdeadbeef"` comme destinataire de bridge)
+    l'utilisent ;
+  - le test custodial « près de Decimal::MAX » asserte désormais la borne,
+    puis le plafond de supply à 10^18 + 1.
+- **fix(infra)**: `scripts/run-tests.sh` passe `--no-fail-fast`. Avant, le
+  premier binaire de test rouge d'un crate arrêtait les suivants : leurs échecs
+  n'apparaissaient qu'au run d'après.
+- **docs(security)**: `docs/SECURITY_B7.md` §5 — les restes fermés en 0.40.0,
+  ceux encore ouverts.
+- **docs(B3a)**: `docs/HOLDER_REWARDS_B3.md`, note de conception des
+  récompenses aux détenteurs (en attente de l'accord du propriétaire sur ses
+  choix §8).
+- Versions : logiciel 0.40.0, `DAG_VERSION` 3.38.0, `API_VERSION` 70 ;
+  `CURRENT_VER` et `protocol_version` inchangés.
+
+---
+
 ## [0.39.0] - 2026-12-22 — Preuve de passif (B5) et performance (B6)
 
 ### Added
@@ -7200,6 +7468,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.40.0 | 2026-12-23 | B7 leftovers (B7h): amounts bounded at 10^18 and unspendable outputs refused at consensus (DAG 3.38.0), freeze covers MultiSig and HashLock keys, P2P Inv/Tips and per-IP connections bounded; holder rewards (B3, open profile only, forbidden under closed_loop): creator-signed policies with expiry under a governed corridor, native PMS policy governed on main, effect at the next period (DAG 3.39.0), lock index, period close at ChainDay with exact prorata dues capped by the corridor at close, `HolderRewardPayout` matched to dues, background payout task with native lots reserved in the shared emission budget, read routes (API 72); 88 guards proven red |
 | 0.39.0 | 2026-12-22 | Proof of liabilities (B5): Merkle sum tree per asset anchored in ReserveSnapshot and checked at consensus (DAG 3.37.0), balances split into 2–4 random shares, public endpoint reduced to a fingerprint, owner-gated proof per wallet (API 69), offline verifier `pms-liabilities-verify`, exact sums (no silent Decimal rounding); performance (B6): reproducible open-loop benchmark (engine ≈25K tx/s, HTTP ≈15K tx/s, 4K tx/s held on every path), RocksDB WAL cap `max_total_wal_size_mb`; 41 guards proven red |
 | 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |
 | 0.37.0 | 2026-12-20 | Key custody (B4a→B4f): sealed Coordinator key with passphrase file (mainnet refuses plaintext), signer trait + separate node secrets (addresses unchanged), PKCS#11 signer tested against SoftHSM2, cold-authority M-of-N approvals at consensus (seize, reverse, rotation, ledger transfer, bridge mint, loosening governance, acceptor additions) with recovery rotation, approval ceremony over HTTP + `tools-cli authority-approve`, recovery drill; security review closed two bypasses |

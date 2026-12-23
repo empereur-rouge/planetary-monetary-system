@@ -103,6 +103,10 @@ pub fn is_transfer(p: &PlainPayload) -> bool {
         | PlainPayload::GovernanceCancel { .. }
         | PlainPayload::GovernanceEnact { .. }
         | PlainPayload::GovernanceProposal { .. }
+        // Inscrit une politique, ne déplace rien (0.40.0 B3).
+        | PlainPayload::HolderRewardPolicySet { .. }
+        // Émission de récompenses dues (0.40.0 B3d), pas un transfert.
+        | PlainPayload::HolderRewardPayout { .. }
         | PlainPayload::LedgerOwnershipTransfer { .. }
         | PlainPayload::Milestone { .. }
         | PlainPayload::Mint { .. }

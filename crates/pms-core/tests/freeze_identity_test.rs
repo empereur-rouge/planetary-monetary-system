@@ -111,9 +111,15 @@ async fn restricted_mode_fails_closed_on_an_unreadable_config() -> anyhow::Resul
 /// préfixe `0x` RÉPÉTÉ (`0x0x<pk>`), que `address_identity` ne rattache pas à
 /// la clé (un seul `0x` retiré → forme inconnue, `nonkey:`). Une identité gelée
 /// pouvait donc se faire payer sous cette forme (le contrôle du destinataire ne
-/// la reconnaît pas) PUIS la dépenser avec sa clé : le gel était contourné. La
-/// dépense suit maintenant la même normalisation que l'identité (un seul
-/// préfixe) : une sortie `0x0x<pk>` n'appartient à aucune clé.
+/// la reconnaît pas) PUIS la dépenser avec sa clé : le gel était contourné.
+///
+/// Deux gardes la ferment :
+/// - la dépense suit la même normalisation que l'identité (un seul préfixe) :
+///   `0x0x<pk>` n'appartient à aucune clé (unit test
+///   `ownership::tests::a_repeated_0x_prefix_belongs_to_no_key`) ;
+/// - depuis 0.40.0, le consensus refuse même de créer un output à une adresse
+///   qu'aucune clé ne dépense (`validations::output_form`) : le paiement est
+///   refusé avant tout.
 #[tokio::test]
 async fn a_frozen_key_cannot_spend_through_a_repeated_0x_prefix() -> anyhow::Result<()> {
     let mut e = ConsensusEngine::new("freeze-0x0x").await?;
@@ -130,21 +136,11 @@ async fn a_frozen_key_cannot_spend_through_a_repeated_0x_prefix() -> anyhow::Res
     let (r, _) = e.persist(freeze(&alice_bech)).await?;
     assert!(matches!(r, PutResult::Inserted), "{r:?}");
 
-    // Bob pays "0x0x<alice pk>": not alice's identity, so not refused as frozen.
-    let (r, pay_block) = e.send(&bob, &from_bob[0], "100", &doubled, "99").await?;
+    // Bob pays "0x0x<alice pk>": no key spends that form, the output is refused.
+    let (r, _) = e.send(&bob, &from_bob[0], "100", &doubled, "99").await?;
     println!("bob pays 0x0x<alice pk> → {r:?}");
-    assert!(matches!(r, PutResult::Inserted), "{r:?}");
-    let utxo = pms_types::OutputId { txid: pay_block, index: 0 };
-
-    // Frozen alice tries to spend it with her key.
-    let (r, _) = e.send(&alice, &utxo, "99", &bob_addr, "98").await?;
-    println!("frozen alice spends the 0x0x output → {r:?}");
-    assert!(
-        rejected_for(&r, "does not authorize spending the referenced output"),
-        "an output at 0x0x<pk> belongs to no key, the frozen one included: {r:?}"
-    );
-    assert_eq!(e.balance(&bob_addr).await.to_string(), "0", "nothing came back to bob");
-    assert!(e.adapter.get_utxo(&utxo).await.is_some(), "the output is not spent");
+    assert!(rejected_for(&r, pms_core::net_adapter::OUTPUT_ADDRESS_REJECTION), "{r:?}");
+    assert_eq!(e.balance(&bob_addr).await.to_string(), "100", "bob kept his funds");
 
     // A single 0x (lower or upper case) stays alice's own form — and frozen.
     for single in [format!("0x{}", alice.public_key_hex), format!("0X{}", alice.public_key_hex)] {

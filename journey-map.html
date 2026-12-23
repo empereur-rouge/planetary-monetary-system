@@ -812,7 +812,7 @@
               "opportunity": "[Assumption] A prepare/sign-locally path (/v1/tx/prepare + /submit/block) for apps that can sign.",
               "evidence": "",
               "frontstage": "Confirmation screen; 202 with block id.",
-              "backstage": "wallet_send_simple selects UTXOs, signs, persist_block validates (fees, limits, frozen) then applies the delta.",
+              "backstage": "wallet_send_simple refuses a malformed `to` (2010, recipient.rs), selects UTXOs, signs; persist_block validates (amounts within 10^18 and outputs to an address a key can spend since 0.40.0 — 2020 / 2010 —, fees, limits, frozen) then applies the delta.",
               "support": "pms-core persist_block, background persist queue, RocksDB."
             },
             {
@@ -838,7 +838,7 @@
               "opportunity": "[Assumption] A support link with the compliance case reference.",
               "evidence": "",
               "frontstage": "Error from the send route (frozen address).",
-              "backstage": "Compliance check in validation (is_frozen, by address identity since 0.38.0: the bech32m and pubkey-hex forms of a frozen key are both blocked) rejects the spend with 3060.",
+              "backstage": "Compliance check in validation (is_frozen, by address identity since 0.38.0: the bech32m and pubkey-hex forms of a frozen key are both blocked; since 0.40.0 also every key of a MultiSig set and every signing key, so a frozen key cannot spend a HashLock or a shared MultiSig output — net_adapter/freeze.rs) rejects the spend with 3060.",
               "support": "ComplianceStorage (frozen DashSet cache)."
             }
           ]
@@ -1151,6 +1151,109 @@
               "frontstage": "Activity item game_reward, direction in, amount, asset edenite (filter type=reward or type=game_reward).",
               "backstage": "Activity classifiers (pms-storage helpers/classify.rs, pms-server api_fn/activity/classify.rs credited_items) and wallet history index GameSettle outputs.",
               "support": "Activity index, pms-wallet history.rs / utxo_store.rs."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "set-a-holder-reward-policy",
+      "title": "Set the holder reward policy of an asset",
+      "actor": "integrator",
+      "category": "game-market",
+      "scenario": "The issuer of a custom asset (its creator key) on a ledger in the open profile pays holders who lock the asset, at a rate it chooses within the corridor the ledger governs; native PMS rewards are governed on main. Every node computes the dues at the ChainDay that closes a period; the Coordinator's task pays them.",
+      "goal": "Publish a policy only the creator could have set, effective at the next period, and have every holder paid exactly what the consensus computed, once.",
+      "stages": [
+        {
+          "title": "Prepare",
+          "moments": [
+            {
+              "id": "hr-policy-prepare",
+              "title": "Prepares the policy and gets the message to sign",
+              "doing": "POST /v1/holder-rewards/policy/prepare {asset_id, policy: {rate_bps, period_days, period_budget, min_lock_amount}} (or null to stop it); signs message_hex with the creator key, off the server.",
+              "thinking": "[Assumption] What will holders see, and from which day?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "[Assumption] An SDK helper that recomputes message_hex locally before signing, as edenite-pms does for game batches.",
+              "evidence": "",
+              "frontstage": "200 {creator, current_version, policy (amounts normalised), chain_day, effective_day, message_hex}.",
+              "backstage": "holder_rewards.rs resolve: switch (3073/3074), asset (404), HolderRewardPolicy::validate, HolderRewardCorridor::admits on the asset's circulating supply (3085), DAG day (3086), holder_reward_policy_signing_message bound to network, ledger, asset, policy and the schedule version.",
+              "support": "pms-config holder_rewards.rs; pms-types-payload payload.rs (signing message); schedule in CF transfer_limits, prefix h."
+            },
+            {
+              "id": "hr-policy-refused-gate",
+              "title": "The ledger does not allow holder rewards",
+              "doing": "Calls prepare on a ledger whose switch is off, that has no corridor, or that runs closed_loop.",
+              "thinking": "[Assumption] Is this my asset's problem or the network's?",
+              "feeling": 2,
+              "pain": "[Assumption] Turning the switch on and posing a corridor take 45 days of public notice each; an issuer has no way to see a pending proposal from this route.",
+              "opportunity": "[Assumption] Return the pending governance proposals that would open holder rewards alongside 3074/3085.",
+              "evidence": "",
+              "frontstage": "403 3073 (closed_loop), 403 3074 (switch off), 422 3085 (no corridor or outside it).",
+              "backstage": "require_switch, checked_policy in api_fn/holder_rewards.rs; the consensus refuses the same block for the same reasons (HOLDER_REWARD_FORBIDDEN / SWITCH_OFF / OUTSIDE_CORRIDOR).",
+              "support": "RuntimeConfig.features.holder_rewards, holder_rewards_corridor (SetHolderRewardCorridor, Constitution tier); api_error.rs from_consensus_rejection."
+            }
+          ]
+        },
+        {
+          "title": "Publish",
+          "moments": [
+            {
+              "id": "hr-policy-set",
+              "title": "Publishes the signed policy",
+              "doing": "POST /v1/holder-rewards/policy {asset_id, policy, auth_pubkey_hex, auth_signature_b64} (or authorizer_private_key_b64, refused in restricted mode).",
+              "thinking": "[Assumption] Did it land, and when does it start?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "",
+              "evidence": "",
+              "frontstage": "200 {version, effective_day, block_id}; a replayed or stale signature is 401 4001, a key that is not the creator 403 1050.",
+              "backstage": "policy_set pre-checks the signature on the current message, forges HolderRewardPolicySet; persist_block → apply_holder_reward_policy_set under the schedule lock and the day share: config re-read under the lock, switch, form, the block's day = current DAG day, signature at the schedule version, creator binding, corridor, HolderRewardSchedule::with_change (effect at the next period).",
+              "support": "pms-core net_adapter/holder_rewards.rs; pms-storage holder_reward_store.rs."
+            },
+            {
+              "id": "hr-policy-read",
+              "title": "Holders read the policy before locking",
+              "doing": "GET /v1/holder-rewards/{asset_id} (public).",
+              "thinking": "[Assumption] What rate applies this period, and is a change coming?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "[Assumption] Show each holder the reward expected for the current period, before the close.",
+              "evidence": "",
+              "frontstage": "200 {switch, forbidden_by_profile, corridor, chain_day, version, active, pending, in_force, current_period, closures (last 10), outstanding {dues, amount}}; GET /v1/holder-rewards for native PMS (with the voted policy).",
+              "backstage": "policy_view in api_fn/holder_rewards.rs reads the RAM state through NetDagAdapter (holder_reward_schedule, holder_reward_closures, holder_reward_dues).",
+              "support": "api_fn/holder_rewards.rs get_policy."
+            }
+          ]
+        },
+        {
+          "title": "Get paid",
+          "moments": [
+            {
+              "id": "hr-period-closed",
+              "title": "The period closes and the dues are computed",
+              "doing": "Nothing: the holder keeps the asset locked (locked_until) through the whole period.",
+              "thinking": "[Assumption] How much will I get, and when?",
+              "feeling": 4,
+              "pain": "",
+              "opportunity": "[Assumption] Notify holders when a period closes with their due.",
+              "evidence": "",
+              "frontstage": "GET /v1/wallet/{address}/holder-rewards lists the address's indexed locks and unpaid dues.",
+              "backstage": "At the ChainDay ending the period, persist_block → close_holder_reward_periods: rate and budget capped by the corridor in force, eligible locks (created before the start, locked to the end, >= min_lock_amount, not frozen), exact dues (prorata floor(m x budget / T)), recorded with the closure.",
+              "support": "pms-core net_adapter/holder_reward_payout.rs, holder_reward_state.rs (lock index, dues); pms-config holder_reward_dues, periods_to_close, clamp_to_corridor; CF transfer_limits prefixes l/k/u."
+            },
+            {
+              "id": "hr-reward-paid",
+              "title": "The reward lands in the wallet",
+              "doing": "Sees the reward as a new, unlocked output in the asset.",
+              "thinking": "[Assumption] Is this the amount the policy promised?",
+              "feeling": 5,
+              "pain": "[Assumption] A frozen address, an exhausted native emission budget or a reached max_supply leaves the due unpaid with no message to the holder.",
+              "opportunity": "[Assumption] Expose why a due is still unpaid on the wallet route.",
+              "evidence": "",
+              "frontstage": "Balance increases by exactly the due; GET /v1/wallet/{address}/holder-rewards shows it gone from dues.",
+              "backstage": "spawn_holder_reward_payout_task (30 s) → holder_reward_payout_tick: payable dues (no frozen recipient), native lots reserved in EmissionGate (voie HolderReward), forge HolderRewardPayout; consensus admit_holder_reward_payout matches every line to an unpaid due and claims them atomically.",
+              "support": "pms-server api/tasks.rs, emission.rs (Voie::HolderReward); pms-types HolderRewardPayoutLine."
             }
           ]
         }
@@ -1526,7 +1629,7 @@
               "opportunity": "[Assumption] Group addresses known to belong to one case.",
               "evidence": "",
               "frontstage": "Freeze block id; GET /admin/compliance/frozen.",
-              "backstage": "Freeze block in the DAG; frozen DashSet cache updated after persistence.",
+              "backstage": "Freeze block in the DAG; frozen DashSet cache updated after persistence. From 0.40.0 the freeze also reaches MultiSig sets holding the key and any spend the key signs (HashLock).",
               "support": "ComplianceStorage, audit log."
             }
           ]

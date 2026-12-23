@@ -266,7 +266,34 @@ use crate::api::AppState;
 /// (lecture de propriétaire sous `closed_loop`) rend les preuves d'inclusion
 /// de l'adresse. `/v1/reserves/latest` et `POST /admin/reserves/snapshot`
 /// renvoient aussi le champ `liabilities`.
-pub const API_VERSION: u32 = 69;
+///
+/// v70 (0.40.0, restes de B7) : un bloc ou une transaction refusé par la
+/// nouvelle forme des outputs répond `2010` (adresse qu'aucune clé ne dépense)
+/// ou `2020` (montant au-delà de 10^18 ou mal formé) au lieu du code générique
+/// du handler ; `/wallet/tx/send` répond `2010` pour une adresse de sortie de ce
+/// genre. Un gel atteint aussi les clés d'un ensemble MultiSig et les clés qui
+/// signent (`3060`).
+///
+/// v71 (0.40.0 phase B3b) : politiques de récompense aux détenteurs.
+/// `POST /v1/holder-rewards/policy/prepare` (message que le `creator` signe,
+/// version engagée, jour d'effet), `POST /v1/holder-rewards/policy` (forge un
+/// `HolderRewardPolicySet` ; clé custodiale ou signature pré-calculée) et
+/// `GET /v1/holder-rewards/{asset_id}` (public : calendrier, politique en
+/// vigueur, couloir, interrupteur). Codes : `3073` sous `closed_loop`, `3074`
+/// interrupteur éteint, `3085` hors couloir ou sans couloir, `3086` autre refus
+/// (pas de jour du DAG, rien à changer), `4001` signature, `1050` pas le
+/// `creator`. `GET /v1/config` porte `holder_rewards_corridor` et
+/// `native_holder_rewards` quand ils sont posés.
+///
+/// v72 (0.40.0 phases B3b→B3e) : le payload `HolderRewardPolicySet` porte
+/// `valid_until_day` (signé ; `prepare` propose le jour + 7). Lectures :
+/// `GET /v1/holder-rewards/{asset_id}` ajoute `closures` (les 10 dernières) et
+/// `outstanding` (dus non réglés) ; `GET /v1/holder-rewards` (politique du PMS
+/// natif, `voted` = valeur gouvernée) ; `GET /v1/wallet/{address}/holder-rewards`
+/// (blocages indexés et dus de l'adresse, lecture de propriétaire sous
+/// `closed_loop`). Un `HolderRewardPayout` soumis brut est refusé en `5031`
+/// sous kill-switch, `3086` sinon.
+pub const API_VERSION: u32 = 72;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -445,6 +472,9 @@ mod tests {
         // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
         // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
         // v0.39.0: 68 → 69 (B5 : /v1/liabilities/latest, …/liabilities/proof).
-        assert_eq!(parsed.api_version, 69);
+        // v0.40.0: 69 → 70 (B7h : 2010/2020 au consensus) ; 70 → 71 (B3b :
+        //          /v1/holder-rewards/*, 3085/3086) ; 71 → 72 (B3e : lectures
+        //          des clôtures, dus, blocages ; `valid_until_day`).
+        assert_eq!(parsed.api_version, 72);
     }
 }

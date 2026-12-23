@@ -575,7 +575,8 @@ async fn every_forbidden_path_is_refused_and_moves_nothing() -> Result<()> {
             amount: "1".into(),
             asset_id: None,
             dest_ledger_id: "ethereum".into(),
-            dest_address: "0xdeadbeef".into(),
+            // A spendable address (0.40.0): the internal-bridge rule is what refuses.
+            dest_address: pms_testkit::test_addr("outside"),
             change: vec![],
         },
     )

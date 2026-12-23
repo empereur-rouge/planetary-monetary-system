@@ -65,6 +65,9 @@ pub struct PersistJob {
     /// Approbation de l'autorité froide consommée par ce bloc (0.37.0 B4e),
     /// écrite dans le batch du bloc.
     pub authority_request_write: Option<pms_storage::AuthorityRequestWrite>,
+    /// Mutations des récompenses aux détenteurs de ce bloc (0.40.0 B3), même
+    /// discipline. `None` = rien.
+    pub holder_reward_writes: Option<pms_storage::HolderRewardWrites>,
 }
 
 /// Maximum blocks drained per batch iteration.
@@ -215,6 +218,7 @@ where
                     transfer_limits: j.transfer_limit_writes.as_ref(),
                     game_settlement: j.game_settlement_writes.as_ref(),
                     authority_request: j.authority_request_write.as_ref(),
+                    holder_rewards: j.holder_reward_writes.as_ref(),
                 })
                 .collect();
 

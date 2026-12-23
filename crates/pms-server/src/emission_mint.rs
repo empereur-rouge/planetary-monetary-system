@@ -120,6 +120,14 @@ where
     };
     let params = params_from_runtime(&state.settings, &runtime);
 
+    // Une voie qui ne forge pas de `Mint` (récompenses aux détenteurs) n'a
+    // rien à faire ici : refusée avant toute réservation.
+    if voie.claim(0).is_none() {
+        return Err(EmissionError::Persist(anyhow::anyhow!(
+            "voie {} does not mint native PMS",
+            voie.as_str()
+        )));
+    }
     // 1. Réservation atomique (P1, ferme le TOCTOU) — supply lue pour le rollover.
     let (supply, _) = state.srv.adapter_arc().circulating_supply().await;
     let reservation = state
@@ -163,7 +171,7 @@ where
     let num_outputs = outputs.len();
     let payload = PayloadEnvelope::Plain(PlainPayload::Mint {
         outputs,
-        claim: Some(voie.claim(reservation.epoch_id)),
+        claim: voie.claim(reservation.epoch_id),
     });
     let wb = match tx_helpers::forge_and_sign_block(
         Some(payload),

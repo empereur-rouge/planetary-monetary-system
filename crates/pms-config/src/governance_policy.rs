@@ -64,6 +64,10 @@ pub fn min_tier(update: &ConfigUpdate) -> GovernanceTier {
         // 15 jours pour les relever.
         ConfigUpdate::SetTransferLimits { .. } => GovernanceTier::Policy,
         ConfigUpdate::SetGamePolicy { .. } => GovernanceTier::Policy,
+        // Rémunérer les avoirs touche à la nature de la monnaie (interdit sous
+        // `closed_loop`, comme son interrupteur) : classe inviolable.
+        ConfigUpdate::SetHolderRewardCorridor { .. } => GovernanceTier::Constitution,
+        ConfigUpdate::SetNativeHolderRewardPolicy { .. } => GovernanceTier::Constitution,
         // L'autorité froide décide de qui peut desserrer : classe inviolable.
         ConfigUpdate::SetAuthority { .. } => GovernanceTier::Constitution,
 
@@ -242,6 +246,16 @@ pub fn direction(update: &ConfigUpdate, current: &RuntimeConfig) -> Direction {
         }
         ConfigUpdate::SetGamePolicy { asset_id, policy } => crate::GamePolicy::direction(
             current.game_settlement.get(asset_id),
+            policy.as_ref(),
+        ),
+        // Récompenses (0.40.0 B3) : cf. `HolderRewardCorridor::direction` et
+        // `HolderRewardPolicy::direction` (rien ne peut émettre plus ⇒ resserre).
+        ConfigUpdate::SetHolderRewardCorridor { corridor } => crate::HolderRewardCorridor::direction(
+            current.holder_rewards_corridor.as_ref(),
+            corridor.as_ref(),
+        ),
+        ConfigUpdate::SetNativeHolderRewardPolicy { policy } => crate::HolderRewardPolicy::direction(
+            current.native_holder_rewards.as_ref(),
             policy.as_ref(),
         ),
         // Un batch est tighten SEULEMENT si TOUS ses composants le sont (sinon un

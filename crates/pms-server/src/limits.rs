@@ -6,7 +6,6 @@ pub const MAX_LINE_BYTES: usize = 10 * 1024 * 1024; // lecture JSONL
 /// NOTE: Per-peer queue cap is now configurable via `[p2p] per_peer_queue_cap` in TOML.
 /// This constant is kept as documentation of the default value.
 pub const PER_PEER_Q_CAP: usize = 2_000;
-pub const MAX_CONN_PER_IP: usize = 8; // connexions par IP
 
 // Token bucket (messages/s) et burst
 pub const RATE_MSGS_PER_SEC: u32 = 10_000; // Message par seconde (was 50)
@@ -44,6 +43,10 @@ pub const MAX_PARENT_DEPS: usize = 5_000;
 /// Tips servis au plus par ledger pour un `GetTips { limit }` : nos nœuds en
 /// demandent 64, un pair ne fait pas lister plus que ce plafond.
 pub const MAX_TIPS_PER_REQUEST: usize = 128;
+/// Ids distincts lus au plus dans un `Inv` ou un `Tips` reçu (0.40.0) : chaque
+/// id coûte une lecture `have_block`. Nos nœuds annoncent ≤ 100 ids par `Inv`
+/// et servent ≤ [`MAX_TIPS_PER_REQUEST`] tips par ledger.
+pub const MAX_ANNOUNCED_IDS: usize = 4_096;
 /// Délai de la poignée de main TLS d'un pair entrant : au-delà, la socket est
 /// fermée et son créneau de `max_connections` rendu.
 pub const TLS_ACCEPT_TIMEOUT_MS: u64 = 5_000;

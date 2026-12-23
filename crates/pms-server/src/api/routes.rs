@@ -198,7 +198,13 @@ pub(super) fn build_ledger_scoped_routes(
             "/v1/game/settle/prepare",
             post(crate::api_fn::game::settle_prepare),
         )
-        .route("/v1/game/budget", get(crate::api_fn::game::budget));
+        .route("/v1/game/budget", get(crate::api_fn::game::budget))
+        // Récompenses aux détenteurs (0.40.0 B3) — message que le `creator`
+        // signe pour inscrire la politique de son actif (aucun bloc).
+        .route(
+            "/v1/holder-rewards/policy/prepare",
+            post(crate::api_fn::holder_rewards::policy_prepare),
+        );
 
     // ── Surface CUSTODIALE en lecture (protocole 2.10) ──────────────────────
     // Ces deux routes ne produisent pas de bloc, mais font transiter un secret :
@@ -243,6 +249,12 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/sponsor/policy",
             post(crate::api_fn::sponsor::sponsor_policy_update),
+        )
+        // Politique de récompense aux détenteurs (0.40.0 B3) — autorisée par la
+        // signature du `creator`, forge un `HolderRewardPolicySet`.
+        .route(
+            "/v1/holder-rewards/policy",
+            post(crate::api_fn::holder_rewards::policy_set),
         )
         // Forge un bloc DAG ⇒ `admin_writable`, gated read-only.
         .route(
@@ -388,6 +400,17 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/sponsor/allowlist/{asset_id}",
             get(crate::api_fn::sponsor::get_sponsor_allowlist),
+        )
+        // Politique de récompense d'un actif (0.40.0 B3) — public : un
+        // détenteur doit savoir ce qu'il recevra avant de bloquer.
+        .route(
+            "/v1/holder-rewards/{asset_id}",
+            get(crate::api_fn::holder_rewards::get_policy),
+        )
+        // Politique de récompense du PMS natif (0.40.0 B3e) — public.
+        .route(
+            "/v1/holder-rewards",
+            get(crate::api_fn::holder_rewards::get_native_policy),
         );
 
     let history = Router::new()
@@ -428,6 +451,11 @@ pub(super) fn build_ledger_scoped_routes(
             get(crate::api_fn::wallet::get_utxos_by_address),
         )
         .route("/v1/wallet/{address}/activity", get(get_wallet_activity))
+        // Blocages et récompenses dues de l'adresse (0.40.0 B3e).
+        .route(
+            "/v1/wallet/{address}/holder-rewards",
+            get(crate::api_fn::holder_rewards::get_wallet_rewards),
+        )
         .route(
             "/v1/wallet/{address}/activity/stream",
             get(stream_wallet_activity),

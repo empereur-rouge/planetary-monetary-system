@@ -15,6 +15,7 @@
 
 mod asset_supply;
 mod compliance_moves;
+mod freeze;
 mod helpers;
 mod game_settlement;
 mod native_emission;
@@ -22,6 +23,15 @@ pub use game_settlement::{
     GAME_BAD_SIGNATURE, GAME_BATCH_REPLAY, GAME_BUDGET_EXHAUSTED, GAME_KEY_UNREGISTERED,
     GAME_MINT_DISABLED, GAME_SETTLE_REJECTION, GAME_SWITCH_OFF, GAME_WALLET_CAP_REACHED,
     GameSettlementState,
+};
+mod holder_reward_payout;
+mod holder_reward_state;
+mod holder_rewards;
+pub use holder_reward_payout::HOLDER_REWARD_MINT_DISABLED;
+pub use holder_reward_state::HolderRewardState;
+pub use holder_rewards::{
+    HOLDER_REWARD_BAD_SIGNATURE, HOLDER_REWARD_FORBIDDEN, HOLDER_REWARD_NOT_CREATOR,
+    HOLDER_REWARD_OUTSIDE_CORRIDOR, HOLDER_REWARD_REJECTION, HOLDER_REWARD_SWITCH_OFF,
 };
 pub use native_emission::closed_loop_admit;
 
@@ -31,6 +41,12 @@ pub const DOUBLE_SPEND_REJECTION: &str = "double-spend:";
 /// Prefix of the refusal of an input absent from the UTXO set (spent or
 /// unknown) found by the transfer-limit accounting. API: `3080`.
 pub const INPUT_UNAVAILABLE_REJECTION: &str = "spent output not found (already spent or unknown):";
+/// Prefix of the refusal of a block that creates an output no key can spend
+/// (0.40.0, `validations::output_form`). API: `2010`.
+pub const OUTPUT_ADDRESS_REJECTION: &str = "output form: unspendable address:";
+/// Prefix of the refusal of a block that writes an amount above
+/// `output_form::MAX_AMOUNT`, or a malformed one (0.40.0). API: `2020`.
+pub const AMOUNT_BOUND_REJECTION: &str = "output form: amount:";
 mod persist;
 mod query;
 mod supply;
@@ -103,6 +119,10 @@ where
         // The encrypted handlers receive bodies up to `max_body_bytes`: the
         // serialized size is bounded here, before any signature (0.38.0 B7d).
         crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;
+        // Montants bornés et adresses de sortie dépensables (0.40.0) : un payload
+        // clair passe `check_payload_form` dans `persist_block` ; la transaction
+        // déchiffrée, elle, ne passe que par ici.
+        crate::validations::output_form::check_tx_form(tx).map_err(persist::utxo_rejection)?;
         self.validate_plain_txutxo(tx, &policy, now_ms).await
     }
 
@@ -146,6 +166,43 @@ where
 
     fn game_emitted(&self, day: u64, asset_id: &str) -> Result<rust_decimal::Decimal> {
         CoreAdapter::game_emitted(self, day, asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_schedule(&self, asset_id: Option<&str>) -> Result<Option<pms_config::HolderRewardSchedule>> {
+        self.holder_rewards.stored_schedule(asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_locks(&self, asset_id: Option<&str>) -> Result<Vec<pms_config::HolderRewardLock>> {
+        self.holder_rewards.locks_of_asset(asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_locks_of(&self, address: &str) -> Result<Vec<pms_config::HolderRewardLock>> {
+        self.holder_rewards.locks_of_address(address).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_dues(
+        &self,
+        asset_id: Option<Option<&str>>,
+        address: Option<&str>,
+    ) -> Result<Vec<pms_config::HolderRewardDue>> {
+        self.holder_rewards.dues_of(asset_id, address).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_outstanding(&self, asset_id: Option<&str>) -> Result<(usize, rust_decimal::Decimal)> {
+        self.holder_rewards.outstanding_of(asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_closures(&self, asset_id: Option<&str>, max: usize) -> Result<Vec<pms_config::HolderRewardClosure>> {
+        self.holder_rewards.ensure_available().map_err(anyhow::Error::msg)?;
+        Ok(self.holder_rewards.closures_of(&asset_id.map(str::to_string), max))
+    }
+
+    fn holder_reward_payable(
+        &self,
+        max: usize,
+        after: Option<&(Option<String>, u64)>,
+    ) -> Option<(Option<String>, u64, Vec<pms_types::HolderRewardPayoutLine>)> {
+        CoreAdapter::holder_reward_payable(self, max, after)
     }
 
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {

@@ -203,43 +203,71 @@ contrats, bornes de montants, mode restreint.
 
 ### Restes, hors périmètre de B7
 
-- **Borne des montants au niveau du type** (relevé en B7d) : la borne
-  `MAX_REQUEST_AMOUNT` (10^18) protège les routes de transfert, qui la
-  partagent par `tx_helpers::parse_request_amount`. Le consensus, lui, accepte
-  tout montant que `Decimal` représente. La correction de fond serait un type de
-  montant borné, ou un plafond dans `amount_parse_pos_dec`. Elle change la
-  validité au consensus (bump de `DAG_VERSION` et revue du rejeu), et reste à
-  faire.
-- **Côté réception P2P** (relevé en B7e) : `Inv { ids }` et `Tips { ids }`
-  ne sont bornés que par la taille d'une ligne (10 Mio) ; chaque id coûte une
-  lecture `have_block`, et les demandes qui en sortent restent bornées par
-  `max_inflight_requests`. Sous `closed_loop`, seuls des pairs prouvés les
-  envoient. Un plafond par message est à envisager.
-- **Résidus P2P relevés en B7e, hors périmètre** :
-  - Aucun délai d'écriture : un pair prouvé qui envoie des `Ping` sans jamais
-    lire garde son créneau.
-  - `peers` est indexé par adresse : deux connexions sortantes vers la même
-    adresse se partagent une entrée. Le retrait de fin, lui, est déjà fait par
-    numéro de connexion.
-  - `MAX_CONN_PER_IP` (8) est défini mais pas appliqué.
-  - La connexion sortante réelle (`connect_to_peer`) ne consulte pas la liste
-    blanche : elle compose vers les pairs configurés par l'opérateur.
-- **Adresses de sortie non canoniques** (revue B7g) : le consensus ne vérifie
-  pas la forme d'une adresse de sortie. Après B7g, une forme inconnue n'est
-  plus contournable (elle n'appartient à aucune clé), mais elle reste un trou
-  noir : des fonds envoyés à `0x0x<pk>` sont perdus. Refuser au consensus
-  toute adresse hors des formes canoniques (pubkey hex 33/65 octets, bech32m,
-  `msig1…`) fermerait toute la famille ; cela change la validité des blocs et
-  demande un nouveau `DAG_VERSION` et une revue du rejeu.
+**Fermés en 0.40.0** (DAG 3.38.0, API 70, `CHANGELOG` 0.40.0). Chaque garde a
+son test, vu rouge sans elle par `scripts/prove-guards-red.sh` :
+
+- **Borne des montants au consensus** (relevé en B7d). Tout montant écrit par
+  un payload clair est borné par 10^18 (`validations::output_form::MAX_AMOUNT`,
+  la même constante que `MAX_REQUEST_AMOUNT` des routes). C'est vrai des
+  outputs créés (`PlainPayload::outputs`) et des autres montants
+  (`PlainPayload::scalar_amounts` : frais, montant brûlé, bloqué ou retiré,
+  prix, quantité). Les deux `match` sont exhaustifs. La transaction déchiffrée
+  du chemin chiffré passe la même règle. Avec ≤ 64 outputs de ≤ 10^18, aucune
+  somme d'une transaction ne déborde plus `Decimal`. Refus :
+  `output form: amount:` → `2020`. Garde `amount-bound`.
+- **Adresses de sortie dépensables** (revue B7g). Un output créé doit aller
+  vers une forme qu'une clé dépense : bech32m ; pubkey secp256k1 hex de 33 ou
+  65 octets, avec au plus un `0x`, dans toute casse ; `msig1…` **sous sa
+  condition MultiSig** ; réserve `spool1…`. Le destinataire d'un `BridgeLock`
+  suit la même règle. Refus : `output form: unspendable address:` → `2010`.
+  Gardes `output-address-form` et `msig-needs-its-condition`. Les routes
+  restent plus strictes : `api_fn::recipient` est la même règle plus deux
+  restrictions, et un test épingle l'inclusion. Les producteurs du moteur
+  suivent la règle :
+  - le registre des nœuds ignore un wallet indépensable ;
+  - la trésorerie des blocs `Reward` et de la distribution est filtrée ;
+  - `validate_treasury_config` signale au boot une adresse de trésorerie
+    qu'aucune clé ne dépense. Le paiement vers `0x0x<pk>` de la revue B7g est désormais
+  refusé à la création ; la règle de dépense d'un préfixe unique reste prouvée
+  par `ownership::tests::a_repeated_0x_prefix_belongs_to_no_key`.
+- **MultiSig et HashLock liés au gel** (antérieur à B7). Une partie est gelée
+  si son adresse l'est, ou si une clé de son ensemble MultiSig l'est
+  (`net_adapter::freeze::frozen_party_of`). Une dépense est refusée si une clé
+  qui la signe, principale ou cosignataire, est gelée (`frozen_signer_of`).
+  Cela ferme deux voies :
+  - la clé gelée qui connaît le secret d'un HashLock ;
+  - le membre gelé d'un ensemble, y compris quand les autres membres signent
+    seuls.
+
+  Ces règles s'appliquent aux transferts (clairs et chiffrés), au mint
+  custodial, au `BridgeLock`, au burn et au `GameSettle`. Le registre est lu
+  fail-closed. Le `Mint` admin du Coordinator ne consulte toujours aucun gel,
+  par conception (cf. mint custodial, « plus strict que le Mint admin »).
+  Gardes `freeze-multisig-keys` et `freeze-signing-keys`.
+- **Réception P2P bornée** (relevé en B7e). Un `Inv` ou un `Tips` reçu n'est
+  lu que sur ses 4 096 premiers ids distincts (`limits::MAX_ANNOUNCED_IDS`).
+  Nos nœuds annoncent ≤ 100 ids par `Inv`. Gardes `p2p-inv-cap` et
+  `p2p-tips-cap`.
+- **Délai d'écriture** (B7e). Chaque écriture et chaque flush vers un pair est
+  borné par `[p2p] peer_write_timeout_ms` (défaut 30 s). Un pair qui ne lit
+  plus perd sa connexion et son créneau. Garde `p2p-write-deadline`.
+- **Connexions par IP** (B7e). `[p2p] max_connections_per_ip` (défaut 8,
+  l'ancienne constante `MAX_CONN_PER_IP` jamais appliquée) est compté dans
+  `admit_inbound` avec le créneau de `max_connections` et rendu avec lui
+  (`listener::InboundSlot`). Garde `p2p-per-ip`.
+
+**Encore ouverts :**
+
+- `peers` est indexé par adresse : deux connexions sortantes vers la même
+  adresse se partagent une entrée. Le retrait de fin, lui, est déjà fait par
+  numéro de connexion.
+- La connexion sortante réelle (`connect_to_peer`) ne consulte pas la liste
+  blanche : elle compose vers les pairs configurés par l'opérateur.
 - **Un input absent se distingue d'un input d'autrui** (revue B7g, sous le
   seuil) : `3080` (dépensé ou inconnu) contre `4001` (signature). Qui connaît
   un `txid:index` peut savoir s'il est encore dépensable. C'est le prix de la
   règle « divergence d'état ≠ erreur transitoire » des clients ; à revoir si
   l'énumération des UTXO doit être fermée sous `closed_loop`.
-- **MultiSig et HashLock ne sont pas liés au gel** (antérieur à B7) : une
-  sortie MultiSig 1-of-1 sur la clé gelée, ou HashLock, se reçoit et se dépense.
-  Cela revient à utiliser une nouvelle clé ; un gel vise une identité
-  d'adresse, pas une clé dans une condition.
 - **Une clé compressée et la même non compressée** ont deux identités
   distinctes, par construction (même règle que la dépense).
 - `GET /v1/version` rend `dag_version: "1.0.0"` quand la version stockée ne se

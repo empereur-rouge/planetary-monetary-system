@@ -26,6 +26,8 @@ pub enum TxRejectKind {
     NotAcceptor,
     /// Too many inputs or outputs, or the transaction is too large.
     TooLarge,
+    /// An output goes to an address no key can spend (0.40.0).
+    InvalidAddress,
     /// Any other rule.
     Other,
 }
@@ -452,5 +454,59 @@ pub trait NetDagAdapter: Send + Sync {
     /// consensus.
     fn game_emitted(&self, _day: u64, _asset_id: &str) -> Result<rust_decimal::Decimal> {
         Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Calendrier de la politique de récompense de `asset_id` (`None` = PMS
+    /// natif, 0.40.0 B3), lu dans l'état RAM autoritaire. `Err` pour les
+    /// adapters de test sans état de consensus, ou si l'état est indisponible.
+    fn holder_reward_schedule(&self, _asset_id: Option<&str>) -> Result<Option<pms_config::HolderRewardSchedule>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Blocages indexés de `asset_id` (`None` = PMS natif, 0.40.0 B3c), lus
+    /// dans l'état RAM autoritaire.
+    fn holder_reward_locks(&self, _asset_id: Option<&str>) -> Result<Vec<pms_config::HolderRewardLock>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Blocages indexés dont l'adresse a l'identité de `address`, tous actifs
+    /// (0.40.0 B3e).
+    fn holder_reward_locks_of(&self, _address: &str) -> Result<Vec<pms_config::HolderRewardLock>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Dus non réglés : de l'actif `asset_id` si donné (`Some(None)` = PMS
+    /// natif), de l'identité de `address` si donnée (0.40.0 B3e).
+    fn holder_reward_dues(
+        &self,
+        _asset_id: Option<Option<&str>>,
+        _address: Option<&str>,
+    ) -> Result<Vec<pms_config::HolderRewardDue>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Nombre et total des dus non réglés de `asset_id` (`None` = PMS natif,
+    /// 0.40.0 B3e).
+    fn holder_reward_outstanding(&self, _asset_id: Option<&str>) -> Result<(usize, rust_decimal::Decimal)> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Clôtures de `asset_id` (`None` = PMS natif), de la plus récente, au
+    /// plus `max` (0.40.0 B3e).
+    fn holder_reward_closures(&self, _asset_id: Option<&str>, _max: usize) -> Result<Vec<pms_config::HolderRewardClosure>> {
+        Err(anyhow::anyhow!("adapter without consensus state"))
+    }
+
+    /// Prochain lot à verser par la tâche de versement (0.40.0 B3e) : au plus
+    /// `max` dus d'une même période, sans destinataire gelé, à partir de la
+    /// période qui suit `after` (la dernière que la tâche n'a pas pu verser à
+    /// ce passage) — `(actif, début de période, lignes)`. `None` s'il n'y a
+    /// rien à verser.
+    fn holder_reward_payable(
+        &self,
+        _max: usize,
+        _after: Option<&(Option<String>, u64)>,
+    ) -> Option<(Option<String>, u64, Vec<pms_types::HolderRewardPayoutLine>)> {
+        None
     }
 }

@@ -145,7 +145,10 @@ pub async fn perform_fee_distribution(
                 &settings.fees.treasury_addresses
             };
 
-            if let Some(target) = treasury_wallets.first() {
+            // First treasury address a key can spend: the consensus refuses an
+            // output to any other form (0.40.0, `validate_treasury_config`
+            // reports the bad entries at boot).
+            if let Some(target) = super::first_spendable(treasury_wallets) {
                 all_outputs.push(TxOutput::new(
                     target.clone(),
                     treasury_cut.to_string(),
@@ -281,9 +284,9 @@ pub async fn perform_fee_distribution(
             if target_address.is_none() {
                 // Determine fallback treasury address (same logic as tax)
                 let fallback = if !state.treasury_wallets.is_empty() {
-                    state.treasury_wallets.list.first().cloned()
+                    super::first_spendable(&state.treasury_wallets.list).cloned()
                 } else {
-                    settings.fees.treasury_addresses.first().cloned()
+                    super::first_spendable(&settings.fees.treasury_addresses).cloned()
                 };
 
                 if let Some(addr) = fallback {
