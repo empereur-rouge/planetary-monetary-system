@@ -56,6 +56,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     vigueur, période courante, couloir, interrupteur.
   - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
     `3086` (autre refus, nouveau), `4001`, `1050`.
+- **feat(consensus, B3d)**: **clôture des périodes et versement des
+  récompenses**.
+  - Au `ChainDay` qui termine une période (un `ChainDay` en retard les clôt
+    toutes, dans l'ordre), chaque nœud recalcule les dus : taux et budget
+    bornés au couloir en vigueur et à sa part de la supply à la clôture
+    (décision du propriétaire) ; éligibles : blocages créés avant le début,
+    bloqués jusqu'à la fin, d'au moins `min_lock_amount`, non gelés.
+  - Dus exacts en entiers non bornés (`num-bigint`) : taux plein si le budget
+    suffit, sinon `⌊m × budget / T⌋` ; arrondi vers le bas aux décimales de
+    l'actif ; jamais au-delà du budget. Interrupteur éteint, `closed_loop` ou
+    pas de couloir : clôture vide, raison à l'appui.
+  - `PlainPayload::HolderRewardPayout { asset_id, start_day, lines }`,
+    Coordinator seulement, ≤ 250 lignes : chaque ligne est exactement un dû non
+    réglé ; aucun destinataire gelé ; `max_supply` d'un actif custom sous son
+    verrou d'émission ; kill-switch `mint_enabled` (`5031`). Dus réglés
+    atomiquement au commit-point (anti-rejeu).
+  - Clôtures (vides comprises : la dernière d'un actif dit jusqu'où il est
+    clôturé) et dus : RAM autoritaire + `WriteBatch` du bloc, rechargés au
+    démarrage (préfixes `k`, `u` du CF `transfer_limits`).
 - **feat(consensus, B3c)**: **index des blocages** et état RAM autoritaire
   des récompenses.
   - Tout output créé avec `locked_until` et sans condition de dépense (ou
@@ -161,6 +180,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - B3c : `pms-core/tests/holder_reward_index_test.rs` (indexation, MultiSig
     exclu, dépense, purge, actif custom, blocage expiré, redémarrage) ; le
     calendrier passe un redémarrage ; 6 gardes de plus (70).
+  - B3d : `pms-config` (dus exacts au-delà de 96 bits, prorata, arrondi,
+    couloir à la clôture, périodes à clôturer) ;
+    `pms-core/tests/holder_reward_payout_test.rs` (3 tests : prorata ½, blocage
+    pris en cours de période, débloqué avant la fin, sous le minimum, gelé ;
+    versement exact, refus, rejeu ; `ChainDay` en retard ; couloir resserré ;
+    clôture vide ; PMS natif ; kill-switch ; redémarrage) ; 12 gardes de plus
+    (82).
   - Revue de sécurité de la phase : config périmée sous course, arrêt à
     l'entrée en `closed_loop`, idempotence du crochet natif, jour porté par le
     bloc, `ChainDay` avec une politique native — corrigés ; expiration des

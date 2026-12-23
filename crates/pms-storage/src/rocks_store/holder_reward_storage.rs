@@ -3,13 +3,14 @@
 
 use crate::{
     holder_reward_store::{
-        CF_TRANSFER_LIMITS, HolderRewardStorage, LOCK_PREFIX, SCHEDULE_PREFIX, holder_reward_schedule_key,
+        CF_TRANSFER_LIMITS, CLOSURE_PREFIX, DUE_PREFIX, HolderRewardStorage, LOCK_PREFIX,
+        SCHEDULE_PREFIX, holder_reward_schedule_key,
         schedule_asset_of_key,
     },
     rocks_store::store::RocksStore,
 };
 use anyhow::{Context, Result};
-use pms_config::{HolderRewardLock, HolderRewardSchedule};
+use pms_config::{HolderRewardClosure, HolderRewardDue, HolderRewardLock, HolderRewardSchedule};
 use rocksdb::{Direction, IteratorMode};
 
 impl RocksStore {
@@ -25,6 +26,14 @@ impl RocksStore {
             out.push((k, v));
         }
         Ok(out)
+    }
+
+    /// Valeurs JSON de l'espace `prefix` ; `what` nomme l'objet dans l'erreur.
+    fn holder_reward_scan_json<T: serde::de::DeserializeOwned>(&self, prefix: u8, what: &str) -> Result<Vec<T>> {
+        self.holder_reward_scan(&[prefix])?
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).with_context(|| format!("holder reward {what}: corrupt value")))
+            .collect()
     }
 }
 
@@ -50,10 +59,15 @@ impl HolderRewardStorage for RocksStore {
     }
 
     fn holder_reward_locks(&self) -> Result<Vec<HolderRewardLock>> {
-        self.holder_reward_scan(&[LOCK_PREFIX])?
-            .into_iter()
-            .map(|(_, v)| serde_json::from_slice(&v).context("holder reward lock: corrupt value"))
-            .collect()
+        self.holder_reward_scan_json(LOCK_PREFIX, "lock")
+    }
+
+    fn holder_reward_dues(&self) -> Result<Vec<HolderRewardDue>> {
+        self.holder_reward_scan_json(DUE_PREFIX, "due")
+    }
+
+    fn holder_reward_closures(&self) -> Result<Vec<HolderRewardClosure>> {
+        self.holder_reward_scan_json(CLOSURE_PREFIX, "closure")
     }
 
     fn put_holder_reward_schedule(

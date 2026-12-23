@@ -201,10 +201,7 @@ impl HolderRewardCorridor {
                 policy.period_days, self.min_period_days, self.max_period_days
             ));
         }
-        let max_budget = supply
-            .checked_mul(Decimal::from(self.max_budget_supply_bps))
-            .and_then(|v| v.checked_div(Decimal::from(BPS)))
-            .ok_or("budget bound overflow")?;
+        let max_budget = self.max_budget(supply).ok_or("budget bound overflow")?;
         let budget = Decimal::from_str_exact(&policy.period_budget)
             .map_err(|_| "unreadable period_budget".to_string())?;
         if budget > max_budget {
@@ -215,6 +212,15 @@ impl HolderRewardCorridor {
             ));
         }
         Ok(())
+    }
+
+    /// Plus grand budget par période admis pour un actif de supply `supply`
+    /// (`None` en cas de débordement). Source unique de l'inscription et de la
+    /// clôture.
+    pub fn max_budget(&self, supply: Decimal) -> Option<Decimal> {
+        supply
+            .checked_mul(Decimal::from(self.max_budget_supply_bps))
+            .and_then(|v| v.checked_div(Decimal::from(BPS)))
     }
 
     /// Sens du passage de `current` à `next` : `Tighten` si aucune borne ne
@@ -437,6 +443,201 @@ impl HolderRewardLock {
     }
 }
 
+/// Période à clôturer : la politique en vigueur pendant la période, et ses
+/// bornes en jours du DAG `[start_day, end_day)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderRewardPeriod {
+    /// Politique de la période.
+    pub policy: HolderRewardPolicy,
+    /// Premier jour de la période.
+    pub start_day: u64,
+    /// Premier jour après la période.
+    pub end_day: u64,
+}
+
+impl HolderRewardPeriod {
+    /// Fin de la période en ms UNIX : un blocage compte s'il est bloqué au
+    /// moins jusque-là.
+    pub fn end_ms(&self) -> u64 {
+        self.end_day.saturating_mul(crate::DAY_MS)
+    }
+}
+
+/// Plus de périodes clôturées d'un coup pour un actif (borne d'un `ChainDay`
+/// très en retard : 10 ans de périodes d'un jour).
+pub const MAX_PERIODS_PER_CLOSE: usize = 3660;
+
+impl HolderRewardSchedule {
+    /// Périodes à clôturer au `ChainDay` du jour `day`, quand toutes celles qui
+    /// finissent au plus tard à `closed_until` le sont déjà : celles qui
+    /// finissent dans `(closed_until, day]`, dans l'ordre. Pur.
+    ///
+    /// Le calendrier est lu tel que stocké (avant `settled_at`) : la politique
+    /// en vigueur couvre ses périodes jusqu'à l'échéance du changement en
+    /// attente (un début de période, par construction), et la politique en
+    /// attente les siennes à partir de cette échéance.
+    pub fn periods_to_close(&self, closed_until: u64, day: u64) -> Vec<HolderRewardPeriod> {
+        let mut instances: Vec<(HolderRewardPolicy, u64, Option<u64>)> = Vec::with_capacity(2);
+        let until = self.pending.as_ref().map(|p| p.effective_day);
+        if let Some(a) = &self.active {
+            instances.push((a.policy.clone(), a.start_day, until));
+        }
+        if let Some(p) = &self.pending
+            && let Some(policy) = &p.policy
+        {
+            instances.push((policy.clone(), p.effective_day, None));
+        }
+        let mut out = Vec::new();
+        for (policy, start, limit) in instances {
+            let pd = u64::from(policy.period_days.max(1));
+            let mut k = closed_until.saturating_sub(start) / pd;
+            loop {
+                let p_start = start.saturating_add(k.saturating_mul(pd));
+                let p_end = p_start.saturating_add(pd);
+                if p_end > day || limit.is_some_and(|l| p_end > l) || out.len() >= MAX_PERIODS_PER_CLOSE {
+                    break;
+                }
+                if p_end > closed_until {
+                    out.push(HolderRewardPeriod { policy: policy.clone(), start_day: p_start, end_day: p_end });
+                }
+                k += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Montant décimal ≥ 0 en unités entières de `decimals` décimales, arrondi
+/// vers le bas. `None` s'il est négatif.
+fn to_units(v: Decimal, decimals: u32) -> Option<num_bigint::BigUint> {
+    use num_bigint::BigUint;
+    if v.is_sign_negative() && !v.is_zero() {
+        return None;
+    }
+    let mantissa = BigUint::from(v.mantissa().unsigned_abs());
+    let scale = v.scale();
+    let ten = BigUint::from(10u32);
+    Some(if scale <= decimals {
+        mantissa * ten.pow(decimals - scale)
+    } else {
+        mantissa / ten.pow(scale - decimals)
+    })
+}
+
+/// Unités entières vers un décimal de `decimals` décimales. `None` hors de la
+/// plage de `rust_decimal`.
+fn from_units(units: &num_bigint::BigUint, decimals: u32) -> Option<Decimal> {
+    let v: u128 = units.try_into().ok()?;
+    let v: i128 = v.try_into().ok()?;
+    Decimal::try_from_i128_with_scale(v, decimals).ok().map(|d| d.normalize())
+}
+
+/// Montants dus pour une période, dans l'ordre des blocages éligibles
+/// `amounts`, au taux `rate_bps` sous le budget `budget`, arrondis vers le bas
+/// à `decimals` décimales (le reste n'est jamais émis). Renvoie aussi le total
+/// bloqué éligible `T`. **Exact**, en entiers non bornés :
+///
+/// - si `T × rate / 10 000 ≤ budget` : `⌊m × rate / 10 000⌋` ;
+/// - sinon (prorata, même taux réduit pour tous) : `⌊m × budget / T⌋`, ce qui
+///   vaut `m × rate / 10 000 × f` avec `f = budget / (T × rate / 10 000)`.
+///
+/// La somme des dus ne dépasse jamais le budget. `Err` si un montant est
+/// négatif ou hors de la plage des décimaux.
+pub fn holder_reward_dues(
+    amounts: &[Decimal],
+    rate_bps: u32,
+    budget: Decimal,
+    decimals: u32,
+) -> Result<(Vec<Decimal>, Decimal), String> {
+    use num_bigint::BigUint;
+    let units: Vec<BigUint> = amounts
+        .iter()
+        .map(|a| to_units(*a, decimals).ok_or("holder reward dues: negative amount"))
+        .collect::<Result<_, _>>()?;
+    let total: BigUint = units.iter().sum();
+    let total_dec = from_units(&total, decimals).ok_or("holder reward dues: total out of range")?;
+    let budget_u = to_units(budget, decimals).ok_or("holder reward dues: negative budget")?;
+    let rate = BigUint::from(rate_bps);
+    let bps = BigUint::from(BPS);
+    let full = &total * &rate <= &budget_u * &bps;
+    let mut dues = Vec::with_capacity(units.len());
+    for m in &units {
+        let due = if full || total == BigUint::ZERO {
+            m * &rate / &bps
+        } else {
+            m * &budget_u / &total
+        };
+        dues.push(from_units(&due, decimals).ok_or("holder reward dues: due out of range")?);
+    }
+    Ok((dues, total_dec))
+}
+
+/// Taux et budget d'une période **bornés au couloir en vigueur à la clôture**
+/// (décision du propriétaire, §8bis.6) : un resserrage agit à la clôture
+/// suivante, y compris sur une période commencée. Sans couloir, rien n'est dû.
+pub fn clamp_to_corridor(
+    policy: &HolderRewardPolicy,
+    corridor: Option<&HolderRewardCorridor>,
+    supply: Decimal,
+) -> (u32, Decimal) {
+    let Some(c) = corridor else {
+        return (0, Decimal::ZERO);
+    };
+    let rate = policy.rate_bps.min(c.max_rate_bps);
+    let cap = c.max_budget(supply).unwrap_or(Decimal::ZERO);
+    let budget = Decimal::from_str_exact(&policy.period_budget).unwrap_or(Decimal::ZERO);
+    (rate, budget.min(cap).max(Decimal::ZERO))
+}
+
+/// Clôture d'une période pour un actif, inscrite par le `ChainDay` qui la
+/// termine (0.40.0 B3d). Immuable : les dus qu'elle crée sont réglés par des
+/// blocs `HolderRewardPayout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRewardClosure {
+    /// Actif (`None` = PMS natif).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    /// Premier jour de la période.
+    pub start_day: u64,
+    /// Premier jour après la période.
+    pub end_day: u64,
+    /// Taux appliqué (politique bornée au couloir).
+    pub rate_bps: u32,
+    /// Budget appliqué (politique bornée au couloir).
+    pub budget: String,
+    /// Total bloqué éligible `T`.
+    pub total_locked: String,
+    /// Somme des dus créés (≤ budget).
+    pub total_due: String,
+    /// Nombre de dus créés.
+    pub dues: u32,
+    /// Raison d'une clôture sans dus (interrupteur éteint, `closed_loop`,
+    /// pas de couloir, état indisponible) ; `None` si les dus ont été calculés.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub void_reason: Option<String>,
+    /// Bloc `ChainDay` qui l'a inscrite.
+    pub block_id: String,
+}
+
+/// Montant dû à un blocage pour une période clôturée, à régler par un
+/// `HolderRewardPayout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRewardDue {
+    /// Actif (`None` = PMS natif).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    /// Premier jour de la période clôturée.
+    pub start_day: u64,
+    /// Bloc du blocage.
+    pub txid: String,
+    /// Index du blocage.
+    pub index: u32,
+    /// Adresse du blocage, qui reçoit le versement.
+    pub address: String,
+    /// Montant dû (décimal normalisé, > 0).
+    pub amount: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +856,88 @@ mod tests {
         let json = serde_json::to_string(&lock(start, false)).unwrap();
         println!("{json}");
         assert!(!json.contains("spent") && !json.contains("asset_id"), "compact encoding");
+    }
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str_exact(s).unwrap()
+    }
+
+    /// Dus exacts : taux plein si le budget suffit, sinon prorata ⌊m × B / T⌋ ;
+    /// arrondi vers le bas aux décimales de l'actif ; somme ≤ budget ; montants
+    /// dont le produit dépasse 96 bits.
+    #[test]
+    fn dues_are_exact_floored_and_never_exceed_the_budget() {
+        // Budget large : 1 % de 600 et 400.
+        let (dues, t) = holder_reward_dues(&[d("600"), d("400")], 100, d("1000"), 8).unwrap();
+        println!("full rate     → {dues:?} T={t}");
+        assert_eq!((dues, t), (vec![d("6"), d("4")], d("1000")));
+        // Budget court : dû 10, budget 5 ⇒ moitié pour chacun.
+        let (dues, _) = holder_reward_dues(&[d("600"), d("400")], 100, d("5"), 8).unwrap();
+        println!("prorata 1/2   → {dues:?}");
+        assert_eq!(dues, vec![d("3"), d("2")]);
+        // Prorata non décimal : 1 / 3 chacun, plancher à 8 décimales, reste non émis.
+        let (dues, _) = holder_reward_dues(&[d("1"), d("1"), d("1")], 10_000, d("1"), 8).unwrap();
+        let sum: Decimal = dues.iter().sum();
+        println!("prorata 1/3   → {dues:?} sum={sum}");
+        assert_eq!(dues, vec![d("0.33333333"); 3]);
+        assert!(sum <= d("1"));
+        // Arrondi vers le bas à 2 décimales.
+        let (dues, _) = holder_reward_dues(&[d("0.99")], 50, d("100"), 2).unwrap();
+        println!("floor 2 dp    → {dues:?}");
+        assert_eq!(dues, vec![d("0")], "0.99 × 0.5 % = 0.00495 → 0.00");
+        // m × budget ≈ 10^18 × 10^17 · 10^16 : bien au-delà de 96 bits.
+        let (dues, t) = holder_reward_dues(&[d("1000000000000000000"), d("1000000000000000000")], 10_000, d("100000000000000000"), 8).unwrap();
+        println!("huge amounts  → {dues:?} T={t}");
+        assert_eq!(dues, vec![d("50000000000000000"), d("50000000000000000")]);
+        // Aucun blocage.
+        assert_eq!(holder_reward_dues(&[], 100, d("5"), 8).unwrap(), (vec![], Decimal::ZERO));
+        assert!(holder_reward_dues(&[d("-1")], 100, d("5"), 8).is_err());
+    }
+
+    #[test]
+    fn the_corridor_in_force_at_close_caps_rate_and_budget() {
+        let p = policy(100, 7, "5000", "10");
+        let c = corridor(50, 10, 1, 30); // ≤ 0,5 %, budget ≤ 0,1 % de la supply
+        let cases = [
+            ("no corridor", None, d("1000000"), (0, d("0"))),
+            ("rate capped, budget capped by supply", Some(&c), d("1000000"), (50, d("1000"))),
+            ("budget under the supply cap", Some(&c), d("100000000"), (50, d("5000"))),
+            ("zero supply", Some(&c), d("0"), (50, d("0"))),
+        ];
+        for (label, corr, supply, want) in cases {
+            let got = clamp_to_corridor(&p, corr, supply);
+            println!("{label:38} → {got:?}");
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    /// Les périodes à clôturer : seulement celles finies, jamais deux fois, la
+    /// politique en vigueur jusqu'à l'échéance du changement, puis la nouvelle.
+    #[test]
+    fn periods_to_close_follow_the_schedule() {
+        let weekly = policy(100, 7, "1000", "10");
+        let s = HolderRewardSchedule::default().with_change(Some(&weekly), 100, "b1").unwrap(); // effet 101
+        let starts = |v: Vec<HolderRewardPeriod>| v.iter().map(|p| (p.start_day, p.end_day)).collect::<Vec<_>>();
+        println!("day 107 → {:?}", starts(s.periods_to_close(0, 107)));
+        assert!(s.periods_to_close(0, 107).is_empty(), "period 101..108 not over");
+        assert_eq!(starts(s.periods_to_close(0, 108)), vec![(101, 108)]);
+        assert_eq!(starts(s.periods_to_close(108, 108)), vec![], "never twice");
+        // ChainDay très en retard : trois périodes d'un coup.
+        assert_eq!(starts(s.periods_to_close(0, 122)), vec![(101, 108), (108, 115), (115, 122)]);
+        assert_eq!(starts(s.periods_to_close(108, 123)), vec![(108, 115), (115, 122)]);
+        // Changement inscrit le 110 (effet 115, nouvelle longueur 30 j).
+        let monthly = policy(300, 30, "4000", "10");
+        let s2 = s.settled_at(110).with_change(Some(&monthly), 110, "b2").unwrap();
+        let periods = s2.periods_to_close(108, 150);
+        println!("weekly then monthly → {:?}", starts(periods.clone()));
+        assert_eq!(starts(periods.clone()), vec![(108, 115), (115, 145)]);
+        assert_eq!((periods[0].policy.rate_bps, periods[1].policy.rate_bps), (100, 300));
+        assert_eq!(periods[1].end_ms(), 145 * crate::DAY_MS);
+        // Retrait inscrit le 110 : la semaine 108..115 se clôt, rien après.
+        let s3 = s.settled_at(110).with_change(None, 110, "b3").unwrap();
+        assert_eq!(starts(s3.periods_to_close(108, 200)), vec![(108, 115)]);
+        // Aucune politique : rien.
+        assert!(HolderRewardSchedule::default().periods_to_close(0, 1000).is_empty());
     }
 
     /// Le calendrier encodé est lisible tel quel au redémarrage.

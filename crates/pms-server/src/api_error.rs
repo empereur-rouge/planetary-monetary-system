@@ -765,6 +765,9 @@ impl ApiError {
         if reason.starts_with(na::HOLDER_REWARD_NOT_CREATOR) {
             return Some(ApiError::Forbidden { reason: r });
         }
+        if reason.starts_with(na::HOLDER_REWARD_MINT_DISABLED) {
+            return Some(ApiError::MintDisabled);
+        }
         if reason.starts_with(na::HOLDER_REWARD_REJECTION) {
             return Some(ApiError::HolderRewardPolicyRejected { reason: r });
         }
@@ -1045,6 +1048,7 @@ mod tests {
             (format!("{} (no corridor governed)", na::HOLDER_REWARD_OUTSIDE_CORRIDOR), 3085),
             (na::HOLDER_REWARD_BAD_SIGNATURE.to_string(), 4001),
             (na::HOLDER_REWARD_NOT_CREATOR.to_string(), 1050),
+            (na::HOLDER_REWARD_MINT_DISABLED.to_string(), 5031),
             ("holder rewards: no DAG day yet (ChainDay)".to_string(), 3086),
             ("holder rewards: nothing to change".to_string(), 3086),
         ];

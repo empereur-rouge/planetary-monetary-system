@@ -26,7 +26,7 @@ profil `open`.
 | B3a | Note de conception, choix du propriétaire | fait |
 | B3b | Politiques et couloir (ce que décrit cette fiche) | fait |
 | B3c | Index des blocages (RAM + RocksDB) | fait |
-| B3d | Clôture au `ChainDay`, `HolderRewardPayout` au consensus | à faire |
+| B3d | Clôture au `ChainDay`, `HolderRewardPayout` au consensus | fait |
 | B3e | Tâche de versement, routes de lecture des blocages, e2e | à faire |
 
 Tant que B3c→B3e ne sont pas livrés, une politique s'inscrit et se lit, mais
@@ -83,6 +83,16 @@ Un `ChainDay` retire ce qui ne peut plus compter (dépensé, ou débloqué avant
 le jour). Rechargement illisible au démarrage ⇒ toute opération de récompense
 est refusée.
 
+### Clôture et versement (B3d)
+
+Au `ChainDay` qui termine une période, chaque nœud recalcule les dus : taux et
+budget bornés au couloir en vigueur (et à sa part de la supply), blocages
+éligibles (créés avant le début, bloqués jusqu'à la fin, au moins
+`min_lock_amount`, non gelés), prorata exact si le budget est court, arrondi
+vers le bas. Le Coordinator verse ensuite par blocs `HolderRewardPayout` :
+chaque ligne doit être exactement un dû non réglé ; un dû réglé ne l'est plus
+jamais. Exemple testé : 600 + 400 bloqués à 1 %, budget 5 ⇒ 3 et 2.
+
 ## Configuration
 
 - `RuntimeConfig.features.holder_rewards` (défaut `false`).
@@ -118,6 +128,11 @@ est refusée.
 | `HolderRewardState::note_delta` | `pms-core/src/net_adapter/holder_reward_state.rs` | crochet de l'index au commit-point du delta UTXO |
 | `HolderRewardState::purge` | idem | retire au `ChainDay` les blocages qui ne peuvent plus compter |
 | `HolderRewardLock::outlives` | `pms-config/src/holder_rewards.rs` | règle de rétention d'une entrée d'index |
+| `HolderRewardSchedule::periods_to_close` | idem | périodes finies à clôturer à un `ChainDay` |
+| `holder_reward_dues` | idem | dus exacts (prorata, arrondi vers le bas, ≤ budget) |
+| `clamp_to_corridor` | idem | taux et budget bornés au couloir à la clôture |
+| `CoreAdapter::close_holder_reward_periods` | `pms-core/src/net_adapter/holder_reward_payout.rs` | clôture au `ChainDay` |
+| `CoreAdapter::admit_holder_reward_payout` | idem | règles d'un versement ; dus réglés au commit-point |
 | `RuntimeConfig::needs_chain_day` | `pms-config/src/runtime.rs` | quand un ledger a besoin d'un jour du DAG (limites, jeu, récompenses) |
 
 ## Endpoints API

@@ -1244,6 +1244,7 @@ where
         // du calendrier tenus jusqu'au commit-point), puis mutations du bloc
         // (calendriers, index des blocages) pour son `WriteBatch`.
         let mut holder_reward_plan: Option<super::holder_rewards::HolderRewardPolicyPlan> = None;
+        let mut holder_reward_payout_plan: Option<super::holder_reward_payout::HolderRewardPayoutPlan> = None;
         let mut holder_reward_writes = pms_storage::HolderRewardWrites::default();
         // `(asset_id, montant crédité)` d'un SponsorDeposit validé, appliqué au
         // commit-point (sous `sponsor_pool_guard`) et pas ici : un rejet
@@ -1444,6 +1445,26 @@ where
                 .await
             {
                 Ok(plan) => game_plan = Some(plan),
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
+            }
+        }
+
+        // 1.x'') Versement des récompenses aux détenteurs (0.40.0 B3d) — cf.
+        // `holder_reward_payout`. Les dus sont réglés au commit-point.
+        if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPayout { asset_id, start_day, lines })) =
+            &payload
+        {
+            match self
+                .admit_holder_reward_payout(
+                    asset_id,
+                    *start_day,
+                    lines,
+                    runtime_cfg.as_ref().ok(),
+                    now_ms_for_signers.max(0) as u64,
+                )
+                .await
+            {
+                Ok(plan) => holder_reward_payout_plan = Some(plan),
                 Err(reason) => return Ok(PutResult::Rejected(reason)),
             }
         }
@@ -3735,6 +3756,15 @@ where
                 })
             }
 
+            // Versement des récompenses (0.40.0 B3d) : création seule, comme
+            // Mint ; un output par ligne, dans l'ordre des lignes.
+            Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPayout { lines, .. })) => {
+                Some(UtxoDelta {
+                    spend: vec![],
+                    create: stamped_creates(&pms_types::HolderRewardPayoutLine::outputs(lines)),
+                })
+            }
+
             // MarketSettle partage EXACTEMENT la mécanique UTXO de TxUtxo (dépense
             // les inputs, crée les outputs item/royalty/net/change, brûle le gas
             // `tx.fee` → part treasury). Même arme = zéro divergence de delta.
@@ -4061,6 +4091,17 @@ where
             }
         }
 
+        // ── Versement des récompenses (0.40.0 B3d) — dus réglés atomiquement
+        // au commit-point (un rejeu ou un versement concurrent perd ici) ; le
+        // verrou d'émission d'un actif custom est tenu jusqu'après `apply_diff`.
+        if let Some(plan) = holder_reward_payout_plan.take() {
+            match self.commit_holder_reward_payout(plan, &mut holder_reward_writes) {
+                // Un bloc n'a qu'un payload : aucun autre verrou d'émission n'est pris.
+                Ok(guard) => asset_supply_guard = guard,
+                Err(reason) => return Ok(PutResult::Rejected(reason)),
+            }
+        }
+
 
         let t0 = std::time::Instant::now();
 
@@ -4356,6 +4397,13 @@ where
             transfer_limit_writes.chain_day = Some(day);
             // Les totaux de jeu des jours révolus disparaissent avec eux.
             self.game_settlement.advance_day(day);
+            // Récompenses aux détenteurs (0.40.0 B3d) : clôture des périodes
+            // finies, sur la config relue sous le verrou du jour (aucune mise à
+            // jour de config n'est en vol : elles tiennent le jour en lecture),
+            // AVANT la purge de l'index, qui en a besoin.
+            let cfg_now = self.store.get_runtime_config().ok();
+            self.close_holder_reward_periods(day, cfg_now.as_ref(), &wb.id, &mut holder_reward_writes)
+                .await;
             // Index des blocages (0.40.0 B3c) : ce qui ne peut plus compter
             // pour une période ouverte sort de l'index.
             let purged = self.holder_rewards.purge(day, &mut holder_reward_writes);

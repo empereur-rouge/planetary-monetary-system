@@ -10,6 +10,8 @@
 //! | `b'h'` | JSON [`HolderRewardSchedule`] | calendrier du PMS natif (ledger main) |
 //! | `b'h' ‖ 0x01 ‖ asset_id` | JSON [`HolderRewardSchedule`] | calendrier d'un actif custom |
 //! | `b'l' ‖ txid ‖ 0x00 ‖ index (u32 BE)` | JSON [`HolderRewardLock`] | blocage indexé (B3c) |
+//! | `b'u' ‖ début (u64 BE) ‖ txid ‖ 0x00 ‖ index (u32 BE)` | JSON [`HolderRewardDue`] | dû non réglé d'une période clôturée (B3d) |
+//! | `b'k' ‖ début (u64 BE) ‖ actif` | JSON [`HolderRewardClosure`] | clôture d'une période (B3d ; actif vide = natif) |
 //!
 //! Un outpoint n'appartient qu'à un actif : l'actif est dans la valeur, pas
 //! dans la clé d'un blocage.
@@ -21,7 +23,7 @@
 //! vide (fail-closed).
 
 use anyhow::Result;
-use pms_config::{HolderRewardLock, HolderRewardSchedule};
+use pms_config::{HolderRewardClosure, HolderRewardDue, HolderRewardLock, HolderRewardSchedule};
 
 pub use crate::transfer_limit_store::CF_TRANSFER_LIMITS;
 
@@ -58,6 +60,32 @@ pub fn holder_reward_lock_key(txid: &str, index: u32) -> Vec<u8> {
     k
 }
 
+/// Préfixe des dus non réglés.
+pub const DUE_PREFIX: u8 = b'u';
+/// Préfixe des clôtures.
+pub const CLOSURE_PREFIX: u8 = b'k';
+
+/// Clé d'un dû : période, puis outpoint (un outpoint n'est qu'à un actif).
+pub fn holder_reward_due_key(start_day: u64, txid: &str, index: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(14 + txid.len());
+    k.push(DUE_PREFIX);
+    k.extend_from_slice(&start_day.to_be_bytes());
+    k.extend_from_slice(txid.as_bytes());
+    k.push(0);
+    k.extend_from_slice(&index.to_be_bytes());
+    k
+}
+
+/// Clé d'une clôture (`None` = natif, actif vide dans la clé).
+pub fn holder_reward_closure_key(asset_id: Option<&str>, start_day: u64) -> Vec<u8> {
+    let asset = asset_id.unwrap_or("");
+    let mut k = Vec::with_capacity(9 + asset.len());
+    k.push(CLOSURE_PREFIX);
+    k.extend_from_slice(&start_day.to_be_bytes());
+    k.extend_from_slice(asset.as_bytes());
+    k
+}
+
 /// L'actif d'une clé de calendrier (`None` = natif) ; `None` (externe) si la
 /// clé n'en est pas une.
 pub fn schedule_asset_of_key(key: &[u8]) -> Option<Option<String>> {
@@ -78,12 +106,23 @@ pub struct HolderRewardWrites {
     pub locks: Vec<HolderRewardLock>,
     /// Blocages retirés de l'index `(txid, index)`.
     pub locks_removed: Vec<(String, u32)>,
+    /// Dus créés par une clôture.
+    pub dues: Vec<HolderRewardDue>,
+    /// Dus réglés `(début de période, txid, index)`.
+    pub dues_paid: Vec<(u64, String, u32)>,
+    /// Clôtures inscrites.
+    pub closures: Vec<HolderRewardClosure>,
 }
 
 impl HolderRewardWrites {
     /// `true` si le bloc n'écrit rien.
     pub fn is_empty(&self) -> bool {
-        self.schedules.is_empty() && self.locks.is_empty() && self.locks_removed.is_empty()
+        self.schedules.is_empty()
+            && self.locks.is_empty()
+            && self.locks_removed.is_empty()
+            && self.dues.is_empty()
+            && self.dues_paid.is_empty()
+            && self.closures.is_empty()
     }
 }
 
@@ -101,6 +140,12 @@ pub trait HolderRewardStorage: Send + Sync {
     /// Tous les blocages indexés (rechargement au démarrage). `Err` si l'un
     /// est illisible.
     fn holder_reward_locks(&self) -> Result<Vec<HolderRewardLock>>;
+
+    /// Tous les dus non réglés (rechargement au démarrage).
+    fn holder_reward_dues(&self) -> Result<Vec<HolderRewardDue>>;
+
+    /// Toutes les clôtures inscrites (rechargement au démarrage).
+    fn holder_reward_closures(&self) -> Result<Vec<HolderRewardClosure>>;
 
     /// Écrit le calendrier de `asset_id` hors de tout bloc. **Jamais** par le
     /// consensus (qui passe par le `WriteBatch`) : outillage de test et de
@@ -141,5 +186,14 @@ mod tests {
         assert_eq!(l0[0], b'l');
         assert_ne!(l0, l1);
         assert!(!matches!(l0[0], b'd' | b'c' | b'f' | b'b' | b'e' | b'w' | b'r' | b'h'));
+
+        // Dus et clôtures : préfixes neufs, triés par période.
+        let u1 = holder_reward_due_key(5, "ab", 1);
+        let u2 = holder_reward_due_key(6, "aa", 0);
+        assert!(u1 < u2, "dues sort by period first");
+        assert_ne!(holder_reward_closure_key(None, 5), holder_reward_closure_key(Some("x"), 5));
+        for k in [&u1, &holder_reward_closure_key(None, 5)] {
+            assert!(!matches!(k[0], b'd' | b'c' | b'f' | b'b' | b'e' | b'w' | b'r' | b'h' | b'l'), "prefix {} collides", k[0] as char);
+        }
     }
 }

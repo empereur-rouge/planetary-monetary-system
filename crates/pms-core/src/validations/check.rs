@@ -406,6 +406,11 @@ pub fn validate_block(
             | PlainPayload::ReserveSnapshot { .. }
             | PlainPayload::ChainDay { .. }
             | PlainPayload::GameSettle { .. } => {}
+            // Versement des récompenses (0.40.0 B3d) : montants > 0, comme un
+            // Mint ; la correspondance aux dus est vérifiée dans le hot path.
+            PlainPayload::HolderRewardPayout { lines, .. } => {
+                amounts_positive_outputs(&pms_types::HolderRewardPayoutLine::outputs(lines))?;
+            }
         },
         Some(PayloadEnvelope::Encrypted(_ep)) => {
             // MVP privé : on ne peut pas valider le contenu → on se limite à la structure.

@@ -26,7 +26,7 @@ where
 {
     /// `true` si l'identité est gelée, ou si le registre ne répond pas (le
     /// refus porte alors le message d'un gel ; la cause est journalisée).
-    fn frozen_or_unreadable(&self, address: &str) -> bool {
+    pub(super) fn frozen_or_unreadable(&self, address: &str) -> bool {
         self.store.is_frozen(address).unwrap_or_else(|e| {
             tracing::error!("compliance registry unreadable, refusing (fail-closed): {e}");
             true

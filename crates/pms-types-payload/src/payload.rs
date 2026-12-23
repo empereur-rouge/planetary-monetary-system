@@ -827,6 +827,50 @@ pub enum PlainPayload {
         /// [`holder_reward_policy_signing_message`].
         auth_signature_b64: String,
     },
+    /// Versement des récompenses dues pour une période clôturée (0.40.0 B3d) :
+    /// crée `lines[i].output` pour le blocage `(txid, index)`, dans l'actif
+    /// `asset_id` (`None` = PMS natif).
+    ///
+    /// # Règles (consensus)
+    /// Coordinator seulement : les montants ne se choisissent pas, ils sont
+    /// recalculés par chaque nœud à la clôture (`ChainDay`). Chaque ligne doit
+    /// correspondre exactement à un dû non réglé de `(asset_id, start_day)` :
+    /// même adresse, même montant, output sans verrou ni condition, dans
+    /// l'actif. Interrupteur `holder_rewards` allumé, pas `closed_loop`,
+    /// `mint_enabled`, aucun destinataire gelé, `max_supply` de l'actif tenu.
+    /// Un dû réglé ne peut plus l'être (anti-rejeu par le registre des dus).
+    HolderRewardPayout {
+        /// Actif versé (`None` = PMS natif).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
+        /// Premier jour de la période clôturée.
+        start_day: u64,
+        /// Lignes : au plus [`MAX_HOLDER_REWARD_PAYOUT_LINES`].
+        lines: Vec<HolderRewardPayoutLine>,
+    },
+}
+
+/// Plus de lignes d'un `HolderRewardPayout` : un payload reste sous 64 Kio
+/// (≈ 250 octets par ligne).
+pub const MAX_HOLDER_REWARD_PAYOUT_LINES: usize = 250;
+
+/// Une ligne d'un [`PlainPayload::HolderRewardPayout`] : le blocage récompensé
+/// et l'output qui le paie.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HolderRewardPayoutLine {
+    /// Bloc du blocage récompensé.
+    pub txid: String,
+    /// Index du blocage dans ce bloc.
+    pub index: u32,
+    /// Output créé (adresse du blocage, montant dû).
+    pub output: TxOutput,
+}
+
+impl HolderRewardPayoutLine {
+    /// Les outputs créés par `lines`, dans leur ordre (celui de leurs index).
+    pub fn outputs(lines: &[Self]) -> Vec<TxOutput> {
+        lines.iter().map(|l| l.output.clone()).collect()
+    }
 }
 
 /// Données de transfert d'ownership d'un ledger, sérialisées en JSON
@@ -979,6 +1023,7 @@ impl PlainPayload {
             | PlainPayload::GovernanceEnact { .. }
             | PlainPayload::GovernanceProposal { .. }
             | PlainPayload::HolderRewardPolicySet { .. }
+            | PlainPayload::HolderRewardPayout { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::MarketSettle { .. }
             | PlainPayload::Milestone { .. }
@@ -1037,6 +1082,8 @@ impl PlainPayload {
             PlainPayload::BridgeLock { change, .. } if !change.is_empty() => Some(change.clone()),
             // GameSettle (0.36.0 B1): create only, like Mint.
             PlainPayload::GameSettle { outputs, .. } => Some(outputs.clone()),
+            // Versement des récompenses (0.40.0 B3d) : création seule, comme Mint.
+            PlainPayload::HolderRewardPayout { lines, .. } => Some(HolderRewardPayoutLine::outputs(lines)),
             PlainPayload::Seize { outputs, .. } => Some(outputs.clone()),
             PlainPayload::Reverse { outputs, .. } => Some(outputs.clone()),
             // TokenBurn: only the CHANGE outputs are created UTXOs; the burned
@@ -1130,6 +1177,7 @@ impl PlainPayload {
             | PlainPayload::GovernanceCancel { .. }
             | PlainPayload::GovernanceEnact { .. }
             | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::HolderRewardPayout { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::Milestone { .. }
             | PlainPayload::Mint { .. }
@@ -1174,6 +1222,7 @@ impl PlainPayload {
             | PlainPayload::GovernanceEnact { .. }
             | PlainPayload::GovernanceProposal { .. }
             | PlainPayload::HolderRewardPolicySet { .. }
+            | PlainPayload::HolderRewardPayout { .. }
             | PlainPayload::LedgerOwnershipTransfer { .. }
             | PlainPayload::MarketSettle { .. }
             | PlainPayload::Milestone { .. }

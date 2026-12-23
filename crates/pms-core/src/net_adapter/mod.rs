@@ -24,8 +24,10 @@ pub use game_settlement::{
     GAME_MINT_DISABLED, GAME_SETTLE_REJECTION, GAME_SWITCH_OFF, GAME_WALLET_CAP_REACHED,
     GameSettlementState,
 };
+mod holder_reward_payout;
 mod holder_reward_state;
 mod holder_rewards;
+pub use holder_reward_payout::HOLDER_REWARD_MINT_DISABLED;
 pub use holder_reward_state::HolderRewardState;
 pub use holder_rewards::{
     HOLDER_REWARD_BAD_SIGNATURE, HOLDER_REWARD_FORBIDDEN, HOLDER_REWARD_NOT_CREATOR,

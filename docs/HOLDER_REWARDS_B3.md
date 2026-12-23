@@ -233,6 +233,39 @@ couloir, ligne invalide).
 - **Lecture** : `NetDagAdapter::holder_reward_schedule` et
   `holder_reward_locks` (état RAM) ; les routes lisent la RAM, plus RocksDB.
 
+## 4quater. Ce que B3d a livré (2026-12-23)
+
+- **Clôture au `ChainDay` du jour `d`** (sous le verrou du jour en écriture,
+  AVANT la purge de l'index) : pour chaque actif à calendrier, chaque période
+  qui finit dans `(dernière clôture, d]` (`HolderRewardSchedule::periods_to_close`
+  — un `ChainDay` en retard les clôt toutes, dans l'ordre, sans en sauter).
+  Taux et budget bornés au couloir en vigueur et à sa part de la supply en
+  circulation à la clôture (`clamp_to_corridor`, §8bis.6). Éligibles : blocages
+  de l'actif créés avant le début (`created_day < début`), bloqués au moins
+  jusqu'à la fin, d'au moins `min_lock_amount`, adresse non gelée. Interrupteur
+  éteint, `closed_loop` ou pas de couloir : clôture inscrite vide, raison à
+  l'appui — la période n'est jamais rattrapée.
+- **Dus exacts** (`pms_config::holder_reward_dues`, entiers non bornés) :
+  `⌊m × taux / 10 000⌋` si le budget suffit, sinon `⌊m × budget / T⌋` (même
+  taux réduit pour tous) ; arrondi vers le bas aux décimales de l'actif (8
+  pour le PMS natif) ; la somme ne dépasse jamais le budget ; un dû nul n'est
+  pas inscrit.
+- **`PlainPayload::HolderRewardPayout { asset_id, start_day, lines }`**,
+  Coordinator seulement, ≤ 250 lignes : chaque ligne est exactement un dû non
+  réglé (adresse, montant, actif, output libre), pas de doublon, aucun
+  destinataire gelé, interrupteur allumé, pas `closed_loop`, `mint_enabled`
+  (`5031`). Actif custom : `max_supply` vérifié sous le verrou d'émission de
+  l'actif (partagé avec `GameSettle` et le mint custodial), tenu jusqu'à
+  `apply_diff`. Les dus sont réglés atomiquement au commit-point : un rejeu ou
+  un versement concurrent perd.
+- **PMS natif** : hors `closed_loop`, le consensus applique le kill-switch ; le
+  budget d'émission natif est réservé par la tâche de versement avant de
+  forger (`EmissionGate`, voie `HolderReward`, B3e) — le même modèle que les
+  autres voies de mint natif du profil `open`.
+- **État** : clôtures (`k`, vides comprises : la dernière d'un actif dit
+  jusqu'où il est clôturé) et dus non réglés (`u`), RAM autoritaire et
+  `WriteBatch` du bloc, rechargés au démarrage.
+
 ## 5. Ce qui ne change pas
 
 - Aucune règle de dépense ne change : le blocage est celui de `locked_until`.
@@ -254,7 +287,7 @@ couloir, ligne invalide).
 | B3a | Cette note, et l'accord du propriétaire sur le §8 |
 | B3b | Politique et couloir : payload signé par le creator, gouvernance du couloir, routes policy — **fait** (§4bis) |
 | B3c | Index des blocages (RAM + RocksDB, crochet d'application, rechargement au boot) — **fait** (§4ter) |
-| B3d | Clôture au `ChainDay` et `HolderRewardPayout` au consensus |
+| B3d | Clôture au `ChainDay` et `HolderRewardPayout` au consensus — **fait** (§4quater) |
 | B3e | Tâche de versement, routes de lecture, e2e sandbox (profil `open`), gardes prouvées, docs |
 
 Versions touchées :

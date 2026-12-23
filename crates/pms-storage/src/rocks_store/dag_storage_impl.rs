@@ -926,6 +926,24 @@ impl DagStorage for RocksStore {
                 for (txid, index) in &hr.locks_removed {
                     batch.delete_cf(&cf_hr, hrs::holder_reward_lock_key(txid, *index));
                 }
+                for due in &hr.dues {
+                    let bytes = serde_json::to_vec(due)
+                        .map_err(|e| anyhow::anyhow!("holder reward due encode: {e}"))?;
+                    batch.put_cf(&cf_hr, hrs::holder_reward_due_key(due.start_day, &due.txid, due.index), bytes);
+                }
+                for (start_day, txid, index) in &hr.dues_paid {
+                    batch.delete_cf(&cf_hr, hrs::holder_reward_due_key(*start_day, txid, *index));
+                }
+                for closure in &hr.closures {
+                    let bytes = serde_json::to_vec(closure)
+                        .map_err(|e| anyhow::anyhow!("holder reward closure encode: {e}"))?;
+                    batch.put_cf(
+                        &cf_hr,
+                        hrs::holder_reward_closure_key(closure.asset_id.as_deref(), closure.start_day),
+                        bytes,
+                    );
+                }
+
             }
 
             // Approbation de l'autorité froide consommée (0.37.0 B4e) — même

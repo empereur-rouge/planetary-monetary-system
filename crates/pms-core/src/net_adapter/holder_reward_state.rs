@@ -6,9 +6,13 @@
 //! [`HolderRewardWrites`] du bloc qui la cause, et l'état entier est rechargé
 //! de RocksDB à la construction de l'adapter.
 //!
-//! Deux tables :
+//! Les tables :
 //!
 //! - **calendriers** des politiques, par actif ([`HolderRewardSchedule`]) ;
+//! - **clôtures** des périodes ([`HolderRewardClosure`], vides comprises :
+//!   la dernière d'un actif dit jusqu'où il est clôturé) et les **dus** non réglés ([`HolderRewardDue`], B3d) :
+//!   un `ChainDay` les crée, un `HolderRewardPayout` les règle (anti-rejeu :
+//!   un dû réglé n'existe plus) ;
 //! - **index des blocages** ([`HolderRewardLock`]) : tout output créé avec
 //!   `locked_until` et sans condition de dépense (ou `PubKey`), dans tout
 //!   actif. Le crochet est l'application du delta UTXO au commit-point de
@@ -21,14 +25,23 @@
 //! **Fail-closed.** Si le rechargement échoue, l'état est marqué indisponible :
 //! toute inscription, clôture ou versement est refusé, l'index n'est plus tenu.
 
+use std::collections::BTreeMap;
+
 use dashmap::DashMap;
-use pms_config::{HolderRewardLock, HolderRewardSchedule};
+use pms_config::{HolderRewardClosure, HolderRewardDue, HolderRewardLock, HolderRewardSchedule};
 use pms_storage::{HolderRewardStorage, HolderRewardWrites};
 use pms_types::{OutputId, SpendCondition, TxOutput};
 use rust_decimal::Decimal;
 
 /// Raison d'un refus pour état indisponible.
 const UNAVAILABLE: &str = "holder rewards: state unavailable (reload failed at boot)";
+
+/// Clé d'un dû : `(actif, début de période, txid, index)`, triée.
+type DueKey = (Option<String>, u64, String, u32);
+
+fn due_key(d: &HolderRewardDue) -> DueKey {
+    (d.asset_id.clone(), d.start_day, d.txid.clone(), d.index)
+}
 
 /// État RAM des récompenses (cf. la doc du module).
 pub struct HolderRewardState {
@@ -37,6 +50,10 @@ pub struct HolderRewardState {
     /// `txid` → blocages indexés de ce bloc, triés par index (accès sans
     /// allocation par `&str`, puis recherche dichotomique).
     locks: DashMap<String, Vec<HolderRewardLock>>,
+    /// Clôtures, par `(actif, début de période)`.
+    closures: parking_lot::Mutex<BTreeMap<(Option<String>, u64), HolderRewardClosure>>,
+    /// Dus non réglés.
+    dues: parking_lot::Mutex<BTreeMap<DueKey, HolderRewardDue>>,
 }
 
 impl Default for HolderRewardState {
@@ -46,6 +63,8 @@ impl Default for HolderRewardState {
             available: true,
             schedules: DashMap::new(),
             locks: DashMap::new(),
+            closures: Default::default(),
+            dues: Default::default(),
         }
     }
 }
@@ -62,10 +81,23 @@ impl HolderRewardState {
         let state = Self::default();
         let loaded = store.holder_reward_schedules().and_then(|schedules| {
             let locks = store.holder_reward_locks()?;
-            Ok((schedules, locks))
+            let rest = (store.holder_reward_closures()?, store.holder_reward_dues()?);
+            Ok((schedules, locks, rest))
         });
         match loaded {
-            Ok((schedules, locks)) => {
+            Ok((schedules, locks, (closures, dues))) => {
+                {
+                    let mut c = state.closures.lock();
+                    for closure in closures {
+                        c.insert((closure.asset_id.clone(), closure.start_day), closure);
+                    }
+                }
+                {
+                    let mut d = state.dues.lock();
+                    for due in dues {
+                        d.insert(due_key(&due), due);
+                    }
+                }
                 for (asset, schedule) in schedules {
                     state.schedules.insert(asset, schedule);
                 }
@@ -180,6 +212,110 @@ impl HolderRewardState {
             !entries.is_empty()
         });
         removed
+    }
+
+    /// Tous les calendriers (clôture au `ChainDay`).
+    pub fn schedules(&self) -> Vec<(Option<String>, HolderRewardSchedule)> {
+        self.schedules.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
+    }
+
+    /// Fin de la dernière période clôturée de `asset_id` (0 si aucune) : la
+    /// dernière clôture de l'actif, toute période étant clôturée, même vide.
+    pub fn closed_until(&self, asset_id: &Option<String>) -> u64 {
+        self.closures
+            .lock()
+            .range((asset_id.clone(), 0)..=(asset_id.clone(), u64::MAX))
+            .next_back()
+            .map_or(0, |(_, c)| c.end_day)
+    }
+
+    /// Inscrit la clôture d'une période et ses dus (RAM + `writes`).
+    pub fn record_closure(&self, closure: HolderRewardClosure, dues: Vec<HolderRewardDue>, writes: &mut HolderRewardWrites) {
+        {
+            let mut d = self.dues.lock();
+            for due in &dues {
+                d.insert(due_key(due), due.clone());
+            }
+        }
+        writes.dues.extend(dues);
+        self.closures
+            .lock()
+            .insert((closure.asset_id.clone(), closure.start_day), closure.clone());
+        writes.closures.push(closure);
+    }
+
+    /// Le dû de `(asset_id, start_day, txid, index)`, s'il n'est pas réglé.
+    pub fn due(&self, asset_id: &Option<String>, start_day: u64, txid: &str, index: u32) -> Option<HolderRewardDue> {
+        self.dues
+            .lock()
+            .get(&(asset_id.clone(), start_day, txid.to_string(), index))
+            .cloned()
+    }
+
+    /// Règle **atomiquement** les dus `outpoints` de `(asset_id, start_day)` :
+    /// tous présents, ou aucun réglé. Un dû déjà réglé (bloc concurrent, rejeu)
+    /// fait refuser le bloc.
+    pub fn claim_dues(
+        &self,
+        asset_id: &Option<String>,
+        start_day: u64,
+        outpoints: &[(String, u32)],
+        writes: &mut HolderRewardWrites,
+    ) -> Result<(), String> {
+        let mut d = self.dues.lock();
+        let keys: Vec<DueKey> = outpoints
+            .iter()
+            .map(|(t, i)| (asset_id.clone(), start_day, t.clone(), *i))
+            .collect();
+        if let Some(k) = keys.iter().find(|k| !d.contains_key(*k)) {
+            return Err(format!("holder rewards: due already paid or unknown: {}:{}", k.2, k.3));
+        }
+        for k in keys {
+            d.remove(&k);
+            writes.dues_paid.push((k.1, k.2, k.3));
+        }
+        Ok(())
+    }
+
+    /// Dus non réglés, dans l'ordre `(actif, période, outpoint)`, filtrés par
+    /// `keep` ; au plus `max` d'une même période à la fois (une période par
+    /// versement).
+    pub fn payable(&self, max: usize, keep: impl Fn(&HolderRewardDue) -> bool) -> Option<Vec<HolderRewardDue>> {
+        let d = self.dues.lock();
+        let mut out: Vec<HolderRewardDue> = Vec::new();
+        for due in d.values().filter(|due| keep(due)) {
+            if let Some(first) = out.first()
+                && (first.asset_id != due.asset_id || first.start_day != due.start_day)
+            {
+                break;
+            }
+            out.push(due.clone());
+            if out.len() >= max {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Dus non réglés de `asset_id`, ou de l'adresse `address` si donnée.
+    pub fn dues_of(&self, asset_id: Option<&Option<String>>, address: Option<&str>) -> Vec<HolderRewardDue> {
+        self.dues
+            .lock()
+            .values()
+            .filter(|d| asset_id.is_none_or(|a| &d.asset_id == a) && address.is_none_or(|a| d.address == a))
+            .cloned()
+            .collect()
+    }
+
+    /// Clôtures de `asset_id`, de la plus récente à la plus ancienne, au plus `max`.
+    pub fn closures_of(&self, asset_id: &Option<String>, max: usize) -> Vec<HolderRewardClosure> {
+        self.closures
+            .lock()
+            .range((asset_id.clone(), 0)..=(asset_id.clone(), u64::MAX))
+            .rev()
+            .take(max)
+            .map(|(_, c)| c.clone())
+            .collect()
     }
 
     /// Blocages indexés de `asset_id` (`None` = PMS natif).
