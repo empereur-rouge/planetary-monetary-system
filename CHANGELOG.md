@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.40.3] - 2026-12-23 — Rechargement du monitoring à l'upgrade mainnet
+
+### Fixed
+
+- **fix(ops, mainnet)**: `upgrade-mainnet.sh` envoyait `prometheus.mainnet.yml`,
+  les règles et `alertmanager.mainnet.yml` sans les faire relire : la config
+  n'était prise qu'au prochain redémarrage manuel de Prometheus ou de
+  l'alertmanager, et un service de monitoring manquant n'était pas recréé.
+  Même piège que celui du testnet en 0.40.1, pas encore rencontré (mainnet
+  non déployé). Il lance maintenant, comme le testnet, l'application du
+  monitoring ci-dessous.
+
+### Infrastructure
+
+- **ops**: le bloc de monitoring de `upgrade-testnet.sh` devient
+  `scripts/remote/apply-monitoring.sh <testnet|mainnet>`, partagé par les deux
+  upgrades : envoyé avec la config dans `/opt/pms/scripts/`, lancé dans le
+  shell distant (son code non nul, cible pas `up`, n'arrête pas l'upgrade).
+  `docker compose up -d prometheus alertmanager cadvisor`, attente de
+  `/-/ready` puis `/-/reload` de Prometheus et de l'alertmanager, état des
+  cibles après découverte et premier scrape. Plus de copie du bloc dans un
+  heredoc à échapper. Exécuté sur le testnet : rien de recréé, les deux
+  configs rechargées (« Completed loading of configuration file »), 5 cibles
+  `up`, en 1 s.
+- **ops**: `scripts/test-apply-monitoring.sh`, harnais sans VPS (faux `docker`
+  et `curl` sur le PATH) : noms de conteneurs et de compose par stack,
+  attente d'une liste de cibles vide puis d'un premier scrape (3 appels),
+  cible en 401, aucune cible, reload en échec, stack inconnue. Il échoue sur
+  l'ancienne condition d'attente de 0.40.1.
+- **ops**: `check-prometheus-config.sh` exige aussi que `upgrade-<env>.sh`
+  envoie et lance `apply-monitoring.sh <env>` (rouge si l'appel mainnet est
+  retiré), et `deploy-mainnet.sh` / `upgrade-mainnet.sh` le lancent en
+  pré-vol comme les scripts testnet.
+
 ## [0.40.2] - 2026-12-23 — Rapport des cibles Prometheus à l'upgrade
 
 ### Fixed
@@ -7533,6 +7567,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.40.3 | 2026-12-23 | Mainnet upgrade now reloads monitoring: shared `scripts/remote/apply-monitoring.sh` (up -d, Prometheus + Alertmanager reload, target health) for both upgrades, local harness `scripts/test-apply-monitoring.sh`, wiring check and pre-flight on mainnet scripts |
 | 0.40.2 | 2026-12-23 | Upgrade's Prometheus target report waits for discovered targets and treats an empty list as a failure (it printed nothing right after a Prometheus recreate); scripts only |
 | 0.40.1 | 2026-12-23 | Testnet Prometheus: own scrape file `prometheus.testnet.yml` (admin token, rules, alerting) instead of the local test compose's reduced `prometheus.yml`, which had left both targets in 401 since July; upgrade applies and reloads monitoring config and prints target health; `scripts/check-prometheus-config.sh` (promtool + auth/alerting policy + compose/script wiring) |
 | 0.40.0 | 2026-12-23 | B7 leftovers (B7h): amounts bounded at 10^18 and unspendable outputs refused at consensus (DAG 3.38.0), freeze covers MultiSig and HashLock keys, P2P Inv/Tips and per-IP connections bounded; holder rewards (B3, open profile only, forbidden under closed_loop): creator-signed policies with expiry under a governed corridor, native PMS policy governed on main, effect at the next period (DAG 3.39.0), lock index, period close at ChainDay with exact prorata dues capped by the corridor at close, `HolderRewardPayout` matched to dues, background payout task with native lots reserved in the shared emission budget, read routes (API 72); 88 guards proven red |

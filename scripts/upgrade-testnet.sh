@@ -247,7 +247,7 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
     echo -e "   ${GREEN}Saved: coordinator_key, x25519_key, wallet_addresses, treasury_addresses, signer_pubkeys${NC}"
 
     # Upload fresh config + compose + simulator config + Prometheus bundle
-    # (prometheus.testnet.yml, rules, alertmanager.yml).
+    # (prometheus.testnet.yml, rules, alertmanager.yml, apply-monitoring.sh).
     scp -q $SSH_OPTS "$COMPOSE_FILE" "$VPS_USER@$VPS_IP:$REMOTE_DIR/$COMPOSE_FILE"
     scp -q $SSH_OPTS "$CONFIG_FILE" "$VPS_USER@$VPS_IP:$REMOTE_DIR/$CONFIG_FILE"
     scp -q $SSH_OPTS etc/prometheus/prometheus.testnet.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/prometheus.testnet.yml"
@@ -258,6 +258,8 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
     # `etc/alertmanager/alertmanager.yml`.
     ssh -T -q $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/etc/alertmanager"
     scp -q $SSH_OPTS etc/alertmanager/alertmanager.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/alertmanager/alertmanager.yml"
+    ssh -T -q $SSH_OPTS "$VPS_USER@$VPS_IP" "mkdir -p $REMOTE_DIR/scripts"
+    scp -q $SSH_OPTS scripts/remote/apply-monitoring.sh "$VPS_USER@$VPS_IP:$REMOTE_DIR/scripts/apply-monitoring.sh"
     scp -q $SSH_OPTS tools/simulator/simulator.testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/simulator.testnet.toml"
     scp -q $SSH_OPTS tools/simulator/agents_testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/agents_testnet.toml"
     # Config du service de jeu (sans secret ; les secrets restent sur le VPS).
@@ -647,45 +649,11 @@ done
 echo ""
 
 # --- Monitoring (Prometheus + Alertmanager + cAdvisor) ---
-# Hors de \$SERVICES_TO_RECREATE (recréer Prometheus coupe sa collecte).
-# up -d sans --force-recreate ne les recrée que si leur définition compose a
-# changé ; /-/reload fait relire les fichiers que l'upload vient d'écraser.
-# Puis l'état de chaque cible, en rouge si l'une n'est pas up (401 = token).
+# scripts/remote/apply-monitoring.sh, envoyé avec la config : up -d sans
+# recréation forcée, /-/reload de Prometheus et de l'alertmanager, état des
+# cibles. Son code non nul (cible pas up) ne doit pas arrêter l'upgrade.
 if [ "$UPDATE_CONFIG" = "true" ]; then
-    echo -e "\${YELLOW}   Applying monitoring config...\${NC}"
-    docker compose -f $COMPOSE_FILE up -d prometheus alertmanager cadvisor 2>&1 || true
-    for _mon in pms-prometheus-testnet:9090 pms-alertmanager-testnet:9093; do
-        _c="\${_mon%%:*}"; _p="\${_mon#*:}"
-        for i in \$(seq 1 30); do
-            docker exec "\$_c" wget -qO- "http://127.0.0.1:\$_p/-/ready" >/dev/null 2>&1 && break
-            sleep 1
-        done
-        docker exec "\$_c" wget -qO- --post-data='' "http://127.0.0.1:\$_p/-/reload" >/dev/null 2>&1 \
-            && echo -e "   \${GREEN}\$_c config reloaded\${NC}" \
-            || echo -e "   \${RED}\$_c reload failed (check: docker logs \$_c)\${NC}"
-    done
-    echo -e "\${YELLOW}   Prometheus targets (waiting for a first scrape of each):\${NC}"
-    for i in \$(seq 1 45); do
-        _targets=\$(curl -s http://127.0.0.1:9091/api/v1/targets 2>/dev/null || echo '{}')
-        # Prêt quand la liste n'est plus vide (juste après le démarrage,
-        # Prometheus répond avant d'avoir découvert ses cibles) et qu'aucune
-        # n'attend encore son premier scrape.
-        echo "\$_targets" | grep -q '"activeTargets":\[{' \
-            && ! echo "\$_targets" | grep -q '"health":"unknown"' && break
-        sleep 1
-    done
-    echo "\$_targets" | python3 -c '
-import json, sys
-try:
-    targets = json.load(sys.stdin)["data"]["activeTargets"]
-except Exception as e:
-    print("   cannot read targets:", e); sys.exit(1)
-for t in targets:
-    print("   %-14s %-7s %s" % (t["labels"].get("job", "?"), t["health"], t.get("lastError") or ""))
-if not targets:
-    print("   no active target yet"); sys.exit(1)
-sys.exit(0 if all(t["health"] == "up" for t in targets) else 1)
-' || echo -e "   \${RED}WARNING: some Prometheus targets are not up — monitoring is blind on them.\${NC}"
+    bash scripts/apply-monitoring.sh testnet || true
 fi
 
 # Prune old images
