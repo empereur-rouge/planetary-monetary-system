@@ -667,7 +667,11 @@ if [ "$UPDATE_CONFIG" = "true" ]; then
     echo -e "\${YELLOW}   Prometheus targets (waiting for a first scrape of each):\${NC}"
     for i in \$(seq 1 45); do
         _targets=\$(curl -s http://127.0.0.1:9091/api/v1/targets 2>/dev/null || echo '{}')
-        echo "\$_targets" | grep -q '"health":"unknown"' || break
+        # Prêt quand la liste n'est plus vide (juste après le démarrage,
+        # Prometheus répond avant d'avoir découvert ses cibles) et qu'aucune
+        # n'attend encore son premier scrape.
+        echo "\$_targets" | grep -q '"activeTargets":\[{' \
+            && ! echo "\$_targets" | grep -q '"health":"unknown"' && break
         sleep 1
     done
     echo "\$_targets" | python3 -c '
@@ -678,6 +682,8 @@ except Exception as e:
     print("   cannot read targets:", e); sys.exit(1)
 for t in targets:
     print("   %-14s %-7s %s" % (t["labels"].get("job", "?"), t["health"], t.get("lastError") or ""))
+if not targets:
+    print("   no active target yet"); sys.exit(1)
 sys.exit(0 if all(t["health"] == "up" for t in targets) else 1)
 ' || echo -e "   \${RED}WARNING: some Prometheus targets are not up — monitoring is blind on them.\${NC}"
 fi

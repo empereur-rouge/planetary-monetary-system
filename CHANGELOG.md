@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.40.2] - 2026-12-23 — Rapport des cibles Prometheus à l'upgrade
+
+### Fixed
+
+- **fix(ops, testnet)**: l'état des cibles Prometheus que `upgrade-testnet.sh`
+  affiche après avoir appliqué le monitoring restait vide quand Prometheus
+  venait d'être recréé. Juste après son `/-/ready`, Prometheus répond avec
+  `activeTargets: []` (cibles pas encore découvertes) : l'attente s'arrêtait
+  tout de suite et une liste vide passait pour « toutes les cibles up », sans
+  avertissement. Vu au déploiement de 0.40.1. L'attente dure maintenant jusqu'à
+  ce que la liste soit non vide et qu'aucune cible n'attende son premier
+  scrape (au plus 45 s), et une liste vide déclenche l'avertissement rouge.
+  Vérifié sur le testnet en redémarrant Prometheus : liste vide au `ready`,
+  puis les cinq cibles `up` après 21 s. Scripts seulement : le testnet en
+  0.40.1 n'a pas besoin d'être redéployé.
+
 ## [0.40.1] - 2026-12-23 — Prometheus du testnet
 
 ### Fixed
@@ -7517,6 +7533,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.40.2 | 2026-12-23 | Upgrade's Prometheus target report waits for discovered targets and treats an empty list as a failure (it printed nothing right after a Prometheus recreate); scripts only |
 | 0.40.1 | 2026-12-23 | Testnet Prometheus: own scrape file `prometheus.testnet.yml` (admin token, rules, alerting) instead of the local test compose's reduced `prometheus.yml`, which had left both targets in 401 since July; upgrade applies and reloads monitoring config and prints target health; `scripts/check-prometheus-config.sh` (promtool + auth/alerting policy + compose/script wiring) |
 | 0.40.0 | 2026-12-23 | B7 leftovers (B7h): amounts bounded at 10^18 and unspendable outputs refused at consensus (DAG 3.38.0), freeze covers MultiSig and HashLock keys, P2P Inv/Tips and per-IP connections bounded; holder rewards (B3, open profile only, forbidden under closed_loop): creator-signed policies with expiry under a governed corridor, native PMS policy governed on main, effect at the next period (DAG 3.39.0), lock index, period close at ChainDay with exact prorata dues capped by the corridor at close, `HolderRewardPayout` matched to dues, background payout task with native lots reserved in the shared emission budget, read routes (API 72); 88 guards proven red |
 | 0.39.0 | 2026-12-22 | Proof of liabilities (B5): Merkle sum tree per asset anchored in ReserveSnapshot and checked at consensus (DAG 3.37.0), balances split into 2–4 random shares, public endpoint reduced to a fingerprint, owner-gated proof per wallet (API 69), offline verifier `pms-liabilities-verify`, exact sums (no silent Decimal rounding); performance (B6): reproducible open-loop benchmark (engine ≈25K tx/s, HTTP ≈15K tx/s, 4K tx/s held on every path), RocksDB WAL cap `max_total_wal_size_mb`; 41 guards proven red |
