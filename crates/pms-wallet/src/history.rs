@@ -172,6 +172,9 @@ pub fn collect_involved_addresses(plain: &PlainPayload) -> Vec<String> {
         PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
             addrs.extend(outputs.iter().map(|o| o.address.clone()));
         }
+        PlainPayload::HolderRewardPayout { lines, .. } => {
+            addrs.extend(lines.iter().map(|l| l.output.address.clone()));
+        }
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             addrs.push(address.clone());
         }
@@ -226,6 +229,7 @@ pub fn involves_address(plain: &PlainPayload, addr: &str) -> bool {
         PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
             outputs.iter().any(|o| o.address == addr)
         }
+        PlainPayload::HolderRewardPayout { lines, .. } => lines.iter().any(|l| l.output.address == addr),
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             address == addr
         }
@@ -366,6 +370,9 @@ pub fn involves_any_address(plain: &PlainPayload, candidates: &[String]) -> bool
         PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => outputs
             .iter()
             .any(|o| candidates.iter().any(|c| o.address.eq_ignore_ascii_case(c))),
+        PlainPayload::HolderRewardPayout { lines, .. } => lines
+            .iter()
+            .any(|l| candidates.iter().any(|c| l.output.address.eq_ignore_ascii_case(c))),
         PlainPayload::Freeze { address, .. } | PlainPayload::Unfreeze { address, .. } => {
             candidates.iter().any(|c| address.eq_ignore_ascii_case(c))
         }

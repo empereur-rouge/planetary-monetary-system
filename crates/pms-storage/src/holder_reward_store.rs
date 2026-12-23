@@ -12,6 +12,7 @@
 //! | `b'l' ‖ txid ‖ 0x00 ‖ index (u32 BE)` | JSON [`HolderRewardLock`] | blocage indexé (B3c) |
 //! | `b'u' ‖ début (u64 BE) ‖ txid ‖ 0x00 ‖ index (u32 BE)` | JSON [`HolderRewardDue`] | dû non réglé d'une période clôturée (B3d) |
 //! | `b'k' ‖ début (u64 BE) ‖ actif` | JSON [`HolderRewardClosure`] | clôture d'une période (B3d ; actif vide = natif) |
+//! | `b'i'` | vide | l'index des blocages est complet (rempli depuis le set UTXO à la première ouverture, cf. [`HolderRewardStorage::ensure_holder_reward_index`]) |
 //!
 //! Un outpoint n'appartient qu'à un actif : l'actif est dans la valeur, pas
 //! dans la clé d'un blocage.
@@ -24,6 +25,7 @@
 
 use anyhow::Result;
 use pms_config::{HolderRewardClosure, HolderRewardDue, HolderRewardLock, HolderRewardSchedule};
+use pms_types::{SpendCondition, TxOutput};
 
 pub use crate::transfer_limit_store::CF_TRANSFER_LIMITS;
 
@@ -58,6 +60,18 @@ pub fn holder_reward_lock_key(txid: &str, index: u32) -> Vec<u8> {
     k.push(0);
     k.extend_from_slice(&index.to_be_bytes());
     k
+}
+
+/// Clé du marqueur « index des blocages complet ».
+pub const INDEX_READY_KEY: &[u8] = b"i";
+
+/// `true` si `out` est un blocage que l'index retient : `locked_until`, aucune
+/// condition de dépense (ou `PubKey`), et pas une adresse du protocole (une
+/// réserve de sponsorisation `spool1…` n'est pas un détenteur : la récompenser
+/// casserait l'invariant public « UTXOs de la réserve = déposé − réglé »).
+pub fn is_indexed_lock(out: &TxOutput) -> bool {
+    out.locked_until.is_some() && matches!(out.spend_condition, None | Some(SpendCondition::PubKey))
+        && !out.address.starts_with(pms_types::SPONSOR_POOL_PREFIX)
 }
 
 /// Préfixe des dus non réglés.
@@ -146,6 +160,19 @@ pub trait HolderRewardStorage: Send + Sync {
 
     /// Toutes les clôtures inscrites (rechargement au démarrage).
     fn holder_reward_closures(&self) -> Result<Vec<HolderRewardClosure>>;
+
+    /// Rend l'index des blocages complet s'il ne l'est pas encore (première
+    /// ouverture d'une base d'avant 0.40.0) : y inscrit, depuis le set UTXO,
+    /// chaque blocage encore utile au jour du DAG courant (jour de création 0 :
+    /// il existait avant toute période, aucune politique n'étant possible
+    /// avant 0.40.0), puis pose le marqueur — le même index qu'un nœud qui
+    /// rejoue le DAG depuis la genèse. Une migration, pas une mutation de
+    /// consensus. `Some(n)` : `n` blocages inscrits ; `None` : déjà complet.
+    fn ensure_holder_reward_index(&self) -> Result<Option<usize>>;
+
+    /// Efface l'index des blocages et son marqueur (outillage de test et de
+    /// réparation : le prochain démarrage le reconstruit).
+    fn reset_holder_reward_index(&self) -> Result<()>;
 
     /// Écrit le calendrier de `asset_id` hors de tout bloc. **Jamais** par le
     /// consensus (qui passe par le `WriteBatch`) : outillage de test et de

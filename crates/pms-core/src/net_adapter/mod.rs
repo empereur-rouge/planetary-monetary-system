@@ -176,6 +176,35 @@ where
         self.holder_rewards.locks_of_asset(asset_id).map_err(anyhow::Error::msg)
     }
 
+    fn holder_reward_locks_of(&self, address: &str) -> Result<Vec<pms_config::HolderRewardLock>> {
+        self.holder_rewards.locks_of_address(address).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_dues(
+        &self,
+        asset_id: Option<Option<&str>>,
+        address: Option<&str>,
+    ) -> Result<Vec<pms_config::HolderRewardDue>> {
+        self.holder_rewards.dues_of(asset_id, address).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_outstanding(&self, asset_id: Option<&str>) -> Result<(usize, rust_decimal::Decimal)> {
+        self.holder_rewards.outstanding_of(asset_id).map_err(anyhow::Error::msg)
+    }
+
+    fn holder_reward_closures(&self, asset_id: Option<&str>, max: usize) -> Result<Vec<pms_config::HolderRewardClosure>> {
+        self.holder_rewards.ensure_available().map_err(anyhow::Error::msg)?;
+        Ok(self.holder_rewards.closures_of(&asset_id.map(str::to_string), max))
+    }
+
+    fn holder_reward_payable(
+        &self,
+        max: usize,
+        after: Option<&(Option<String>, u64)>,
+    ) -> Option<(Option<String>, u64, Vec<pms_types::HolderRewardPayoutLine>)> {
+        CoreAdapter::holder_reward_payable(self, max, after)
+    }
+
     async fn top_tips(&self, limit: usize) -> Result<Vec<String>> {
         self.do_top_tips(limit).await
     }

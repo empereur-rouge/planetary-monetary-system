@@ -284,7 +284,16 @@ use crate::api::AppState;
 /// (pas de jour du DAG, rien à changer), `4001` signature, `1050` pas le
 /// `creator`. `GET /v1/config` porte `holder_rewards_corridor` et
 /// `native_holder_rewards` quand ils sont posés.
-pub const API_VERSION: u32 = 71;
+///
+/// v72 (0.40.0 phases B3b→B3e) : le payload `HolderRewardPolicySet` porte
+/// `valid_until_day` (signé ; `prepare` propose le jour + 7). Lectures :
+/// `GET /v1/holder-rewards/{asset_id}` ajoute `closures` (les 10 dernières) et
+/// `outstanding` (dus non réglés) ; `GET /v1/holder-rewards` (politique du PMS
+/// natif, `voted` = valeur gouvernée) ; `GET /v1/wallet/{address}/holder-rewards`
+/// (blocages indexés et dus de l'adresse, lecture de propriétaire sous
+/// `closed_loop`). Un `HolderRewardPayout` soumis brut est refusé en `5031`
+/// sous kill-switch, `3086` sinon.
+pub const API_VERSION: u32 = 72;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -464,7 +473,8 @@ mod tests {
         // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
         // v0.39.0: 68 → 69 (B5 : /v1/liabilities/latest, …/liabilities/proof).
         // v0.40.0: 69 → 70 (B7h : 2010/2020 au consensus) ; 70 → 71 (B3b :
-        //          /v1/holder-rewards/*, 3085/3086).
-        assert_eq!(parsed.api_version, 71);
+        //          /v1/holder-rewards/*, 3085/3086) ; 71 → 72 (B3e : lectures
+        //          des clôtures, dus, blocages ; `valid_until_day`).
+        assert_eq!(parsed.api_version, 72);
     }
 }

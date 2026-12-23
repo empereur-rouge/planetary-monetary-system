@@ -383,6 +383,8 @@ pub async fn serve_api(
     spawn_ledger_profile_sync_task(state.clone());
     // Jour du DAG des limites de transfert (0.35.0 A6) — produit des blocs.
     spawn_chain_day_task(state.clone());
+    // Versement des récompenses aux détenteurs (0.40.0 B3e).
+    super::spawn_holder_reward_payout_task(state.clone());
 
     // ═══════════════════════════════════════════════════════════════════════
     // ACTIVITY ITEMS BACKFILL (one-time, 30s delayed)

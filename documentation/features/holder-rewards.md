@@ -27,10 +27,10 @@ profil `open`.
 | B3b | Politiques et couloir (ce que décrit cette fiche) | fait |
 | B3c | Index des blocages (RAM + RocksDB) | fait |
 | B3d | Clôture au `ChainDay`, `HolderRewardPayout` au consensus | fait |
-| B3e | Tâche de versement, routes de lecture des blocages, e2e | à faire |
+| B3e | Tâche de versement, routes de lecture des blocages, e2e | fait |
 
-Tant que B3c→B3e ne sont pas livrés, une politique s'inscrit et se lit, mais
-rien n'est versé.
+B3 est complet : les récompenses se versent par la tâche de fond du
+Coordinator, en profil `open` seulement.
 
 ### Qui gouverne quoi
 
@@ -93,6 +93,14 @@ vers le bas. Le Coordinator verse ensuite par blocs `HolderRewardPayout` :
 chaque ligne doit être exactement un dû non réglé ; un dû réglé ne l'est plus
 jamais. Exemple testé : 600 + 400 bloqués à 1 %, budget 5 ⇒ 3 et 2.
 
+### Versement (B3e)
+
+`spawn_holder_reward_payout_task` (toutes les 30 s, Coordinator seulement,
+jamais en lecture seule) forge les `HolderRewardPayout` des dus non réglés.
+Pour le PMS natif, le lot est réservé dans le budget d'émission partagé
+(`EmissionGate`, voie `HolderReward`) : budget épuisé, les dus attendent. Un
+lot refusé n'empêche pas les autres de passer.
+
 ## Configuration
 
 - `RuntimeConfig.features.holder_rewards` (défaut `false`).
@@ -134,6 +142,7 @@ jamais. Exemple testé : 600 + 400 bloqués à 1 %, budget 5 ⇒ 3 et 2.
 | `CoreAdapter::close_holder_reward_periods` | `pms-core/src/net_adapter/holder_reward_payout.rs` | clôture au `ChainDay` |
 | `CoreAdapter::admit_holder_reward_payout` | idem | règles d'un versement ; dus réglés au commit-point |
 | `RuntimeConfig::needs_chain_day` | `pms-config/src/runtime.rs` | quand un ledger a besoin d'un jour du DAG (limites, jeu, récompenses) |
+| `holder_reward_payout_tick` | `pms-server/src/api/tasks.rs` | un passage de la tâche de versement (réserve le budget natif) |
 
 ## Endpoints API
 
@@ -141,7 +150,9 @@ jamais. Exemple testé : 600 + 400 bloqués à 1 %, budget 5 ⇒ 3 et 2.
 |---|---|---|
 | `POST` | `/v1/holder-rewards/policy/prepare` | message que le `creator` signe, version engagée, `valid_until_day` (défaut : jour courant + 7), jour d'effet (aucun bloc) |
 | `POST` | `/v1/holder-rewards/policy` | inscrit la politique : signature pré-calculée, ou clé custodiale (refusée en mode restreint) |
-| `GET` | `/v1/holder-rewards/{asset_id}` | public : calendrier, politique en vigueur, période courante, couloir, interrupteur |
+| `GET` | `/v1/holder-rewards/{asset_id}` | public : calendrier, politique en vigueur, période courante, couloir, interrupteur, 10 dernières clôtures, dus non réglés |
+| `GET` | `/v1/holder-rewards` | public : même vue pour le PMS natif, et la politique votée |
+| `GET` | `/v1/wallet/{address}/holder-rewards` | blocages indexés et dus de l'adresse (propriétaire sous `closed_loop`) |
 
 Les mêmes routes existent sous `/l/{ledger_id}/…`. Une clé API les atteint avec
 le scope `*` ou le préfixe `/v1/holder-rewards`.

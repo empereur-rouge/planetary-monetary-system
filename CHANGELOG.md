@@ -56,6 +56,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     vigueur, période courante, couloir, interrupteur.
   - Codes : `3073`, `3074`, `3085` (hors couloir ou sans couloir, nouveau),
     `3086` (autre refus, nouveau), `4001`, `1050`.
+- **fix(consensus, B3e)**: **revue de sécurité de B3c→B3e** — aucun double
+  versement trouvé ; corrigé :
+  - versement de PMS natif sous le verrou des mouvements de PMS natif jusqu'à
+    l'insertion, config relue sous ce verrou (sous le verrou d'émission pour
+    un actif custom) — plus de versement jugé sur la config d'avant une
+    entrée en `closed_loop` ou un kill-switch concurrent ;
+  - un blocage dépensé avant la fin d'une période (saisie, annulation,
+    bridge) ne compte pas pour elle : `spent_day` remplace `spent`, règle
+    unique `HolderRewardLock::eligible_for` ;
+  - index rempli depuis le set UTXO à la première ouverture d'une base
+    d'avant 0.40.0 (`ensure_holder_reward_index`, marqueur `i`) ;
+  - entrer en `closed_loop` n'est jamais bloqué par un état indisponible ;
+  - total éligible sans borne de 96 bits ;
+  - réserves `spool1…` exclues de l'index ;
+  - montant d'une ligne comparé à la chaîne du dû ;
+  - index par propriétaire des blocages et des dus ; activité (`holder_reward`)
+    et wallet SDK voient les versements.
+- **feat(server, B3e)**: **tâche de versement et lectures** (API 72).
+  - `spawn_holder_reward_payout_task` (30 s, Coordinator seulement, jamais en
+    lecture seule ; spawnée en prod et dans les deux sandbox) : par ledger,
+    jusqu'à 16 versements par passage, ≤ 250 dus d'une période chacun, sans
+    destinataire gelé.
+  - PMS natif : le lot est réservé dans le budget d'émission partagé
+    (`EmissionGate`, nouvelle voie `HolderReward`) avant de forger, relâché si
+    le bloc n'est pas inscrit ; budget épuisé, les dus attendent.
+  - Un lot refusé ne bloque pas les autres périodes (un budget natif épuisé
+    laisse verser les actifs custom).
+  - `GET /v1/holder-rewards/{asset}` ajoute les 10 dernières clôtures et les
+    dus non réglés ; `GET /v1/holder-rewards` (PMS natif, politique votée) ;
+    `GET /v1/wallet/{address}/holder-rewards` (blocages et dus de l'adresse,
+    au plus 1 000 de chaque, `truncated` sinon ; les dus sont indexés par
+    identité du destinataire, la lecture ne parcourt pas tout le registre sous
+    le verrou que le consensus prend).
+  - `Voie::claim` rend une `Option` (la voie `HolderReward` ne forge pas de
+    `Mint`).
 - **feat(consensus, B3d)**: **clôture des périodes et versement des
   récompenses**.
   - Au `ChainDay` qui termine une période (un `ChainDay` en retard les clôt
@@ -187,6 +222,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     versement exact, refus, rejeu ; `ChainDay` en retard ; couloir resserré ;
     clôture vide ; PMS natif ; kill-switch ; redémarrage) ; 12 gardes de plus
     (82).
+  - B3e : `pms-server/tests/holder_rewards_task.rs` (non ignoré : la vraie
+    tâche, les vraies routes, le vrai budget d'émission — versement exact une
+    fois, lecture seule, budget natif réservé puis épuisé, actif custom versé
+    quand même) ; e2e sandbox `holder_rewards_are_paid_by_the_running_task`
+    (la tâche de fond verse, sans appel direct) ; revue de sécurité : règle
+    d'éligibilité testée (saisie le dernier jour), réserve non indexée,
+    remplissage de l'index depuis le set UTXO ; 6 gardes de plus (88).
   - Revue de sécurité de la phase : config périmée sous course, arrêt à
     l'entrée en `closed_loop`, idempotence du crochet natif, jour porté par le
     bloc, `ChainDay` avec une politique native — corrigés ; expiration des

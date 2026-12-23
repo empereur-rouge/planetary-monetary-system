@@ -110,17 +110,23 @@ fn require_switch(cfg: &RuntimeConfig) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Calendrier de `asset_id` dans l'état RAM du moteur, celui que le consensus
-/// lit (RocksDB peut être en retard) ; vide s'il n'existe pas.
-fn stored_schedule(state: &AppState, asset_id: &str) -> Result<HolderRewardSchedule, ApiError> {
+/// L'état des récompenses du moteur ne répond pas.
+fn unavailable(e: anyhow::Error) -> ApiError {
+    ApiError::StorageError {
+        reason: format!("holder rewards: {e}"),
+    }
+}
+
+/// Calendrier de `asset_id` (`None` = PMS natif) dans l'état RAM du moteur,
+/// celui que le consensus lit (RocksDB peut être en retard) ; vide s'il
+/// n'existe pas.
+fn stored_schedule(state: &AppState, asset_id: Option<&str>) -> Result<HolderRewardSchedule, ApiError> {
     state
         .srv
         .adapter_arc()
-        .holder_reward_schedule(Some(asset_id))
+        .holder_reward_schedule(asset_id)
         .map(Option::unwrap_or_default)
-        .map_err(|e| ApiError::StorageError {
-            reason: format!("holder reward schedule: {e}"),
-        })
+        .map_err(unavailable)
 }
 
 /// Normalise et vérifie la politique demandée (forme, puis couloir sur la
@@ -188,7 +194,7 @@ async fn resolve(state: &AppState, req: &HolderRewardPolicyChangeRequest) -> Res
             reason: format!("must be >= the current DAG day {chain_day}"),
         });
     }
-    let schedule = stored_schedule(state, &req.asset_id)?;
+    let schedule = stored_schedule(state, Some(&req.asset_id))?;
     let message_hex = pms_types::holder_reward_policy_signing_message(
         &state.settings.network.network_id,
         &state.ledger_id,
@@ -268,7 +274,7 @@ pub async fn policy_set(
         auth_signature_b64,
     };
     let block_id = forge_persist_plain(&state, payload, "HolderRewardPolicySet").await?;
-    let schedule = stored_schedule(&state, &req.change.asset_id)?;
+    let schedule = stored_schedule(&state, Some(&req.change.asset_id))?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -282,33 +288,85 @@ pub async fn policy_set(
     ))
 }
 
-/// `GET /v1/holder-rewards/{asset_id}` — calendrier de la politique d'un actif
-/// custom (en vigueur, en attente), la politique qui s'applique au jour
-/// courant du DAG, le couloir et l'interrupteur du ledger. Public.
+/// Clôtures montrées par les lectures (les plus récentes).
+pub const CLOSURES_SHOWN: usize = 10;
+
+/// Vue publique de la politique de `asset_id` (`None` = PMS natif) : calendrier
+/// (en vigueur, en attente), politique du jour courant du DAG, couloir et
+/// interrupteur du ledger, dernières clôtures, dus non réglés.
+fn policy_view(state: &AppState, asset_id: Option<&str>) -> Result<serde_json::Value, ApiError> {
+    let cfg = ledger_config(state)?;
+    let adapter = state.srv.adapter_arc();
+    let schedule = stored_schedule(state, asset_id)?;
+    let chain_day = adapter.chain_day().unwrap_or(0);
+    let in_force = (chain_day > 0).then(|| schedule.effective_on(chain_day)).flatten();
+    let period = in_force.as_ref().and_then(|a| a.period_of(chain_day));
+    let closures = adapter.holder_reward_closures(asset_id, CLOSURES_SHOWN).map_err(unavailable)?;
+    let (due_count, outstanding) = adapter.holder_reward_outstanding(asset_id).map_err(unavailable)?;
+    Ok(json!({
+        "asset_id": asset_id,
+        "switch": cfg.features.get(Feature::HolderRewards),
+        "forbidden_by_profile": cfg.is_closed_loop(),
+        "corridor": cfg.holder_rewards_corridor,
+        "chain_day": chain_day,
+        "version": schedule.version,
+        "active": schedule.active,
+        "pending": schedule.pending,
+        "in_force": in_force,
+        "current_period": period,
+        "closures": closures,
+        "outstanding": { "dues": due_count, "amount": outstanding.normalize().to_string() },
+    }))
+}
+
+/// `GET /v1/holder-rewards/{asset_id}` — politique d'un actif custom (cf.
+/// `policy_view`) et son `creator`. Public : un détenteur doit savoir ce
+/// qu'il recevra avant de bloquer.
 pub async fn get_policy(
     State(state): State<AppState>,
     Path(asset_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let meta = resolve_meta_or_404(&state, &asset_id)?;
-    let cfg = ledger_config(&state)?;
-    let schedule = stored_schedule(&state, &asset_id)?;
-    let chain_day = state.srv.adapter_arc().chain_day().unwrap_or(0);
-    let in_force = (chain_day > 0).then(|| schedule.effective_on(chain_day)).flatten();
-    let period = in_force.as_ref().and_then(|a| a.period_of(chain_day));
+    let mut view = policy_view(&state, Some(&asset_id))?;
+    view["creator"] = json!(meta.creator);
+    Ok((StatusCode::OK, Json(view)))
+}
+
+/// `GET /v1/holder-rewards` — politique du PMS natif (cf. `policy_view`) et la
+/// politique votée par la gouvernance du ledger main (`native_holder_rewards`),
+/// dont le calendrier porte l'effet. Public.
+pub async fn get_native_policy(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let mut view = policy_view(&state, None)?;
+    view["voted"] = json!(ledger_config(&state)?.native_holder_rewards);
+    Ok((StatusCode::OK, Json(view)))
+}
+
+/// Plus d'entrées rendues par liste par `GET /v1/wallet/{address}/holder-rewards`.
+pub const WALLET_ENTRIES_SHOWN: usize = 1000;
+
+/// `GET /v1/wallet/{address}/holder-rewards` — blocages indexés et dus non
+/// réglés de l'identité de `address`, tous actifs, au plus
+/// [`WALLET_ENTRIES_SHOWN`] de chaque (`truncated` le dit). Lecture de
+/// propriétaire sous `closed_loop` (même garde que les autres
+/// `/v1/wallet/{address}/…`).
+pub async fn get_wallet_rewards(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let adapter = state.srv.adapter_arc();
+    let mut locks = adapter.holder_reward_locks_of(&address).map_err(unavailable)?;
+    let mut dues = adapter.holder_reward_dues(None, Some(&address)).map_err(unavailable)?;
+    let truncated = locks.len() > WALLET_ENTRIES_SHOWN || dues.len() > WALLET_ENTRIES_SHOWN;
+    locks.truncate(WALLET_ENTRIES_SHOWN);
+    dues.truncate(WALLET_ENTRIES_SHOWN);
     Ok((
         StatusCode::OK,
         Json(json!({
-            "asset_id": asset_id,
-            "creator": meta.creator,
-            "switch": cfg.features.get(Feature::HolderRewards),
-            "forbidden_by_profile": cfg.is_closed_loop(),
-            "corridor": cfg.holder_rewards_corridor,
-            "chain_day": chain_day,
-            "version": schedule.version,
-            "active": schedule.active,
-            "pending": schedule.pending,
-            "in_force": in_force,
-            "current_period": period,
+            "address": address,
+            "chain_day": adapter.chain_day().unwrap_or(0),
+            "locks": locks,
+            "dues": dues,
+            "truncated": truncated,
         })),
     ))
 }

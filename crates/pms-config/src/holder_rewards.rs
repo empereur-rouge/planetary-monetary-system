@@ -426,10 +426,12 @@ pub struct HolderRewardLock {
     pub locked_until: u64,
     /// Jour du DAG à la création de l'output.
     pub created_day: u64,
-    /// L'output a été dépensé (il peut encore compter pour une période qui a
-    /// commencé avant, tant qu'elle n'est pas clôturée).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub spent: bool,
+    /// Jour du DAG où l'output a été dépensé, s'il l'a été. Une dépense avant
+    /// `locked_until` n'est possible que par le Coordinator (saisie,
+    /// annulation, bridge) : un blocage dépensé pendant une période ne compte
+    /// pas pour elle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_day: Option<u64>,
 }
 
 impl HolderRewardLock {
@@ -439,7 +441,16 @@ impl HolderRewardLock {
     /// ouverte finit après `day`, et un output dépensé ou débloqué avant ne
     /// peut plus l'être jusqu'à sa fin.
     pub fn outlives(&self, day: u64) -> bool {
-        !self.spent && self.locked_until >= day.saturating_mul(crate::DAY_MS)
+        self.spent_day.is_none() && self.locked_until >= day.saturating_mul(crate::DAY_MS)
+    }
+
+    /// `true` si le blocage compte pour `period` (règle des périodes entières,
+    /// §8.3) : créé avant son début, bloqué au moins jusqu'à sa fin, et pas
+    /// dépensé avant sa fin. Le plus petit montant et le gel se jugent à part.
+    pub fn eligible_for(&self, period: &HolderRewardPeriod) -> bool {
+        self.created_day < period.start_day
+            && self.locked_until >= period.end_ms()
+            && self.spent_day.is_none_or(|d| d >= period.end_day)
     }
 }
 
@@ -524,6 +535,21 @@ fn to_units(v: Decimal, decimals: u32) -> Option<num_bigint::BigUint> {
     })
 }
 
+/// Unités entières vers leur écriture décimale normalisée, sans borne de
+/// taille (le total bloqué d'une période peut dépasser 96 bits).
+fn units_to_string(units: &num_bigint::BigUint, decimals: u32) -> String {
+    let digits = units.to_string();
+    let dp = decimals as usize;
+    let (int, frac) = if digits.len() > dp {
+        digits.split_at(digits.len() - dp)
+    } else {
+        ("0", digits.as_str())
+    };
+    let frac = format!("{frac:0>dp$}");
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+}
+
 /// Unités entières vers un décimal de `decimals` décimales. `None` hors de la
 /// plage de `rust_decimal`.
 fn from_units(units: &num_bigint::BigUint, decimals: u32) -> Option<Decimal> {
@@ -541,21 +567,22 @@ fn from_units(units: &num_bigint::BigUint, decimals: u32) -> Option<Decimal> {
 /// - sinon (prorata, même taux réduit pour tous) : `⌊m × budget / T⌋`, ce qui
 ///   vaut `m × rate / 10 000 × f` avec `f = budget / (T × rate / 10 000)`.
 ///
-/// La somme des dus ne dépasse jamais le budget. `Err` si un montant est
-/// négatif ou hors de la plage des décimaux.
+/// La somme des dus ne dépasse jamais le budget. Le total `T` est rendu en
+/// écriture décimale, sans borne (il peut dépasser la plage de `Decimal`) ;
+/// chaque dû, lui, est ≤ budget. `Err` si un montant est négatif.
 pub fn holder_reward_dues(
     amounts: &[Decimal],
     rate_bps: u32,
     budget: Decimal,
     decimals: u32,
-) -> Result<(Vec<Decimal>, Decimal), String> {
+) -> Result<(Vec<Decimal>, String), String> {
     use num_bigint::BigUint;
     let units: Vec<BigUint> = amounts
         .iter()
         .map(|a| to_units(*a, decimals).ok_or("holder reward dues: negative amount"))
         .collect::<Result<_, _>>()?;
     let total: BigUint = units.iter().sum();
-    let total_dec = from_units(&total, decimals).ok_or("holder reward dues: total out of range")?;
+    let total_str = units_to_string(&total, decimals);
     let budget_u = to_units(budget, decimals).ok_or("holder reward dues: negative budget")?;
     let rate = BigUint::from(rate_bps);
     let bps = BigUint::from(BPS);
@@ -569,7 +596,7 @@ pub fn holder_reward_dues(
         };
         dues.push(from_units(&due, decimals).ok_or("holder reward dues: due out of range")?);
     }
-    Ok((dues, total_dec))
+    Ok((dues, total_str))
 }
 
 /// Taux et budget d'une période **bornés au couloir en vigueur à la clôture**
@@ -840,7 +867,7 @@ mod tests {
             amount: "1".into(),
             locked_until,
             created_day: 90,
-            spent,
+            spent_day: spent.then_some(95),
         };
         let start = day * crate::DAY_MS;
         let cases = [
@@ -856,6 +883,22 @@ mod tests {
         let json = serde_json::to_string(&lock(start, false)).unwrap();
         println!("{json}");
         assert!(!json.contains("spent") && !json.contains("asset_id"), "compact encoding");
+
+        // Éligibilité à la période [100, 107) : créé avant, bloqué jusqu'à la
+        // fin, pas dépensé avant la fin (une saisie le jour 106 l'exclut).
+        let period = HolderRewardPeriod { policy: policy(100, 7, "1000", "10"), start_day: 100, end_day: 107 };
+        let base = HolderRewardLock { created_day: 99, locked_until: 107 * crate::DAY_MS, ..lock(0, false) };
+        let cases = [
+            ("created before, locked to the end", base.clone(), true),
+            ("created on the first day", HolderRewardLock { created_day: 100, ..base.clone() }, false),
+            ("unlocked a ms before the end", HolderRewardLock { locked_until: 107 * crate::DAY_MS - 1, ..base.clone() }, false),
+            ("spent on the last day (seized)", HolderRewardLock { spent_day: Some(106), ..base.clone() }, false),
+            ("spent after the end", HolderRewardLock { spent_day: Some(107), ..base.clone() }, true),
+        ];
+        for (label, l, want) in cases {
+            println!("{label:36} → eligible = {}", l.eligible_for(&period));
+            assert_eq!(l.eligible_for(&period), want, "{label}");
+        }
     }
 
     fn d(s: &str) -> Decimal {
@@ -870,7 +913,7 @@ mod tests {
         // Budget large : 1 % de 600 et 400.
         let (dues, t) = holder_reward_dues(&[d("600"), d("400")], 100, d("1000"), 8).unwrap();
         println!("full rate     → {dues:?} T={t}");
-        assert_eq!((dues, t), (vec![d("6"), d("4")], d("1000")));
+        assert_eq!((dues, t), (vec![d("6"), d("4")], "1000".to_string()));
         // Budget court : dû 10, budget 5 ⇒ moitié pour chacun.
         let (dues, _) = holder_reward_dues(&[d("600"), d("400")], 100, d("5"), 8).unwrap();
         println!("prorata 1/2   → {dues:?}");
@@ -889,8 +932,17 @@ mod tests {
         let (dues, t) = holder_reward_dues(&[d("1000000000000000000"), d("1000000000000000000")], 10_000, d("100000000000000000"), 8).unwrap();
         println!("huge amounts  → {dues:?} T={t}");
         assert_eq!(dues, vec![d("50000000000000000"), d("50000000000000000")]);
+        assert_eq!(t, "2000000000000000000");
+        // Total au-delà de 96 bits (18 décimales) : la période n'est pas vidée.
+        let whale = d("70000000000");
+        let (dues, t) = holder_reward_dues(&[whale, whale], 1, d("1"), 18).unwrap();
+        println!("total beyond 2^96 units → {dues:?} T={t}");
+        assert_eq!((dues, t.as_str()), (vec![d("0.5"), d("0.5")], "140000000000"));
+        assert_eq!(units_to_string(&num_bigint::BigUint::from(1234u32), 3), "1.234");
+        assert_eq!(units_to_string(&num_bigint::BigUint::from(5u32), 3), "0.005");
+        assert_eq!(units_to_string(&num_bigint::BigUint::from(0u32), 3), "0");
         // Aucun blocage.
-        assert_eq!(holder_reward_dues(&[], 100, d("5"), 8).unwrap(), (vec![], Decimal::ZERO));
+        assert_eq!(holder_reward_dues(&[], 100, d("5"), 8).unwrap(), (vec![], "0".to_string()));
         assert!(holder_reward_dues(&[d("-1")], 100, d("5"), 8).is_err());
     }
 

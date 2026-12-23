@@ -138,7 +138,7 @@ Voir le dossier [[api/README|documentation/api/]] pour la référence complète 
 | Schema DB | `crates/pms-storage/src/migrations.rs` → `CURRENT_VER` | `18` |
 | DAG Protocol | `crates/pms-storage/src/migrations.rs` → `DAG_VERSION` | `3.39.0` |
 | P2P Protocol | `etc/config/config.*.toml` → `protocol_version` | `3` |
-| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `71` |
+| API | `crates/pms-server/src/api_fn/version.rs` → `API_VERSION` | `72` |
 
 > Ce tableau avait dérivé deux fois. Depuis 0.35.0, le test
 > `crates/pms-server/tests/doc_versions.rs` le compare aux constantes (Software,

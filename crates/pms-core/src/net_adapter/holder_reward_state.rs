@@ -25,12 +25,12 @@
 //! **Fail-closed.** Si le rechargement échoue, l'état est marqué indisponible :
 //! toute inscription, clôture ou versement est refusé, l'index n'est plus tenu.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dashmap::DashMap;
 use pms_config::{HolderRewardClosure, HolderRewardDue, HolderRewardLock, HolderRewardSchedule};
-use pms_storage::{HolderRewardStorage, HolderRewardWrites};
-use pms_types::{OutputId, SpendCondition, TxOutput};
+use pms_storage::{HolderRewardStorage, HolderRewardWrites, is_indexed_lock};
+use pms_types::{OutputId, TxOutput};
 use rust_decimal::Decimal;
 
 /// Raison d'un refus pour état indisponible.
@@ -43,6 +43,46 @@ fn due_key(d: &HolderRewardDue) -> DueKey {
     (d.asset_id.clone(), d.start_day, d.txid.clone(), d.index)
 }
 
+/// Dus non réglés, triés, et leur index par identité du destinataire (la
+/// lecture d'une adresse ne parcourt pas tous les dus sous le verrou que le
+/// consensus prend aussi).
+#[derive(Default)]
+struct Dues {
+    by_key: BTreeMap<DueKey, HolderRewardDue>,
+    by_owner: HashMap<String, BTreeSet<DueKey>>,
+}
+
+impl Dues {
+    fn insert(&mut self, due: HolderRewardDue) {
+        let k = due_key(&due);
+        self.by_owner
+            .entry(pms_types::address_identity(&due.address))
+            .or_default()
+            .insert(k.clone());
+        self.by_key.insert(k, due);
+    }
+
+    fn remove(&mut self, k: &DueKey) {
+        if let Some(due) = self.by_key.remove(k) {
+            let owner = pms_types::address_identity(&due.address);
+            if let Some(set) = self.by_owner.get_mut(&owner) {
+                set.remove(k);
+                if set.is_empty() {
+                    self.by_owner.remove(&owner);
+                }
+            }
+        }
+    }
+
+    /// Dus de `asset_id`, dans l'ordre des clés.
+    fn of_asset<'a>(&'a self, asset_id: &'a Option<String>) -> impl Iterator<Item = &'a HolderRewardDue> + 'a {
+        self.by_key
+            .range((asset_id.clone(), 0, String::new(), 0)..)
+            .take_while(move |(k, _)| &k.0 == asset_id)
+            .map(|(_, d)| d)
+    }
+}
+
 /// État RAM des récompenses (cf. la doc du module).
 pub struct HolderRewardState {
     available: bool,
@@ -50,10 +90,13 @@ pub struct HolderRewardState {
     /// `txid` → blocages indexés de ce bloc, triés par index (accès sans
     /// allocation par `&str`, puis recherche dichotomique).
     locks: DashMap<String, Vec<HolderRewardLock>>,
+    /// Identité du propriétaire → ses blocages `(txid, index)` : la lecture
+    /// d'une adresse ne parcourt pas l'index entier.
+    lock_owners: DashMap<String, BTreeSet<(String, u32)>>,
     /// Clôtures, par `(actif, début de période)`.
     closures: parking_lot::Mutex<BTreeMap<(Option<String>, u64), HolderRewardClosure>>,
     /// Dus non réglés.
-    dues: parking_lot::Mutex<BTreeMap<DueKey, HolderRewardDue>>,
+    dues: parking_lot::Mutex<Dues>,
 }
 
 impl Default for HolderRewardState {
@@ -63,15 +106,11 @@ impl Default for HolderRewardState {
             available: true,
             schedules: DashMap::new(),
             locks: DashMap::new(),
+            lock_owners: DashMap::new(),
             closures: Default::default(),
             dues: Default::default(),
         }
     }
-}
-
-/// `true` si `out` est un blocage que l'index retient.
-fn is_indexed_lock(out: &TxOutput) -> bool {
-    out.locked_until.is_some() && matches!(out.spend_condition, None | Some(SpendCondition::PubKey))
 }
 
 impl HolderRewardState {
@@ -79,6 +118,14 @@ impl HolderRewardState {
     /// journalisé.
     pub fn load<S: HolderRewardStorage + ?Sized>(store: &S) -> Self {
         let state = Self::default();
+        match store.ensure_holder_reward_index() {
+            Ok(Some(n)) => tracing::info!(target: "pms_holder_rewards", locks = n, "holder reward lock index filled from the UTXO set"),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(target: "pms_holder_rewards", "holder reward lock index could not be completed: {e}");
+                return Self { available: false, ..state };
+            }
+        }
         let loaded = store.holder_reward_schedules().and_then(|schedules| {
             let locks = store.holder_reward_locks()?;
             let rest = (store.holder_reward_closures()?, store.holder_reward_dues()?);
@@ -95,7 +142,7 @@ impl HolderRewardState {
                 {
                     let mut d = state.dues.lock();
                     for due in dues {
-                        d.insert(due_key(&due), due);
+                        d.insert(due);
                     }
                 }
                 for (asset, schedule) in schedules {
@@ -103,6 +150,7 @@ impl HolderRewardState {
                 }
                 let n = locks.len();
                 for lock in locks {
+                    state.index_owner(&lock);
                     state.locks.entry(lock.txid.clone()).or_default().push(lock);
                 }
                 for mut entries in state.locks.iter_mut() {
@@ -122,6 +170,26 @@ impl HolderRewardState {
                 tracing::error!(target: "pms_holder_rewards", "holder reward state unreadable at boot: {e}");
                 Self { available: false, ..state }
             }
+        }
+    }
+
+    /// Inscrit `lock` dans l'index par propriétaire.
+    fn index_owner(&self, lock: &HolderRewardLock) {
+        self.lock_owners
+            .entry(pms_types::address_identity(&lock.address))
+            .or_default()
+            .insert((lock.txid.clone(), lock.index));
+    }
+
+    /// Retire `lock` de l'index par propriétaire.
+    fn unindex_owner(&self, lock: &HolderRewardLock) {
+        let owner = pms_types::address_identity(&lock.address);
+        let empty = self.lock_owners.get_mut(&owner).is_some_and(|mut set| {
+            set.remove(&(lock.txid.clone(), lock.index));
+            set.is_empty()
+        });
+        if empty {
+            self.lock_owners.remove_if(&owner, |_, set| set.is_empty());
         }
     }
 
@@ -164,9 +232,9 @@ impl HolderRewardState {
             for op in spends {
                 if let Some(mut entries) = self.locks.get_mut(op.txid.as_str())
                     && let Ok(i) = entries.binary_search_by_key(&op.index, |l| l.index)
-                    && let Some(lock) = entries.get_mut(i).filter(|l| !l.spent)
+                    && let Some(lock) = entries.get_mut(i).filter(|l| l.spent_day.is_none())
                 {
-                    lock.spent = true;
+                    lock.spent_day = Some(day);
                     writes.locks.push(lock.clone());
                 }
             }
@@ -183,10 +251,11 @@ impl HolderRewardState {
                 amount: amount.normalize().to_string(),
                 locked_until: out.locked_until.unwrap_or_default(),
                 created_day: day,
-                spent: false,
+                spent_day: None,
             };
             // Les outputs d'un bloc arrivent par index croissant : le vecteur
             // reste trié.
+            self.index_owner(&lock);
             self.locks.entry(op.txid.clone()).or_default().push(lock.clone());
             writes.locks.push(lock);
         }
@@ -205,6 +274,7 @@ impl HolderRewardState {
                 let keep = l.outlives(day);
                 if !keep {
                     writes.locks_removed.push((l.txid.clone(), l.index));
+                    self.unindex_owner(l);
                     removed += 1;
                 }
                 keep
@@ -234,7 +304,7 @@ impl HolderRewardState {
         {
             let mut d = self.dues.lock();
             for due in &dues {
-                d.insert(due_key(due), due.clone());
+                d.insert(due.clone());
             }
         }
         writes.dues.extend(dues);
@@ -248,6 +318,7 @@ impl HolderRewardState {
     pub fn due(&self, asset_id: &Option<String>, start_day: u64, txid: &str, index: u32) -> Option<HolderRewardDue> {
         self.dues
             .lock()
+            .by_key
             .get(&(asset_id.clone(), start_day, txid.to_string(), index))
             .cloned()
     }
@@ -267,7 +338,7 @@ impl HolderRewardState {
             .iter()
             .map(|(t, i)| (asset_id.clone(), start_day, t.clone(), *i))
             .collect();
-        if let Some(k) = keys.iter().find(|k| !d.contains_key(*k)) {
+        if let Some(k) = keys.iter().find(|k| !d.by_key.contains_key(*k)) {
             return Err(format!("holder rewards: due already paid or unknown: {}:{}", k.2, k.3));
         }
         for k in keys {
@@ -278,12 +349,21 @@ impl HolderRewardState {
     }
 
     /// Dus non réglés, dans l'ordre `(actif, période, outpoint)`, filtrés par
-    /// `keep` ; au plus `max` d'une même période à la fois (une période par
-    /// versement).
-    pub fn payable(&self, max: usize, keep: impl Fn(&HolderRewardDue) -> bool) -> Option<Vec<HolderRewardDue>> {
+    /// `keep`, à partir de la période qui suit `after` ; au plus `max` d'une
+    /// même période à la fois (une période par versement).
+    pub fn payable(
+        &self,
+        max: usize,
+        after: Option<&(Option<String>, u64)>,
+        keep: impl Fn(&HolderRewardDue) -> bool,
+    ) -> Option<Vec<HolderRewardDue>> {
         let d = self.dues.lock();
+        let from: DueKey = match after {
+            Some((asset, start)) => (asset.clone(), start.saturating_add(1), String::new(), 0),
+            None => (None, 0, String::new(), 0),
+        };
         let mut out: Vec<HolderRewardDue> = Vec::new();
-        for due in d.values().filter(|due| keep(due)) {
+        for due in d.by_key.range(from..).map(|(_, v)| v).filter(|due| keep(due)) {
             if let Some(first) = out.first()
                 && (first.asset_id != due.asset_id || first.start_day != due.start_day)
             {
@@ -297,14 +377,66 @@ impl HolderRewardState {
         (!out.is_empty()).then_some(out)
     }
 
-    /// Dus non réglés de `asset_id`, ou de l'adresse `address` si donnée.
-    pub fn dues_of(&self, asset_id: Option<&Option<String>>, address: Option<&str>) -> Vec<HolderRewardDue> {
-        self.dues
-            .lock()
-            .values()
-            .filter(|d| asset_id.is_none_or(|a| &d.asset_id == a) && address.is_none_or(|a| d.address == a))
-            .cloned()
-            .collect()
+    /// Dus non réglés de `asset_id` si donné (`Some(None)` = natif), de
+    /// l'identité de `address` si donnée (formes hex et bech32m d'une même clé
+    /// confondues).
+    pub fn dues_of(&self, asset_id: Option<Option<&str>>, address: Option<&str>) -> Result<Vec<HolderRewardDue>, String> {
+        self.ensure_available()?;
+        let d = self.dues.lock();
+        let asset_ok = |due: &HolderRewardDue| asset_id.is_none_or(|a| due.asset_id.as_deref() == a);
+        Ok(match address {
+            Some(a) => d
+                .by_owner
+                .get(&pms_types::address_identity(a))
+                .into_iter()
+                .flatten()
+                .filter_map(|k| d.by_key.get(k))
+                .filter(|due| asset_ok(due))
+                .cloned()
+                .collect(),
+            None => match asset_id {
+                Some(a) => d.of_asset(&a.map(str::to_string)).cloned().collect(),
+                None => d.by_key.values().cloned().collect(),
+            },
+        })
+    }
+
+    /// Nombre et total des dus non réglés de `asset_id` (`None` = natif), sans
+    /// copie.
+    pub fn outstanding_of(&self, asset_id: Option<&str>) -> Result<(usize, Decimal), String> {
+        self.ensure_available()?;
+        let d = self.dues.lock();
+        let asset = asset_id.map(str::to_string);
+        Ok(d.of_asset(&asset).fold((0, Decimal::ZERO), |(n, t), due| {
+            (n + 1, t + Decimal::from_str_exact(&due.amount).unwrap_or(Decimal::ZERO))
+        }))
+    }
+
+    /// Blocages indexés retenus par `keep`.
+    fn locks_where(&self, keep: impl Fn(&HolderRewardLock) -> bool) -> Result<Vec<HolderRewardLock>, String> {
+        self.ensure_available()?;
+        let mut out = Vec::new();
+        for e in self.locks.iter() {
+            out.extend(e.value().iter().filter(|l| keep(l)).cloned());
+        }
+        Ok(out)
+    }
+
+    /// Blocages indexés de l'identité de `address`, tous actifs.
+    pub fn locks_of_address(&self, address: &str) -> Result<Vec<HolderRewardLock>, String> {
+        self.ensure_available()?;
+        let keys: Vec<(String, u32)> = self
+            .lock_owners
+            .get(&pms_types::address_identity(address))
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        Ok(keys
+            .into_iter()
+            .filter_map(|(txid, index)| {
+                let entries = self.locks.get(txid.as_str())?;
+                entries.iter().find(|l| l.index == index).cloned()
+            })
+            .collect())
     }
 
     /// Clôtures de `asset_id`, de la plus récente à la plus ancienne, au plus `max`.
@@ -320,11 +452,6 @@ impl HolderRewardState {
 
     /// Blocages indexés de `asset_id` (`None` = PMS natif).
     pub fn locks_of_asset(&self, asset_id: Option<&str>) -> Result<Vec<HolderRewardLock>, String> {
-        self.ensure_available()?;
-        let mut out = Vec::new();
-        for e in self.locks.iter() {
-            out.extend(e.value().iter().filter(|l| l.asset_id.as_deref() == asset_id).cloned());
-        }
-        Ok(out)
+        self.locks_where(|l| l.asset_id.as_deref() == asset_id)
     }
 }

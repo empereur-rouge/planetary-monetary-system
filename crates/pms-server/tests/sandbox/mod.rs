@@ -813,6 +813,8 @@ pub async fn boot_sandbox_with(opts: SandboxOptions) -> Result<Sandbox> {
     spawn_sponsor_settlement_task(state.clone());
     spawn_ledger_profile_sync_task(state.clone());
     spawn_chain_day_task(state.clone());
+    // Versement des récompenses aux détenteurs (0.40.0 B3e), comme en prod.
+    pms_server::api::spawn_holder_reward_payout_task(state.clone());
 
     // ── 12. Activity cache invalidation on the main EventBus ─────────
     if let Some(bus) = main_event_bus {

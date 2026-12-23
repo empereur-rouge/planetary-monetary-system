@@ -406,6 +406,11 @@ pub(super) fn build_ledger_scoped_routes(
         .route(
             "/v1/holder-rewards/{asset_id}",
             get(crate::api_fn::holder_rewards::get_policy),
+        )
+        // Politique de récompense du PMS natif (0.40.0 B3e) — public.
+        .route(
+            "/v1/holder-rewards",
+            get(crate::api_fn::holder_rewards::get_native_policy),
         );
 
     let history = Router::new()
@@ -446,6 +451,11 @@ pub(super) fn build_ledger_scoped_routes(
             get(crate::api_fn::wallet::get_utxos_by_address),
         )
         .route("/v1/wallet/{address}/activity", get(get_wallet_activity))
+        // Blocages et récompenses dues de l'adresse (0.40.0 B3e).
+        .route(
+            "/v1/wallet/{address}/holder-rewards",
+            get(crate::api_fn::holder_rewards::get_wallet_rewards),
+        )
         .route(
             "/v1/wallet/{address}/activity/stream",
             get(stream_wallet_activity),

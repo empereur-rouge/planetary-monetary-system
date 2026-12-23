@@ -73,17 +73,19 @@ async fn locks_are_indexed_marked_spent_purged_and_reloaded() -> anyhow::Result<
         locked(&bob.get_address("8e"), "300", now - hour), // short
         locked(&bob.get_address("8e"), "500", now + year), // long
         msig,
-        TxOutput::new(alice.get_address("8e"), "99", None), // libre
+        TxOutput::new(alice.get_address("8e"), "49", None), // libre
+        // Une réserve de sponsorisation n'est pas un détenteur.
+        locked(&pms_types::sponsor_pool_address("gold"), "50", now + year),
     ];
     let (r, lock_tx) = e.persist(spend(&e, &alice, &funds[0], outputs)).await?;
     println!("transfer with locks → {r:?}");
     assert!(matches!(r, PutResult::Inserted), "{r:?}");
     let indexed = locks(&e);
     println!("indexed = {indexed:#?}");
-    assert_eq!(indexed.len(), 2, "short + long; neither the MultiSig nor the free output");
+    assert_eq!(indexed.len(), 2, "short + long; not the MultiSig, the free output nor the sponsor pool");
     for (l, (index, amount)) in indexed.iter().zip([(0u32, "300"), (1, "500")]) {
         assert_eq!((l.txid.as_str(), l.index, l.amount.as_str()), (lock_tx.as_str(), index, amount));
-        assert_eq!((l.created_day, l.spent, l.asset_id.clone()), (d, false, None));
+        assert_eq!((l.created_day, l.spent_day, l.asset_id.clone()), (d, None, None));
         assert_eq!(l.address, bob.get_address("8e"));
     }
 
@@ -94,7 +96,11 @@ async fn locks_are_indexed_marked_spent_purged_and_reloaded() -> anyhow::Result<
     println!("spend the short lock → {r:?}");
     assert!(matches!(r, PutResult::Inserted), "{r:?}");
     let after_spend = locks(&e);
-    assert_eq!(after_spend.iter().map(|l| (l.index, l.spent)).collect::<Vec<_>>(), vec![(0, true), (1, false)]);
+    assert_eq!(
+        after_spend.iter().map(|l| (l.index, l.spent_day)).collect::<Vec<_>>(),
+        vec![(0, Some(d)), (1, None)],
+        "spent on DAG day D"
+    );
 
     // Le `ChainDay` suivant retire le blocage dépensé.
     assert!(matches!(e.chain_day(d + 1).await?, PutResult::Inserted));
@@ -109,6 +115,16 @@ async fn locks_are_indexed_marked_spent_purged_and_reloaded() -> anyhow::Result<
     let reloaded = locks(&e);
     println!("after restart = {reloaded:?}");
     assert_eq!(reloaded, after_day);
+
+    // Base d'avant 0.40.0 (index et marqueur absents) : au démarrage, l'index
+    // est rempli depuis le set UTXO — le blocage long revient (jour de
+    // création 0 : il existait avant toute période), pas la réserve.
+    e.store.reset_holder_reward_index()?;
+    e.restart().await?;
+    let backfilled = locks(&e);
+    println!("after backfill = {backfilled:?}");
+    assert_eq!(backfilled.iter().map(|l| (l.index, l.created_day, l.amount.as_str())).collect::<Vec<_>>(), vec![(1, 0, "500")]);
+    assert_eq!(e.store.ensure_holder_reward_index()?, None, "the marker is set: no second backfill");
     Ok(())
 }
 

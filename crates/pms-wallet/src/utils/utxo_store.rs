@@ -95,6 +95,16 @@ pub async fn gather_wallet_utxos_dec(
                     }
                 }
             }
+            PlainPayload::HolderRewardPayout { lines, .. } => {
+                // Versement de récompenses aux détenteurs (0.40.0 B3) : un output par ligne.
+                for (i, l) in lines.iter().enumerate() {
+                    if candidates.iter().any(|c| c.eq_ignore_ascii_case(&l.output.address))
+                        && let Ok(d) = Decimal::from_str_exact(&l.output.amount)
+                    {
+                        earned.insert((b.id.clone(), i as u32), d);
+                    }
+                }
+            }
             PlainPayload::BridgeMint { outputs, .. } | PlainPayload::GameSettle { outputs, .. } => {
                 // Track earned outputs (funds arriving on this ledger / game payouts)
                 for (i, o) in outputs.iter().enumerate() {
@@ -238,6 +248,16 @@ pub async fn gather_address_utxos_dec(
                         if let Ok(d) = Decimal::from_str_exact(&o.amount) {
                             earned.insert((b.id.clone(), i as u32), d);
                         }
+                    }
+                }
+            }
+            PlainPayload::HolderRewardPayout { lines, .. } => {
+                // Versement de récompenses aux détenteurs (0.40.0 B3) : un output par ligne.
+                for (i, l) in lines.iter().enumerate() {
+                    if candidates.iter().any(|c| c.eq_ignore_ascii_case(&l.output.address))
+                        && let Ok(d) = Decimal::from_str_exact(&l.output.amount)
+                    {
+                        earned.insert((b.id.clone(), i as u32), d);
                     }
                 }
             }

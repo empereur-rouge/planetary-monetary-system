@@ -138,7 +138,7 @@ where
                     let eligible: Vec<(&pms_config::HolderRewardLock, Decimal)> = locks
                         .iter()
                         .map(|(l, a)| (l, *a))
-                        .filter(|(l, _)| l.created_day < period.start_day && l.locked_until >= period.end_ms())
+                        .filter(|(l, _)| l.eligible_for(&period))
                         .filter(|(_, a)| min_lock.is_some_and(|m| *a >= m))
                         .filter(|(l, _)| !self.frozen_or_unreadable(&l.address))
                         .collect();
@@ -162,7 +162,7 @@ where
                             }
                             closure.rate_bps = rate;
                             closure.budget = budget.normalize().to_string();
-                            closure.total_locked = total.normalize().to_string();
+                            closure.total_locked = total;
                             closure.total_due = total_due.normalize().to_string();
                             closure.dues = dues.len() as u32;
                         }
@@ -189,18 +189,30 @@ where
     /// Valide un versement (cf. la doc du module). `Err` : raison du refus,
     /// préfixée `holder rewards:`. Le verrou d'émission d'un actif custom est
     /// rendu dans le plan.
+    ///
+    /// L'appelant tient, pour le PMS natif, le verrou des mouvements de PMS
+    /// natif (`native_mint_lock`) jusqu'à l'insertion du bloc ; pour un actif
+    /// custom, le verrou d'émission de l'actif est pris ici, AVANT de lire la
+    /// config. Dans les deux cas la config est relue sous le verrou : une
+    /// entrée en `closed_loop`, un interrupteur éteint ou un kill-switch
+    /// concurrent ne laissent pas passer un versement jugé sur la config
+    /// d'avant.
     pub(super) async fn admit_holder_reward_payout(
         &self,
         asset_id: &Option<String>,
         start_day: u64,
         lines: &[HolderRewardPayoutLine],
-        cfg: Option<&RuntimeConfig>,
         now_ms: u64,
     ) -> Result<HolderRewardPayoutPlan, String> {
         self.holder_rewards.ensure_available()?;
-        let Some(cfg) = cfg else {
-            return Err(rej("runtime config unavailable"));
+        let guard = match asset_id {
+            Some(a) => Some(self.lock_asset_supply(a).await),
+            None => None,
         };
+        let cfg = self
+            .store
+            .get_runtime_config()
+            .map_err(|e| rej(format!("runtime config unavailable: {e}")))?;
         if cfg.is_closed_loop() {
             return Err(HOLDER_REWARD_FORBIDDEN.to_string());
         }
@@ -228,9 +240,9 @@ where
             let Some(due) = self.holder_rewards.due(asset_id, start_day, &line.txid, line.index) else {
                 return Err(rej(format!("no unpaid due for {}:{} in period {start_day}", line.txid, line.index)));
             };
-            let amount = Decimal::from_str_exact(out.amount.trim()).map_err(|_| rej("unreadable payout amount"))?;
-            let owed = Decimal::from_str_exact(&due.amount).map_err(|_| rej("unreadable due amount"))?;
-            if out.address != due.address || amount != owed {
+            // Égalité des chaînes : l'output reprend le montant canonique du dû,
+            // jamais une autre écriture (`"5.000"`, `" 5"`) de la même valeur.
+            if out.address != due.address || out.amount != due.amount {
                 return Err(rej(format!("line {}:{} does not match its due", line.txid, line.index)));
             }
         }
@@ -238,21 +250,15 @@ where
         if let Some(party) = self.frozen_party_among(&outputs) {
             return Err(rej(format!("recipient address is frozen: {party}")));
         }
-        let guard = match asset_id {
-            None => None,
-            Some(a) => {
-                let meta = match self.resolve_asset_metadata_strict(a) {
-                    Ok(Some(m)) => m,
-                    Ok(None) => return Err(rej(format!("unknown asset {a}"))),
-                    Err(e) => return Err(rej(e)),
-                };
-                let minted =
-                    crate::validations::mint::minted_amounts_by_custom_asset(&outputs).map_err(rej)?;
-                let guard = self.lock_asset_supply(a).await;
-                self.check_asset_supply_cap(a, meta, &outputs, &minted, now_ms).await.map_err(rej)?;
-                Some(guard)
-            }
-        };
+        if let Some(a) = asset_id {
+            let meta = match self.resolve_asset_metadata_strict(a) {
+                Ok(Some(m)) => m,
+                Ok(None) => return Err(rej(format!("unknown asset {a}"))),
+                Err(e) => return Err(rej(e)),
+            };
+            let minted = crate::validations::mint::minted_amounts_by_custom_asset(&outputs).map_err(rej)?;
+            self.check_asset_supply_cap(a, meta, &outputs, &minted, now_ms).await.map_err(rej)?;
+        }
         Ok(HolderRewardPayoutPlan {
             asset_id: asset_id.clone(),
             start_day,
@@ -275,11 +281,16 @@ where
     }
 
     /// Lignes à verser : un lot d'au plus `max` dus d'une même période, sans
-    /// destinataire gelé (ils restent dus). Utilisé par la tâche de versement.
-    pub fn holder_reward_payable(&self, max: usize) -> Option<(Option<String>, u64, Vec<HolderRewardPayoutLine>)> {
-        let dues = self
-            .holder_rewards
-            .payable(max.min(MAX_HOLDER_REWARD_PAYOUT_LINES), |d| !self.frozen_or_unreadable(&d.address))?;
+    /// destinataire gelé (ils restent dus), à partir de la période qui suit
+    /// `after`. Utilisé par la tâche de versement.
+    pub fn holder_reward_payable(
+        &self,
+        max: usize,
+        after: Option<&(Option<String>, u64)>,
+    ) -> Option<(Option<String>, u64, Vec<HolderRewardPayoutLine>)> {
+        let dues = self.holder_rewards.payable(max.min(MAX_HOLDER_REWARD_PAYOUT_LINES), after, |d| {
+            !self.frozen_or_unreadable(&d.address)
+        })?;
         let (asset_id, start_day) = (dues[0].asset_id.clone(), dues[0].start_day);
         let lines = dues
             .into_iter()

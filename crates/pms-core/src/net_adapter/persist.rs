@@ -1454,14 +1454,17 @@ where
         if let Some(PayloadEnvelope::Plain(PlainPayload::HolderRewardPayout { asset_id, start_day, lines })) =
             &payload
         {
+            // PMS natif : même verrou qu'un `Mint` natif, tenu jusqu'à
+            // l'insertion (une entrée en `closed_loop` ou un recyclage
+            // concurrent voient ce versement entièrement avant ou après).
+            if asset_id.is_none() {
+                native_mint_guard = Some(self.native_mint_lock().lock_owned().await);
+                if self.dag.contains_block(&wb.id) {
+                    return Ok(PutResult::AlreadyExists);
+                }
+            }
             match self
-                .admit_holder_reward_payout(
-                    asset_id,
-                    *start_day,
-                    lines,
-                    runtime_cfg.as_ref().ok(),
-                    now_ms_for_signers.max(0) as u64,
-                )
+                .admit_holder_reward_payout(asset_id, *start_day, lines, now_ms_for_signers.max(0) as u64)
                 .await
             {
                 Ok(plan) => holder_reward_payout_plan = Some(plan),

@@ -247,3 +247,101 @@ async fn holder_reward_policy_end_to_end() -> Result<()> {
     assert_eq!((got["switch"].as_bool(), got["forbidden_by_profile"].as_bool()), (Some(false), Some(true)));
     Ok(())
 }
+
+/// De bout en bout, la tâche de versement qui TOURNE dans la sandbox (comme en
+/// prod) : l'émetteur bloque ses détenteurs par `/v1/tokens/mint` avec
+/// `locked_until`, inscrit sa politique par les routes, les jours du DAG
+/// avancent par la vraie tâche du jour, la période se clôt, et la tâche de
+/// fond verse — sans appel direct. Lecture : routes publiques et route de
+/// l'adresse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore]
+async fn holder_rewards_are_paid_by_the_running_task() -> Result<()> {
+    const PAY: &str = "paytok";
+    let sb = boot_sandbox().await?;
+    let creator = Wallet::generate();
+    let (a, b, z) = (
+        Wallet::generate().get_address("8e"),
+        Wallet::generate().get_address("8e"),
+        Wallet::generate().get_address("8e"),
+    );
+    println!("\n=== [B3e — versement par la tâche de fond] ===");
+    let (st, created) = sb
+        .post(
+            None,
+            "/v1/tokens/create",
+            json!({"asset_id": PAY, "symbol": "PAY", "name": "Pay Token", "decimals": 8,
+                   "creator_private_key_b64": creator.private_key_b64}),
+        )
+        .await;
+    anyhow::ensure!(st.is_success(), "create: {created}");
+    for (id, update) in [
+        ("hr-switch", pms_config::ConfigUpdate::SetFeature { feature: pms_config::Feature::HolderRewards, enabled: true }),
+        ("hr-corridor", pms_config::ConfigUpdate::SetHolderRewardCorridor { corridor: Some(corridor()) }),
+    ] {
+        govern_tier_on(&sb, "main", id, update, pms_config::GovernanceTier::Constitution).await?;
+    }
+    let dd = pms_config::utc_day(pms_utils::ts_ms()) - 30;
+    let at = |day: u64| day * pms_config::DAY_MS + 3_600_000;
+    let wrote = pms_server::api::chain_day_tick(&sb.state, at(dd)).await;
+    println!("  chain day D       → {wrote:?}");
+    anyhow::ensure!(wrote == vec![("main".to_string(), dd)], "day D: {wrote:?}");
+
+    let year = pms_utils::ts_ms() + 365 * pms_config::DAY_MS;
+    for (to, amount, locked_until) in [(&a, "600", Some(year)), (&b, "400", Some(year)), (&z, "10000", None)] {
+        let (st, minted) = sb
+            .post(
+                None,
+                "/v1/tokens/mint",
+                json!({"asset_id": PAY, "to": to, "amount": amount, "locked_until": locked_until,
+                       "mint_authority_private_key_b64": creator.private_key_b64}),
+            )
+            .await;
+        println!("  mint {amount:>5} locked={:<5} → {st}", locked_until.is_some());
+        anyhow::ensure!(st.is_success(), "mint: {minted}");
+    }
+
+    let policy = json!({"rate_bps": 100, "period_days": 7, "period_budget": "5", "min_lock_amount": "10"});
+    let (st, set) = sb
+        .post(
+            None,
+            "/v1/holder-rewards/policy",
+            json!({"asset_id": PAY, "policy": policy, "authorizer_private_key_b64": creator.private_key_b64}),
+        )
+        .await;
+    println!("  policy set        → {st} {set}");
+    anyhow::ensure!(st.is_success(), "policy: {set}");
+    assert_eq!(set["effective_day"].as_u64(), Some(dd + 1));
+
+    for day in [dd + 1, dd + 8] {
+        let wrote = pms_server::api::chain_day_tick(&sb.state, at(day)).await;
+        anyhow::ensure!(wrote == vec![("main".to_string(), day)], "day {day}: {wrote:?}");
+    }
+    let (_, view) = sb.public_get(&format!("/v1/holder-rewards/{PAY}")).await;
+    println!("  after the close   → closures={} outstanding={}", view["closures"], view["outstanding"]);
+    assert_eq!(view["closures"][0]["total_due"], "5");
+    assert_eq!(view["closures"][0]["total_locked"], "1000");
+
+    // La tâche de fond passe toutes les 30 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(70);
+    loop {
+        let (ba, bb) = (
+            sb.get_asset_balance("main", &a, Some(PAY)).await?,
+            sb.get_asset_balance("main", &b, Some(PAY)).await?,
+        );
+        if ba == "603".parse()? && bb == "402".parse()? {
+            println!("  paid by the task  → A={ba} B={bb}");
+            break;
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "the running task never paid (A={ba} B={bb})");
+        sleep(Duration::from_secs(2)).await;
+    }
+    let (_, view) = sb.public_get(&format!("/v1/holder-rewards/{PAY}")).await;
+    assert_eq!(view["outstanding"]["dues"], 0, "{view}");
+    let (st, mine) = sb.public_get(&format!("/v1/wallet/{a}/holder-rewards")).await;
+    println!("  GET wallet A      → {st} locks={} dues={}", mine["locks"].as_array().map_or(0, Vec::len), mine["dues"]);
+    assert!(st.is_success());
+    assert_eq!(mine["locks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(mine["dues"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}

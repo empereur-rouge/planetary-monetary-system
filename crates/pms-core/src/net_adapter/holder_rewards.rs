@@ -257,7 +257,9 @@ where
             return Ok(None);
         };
         if next.is_closed_loop() && !current.is_closed_loop() {
-            return Ok(self.holder_rewards.schedule(None)?.stopped());
+            // Un état indisponible ne bloque jamais ce resserrage : sous
+            // `closed_loop`, toute clôture est vide et tout versement refusé.
+            return Ok(self.holder_rewards.schedule(None).ok().and_then(|s| s.stopped()));
         }
         if next.native_holder_rewards == current.native_holder_rewards {
             return Ok(None);

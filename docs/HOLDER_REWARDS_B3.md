@@ -266,6 +266,59 @@ couloir, ligne invalide).
   jusqu'où il est clôturé) et dus non réglés (`u`), RAM autoritaire et
   `WriteBatch` du bloc, rechargés au démarrage.
 
+## 4quinquies. Ce que B3e a livré (2026-12-23)
+
+- **Tâche de versement** (`spawn_holder_reward_payout_task`, toutes les 30 s,
+  Coordinator seulement, rien en lecture seule ; spawnée en prod et dans les
+  deux sandbox) : par ledger, jusqu'à 16 blocs `HolderRewardPayout` par
+  passage, chacun ≤ 250 dus d'une même période, sans destinataire gelé.
+- **PMS natif** : le montant du lot est réservé dans le budget d'émission
+  partagé (`EmissionGate`, voie `HolderReward`) avant de forger, relâché si le
+  bloc n'est pas inscrit. Budget épuisé : les dus attendent la période
+  d'émission suivante. Testé : budget du jour ≈ 16,4 PMS, un dû de 10 passe,
+  le suivant attend.
+- **Un lot refusé ne bloque pas les autres** : la tâche passe aux périodes
+  suivantes (un budget natif épuisé laisse verser les actifs custom) —
+  défaut trouvé par le test de la tâche, corrigé avant le commit.
+- **Lectures** (API 72) : `GET /v1/holder-rewards/{asset}` (calendrier,
+  10 dernières clôtures, dus non réglés), `GET /v1/holder-rewards` (PMS
+  natif, politique votée), `GET /v1/wallet/{address}/holder-rewards` (blocages
+  indexés et dus de l'adresse ; lecture de propriétaire sous `closed_loop`).
+
+## 4sexies. Revue de sécurité B3c→B3e (2026-12-23)
+
+Aucun chemin de double versement ni de rejeu. Corrigé avant le commit de B3e :
+
+- **Versement natif sous le verrou des mouvements de PMS natif**, tenu
+  jusqu'à l'insertion, et config relue sous ce verrou (sous le verrou
+  d'émission de l'actif pour un actif custom) : une entrée en `closed_loop`,
+  un interrupteur éteint ou un kill-switch concurrents ne laissent plus
+  passer un versement jugé sur la config d'avant.
+- **Un blocage dépensé avant la fin d'une période ne compte pas pour elle**
+  (`spent_day` remplace `spent` ; le Coordinator peut dépenser avant
+  `locked_until` par saisie, annulation ou bridge) — règle unique
+  `HolderRewardLock::eligible_for`.
+- **Index rempli depuis le set UTXO à la première ouverture** d'une base
+  d'avant 0.40.0 (marqueur `i`) : le même index qu'un nœud qui rejoue depuis
+  la genèse.
+- **Entrer en `closed_loop` n'est jamais bloqué** par un état des récompenses
+  indisponible.
+- **Le total éligible n'a plus de borne de 96 bits** (écrit en décimal depuis
+  les entiers non bornés) : une baleine ne vide plus une période.
+- **Les réserves de sponsorisation (`spool1…`) ne sont pas indexées.**
+- **Le montant d'une ligne de versement est comparé à la chaîne du dû** (forme
+  canonique imposée).
+- Index par propriétaire des blocages et des dus (lectures d'une adresse sans
+  parcours de tout l'index) ; activité et wallet SDK voient les versements
+  (`holder_reward`, catégorie Reward).
+
+**Limites connues** (même classe que les limites de transfert, §« Limite
+connue » de `transfer_limits`) : sous single-writer, l'ordre de persistance du
+Coordinator fait foi ; un suiveur qui rejouerait un bloc de blocage frère d'un
+`ChainDay` dans l'autre ordre, ou qui ne voit pas le contenu d'un payload
+chiffré, pourrait calculer d'autres dus et refuser le versement (refus, jamais
+de sur-émission).
+
 ## 5. Ce qui ne change pas
 
 - Aucune règle de dépense ne change : le blocage est celui de `locked_until`.
@@ -288,7 +341,7 @@ couloir, ligne invalide).
 | B3b | Politique et couloir : payload signé par le creator, gouvernance du couloir, routes policy — **fait** (§4bis) |
 | B3c | Index des blocages (RAM + RocksDB, crochet d'application, rechargement au boot) — **fait** (§4ter) |
 | B3d | Clôture au `ChainDay` et `HolderRewardPayout` au consensus — **fait** (§4quater) |
-| B3e | Tâche de versement, routes de lecture, e2e sandbox (profil `open`), gardes prouvées, docs |
+| B3e | Tâche de versement, routes de lecture, e2e sandbox (profil `open`), gardes prouvées, docs — **fait** (§4quinquies) |
 
 Versions touchées :
 - `DAG_VERSION` en MINOR, pour deux payloads neufs ;
