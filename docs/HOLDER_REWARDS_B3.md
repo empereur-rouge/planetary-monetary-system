@@ -1,7 +1,7 @@
 # Récompenses aux détenteurs (B3) — note de conception
 
-> Phase B3 du plan `closed_loop` (0.40.0). Statut : **proposée**, en attente de
-> l'accord du propriétaire sur les choix du §8 avant tout code.
+> Phase B3 du plan `closed_loop` (0.40.0). Statut : **validée** par le
+> propriétaire le 2026-12-23 (choix du §8).
 
 ## 1. Objectif
 
@@ -181,19 +181,18 @@ Versions touchées :
 - `CURRENT_VER` si l'index prend une CF dédiée. Sinon, des préfixes dans
   `transfer_limits`, comme B1.
 
-## 8. Choix à valider par le propriétaire
+## 8. Décisions du propriétaire (2026-12-23)
 
-1. **Qui gouverne la politique d'un actif** : sa clé `creator`, dans un couloir
-   que gouverne le ledger (modèle `SponsorPolicyUpdate`). L'alternative est
-   l'opérateur seul, ce qui contredit « mes ledgers ne m'appartiennent pas
-   tous ».
-2. **Le PMS natif** n'a pas de `creator`. Deux voies :
-   - sa politique se gouverne comme une config du ledger `main` (palier
-     `Constitution`) ;
-   - ou B3 ne couvre que les actifs custom.
-3. **Éligibilité** : un blocage compte pour une période entière seulement (créé
-   avant son début, bloqué jusqu'à sa fin). Un blocage pris en cours de période
-   ne rapporte qu'à partir de la suivante. Il n'y a pas de calcul au prorata du
-   temps.
-4. **Changement de taux** : effet à la période suivante, jamais en cours de
+1. **Gouvernance d'un actif custom : sa clé `creator`.** Elle signe la
+   politique dans le couloir que gouverne le ledger (modèle
+   `SponsorPolicyUpdate`). L'opérateur garde l'interrupteur `holder_rewards`
+   du ledger.
+2. **Le PMS natif est couvert.** Sa politique se gouverne comme une config du
+   ledger `main` (`ConfigUpdate`, palier `Constitution`). Ses versements
+   s'imputent **aussi** au budget d'émission natif (`EmissionGate` /
+   validation-time budget de A3), en plus du `period_budget` de la politique.
+3. **Éligibilité : périodes entières.** Un blocage compte pour `P` s'il
+   existait avant son début et reste bloqué jusqu'à sa fin ; un blocage pris en
+   cours de période rapporte à partir de la suivante.
+4. **Changement de taux : effet à la période suivante**, jamais en cours de
    période.
