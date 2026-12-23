@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.40.1] - 2026-12-23 — Prometheus du testnet
+
+### Fixed
+
+- **fix(ops, testnet)**: **Prometheus testnet ne collectait plus rien
+  depuis juillet** : ses deux cibles (engine, gateway) répondaient
+  `401 Unauthorized`, aucune règle d'alerte n'était chargée et l'alertmanager
+  n'était pas branché. Cause : le testnet montait le même
+  `etc/prometheus/prometheus.yml` que le compose de test local ; le commit
+  `dcb109a` (2026-07-09) l'avait réduit pour ce dernier (plus de token admin,
+  de `rule_files`, d'`alerting`, de jobs simulateur/alertmanager/cAdvisor), et
+  `upgrade-testnet.sh` poussait ce fichier sur le VPS. Le testnet a maintenant
+  son fichier, `etc/prometheus/prometheus.testnet.yml` (le contenu d'avant
+  `dcb109a` : `/metrics/all` de l'engine et `/metrics` du gateway avec
+  `credentials_file: /etc/prometheus/admin_token`, règles, alerting,
+  simulateur, alertmanager, cAdvisor), monté par `docker-compose.testnet.yml`
+  et envoyé par `deploy-testnet.sh` et `upgrade-testnet.sh`, comme
+  `prometheus.mainnet.yml` pour le mainnet. `prometheus.yml` ne sert plus
+  qu'aux compose locaux et le dit en tête de fichier.
+- **fix(ops, testnet)**: `deploy-testnet.sh` ne génère plus sur le VPS un
+  `prometheus.yml` de secours, qui n'envoyait pas le token au gateway et ne
+  chargeait pas les règles : il envoie `prometheus.testnet.yml`.
+
+### Infrastructure
+
+- **ops(testnet)**: `upgrade-testnet.sh` applique la config de monitoring
+  quand il met la config à jour : `docker compose up -d prometheus
+  alertmanager cadvisor` (recréation seulement si leur définition a changé ;
+  ils restent hors de la liste des services forcés à se recréer), puis
+  attente bornée de `/-/ready` puis `/-/reload` de Prometheus et de
+  l'alertmanager, puis l'état de chaque cible (`job`, `up`/`down`, dernière
+  erreur) après leur premier scrape, avec un avertissement en rouge si l'une
+  n'est pas `up`. Avant, un fichier de scraping envoyé n'était relu qu'au
+  prochain redémarrage manuel de Prometheus.
+- **ops(testnet)**: l'alertmanager et cAdvisor ne tournaient plus sur le
+  testnet : `deploy-testnet.sh` ne démarrait que l'engine, le gateway, Caddy et
+  Prometheus, et l'upgrade ne les démarrait pas. Le deploy les démarre
+  maintenant avec les services de cœur, et l'upgrade les crée s'ils manquent.
+  Les alertes du testnet repartent vers le canal Telegram configuré.
+- **ops(testnet)**: `deploy-testnet.sh` et `upgrade-testnet.sh` lancent
+  `scripts/check-prometheus-config.sh` en pré-vol, avant tout build ou envoi,
+  et s'arrêtent s'il échoue.
+- **ops**: `scripts/check-prometheus-config.sh` vérifie les configs des
+  stacks déployées : `promtool check config` (image de la stack, règles
+  comprises, token factice monté), token admin exigé sur les jobs
+  `pms-engine` et `pms-gateway`, sections `rule_files` et `alerting`, montage
+  de son fichier par chaque compose déployé, envoi de ce fichier par les
+  quatre scripts de déploiement. Il échoue sur le fichier réduit de `dcb109a`.
+
 ## [0.40.0] - 2026-12-23 — Restes de sécurité B7 et récompenses aux détenteurs (B3)
 
 ### Added
@@ -7468,6 +7517,7 @@ Cumulative release covering all work from initial deployment (2026-01-08) throug
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| 0.40.1 | 2026-12-23 | Testnet Prometheus: own scrape file `prometheus.testnet.yml` (admin token, rules, alerting) instead of the local test compose's reduced `prometheus.yml`, which had left both targets in 401 since July; upgrade applies and reloads monitoring config and prints target health; `scripts/check-prometheus-config.sh` (promtool + auth/alerting policy + compose/script wiring) |
 | 0.40.0 | 2026-12-23 | B7 leftovers (B7h): amounts bounded at 10^18 and unspendable outputs refused at consensus (DAG 3.38.0), freeze covers MultiSig and HashLock keys, P2P Inv/Tips and per-IP connections bounded; holder rewards (B3, open profile only, forbidden under closed_loop): creator-signed policies with expiry under a governed corridor, native PMS policy governed on main, effect at the next period (DAG 3.39.0), lock index, period close at ChainDay with exact prorata dues capped by the corridor at close, `HolderRewardPayout` matched to dues, background payout task with native lots reserved in the shared emission budget, read routes (API 72); 88 guards proven red |
 | 0.39.0 | 2026-12-22 | Proof of liabilities (B5): Merkle sum tree per asset anchored in ReserveSnapshot and checked at consensus (DAG 3.37.0), balances split into 2–4 random shares, public endpoint reduced to a fingerprint, owner-gated proof per wallet (API 69), offline verifier `pms-liabilities-verify`, exact sums (no silent Decimal rounding); performance (B6): reproducible open-loop benchmark (engine ≈25K tx/s, HTTP ≈15K tx/s, 4K tx/s held on every path), RocksDB WAL cap `max_total_wal_size_mb`; 41 guards proven red |
 | 0.38.0 | 2026-12-21 | Security audit (B7a→B7g): stable codes on transactions (2050, 3080–3084, API 68), freezes keyed by address identity and fail-closed (DAG 3.36.0), restricted mode fail-closed, input/output and byte caps at consensus, checked Decimal in contracts, P2P slots held per connection + TLS allowlist + capped GetBlocks/GetTips, proptest conservation per asset on both paths, high-S refusal pinned, `0x0x` freeze bypass closed; 26 guards proven red |

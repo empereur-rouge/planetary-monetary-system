@@ -83,6 +83,15 @@ if [ "$AUTO_YES" = "true" ]; then
 fi
 echo ""
 
+# Pré-vol : refuse de déployer une config Prometheus sans token / règles /
+# alerting, ou un compose qui ne monterait pas prometheus.testnet.yml.
+if ! _prom_check=$(scripts/check-prometheus-config.sh 2>&1); then
+    echo "$_prom_check"
+    echo -e "${RED}Prometheus config check failed — nothing deployed.${NC}"
+    exit 1
+fi
+echo -e "${GREEN}Prometheus config OK.${NC}"
+
 # -----------------------------------------------------------------------------
 # Fonctions Utilitaires
 # -----------------------------------------------------------------------------
@@ -340,10 +349,11 @@ fi
 
 scp -q $SSH_OPTS tools/simulator/simulator.testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/simulator.testnet.toml"
 scp -q $SSH_OPTS tools/simulator/agents_testnet.toml "$VPS_USER@$VPS_IP:$REMOTE_DIR/tools/simulator/agents_testnet.toml"
-# Prometheus alerting bundle: rules file + alertmanager config. The
+# Prometheus bundle: scrape config + rules file + alertmanager config. The
 # alertmanager.yml ships with placeholder webhook URLs; alerts go to a
 # `null` receiver until the operator pastes real Better Uptime /
 # PagerDuty / Slack URLs. See documentation/runbooks/alerting.md.
+scp -q $SSH_OPTS etc/prometheus/prometheus.testnet.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/prometheus.testnet.yml"
 [ -f etc/prometheus/alerting_rules.yml ] && \
     scp -q $SSH_OPTS etc/prometheus/alerting_rules.yml "$VPS_USER@$VPS_IP:$REMOTE_DIR/etc/prometheus/alerting_rules.yml"
 [ -f etc/alertmanager/alertmanager.yml ] && \
@@ -454,40 +464,6 @@ if [ ! -f secrets/tls/cert.pem ]; then
     echo -e "   \${GREEN}TLS certificates generated\${NC}"
 fi
 
-if [ ! -f etc/prometheus/prometheus.yml ]; then
-    cat > etc/prometheus/prometheus.yml << 'PROM_EOF'
-global:
-  scrape_interval: 15s
-  evaluation_interval: 15s
-
-scrape_configs:
-  # PMS Engine — full registry. /metrics returns 3 dashboard counters
-  # per ledger; /metrics/all is the actual `prometheus::gather()` output
-  # with all the v0.7.4 sampler + v0.7.5 per-stage diagnostic counters.
-  # Auth: behind require_local_or_admin → admin token required from a
-  # non-loopback container.
-  - job_name: 'pms-engine'
-    scheme: https
-    tls_config:
-      insecure_skip_verify: true
-    authorization:
-      type: Bearer
-      credentials_file: /etc/prometheus/admin_token
-    static_configs:
-      - targets: ['pms-engine:8080']
-    metrics_path: /metrics/all
-
-  - job_name: 'pms-gateway'
-    scheme: https
-    tls_config:
-      insecure_skip_verify: true
-    static_configs:
-      - targets: ['pms-gateway:8443']
-    metrics_path: /metrics
-PROM_EOF
-    echo -e "   \${GREEN}Prometheus config created\${NC}"
-fi
-
 # Mount the admin token as a one-line file so Prometheus can authenticate
 # /metrics/all. The actual file is written further down once $ADMIN_TOKEN
 # is known (after env / wallet bootstrap). docker-compose.testnet.yml
@@ -546,7 +522,7 @@ check_file "etc/pms/node.key" "true"
 check_file "etc/pms/api-keys.json" "true"
 check_file "secrets/tls/cert.pem" "true"
 check_file "Caddyfile.testnet" "true"
-check_file "etc/prometheus/prometheus.yml" "true"
+check_file "etc/prometheus/prometheus.testnet.yml" "true"
 check_file "tools/simulator/simulator.testnet.toml" "true"
 check_file "tools/simulator/agents_testnet.toml" "true"
 
@@ -672,14 +648,14 @@ if [ "\$DO_BUILD" = "true" ]; then
     # it's created via the Engine API below. Starting the simulator now
     # would cause it to enter its retry/backoff loop unnecessarily.
     echo ""
-    echo -e "\${YELLOW}   Starting core services (Engine, Gateway, Caddy, Prometheus)...\${NC}"
+    echo -e "\${YELLOW}   Starting core services (Engine, Gateway, Caddy, Prometheus, Alertmanager, cAdvisor)...\${NC}"
     export PMS_ADMIN_TOKEN="\$ADMIN_TOKEN"
     export PMS_COORDINATOR_KEY="\$COORD_PRIV_KEY"
     export PMS_COORDINATOR_ADDR="\$COORD_ADDR"
 
     # Write the admin token where Prometheus can read it. The container
     # mounts secrets/prometheus_admin_token:/etc/prometheus/admin_token:ro
-    # and the scrape config (etc/prometheus/prometheus.yml) references
+    # and the scrape config (etc/prometheus/prometheus.testnet.yml) references
     # the file via \`credentials_file\`. Without this Prometheus would
     # 401 against /metrics/all (require_local_or_admin denies non-
     # loopback callers without a token).
@@ -716,10 +692,10 @@ if [ "\$DO_BUILD" = "true" ]; then
 
     # Start services. Use || true because ghost containers may cause a non-zero
     # exit even though the real services are created successfully.
-    docker compose -f \$COMPOSE_FILE up -d --force-recreate --remove-orphans pms-engine pms-gateway caddy prometheus 2>&1 || true
+    docker compose -f \$COMPOSE_FILE up -d --force-recreate --remove-orphans pms-engine pms-gateway caddy prometheus alertmanager cadvisor 2>&1 || true
 
     # Verify each core service is running (retry individually if ghost blocked it)
-    for _svc in pms-engine:pms-engine-testnet pms-gateway:pms-gateway-testnet caddy:pms-caddy-testnet prometheus:pms-prometheus-testnet; do
+    for _svc in pms-engine:pms-engine-testnet pms-gateway:pms-gateway-testnet caddy:pms-caddy-testnet prometheus:pms-prometheus-testnet alertmanager:pms-alertmanager-testnet cadvisor:pms-cadvisor-testnet; do
         _compose_name=\${_svc%%:*}
         _container_name=\${_svc##*:}
         if ! docker ps --filter "name=\$_container_name" --filter "status=running" -q 2>/dev/null | grep -q .; then

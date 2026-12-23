@@ -1,3 +1,7 @@
+# Prometheus scrape config — compose LOCAUX seulement (sans token admin ni
+# alertmanager). Testnet : prometheus.testnet.yml ; mainnet :
+# prometheus.mainnet.yml. Monté sur une stack déployée, ses cibles y
+# répondraient 401.
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
