@@ -41,20 +41,11 @@ GUARDS=(
   "dedup-inputs~crates/pms-core/src/validations/transactions.rs~        if !seen.insert(key) {
             return Err(ValidationError::DoubleSpend);~        if false && !seen.insert(key) {
             return Err(ValidationError::DoubleSpend);~-p pms-core --test spend_conditions a_duplicated_input_is_refused_by_validation"
-  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: sender~            if false {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: sender~-p pms-server --test wallet_send_tx_e2e frozen_sender_cannot_spend_via_encrypted_path"
-  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: recipient~            if false {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!(\"compliance: recipient~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
+  "frozen-sender~crates/pms-core/src/net_adapter/persist.rs~        if let Some(party) = self.frozen_party_among(&tx_input_outputs) {~        if let Some(party) = None::<String> {~-p pms-core --test output_form_test a_frozen_key_neither_receives_nor_spends_under_multisig"
+  "frozen-signing-key~crates/pms-core/src/net_adapter/persist.rs~        if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+            return Err(TxRejection::new(~        if let Some(pk) = None::<String> {
+            return Err(TxRejection::new(~-p pms-core --test output_form_test a_frozen_key_cannot_spend_a_hashlock_it_knows_the_secret_of"
+  "frozen-recipient~crates/pms-core/src/net_adapter/persist.rs~        if let Some(party) = self.frozen_party_among(&tx.outputs) {~        if let Some(party) = None::<String> {~-p pms-server --test wallet_send_tx_e2e frozen_recipient_rejected_via_encrypted_path"
   "time-lock~crates/pms-core/src/validations/transactions.rs~    check_input_time_locks(&input_outputs, now_ms)?;
 
     check_asset_conservation_with_demurrage~    let _ = check_input_time_locks;
@@ -112,7 +103,7 @@ GUARDS=(
             .take(0)
             .map(|inp|~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
   "encrypted-fee-floor~crates/pms-server/src/api_fn/transaction.rs~    if burned_fee < expected_fee {~    if false {~-p pms-server --test wallet_send_tx_e2e encrypted_path_conserves_value_per_asset"
-  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --test freeze_identity_test a_frozen_key_cannot_spend_through_a_repeated_0x_prefix"
+  "spend-prefix-matches-identity~crates/pms-core/src/validations/ownership.rs~    if pms_types::strip_hex_prefix(addr).eq_ignore_ascii_case(pk_norm) {~    if addr.trim_start_matches(\"0x\").eq_ignore_ascii_case(pk_norm.trim_start_matches(\"0x\")) {~-p pms-core --lib validations::ownership::tests::a_repeated_0x_prefix_belongs_to_no_key"
   # ── 0.39.0 B5 : preuve de passif ──
   "liab-consensus-totals~crates/pms-core/src/validations/authority.rs~    if !matches {~    if false {~-p pms-core --test liabilities_consensus_test a_commitment_that_does_not_cover_the_supply_is_refused"
   "liab-consensus-signer~crates/pms-core/src/validations/authority.rs~        Some(spk) if spk.eq_ignore_ascii_case(&commitment.signer_pk) => {}~        Some(_) => {}~-p pms-core --test liabilities_consensus_test a_commitment_not_signed_by_the_block_signer_is_refused"
@@ -129,6 +120,17 @@ GUARDS=(
   "liab-exact-add~crates/pms-liabilities/src/encoding.rs~    (sum.scale() >= a.scale().max(b.scale())).then_some(sum)~    Some(sum)~-p pms-liabilities --test liabilities_tree rounding_additions_are_refused_everywhere"
   "liab-share-scale~crates/pms-liabilities/src/tree.rs~    while scale > finest && mantissa_at(total, scale).is_none() {~    while false && mantissa_at(total, scale).is_none() {~-p pms-liabilities --test liabilities_tree a_huge_supply_splits_at_a_coarser_scale_and_sums_exactly"
   "liab-trees-cover-supply~crates/pms-server/src/api_fn/reserves.rs~    if covered {~    if true {~-p pms-server --lib api_fn::reserves::tests::trees_must_add_up_to_the_supply_before_anchoring"
+  "amount-bound~crates/pms-core/src/validations/output_form.rs~    if d.abs() > Decimal::from(MAX_AMOUNT) {~    if false {~-p pms-core --test output_form_test amounts_above_the_bound_are_refused_at_consensus"
+  "output-address-form~crates/pms-core/src/validations/output_form.rs~        if !is_output_address_form(&out.address) || multisig_without_condition {~        if multisig_without_condition {~-p pms-core --test output_form_test outputs_to_an_address_no_key_can_spend_are_refused"
+  "msig-needs-its-condition~crates/pms-core/src/validations/output_form.rs~            && !matches!(out.spend_condition, Some(SpendCondition::MultiSig { .. }));~            && false;~-p pms-core --test output_form_test outputs_to_an_address_no_key_can_spend_are_refused"
+  "freeze-multisig-keys~crates/pms-core/src/net_adapter/freeze.rs~            return pubkeys.iter().find(|pk| self.frozen_or_unreadable(pk)).cloned();~            let _ = pubkeys;~-p pms-core --test output_form_test a_frozen_key_neither_receives_nor_spends_under_multisig"
+  "freeze-signing-keys~crates/pms-core/src/net_adapter/freeze.rs~            .find(|pk| self.frozen_or_unreadable(pk))~            .find(|_| false)~-p pms-core --test output_form_test a_frozen_key_cannot_spend_a_hashlock_it_knows_the_secret_of"
+  "p2p-per-ip~crates/pms-server/src/server/listener.rs~            if *held >= self.max_connections_per_ip {~            if false {~-p pms-server --test p2p_limits one_ip_holds_at_most_max_connections_per_ip"
+  "p2p-inv-cap~crates/pms-server/src/server/peer.rs~                            // (0.40.0 ; nos nœuds en annoncent ≤ 100).
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);~                            // (0.40.0 ; nos nœuds en annoncent ≤ 100).~-p pms-server --test p2p_limits inv_and_tips_read_at_most_4096_distinct_ids"
+  "p2p-tips-cap~crates/pms-server/src/server/peer.rs~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);~                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.~-p pms-server --test p2p_limits inv_and_tips_read_at_most_4096_distinct_ids"
+  "p2p-write-deadline~crates/pms-server/src/server/peer.rs~                                if !written_within(write_deadline, write, &sa).await {~                                if !written_within(Duration::from_secs(3600), write, &sa).await {~-p pms-server --test p2p_limits a_peer_that_never_reads_loses_its_slot"
 )
 
 BACKUP=""

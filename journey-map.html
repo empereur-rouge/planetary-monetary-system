@@ -812,7 +812,7 @@
               "opportunity": "[Assumption] A prepare/sign-locally path (/v1/tx/prepare + /submit/block) for apps that can sign.",
               "evidence": "",
               "frontstage": "Confirmation screen; 202 with block id.",
-              "backstage": "wallet_send_simple selects UTXOs, signs, persist_block validates (fees, limits, frozen) then applies the delta.",
+              "backstage": "wallet_send_simple refuses a malformed `to` (2010, recipient.rs), selects UTXOs, signs; persist_block validates (amounts within 10^18 and outputs to an address a key can spend since 0.40.0 — 2020 / 2010 —, fees, limits, frozen) then applies the delta.",
               "support": "pms-core persist_block, background persist queue, RocksDB."
             },
             {
@@ -838,7 +838,7 @@
               "opportunity": "[Assumption] A support link with the compliance case reference.",
               "evidence": "",
               "frontstage": "Error from the send route (frozen address).",
-              "backstage": "Compliance check in validation (is_frozen, by address identity since 0.38.0: the bech32m and pubkey-hex forms of a frozen key are both blocked) rejects the spend with 3060.",
+              "backstage": "Compliance check in validation (is_frozen, by address identity since 0.38.0: the bech32m and pubkey-hex forms of a frozen key are both blocked; since 0.40.0 also every key of a MultiSig set and every signing key, so a frozen key cannot spend a HashLock or a shared MultiSig output — net_adapter/freeze.rs) rejects the spend with 3060.",
               "support": "ComplianceStorage (frozen DashSet cache)."
             }
           ]
@@ -1526,7 +1526,7 @@
               "opportunity": "[Assumption] Group addresses known to belong to one case.",
               "evidence": "",
               "frontstage": "Freeze block id; GET /admin/compliance/frozen.",
-              "backstage": "Freeze block in the DAG; frozen DashSet cache updated after persistence.",
+              "backstage": "Freeze block in the DAG; frozen DashSet cache updated after persistence. From 0.40.0 the freeze also reaches MultiSig sets holding the key and any spend the key signs (HashLock).",
               "support": "ComplianceStorage, audit log."
             }
           ]

@@ -15,6 +15,7 @@
 
 mod asset_supply;
 mod compliance_moves;
+mod freeze;
 mod helpers;
 mod game_settlement;
 mod native_emission;
@@ -31,6 +32,12 @@ pub const DOUBLE_SPEND_REJECTION: &str = "double-spend:";
 /// Prefix of the refusal of an input absent from the UTXO set (spent or
 /// unknown) found by the transfer-limit accounting. API: `3080`.
 pub const INPUT_UNAVAILABLE_REJECTION: &str = "spent output not found (already spent or unknown):";
+/// Prefix of the refusal of a block that creates an output no key can spend
+/// (0.40.0, `validations::output_form`). API: `2010`.
+pub const OUTPUT_ADDRESS_REJECTION: &str = "output form: unspendable address:";
+/// Prefix of the refusal of a block that writes an amount above
+/// `output_form::MAX_AMOUNT`, or a malformed one (0.40.0). API: `2020`.
+pub const AMOUNT_BOUND_REJECTION: &str = "output form: amount:";
 mod persist;
 mod query;
 mod supply;
@@ -103,6 +110,10 @@ where
         // The encrypted handlers receive bodies up to `max_body_bytes`: the
         // serialized size is bounded here, before any signature (0.38.0 B7d).
         crate::validations::amount::check_tx_bytes(tx, &policy).map_err(persist::utxo_rejection)?;
+        // Montants bornés et adresses de sortie dépensables (0.40.0) : un payload
+        // clair passe `check_payload_form` dans `persist_block` ; la transaction
+        // déchiffrée, elle, ne passe que par ici.
+        crate::validations::output_form::check_tx_form(tx).map_err(persist::utxo_rejection)?;
         self.validate_plain_txutxo(tx, &policy, now_ms).await
     }
 

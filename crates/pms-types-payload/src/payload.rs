@@ -1045,6 +1045,108 @@ impl PlainPayload {
         }
     }
 
+    /// Every amount the payload writes **outside** its created outputs (see
+    /// [`Self::outputs`]): the fee of a wrapped transaction, a burned, locked or
+    /// withdrawn amount, a price and its item quantity. A snapshot's
+    /// `total_supply` is a sum, not an amount moved: it is checked against the
+    /// supply exactly instead. With [`Self::outputs`] it covers every amount a payload
+    /// carries, so the consensus amount bound (0.40.0) can check them all in one
+    /// place.
+    ///
+    /// Exhaustive `match` with no catch-all arm: a new variant that carries an
+    /// amount has to be listed here, or its amounts escape the bound.
+    pub fn scalar_amounts(&self) -> Vec<&str> {
+        match self {
+            PlainPayload::TxUtxo(tx) | PlainPayload::SponsorDeposit { tx, .. } => vec![&tx.fee],
+            PlainPayload::TokenBurn { tx, amount, .. } => vec![&tx.fee, amount],
+            PlainPayload::MarketSettle { tx, price, quantity, .. } => vec![&tx.fee, price, quantity],
+            PlainPayload::SponsorWithdraw { amount, .. } | PlainPayload::BridgeLock { amount, .. } => {
+                vec![amount]
+            }
+            PlainPayload::Reward { burned, .. } | PlainPayload::EncryptedReward { burned, .. } => {
+                vec![burned]
+            }
+            PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::BridgeMint { .. }
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::CustodialMint { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::GameSettle { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Mint { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::Reverse { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::Seize { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::Unfreeze { .. } => Vec::new(),
+        }
+    }
+
+    /// Every address the payload names as a future owner **outside** its
+    /// created outputs: the recipient of a `BridgeLock`, whose `BridgeMint`
+    /// will create the output on the destination ledger. With
+    /// [`Self::outputs`] it lets the consensus refuse, at the source, an
+    /// address no key can spend (0.40.0).
+    ///
+    /// Exhaustive `match` with no catch-all arm, like [`Self::scalar_amounts`].
+    pub fn scalar_addresses(&self) -> Vec<&str> {
+        match self {
+            PlainPayload::BridgeLock { dest_address, .. } => vec![dest_address],
+            PlainPayload::AcceptorUpdate { .. }
+            | PlainPayload::AssetTransferPolicySet { .. }
+            | PlainPayload::BridgeMint { .. }
+            | PlainPayload::ChainDay { .. }
+            | PlainPayload::ConfigUpdate { .. }
+            | PlainPayload::ContractRegister { .. }
+            | PlainPayload::ContractUpdate { .. }
+            | PlainPayload::CoordinatorKeyRotate { .. }
+            | PlainPayload::CustodialMint { .. }
+            | PlainPayload::EncryptedReward { .. }
+            | PlainPayload::Freeze { .. }
+            | PlainPayload::GameSettle { .. }
+            | PlainPayload::Genesis
+            | PlainPayload::GovernanceCancel { .. }
+            | PlainPayload::GovernanceEnact { .. }
+            | PlainPayload::GovernanceProposal { .. }
+            | PlainPayload::LedgerOwnershipTransfer { .. }
+            | PlainPayload::MarketSettle { .. }
+            | PlainPayload::Milestone { .. }
+            | PlainPayload::Mint { .. }
+            | PlainPayload::Nft { .. }
+            | PlainPayload::ReserveSnapshot { .. }
+            | PlainPayload::Reverse { .. }
+            | PlainPayload::Reward { .. }
+            | PlainPayload::RoyaltyUpdate { .. }
+            | PlainPayload::Seize { .. }
+            | PlainPayload::SftClassCreate { .. }
+            | PlainPayload::SponsorAllowlistUpdate { .. }
+            | PlainPayload::SponsorDeposit { .. }
+            | PlainPayload::SponsorPolicyUpdate { .. }
+            | PlainPayload::SponsorSettle { .. }
+            | PlainPayload::SponsorWithdraw { .. }
+            | PlainPayload::TokenBurn { .. }
+            | PlainPayload::TokenCreate { .. }
+            | PlainPayload::TxUtxo { .. }
+            | PlainPayload::Unfreeze { .. } => Vec::new(),
+        }
+    }
+
     /// Returns the inner UTXO [`Transaction`] for the payloads that wrap one —
     /// `TxUtxo`, `TokenBurn`, `MarketSettle` — else `None`. Single accessor so
     /// call sites that need the wrapped `inputs`/`outputs`/`fee` (tx lookup, fee

@@ -295,20 +295,53 @@ impl Server {
 
     /// Admission d'un pair entrant, avant qu'un seul octet soit lu ou qu'une
     /// poignée de main TLS commence : liste blanche (`strict_whitelist`), puis
-    /// un créneau de `max_connections`. Le permis rendu est tenu par la
-    /// connexion jusqu'à sa fin (`run_peer`) ; `None` = refusé.
-    fn admit_inbound(&self, sa: &SocketAddr) -> Option<OwnedSemaphorePermit> {
+    /// un créneau de `max_connections`, puis une place parmi les
+    /// `max_connections_per_ip` de son adresse IP (0.40.0). Le créneau rendu
+    /// est tenu par la connexion jusqu'à sa fin (`run_peer`) ; `None` = refusé.
+    pub(super) fn admit_inbound(&self, sa: &SocketAddr) -> Option<InboundSlot> {
         if self.whitelist_refuses(sa) {
             tracing::warn!(peer = %sa, "🚫 P2P connection rejected (not in whitelist)");
             return None;
         }
-        match self.conn_semaphore.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
+        let permit = match self.conn_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
             Err(_) => {
                 tracing::warn!(peer = %sa, "P2P connection rejected: max connections ({}) reached", self.max_connections);
-                None
+                return None;
             }
+        };
+        // L'entrée tient le verrou de sa tranche : compter et incrémenter sont
+        // un seul pas. Refusé ici, `permit` est rendu en sortant.
+        let ip = sa.ip();
+        {
+            let mut held = self.inbound_per_ip.entry(ip).or_insert(0);
+            if *held >= self.max_connections_per_ip {
+                tracing::warn!(peer = %sa, "P2P connection rejected: {} connections already held from this IP", *held);
+                return None;
+            }
+            *held += 1;
         }
+        Some(InboundSlot { _permit: permit, ip, per_ip: Arc::clone(&self.inbound_per_ip) })
+    }
+}
+
+/// Créneau d'une connexion entrante admise par `admit_inbound` : un permis de
+/// `max_connections` et une place parmi les connexions de son adresse IP.
+/// Tenu par la tâche de lecture jusqu'à la fin de la connexion ; le rendre
+/// (drop) libère les deux.
+pub(super) struct InboundSlot {
+    _permit: OwnedSemaphorePermit,
+    ip: std::net::IpAddr,
+    per_ip: Arc<dashmap::DashMap<std::net::IpAddr, usize>>,
+}
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        // Décrémente, et retire l'entrée quand c'était la dernière connexion.
+        self.per_ip.remove_if_mut(&self.ip, |_, held| {
+            *held = held.saturating_sub(1);
+            *held == 0
+        });
     }
 }
 

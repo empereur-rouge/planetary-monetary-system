@@ -266,7 +266,14 @@ use crate::api::AppState;
 /// (lecture de propriétaire sous `closed_loop`) rend les preuves d'inclusion
 /// de l'adresse. `/v1/reserves/latest` et `POST /admin/reserves/snapshot`
 /// renvoient aussi le champ `liabilities`.
-pub const API_VERSION: u32 = 69;
+///
+/// v70 (0.40.0, restes de B7) : un bloc ou une transaction refusé par la
+/// nouvelle forme des outputs répond `2010` (adresse qu'aucune clé ne dépense)
+/// ou `2020` (montant au-delà de 10^18 ou mal formé) au lieu du code générique
+/// du handler ; `/wallet/tx/send` répond `2010` pour une adresse de sortie de ce
+/// genre. Un gel atteint aussi les clés d'un ensemble MultiSig et les clés qui
+/// signent (`3060`).
+pub const API_VERSION: u32 = 70;
 
 /// Réponse pour GET /v1/version
 #[derive(Debug, Serialize, Deserialize)]
@@ -445,6 +452,6 @@ mod tests {
         // v0.37.0: 66 → 67 (B4e : autorité froide, 3078/3079, /admin/authority/*).
         // v0.38.0: 67 → 68 (B7b : codes stables sur wallet/tx/send, tx/prepare, send-simple).
         // v0.39.0: 68 → 69 (B5 : /v1/liabilities/latest, …/liabilities/proof).
-        assert_eq!(parsed.api_version, 69);
+        assert_eq!(parsed.api_version, 70);
     }
 }

@@ -2,8 +2,9 @@
 
 use super::{PeerState, Server};
 use crate::limits::{
-    HANDSHAKE_TIMEOUT_MS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES, MAX_PARSE_ERRORS, MAX_TIPS_PER_REQUEST,
-    PING_EVERY_MS, RATE_BURST, RATE_MSGS_PER_SEC, WRITER_DRAIN_TIMEOUT_MS,
+    HANDSHAKE_TIMEOUT_MS, MAX_ANNOUNCED_IDS, MAX_BLOCKS_BATCH, MAX_LINE_BYTES, MAX_PARSE_ERRORS,
+    MAX_TIPS_PER_REQUEST, PING_EVERY_MS, RATE_BURST, RATE_MSGS_PER_SEC,
+    WRITER_DRAIN_TIMEOUT_MS,
 };
 use crate::rate::TokenBucket;
 use pms_network::messages::NetMsg;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// Vérifications de `HelloAuth` tolérées par connexion avant déconnexion
@@ -115,7 +116,7 @@ impl Server {
         writer_io: W,
         sa: SocketAddr,
         is_inbound: bool,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<super::listener::InboundSlot>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -149,6 +150,7 @@ impl Server {
         };
         let _ = self.unicast(&sa, hello).await;
 
+        let write_deadline = Duration::from_millis(self.peer_write_timeout_ms);
         let writer = tokio::spawn(async move {
             // Wrap in BufWriter to batch multiple messages before flushing.
             // This reduces TLS record overhead from per-message to periodic (5ms).
@@ -162,10 +164,14 @@ impl Server {
                     msg = rx_out.recv() => {
                         match msg {
                             Some(line) => {
-                                if writer.write_all(line.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                                if writer.write_all(b"\n").await.is_err() {
+                                // Un pair qui ne lit plus bloque l'écriture : passé
+                                // `peer_write_timeout_ms`, la connexion se termine et
+                                // rend son créneau (0.40.0).
+                                let write = async {
+                                    writer.write_all(line.as_bytes()).await?;
+                                    writer.write_all(b"\n").await
+                                };
+                                if !written_within(write_deadline, write, &sa).await {
                                     break;
                                 }
                             }
@@ -173,7 +179,7 @@ impl Server {
                         }
                     }
                     _ = flush_interval.tick() => {
-                        if writer.flush().await.is_err() {
+                        if !written_within(write_deadline, writer.flush(), &sa).await {
                             break;
                         }
                     }
@@ -432,6 +438,10 @@ impl Server {
                         }
                         NetMsg::Inv { ids } => {
                             tracing::debug!(peer = %sa, count = ids.len(), "recv Inv");
+                            // Chaque id coûte une lecture `have_block_any` : au
+                            // plus MAX_ANNOUNCED_IDS ids distincts par message
+                            // (0.40.0 ; nos nœuds en annoncent ≤ 100).
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);
                             let mut to_fetch = Vec::with_capacity(ids.len());
                             for id in ids {
                                 // Check all ledgers (multi-ledger aware)
@@ -513,6 +523,9 @@ impl Server {
                             let _ = this.unicast(&sa, NetMsg::Tips { ids }).await;
                         }
                         NetMsg::Tips { ids } => {
+                            // Même borne que `Inv` (0.40.0) : nos nœuds servent
+                            // ≤ MAX_TIPS_PER_REQUEST tips par ledger.
+                            let ids = bounded_unique_ids(ids, MAX_ANNOUNCED_IDS);
                             let mut to_fetch = Vec::new();
                             tracing::debug!(count = ids.len(), "processing Tips");
                             for id in ids {
@@ -639,9 +652,27 @@ impl Server {
     }
 }
 
-/// Ids d'une demande `GetBlocks`, sans doublon et au plus `cap` (0.38.0 B7e) :
-/// un pair ne fait pas lire ni renvoyer plus de blocs que la réception n'en
-/// accepte (`MAX_BLOCKS_BATCH`), ni le même bloc plusieurs fois.
+/// `true` si l'écriture `io` vers le pair `sa` aboutit dans `deadline`. Une
+/// erreur ou le délai dépassé (le pair ne lit plus, 0.40.0) termine la
+/// connexion : l'appelant sort de sa boucle et le créneau est rendu.
+async fn written_within(
+    deadline: Duration,
+    io: impl std::future::Future<Output = std::io::Result<()>>,
+    sa: &std::net::SocketAddr,
+) -> bool {
+    match tokio::time::timeout(deadline, io).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            tracing::warn!(peer = %sa, "P2P peer stopped reading: write timed out, closing");
+            false
+        }
+    }
+}
+
+/// Ids reçus d'un pair (`GetBlocks`, `Inv`, `Tips`), sans doublon et au plus
+/// `cap` (0.38.0 B7e, 0.40.0) : un pair ne fait pas lire ni renvoyer plus que
+/// la réception n'en accepte (`MAX_BLOCKS_BATCH`, `MAX_ANNOUNCED_IDS`), ni le
+/// même id plusieurs fois.
 fn bounded_unique_ids(ids: Vec<String>, cap: usize) -> Vec<String> {
     let mut seen = HashSet::with_capacity(ids.len().min(cap));
     // `contains` d'abord : seul un id nouveau est copié (au plus `cap`),

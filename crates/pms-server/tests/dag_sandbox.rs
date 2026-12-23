@@ -11631,7 +11631,8 @@ async fn test_closed_loop_market_items_only_and_internal_bridge() -> Result<()> 
             amount: "1".into(),
             asset_id: None,
             dest_ledger_id: "some-outside-chain".into(),
-            dest_address: "0xdeadbeef".into(),
+            // A spendable address (0.40.0): the internal-bridge rule is what refuses.
+            dest_address: pms_testkit::test_addr("outside"),
             change: vec![],
         },
     )

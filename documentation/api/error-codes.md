@@ -1,8 +1,8 @@
 ---
 tags: [api, reference, security]
 created: 2026-05-01
-updated: 2026-05-01
-version: v0.7.24
+updated: 2026-12-23
+version: v0.40.0
 ---
 
 # API Error Codes
@@ -63,8 +63,8 @@ Certains codes ajoutent des champs additionnels pour ergonomie SDK :
 | Code | HTTP | Variant | Message public | Détail interne |
 |------|------|---------|----------------|-----------------|
 | `2001` | 400 | `MalformedJson(reason)` | `Malformed JSON: <reason>` | (reason) |
-| `2010` | 400 | `InvalidAddress { addr }` | `Invalid address format` | `address=<addr>` |
-| `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason) |
+| `2010` | 400 | `InvalidAddress { addr }` | `Invalid address format` | `address=<addr>`. Aussi un bloc ou une transaction refusé au consensus pour un output qu'aucune clé ne dépense (`output form: unspendable address:`, 0.40.0) |
+| `2020` | 400 | `InvalidAmount { reason }` | `Invalid amount: <reason>` | (reason). Aussi un bloc refusé au consensus pour un montant au-delà de 10^18 ou mal formé (`output form: amount:`, 0.40.0) |
 | `2030` | 400 | `InvalidField { field, reason }` | `Invalid field '<field>': <reason>` | `field=<f> reason=<r>` |
 | `2040` | 413 | `TooLarge { kind, limit }` | `<kind> exceeds limit of <limit> bytes` | `<kind> > <limit> bytes` |
 | `2041` | 413 | `TransactionTooLarge { reason }` | `transaction exceeds the protocol size limits (inputs, outputs, bytes)` | Plus de `max_inputs` inputs, de `max_outputs` outputs ou de `max_tx_bytes` octets (64 / 64 / 64 Kio livrés). Vérifié avant toute signature sur le chemin chiffré (0.38.0 B7d) |

@@ -158,6 +158,37 @@ async fn blocks_reply(c: &mut RawPeer, ms: u64) -> Vec<String> {
         .collect()
 }
 
+/// Chaîne de `count` milestones du Coordinator persistés sur le nœud, lisibles
+/// par id (la persistance de fond écrit les derniers juste après) ; leurs ids.
+async fn milestone_chain(n: &Node, count: usize) -> Result<Vec<String>> {
+    let settings = pms_config::load_config()?;
+    let meta = pms_wire::WireMeta {
+        network_id: settings.network.network_id.clone(),
+        protocol_version: settings.network.protocol_version.max(1),
+    };
+    let mut parent = n.adapter.top_tips(1).await?;
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let wb = n.coord.forge_milestone(parent.clone(), &meta, vec![], false);
+        let put = n.adapter.persist_block(&wb).await?;
+        if ids.is_empty() {
+            println!("first milestone → {put:?}");
+        }
+        assert!(matches!(put, pms_storage::PutResult::Inserted), "fixture block inserted: {put:?}");
+        parent = vec![wb.id.clone()];
+        ids.push(wb.id);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut readable = n.adapter.get_blocks_by_ids(&ids).await?.len();
+    while readable < ids.len() && Instant::now() < deadline {
+        sleep(Duration::from_millis(50)).await;
+        readable = n.adapter.get_blocks_by_ids(&ids).await?.len();
+    }
+    println!("persisted {count} distinct blocks · {readable} readable by id from the node");
+    assert_eq!(readable, count, "the fixture blocks are stored");
+    Ok(ids)
+}
+
 /// TCP en clair : la 3e connexion est refusée quand `max_connections = 2`, et
 /// le créneau revient quand un pair part.
 #[tokio::test]
@@ -272,34 +303,9 @@ async fn tls_handshake_is_bounded_in_time() -> Result<()> {
 #[tokio::test]
 async fn get_blocks_is_capped_and_deduplicated() -> Result<()> {
     let n = node("getblocks", p2p(8), false, true, 256).await?;
-    let settings = pms_config::load_config()?;
-    let meta = pms_wire::WireMeta {
-        network_id: settings.network.network_id.clone(),
-        protocol_version: settings.network.protocol_version.max(1),
-    };
     // 600 blocs distincts (chaîne de milestones du Coordinator).
-    let mut parent = n.adapter.top_tips(1).await?;
-    let genesis = parent[0].clone();
-    let mut ids = Vec::new();
-    for _ in 0..600 {
-        let wb = n.coord.forge_milestone(parent.clone(), &meta, vec![], false);
-        let put = n.adapter.persist_block(&wb).await?;
-        if ids.is_empty() {
-            println!("first milestone → {put:?}");
-        }
-        assert!(matches!(put, pms_storage::PutResult::Inserted), "fixture block inserted: {put:?}");
-        parent = vec![wb.id.clone()];
-        ids.push(wb.id);
-    }
-    // La persistance de fond écrit les derniers blocs juste après.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut readable = n.adapter.get_blocks_by_ids(&ids).await?.len();
-    while readable < ids.len() && Instant::now() < deadline {
-        sleep(Duration::from_millis(50)).await;
-        readable = n.adapter.get_blocks_by_ids(&ids).await?.len();
-    }
-    println!("persisted {} distinct blocks · {readable} readable by id from the node", ids.len());
-    assert_eq!(readable, 600, "the fixture blocks are stored");
+    let genesis = n.adapter.top_tips(1).await?[0].clone();
+    let ids = milestone_chain(&n, 600).await?;
 
     let mut c = handshaked(&n, 0x61).await?;
     c.send(&NetMsg::GetBlocks { ids: ids.clone() }).await;
@@ -333,5 +339,99 @@ async fn get_tips_is_capped() -> Result<()> {
     let small = tips_sizes(&mut c, 1_500).await;
     println!("GetTips(limit=5) → Tips sizes {small:?}");
     assert_eq!(small.last().copied(), Some(5), "a smaller limit is honoured");
+    Ok(())
+}
+
+// ── Restes P2P de B7 (0.40.0, `docs/SECURITY_B7.md` §5) ────────────────────
+
+/// Identifiants `GetBlocks` demandés en retour d'une annonce, dans les `ms`
+/// millisecondes (le nœud redemande ce qu'il n'a pas).
+async fn requested_ids(c: &mut RawPeer, ms: u64) -> Vec<String> {
+    let (msgs, _) = c.drain(ms).await;
+    msgs.into_iter()
+        .flat_map(|m| match m {
+            NetMsg::GetBlocks { ids } => ids,
+            NetMsg::GetBlock { id } => vec![id],
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// `[p2p] max_connections_per_ip` : une même adresse IP ne prend pas tous les
+/// créneaux ; sa place revient quand une de ses connexions part.
+#[tokio::test]
+async fn one_ip_holds_at_most_max_connections_per_ip() -> Result<()> {
+    let cfg = P2pConfig { max_connections: 16, max_connections_per_ip: 2, ..P2pConfig::default() };
+    let n = node("per-ip", cfg, false, true, 256).await?;
+    let c1 = n.connect().await?;
+    let _c2 = n.connect().await?;
+    let third = n.connect().await;
+    println!("max_connections=16, per_ip=2 · c1, c2 from 127.0.0.1 · c3 → {:?}", outcome(&third));
+    assert!(third.is_err(), "a third connection from the same IP is refused");
+    drop(c1);
+    let back = n.admitted_within(2_000).await;
+    println!("after c1 left → admitted after {:?} ms", back.as_ref().map(|(_, ms)| *ms));
+    assert!(back.is_some(), "the IP's place comes back with its connection");
+    Ok(())
+}
+
+/// `Inv` et `Tips` : au plus 4 096 ids distincts lus par message — chaque id
+/// coûte une lecture `have_block`.
+#[tokio::test]
+async fn inv_and_tips_read_at_most_4096_distinct_ids() -> Result<()> {
+    let n = node("inv-cap", p2p(8), false, true, 256).await?;
+    let unknown: Vec<String> = (0..10_000u32).map(|i| format!("{i:064x}")).collect();
+
+    let mut c = handshaked(&n, 0x63).await?;
+    c.send(&NetMsg::Inv { ids: unknown.clone() }).await;
+    let asked = requested_ids(&mut c, 2_000).await;
+    println!("Inv(10 000 unknown ids) → node asks back for {} ids", asked.len());
+    assert_eq!(asked.len(), 4_096, "at most MAX_ANNOUNCED_IDS ids read");
+    assert_eq!(asked[..], unknown[..4_096], "the first ones, in order");
+
+    let mut c = handshaked(&n, 0x64).await?;
+    let one = format!("{:064x}", 99_999u32);
+    c.send(&NetMsg::Inv { ids: vec![one.clone(); 10_000] }).await;
+    let asked = requested_ids(&mut c, 2_000).await;
+    println!("Inv(10 000 × one id) → node asks back for {asked:?}");
+    assert_eq!(asked, vec![one], "a repeated id is read once");
+
+    let mut c = handshaked(&n, 0x65).await?;
+    let tips: Vec<String> = (20_000..30_000u32).map(|i| format!("{i:064x}")).collect();
+    c.send(&NetMsg::Tips { ids: tips.clone() }).await;
+    let asked = requested_ids(&mut c, 2_000).await;
+    println!("Tips(10 000 unknown ids) → node asks back for {} ids", asked.len());
+    assert_eq!(asked.len(), 4_096, "Tips is bounded like Inv");
+    assert_eq!(asked[..], tips[..4_096]);
+    Ok(())
+}
+
+/// Un pair qui ne lit plus bloque notre écriture : passé
+/// `peer_write_timeout_ms`, la connexion se termine et rend son créneau. Avant
+/// 0.40.0, il le gardait aussi longtemps qu'il envoyait des messages.
+#[tokio::test]
+async fn a_peer_that_never_reads_loses_its_slot() -> Result<()> {
+    let cfg = P2pConfig { max_connections: 1, peer_write_timeout_ms: 3_000, ..P2pConfig::default() };
+    let n = node("never-reads", cfg, false, true, 256).await?;
+    let ids = milestone_chain(&n, 512).await?;
+
+    // The greedy peer asks for 512 blocks again and again and never reads:
+    // the replies fill both socket buffers, then our write blocks.
+    let mut greedy = handshaked(&n, 0x66).await?;
+    for _ in 0..80 {
+        greedy.send(&NetMsg::GetBlocks { ids: ids.clone() }).await;
+    }
+    println!("greedy peer sent 80 × GetBlocks(512) and reads nothing");
+    let blocked = n.connect().await;
+    println!("max_connections=1 · while the greedy peer holds it → {:?}", outcome(&blocked));
+    assert!(blocked.is_err(), "the greedy peer holds the only slot at first");
+
+    // 3 s, not less: under the full suite's load a shorter deadline expires
+    // before the check above runs.
+    let back = n.admitted_within(20_000).await;
+    let ms = back.as_ref().map(|(_, ms)| *ms);
+    println!("write timeout 3 s · new connection admitted after {ms:?} ms · peers {:?}", n.server.get_p2p_peers());
+    assert!(back.is_some(), "the write deadline frees the slot of a peer that never reads");
+    drop(greedy);
     Ok(())
 }

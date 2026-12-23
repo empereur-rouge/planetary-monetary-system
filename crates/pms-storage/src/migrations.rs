@@ -312,7 +312,19 @@ pub const CURRENT_VER: i64 = 18;
 // `total_supply` (actifs à supply nulle exclus). MINOR, pas de wipe, pas de
 // changement de schéma ; un nœud 3.36.x ignore le champ : upgrade coordonné
 // avant d'activer `[reserves] liabilities` sur un réseau à plusieurs nœuds.
-pub const DAG_VERSION: &str = "3.37.0";
+//
+// 3.38.0 (0.40.0, restes de B7 §5) : trois règles de plus, toutes des refus.
+// (1) Tout montant écrit par un payload clair (outputs créés, frais, montant
+// brûlé, bloqué, retiré, prix, quantité) et par la transaction déchiffrée du
+// chemin chiffré est borné par 10^18. (2) Tout output créé va vers une adresse
+// qu'une clé dépense (bech32m, pubkey secp256k1 hex à un préfixe `0x` au plus,
+// `msig1…` sous sa condition MultiSig, réserve `spool1…`), et le destinataire
+// d'un `BridgeLock` aussi. (3) Le gel couvre chaque clé d'un ensemble MultiSig
+// et chaque clé qui signe une dépense (HashLock compris). MINOR, pas de wipe,
+// pas de changement de schéma : un bloc refusé par 3.38.0 l'était déjà par les
+// routes HTTP, aucun producteur du moteur n'en écrit ; un nœud 3.37.x accepte
+// davantage, upgrade coordonné sur un réseau à plusieurs nœuds.
+pub const DAG_VERSION: &str = "3.38.0";
 
 /// Erreurs possibles lors des migrations.
 #[derive(Error, Debug)]

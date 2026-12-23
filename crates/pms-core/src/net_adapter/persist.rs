@@ -455,22 +455,26 @@ where
                 .await
                 .map_err(utxo_rejection)?;
 
-        // Compliance : ni un input gelé, ni une sortie vers une adresse gelée.
-        for out in &tx_input_outputs {
-            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!("compliance: sender address is frozen: {}", out.address),
-                ));
-            }
+        // Compliance : ni un input gelé, ni une clé gelée qui signe, ni une sortie
+        // vers une partie gelée — adresse ou clé d'un ensemble MultiSig (0.40.0,
+        // cf. `net_adapter::freeze`).
+        if let Some(party) = self.frozen_party_among(&tx_input_outputs) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: sender address is frozen: {party}"),
+            ));
         }
-        for out in &tx.outputs {
-            if self.store.is_frozen(&out.address).unwrap_or(false) {
-                return Err(TxRejection::new(
-                    TxRejectKind::Frozen,
-                    format!("compliance: recipient address is frozen: {}", out.address),
-                ));
-            }
+        if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: signing key is frozen: {pk}"),
+            ));
+        }
+        if let Some(party) = self.frozen_party_among(&tx.outputs) {
+            return Err(TxRejection::new(
+                TxRejectKind::Frozen,
+                format!("compliance: recipient address is frozen: {party}"),
+            ));
         }
 
         // ── Mode restreint (protocole 2.10 P3) : boucle fermée ──────────────
@@ -815,6 +819,23 @@ where
                 return Ok(PutResult::Rejected(
                     "block id does not match canonical content hash".to_string(),
                 ));
+            }
+        }
+
+        // 1.v') FORME DES MONTANTS ET DES ADRESSES (0.40.0) — structurel, avant
+        // toute lecture d'état : chaque montant écrit est borné par `MAX_AMOUNT`
+        // et chaque output créé va vers une adresse qu'une clé peut dépenser
+        // (cf. `validations::output_form`).
+        if let Some(PayloadEnvelope::Plain(p)) = &payload {
+            if let Err(e) = crate::validations::output_form::check_payload_form(p) {
+                let prefix = match e {
+                    pms_errors::ValidationError::InvalidOutputAddress { .. }
+                    | pms_errors::ValidationError::InvalidDestinationAddress => {
+                        super::OUTPUT_ADDRESS_REJECTION
+                    }
+                    _ => super::AMOUNT_BOUND_REJECTION,
+                };
+                return Ok(PutResult::Rejected(format!("{prefix} {e}")));
             }
         }
 
@@ -1347,21 +1368,11 @@ where
             //     défaut), pour ne pas bypasser la compliance ni forker le consensus
             //     selon la santé du store. Le rejet précède le claim du nonce (section
             //     5) → l'opérateur peut retenter sans brûler le nonce.
-            for out in outputs {
-                match self.store.is_frozen(&out.address) {
-                    Ok(true) => {
-                        return Ok(PutResult::Rejected(format!(
-                            "compliance: recipient address is frozen: {}",
-                            out.address
-                        )));
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        return Ok(PutResult::Rejected(format!(
-                            "compliance check failed (fail-closed): {e}"
-                        )));
-                    }
-                }
+            //     Une partie est l'adresse ou une clé d'un ensemble MultiSig (0.40.0).
+            if let Some(party) = self.frozen_party_among(outputs) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: recipient address is frozen: {party}"
+                )));
             }
 
             // Montants mintés par asset (checked_add anti-overflow). FONCTION PURE des
@@ -3490,13 +3501,9 @@ where
                     "bridge lock utxo validation failed: {e}"
                 )));
             }
-            if let Some(out) = spent
-                .iter()
-                .find(|o| self.store.is_frozen(&o.address).unwrap_or(false))
-            {
+            if let Some(party) = self.frozen_party_among(&spent) {
                 return Ok(PutResult::Rejected(format!(
-                    "compliance: sender address is frozen: {}",
-                    out.address
+                    "compliance: sender address is frozen: {party}"
                 )));
             }
         }
@@ -3603,14 +3610,16 @@ where
                 }
             };
             // Compliance : le burner (et donc le change, qui lui revient) ne
-            // doit pas être gelé.
-            for out in &burn_input_outputs {
-                if self.store.is_frozen(&out.address).unwrap_or(false) {
-                    return Ok(PutResult::Rejected(format!(
-                        "compliance: burner address is frozen: {}",
-                        out.address
-                    )));
-                }
+            // doit pas être gelé, ni aucune clé qui signe le burn (0.40.0).
+            if let Some(party) = self.frozen_party_among(&burn_input_outputs) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: burner address is frozen: {party}"
+                )));
+            }
+            if let Some(pk) = self.frozen_signer_of(&tx.unlocks) {
+                return Ok(PutResult::Rejected(format!(
+                    "compliance: signing key is frozen: {pk}"
+                )));
             }
         }
 
@@ -4739,6 +4748,7 @@ fn tx_reject_kind(e: &pms_errors::ValidationError) -> pms_interface::TxRejectKin
         | V::SpendConditionNotMet { .. }
         | V::InvalidSpendCondition { .. } => K::Unauthorized,
         V::AddressFrozen(_) => K::Frozen,
+        V::InvalidOutputAddress { .. } | V::InvalidDestinationAddress => K::InvalidAddress,
         V::AssetBalanceMismatch { .. }
         | V::InsufficientFunds
         | V::InvalidAmount { .. }

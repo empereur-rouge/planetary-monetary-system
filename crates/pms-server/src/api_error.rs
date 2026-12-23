@@ -690,6 +690,12 @@ impl ApiError {
         if reason.starts_with(pms_core::transfer_limits::TRANSFER_LIMIT_REJECTION) {
             return Some(ApiError::TransferLimitExceeded { reason: r });
         }
+        if reason.starts_with(na::OUTPUT_ADDRESS_REJECTION) {
+            return Some(ApiError::InvalidAddress { addr: r });
+        }
+        if reason.starts_with(na::AMOUNT_BOUND_REJECTION) {
+            return Some(ApiError::InvalidAmount { reason: r });
+        }
         if reason.starts_with(na::GAME_BUDGET_EXHAUSTED) {
             return Some(ApiError::GameBudgetExhausted { reason: r });
         }
@@ -742,6 +748,7 @@ impl ApiError {
             K::Unbalanced => ApiError::UnbalancedTransaction { reason },
             K::NotAcceptor => ApiError::RecipientNotAcceptor { reason },
             K::TooLarge => ApiError::TransactionTooLarge { reason },
+            K::InvalidAddress => ApiError::InvalidAddress { addr: reason },
             K::Other => ApiError::TransactionRejected { reason },
         }
     }

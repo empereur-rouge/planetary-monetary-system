@@ -396,7 +396,7 @@ checksum = "cf9ff0bbfd639f15c74af777d81383cf53efb7c93613f6cab67c6c11e05bbf8b"
 
 [[package]]
 name = "bin"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "pms-liabilities"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "pms-server"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2988,6 +2988,7 @@ dependencies = [
  "rust_decimal",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",

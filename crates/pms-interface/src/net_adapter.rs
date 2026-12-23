@@ -26,6 +26,8 @@ pub enum TxRejectKind {
     NotAcceptor,
     /// Too many inputs or outputs, or the transaction is too large.
     TooLarge,
+    /// An output goes to an address no key can spend (0.40.0).
+    InvalidAddress,
     /// Any other rule.
     Other,
 }

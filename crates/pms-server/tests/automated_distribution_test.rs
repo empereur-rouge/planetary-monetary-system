@@ -269,15 +269,7 @@ async fn test_automated_fee_distribution() {
         p2p: P2pConfig {
             known_peers: "".into(),
             bind_addr: Some("127.0.0.1:0".to_string()),
-            allowed_peer_ips: vec![],
-            strict_whitelist: false,
-            allowed_node_keys: Vec::new(),
-            max_connections: 256,
-            per_peer_queue_cap: 2_000,
-            max_orphans: 2_000,
-            max_inflight_requests: 10_000,
-            max_parent_deps: 5_000,
-            max_peer_retries: 20,
+            ..P2pConfig::default()
         },
         ledgers: vec![],
         health: HealthSettings::default(),

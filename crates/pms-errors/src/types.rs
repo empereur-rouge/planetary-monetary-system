@@ -124,6 +124,14 @@ pub enum ValidationError {
     // Compliance
     #[error("address is frozen: {0}")]
     AddressFrozen(String),
+    /// Un output créé n'a aucune forme d'adresse qu'une clé puisse dépenser
+    /// (0.40.0) : les fonds y seraient perdus.
+    #[error("output {index}: not a spendable address form")]
+    InvalidOutputAddress { index: usize },
+    /// Un futur propriétaire nommé hors des outputs (destinataire d'un
+    /// `BridgeLock`) n'a aucune forme qu'une clé puisse dépenser (0.40.0).
+    #[error("destination: not a spendable address form")]
+    InvalidDestinationAddress,
     #[error("reverse failed: output already spent: {txid}#{index}")]
     OutputAlreadySpent { txid: String, index: u32 },
 }

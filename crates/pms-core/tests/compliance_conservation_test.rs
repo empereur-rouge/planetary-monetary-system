@@ -183,7 +183,9 @@ async fn a_seizure_refuses_reserves_overflow_and_unspendable_outputs() -> anyhow
     println!("seize paying 2 × Decimal::MAX    → {overflow:?}");
     println!("seize into a MultiSig m=0 output → {unspendable:?}");
     assert!(rejected_for(&from_reserve, "is a sponsorship reserve"));
-    assert!(rejected_for(&overflow, "invalid amount: amount sum overflow"));
+    // Since 0.40.0 the amount bound (10^18 per amount) refuses it before the
+    // checked sum: with ≤ 64 outputs of ≤ 10^18, that sum can no longer overflow.
+    assert!(rejected_for(&overflow, pms_core::net_adapter::AMOUNT_BOUND_REJECTION), "{overflow:?}");
     assert!(rejected_for(&unspendable, "MultiSig m must be >= 1"));
     assert_eq!(e.balance(&reserve).await, d("100"));
     assert_eq!(e.balance(&victim).await, d("100"));

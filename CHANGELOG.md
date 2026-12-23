@@ -7,6 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.40.0] - Unreleased — Restes de sécurité B7 et récompenses aux détenteurs (B3)
+
+### Fixed
+
+- **fix(consensus, B7h)**: **montants bornés au consensus** (DAG 3.38.0).
+  - Tout montant écrit par un payload clair est refusé au-delà de 10^18,
+    ainsi qu'un montant mal formé :
+    - outputs créés ;
+    - frais ;
+    - montant brûlé, bloqué ou retiré ;
+    - prix et quantité d'un `MarketSettle` ;
+    - `burned` d'un `Reward`.
+  - La transaction déchiffrée du chemin chiffré passe la même règle.
+  - Seules les routes de transfert bornaient ; un bloc soumis par
+    `/submit/block` ou reçu en P2P pouvait porter jusqu'à ~7,9 × 10^28, assez
+    pour qu'une somme déborde.
+  - `PlainPayload::scalar_amounts` (nouveau, `match` exhaustif) et
+    `PlainPayload::outputs` portent la couverture.
+  - `MAX_REQUEST_AMOUNT` des routes est désormais la constante du consensus
+    (`validations::output_form::MAX_AMOUNT`).
+  - Refus `output form: amount:` → `2020`.
+- **fix(consensus, B7h)**: **plus d'outputs qu'aucune clé ne dépense**.
+  - Un output créé doit aller vers :
+    - une adresse bech32m ;
+    - une pubkey secp256k1 hex de 33 ou 65 octets (au plus un `0x`, toute
+      casse) ;
+    - `msig1…` sous sa condition MultiSig ;
+    - la réserve `spool1…`.
+  - Le destinataire d'un `BridgeLock` aussi.
+  - Avant, `0x0x<pk>`, une faute de frappe ou un `msig1…` sans condition
+    créaient des fonds perdus.
+  - Refus `output form: unspendable address:` → `2010` ; `/wallet/tx/send` →
+    `2010`.
+  - Les producteurs du moteur n'écrivent plus de telles adresses :
+    - le registre des nœuds ignore une adresse de wallet indépensable, et la
+      part du nœud revient à la trésorerie ;
+    - la distribution des frais et les blocs `Reward` ne retiennent que les
+      adresses de trésorerie dépensables ;
+    - `validate_treasury_config` signale au boot une adresse de trésorerie
+      indépensable.
+  - La validation HTTP d'un destinataire (`api_fn::recipient`) est désormais
+    la règle du consensus plus ses deux restrictions (pas de `spool1`, hex en
+    minuscules) : tout ce que la route accepte, le bloc l'accepte. Un test
+    l'épingle.
+- **fix(compliance, B7h)**: **le gel couvre les clés MultiSig et HashLock**.
+  - Une partie est gelée si son adresse l'est ou si une clé de son ensemble
+    MultiSig l'est.
+  - Une dépense est refusée si une clé qui la signe (principale ou
+    cosignataire) est gelée : la clé gelée qui connaît le secret d'un HashLock
+    ne dépense plus, et le membre gelé d'un ensemble bloque la sortie.
+  - S'applique aux transferts clairs et chiffrés, au mint custodial, au
+    `BridgeLock`, au burn et au `GameSettle`.
+  - Registre lu fail-closed (`net_adapter::freeze`).
+- **fix(p2p, B7h)**: **réception et connexions bornées**.
+  - `Inv` et `Tips` reçus : au plus 4 096 ids distincts lus par message
+    (`MAX_ANNOUNCED_IDS`).
+  - Chaque écriture et chaque flush vers un pair est borné par
+    `[p2p] peer_write_timeout_ms` (défaut 30 s) : un pair qui ne lit plus perd
+    sa connexion et son créneau.
+  - `[p2p] max_connections_per_ip` (défaut 8) est appliqué : compté avec le
+    créneau de `max_connections`, rendu avec lui (`InboundSlot`). La
+    constante `MAX_CONN_PER_IP`, jamais appliquée, est retirée.
+  - Format des messages inchangé (`protocol_version` inchangé).
+
+### Changed
+
+- **test(security, B7h)**:
+  - `output_form_test.rs` (4 tests sur le vrai `persist_block` et la
+    validation du chemin chiffré) ;
+  - 4 tests P2P sur le vrai `Server::run` dans `p2p_limits.rs` ;
+  - le test B7g `0x0x` asserte le refus à la création, et la règle de dépense
+    à préfixe unique passe dans un test unitaire d'`ownership` ;
+  - la saisie à `2 × Decimal::MAX` est refusée par la borne.
+  - `prove-guards-red.sh` : 10 gardes de plus, `frozen-sender` et
+    `frozen-recipient` recalées sur le nouveau code, 51 gardes. L'expéditeur
+    gelé est désormais refusé deux fois (adresse de l'input et clé qui
+    signe) ; chaque garde a son test qui ne passe que par elle (dépense
+    MultiSig par un membre non gelé, HashLock signé par une clé gelée).
+- **test(fixtures, B7h)**:
+  - `pms_testkit::test_addr(name)` donne une adresse bech32m dépensable et
+    déterministe ;
+  - les tests qui payaient des adresses inventées (`"8e1recipient"`,
+    `"dummy-address-for-test"`, `"0xdeadbeef"` comme destinataire de bridge)
+    l'utilisent ;
+  - le test custodial « près de Decimal::MAX » asserte désormais la borne,
+    puis le plafond de supply à 10^18 + 1.
+- **fix(infra)**: `scripts/run-tests.sh` passe `--no-fail-fast`. Avant, le
+  premier binaire de test rouge d'un crate arrêtait les suivants : leurs échecs
+  n'apparaissaient qu'au run d'après.
+- **docs(security)**: `docs/SECURITY_B7.md` §5 — les restes fermés en 0.40.0,
+  ceux encore ouverts.
+- **docs(B3a)**: `docs/HOLDER_REWARDS_B3.md`, note de conception des
+  récompenses aux détenteurs (en attente de l'accord du propriétaire sur ses
+  choix §8).
+- Versions : logiciel 0.40.0, `DAG_VERSION` 3.38.0, `API_VERSION` 70 ;
+  `CURRENT_VER` et `protocol_version` inchangés.
+
+---
+
 ## [0.39.0] - 2026-12-22 — Preuve de passif (B5) et performance (B6)
 
 ### Added

@@ -1,8 +1,8 @@
 ---
 tags: [feature]
 created: 2026-02-13
-updated: 2026-12-20
-version: v0.38.0
+updated: 2026-12-23
+version: v0.40.0
 ---
 
 # Compliance (Gel, Saisie, Inversion)
@@ -251,6 +251,16 @@ Lors de la persistence d'un bloc reçu par le réseau P2P :
 - Pour les blocs `TxUtxo` : vérifie les adresses sender (via lookup UTXO des inputs) et recipient (outputs)
 - Pour les blocs `BridgeLock` : vérifie les adresses sender des inputs
 - Résultat : `PutResult::Rejected("compliance: sender/recipient address is frozen: ...")`
+
+**Parties d'un output et clés qui signent (0.40.0, `net_adapter/freeze.rs`).**
+Une partie est gelée si son adresse l'est **ou** si une clé de son ensemble
+MultiSig l'est (`frozen_party_of`). Une dépense est refusée si une clé qui la
+signe, principale ou cosignataire, est gelée (`frozen_signer_of`,
+`compliance: signing key is frozen`). Une clé gelée qui connaît le secret d'un
+HashLock ne dépense donc plus, et un membre gelé bloque la sortie MultiSig
+entière. S'applique aux transferts (clairs et chiffrés), au mint custodial, au
+`BridgeLock`, au burn et au `GameSettle`. Le registre est lu fail-closed. Le
+`Mint` admin du Coordinator ne consulte aucun gel (par conception).
 
 Cette double vérification garantit que même si un bloc frauduleux contourne l'API, il sera rejeté au niveau du consensus.
 

@@ -179,7 +179,7 @@ async fn custodial_mint_sft_valid_bech32_authority() -> anyhow::Result<()> {
     );
 
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -201,7 +201,7 @@ async fn custodial_mint_sft_valid_bech32_authority() -> anyhow::Result<()> {
     );
 
     let bal = adapter
-        .balance_by_address_and_asset("8e1recipient", Some("studio:ticket"))
+        .balance_by_address_and_asset(&pms_testkit::test_addr("recipient"), Some("studio:ticket"))
         .await;
     let (supply, count) = adapter
         .circulating_supply_by_asset(Some("studio:ticket"))
@@ -251,7 +251,7 @@ async fn custodial_mint_token_valid() -> anyhow::Result<()> {
     };
     store.register_token(&tk).expect("register token");
 
-    let outputs = vec![TxOutput::new("8e1holder", "12.50", Some("gold".into()))];
+    let outputs = vec![TxOutput::new(&pms_testkit::test_addr("holder"), "12.50", Some("gold".into()))];
     let wb = custodial_mint_wb(
         &meta,
         &coord,
@@ -267,7 +267,7 @@ async fn custodial_mint_token_valid() -> anyhow::Result<()> {
     assert!(matches!(r, PutResult::Inserted), "got {r:?}");
 
     let bal = adapter
-        .balance_by_address_and_asset("8e1holder", Some("gold"))
+        .balance_by_address_and_asset(&pms_testkit::test_addr("holder"), Some("gold"))
         .await;
     println!("holder gold balance = {bal}");
     assert_eq!(bal, Decimal::from_str("12.50").unwrap());
@@ -293,7 +293,7 @@ async fn custodial_mint_wrong_authority_rejected() -> anyhow::Result<()> {
     // L'attaquant signe correctement le message avec SA clé → signature
     // cryptographiquement valide, mais l'adresse dérivée ≠ mint_authority.
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -340,7 +340,7 @@ async fn custodial_mint_forged_signature_rejected() -> anyhow::Result<()> {
 
     // auth_pubkey_hex = minter (le bon), mais signature bidon → verify échoue.
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -383,7 +383,7 @@ async fn custodial_mint_replay_rejected() -> anyhow::Result<()> {
     );
 
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "50",
         Some("studio:ticket".into()),
     )];
@@ -458,7 +458,7 @@ async fn custodial_mint_concurrent_same_nonce_one_winner() -> anyhow::Result<()>
     );
 
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "70",
         Some("studio:ticket".into()),
     )];
@@ -525,7 +525,7 @@ async fn custodial_mint_over_cap_rejected() -> anyhow::Result<()> {
     );
 
     let outputs = vec![TxOutput::new(
-        "8e1recipient",
+        &pms_testkit::test_addr("recipient"),
         "150",
         Some("studio:ticket".into()),
     )];
@@ -569,8 +569,8 @@ async fn custodial_mint_concurrent_joint_over_cap() -> anyhow::Result<()> {
         &minter.get_address(HRP),
     );
 
-    let out_a = vec![TxOutput::new("8e1a", "60", Some("studio:ticket".into()))];
-    let out_b = vec![TxOutput::new("8e1b", "60", Some("studio:ticket".into()))];
+    let out_a = vec![TxOutput::new(&pms_testkit::test_addr("a"), "60", Some("studio:ticket".into()))];
+    let out_b = vec![TxOutput::new(&pms_testkit::test_addr("b"), "60", Some("studio:ticket".into()))];
     let wb_a = custodial_mint_wb(
         &meta,
         &coord,
@@ -631,7 +631,7 @@ async fn custodial_mint_native_output_rejected() -> anyhow::Result<()> {
     );
 
     // asset_id déclaré = classe enregistrée, mais l'output est du PMS natif (None).
-    let outputs = vec![TxOutput::new("8e1recipient", "100", None)];
+    let outputs = vec![TxOutput::new(&pms_testkit::test_addr("recipient"), "100", None)];
     let wb = custodial_mint_wb(
         &meta,
         &coord,
@@ -661,7 +661,7 @@ async fn custodial_mint_unregistered_asset_rejected() -> anyhow::Result<()> {
     let coord = wallet(20);
     let minter = wallet(21);
     // Rien enregistré pour "ghost:x".
-    let outputs = vec![TxOutput::new("8e1recipient", "100", Some("ghost:x".into()))];
+    let outputs = vec![TxOutput::new(&pms_testkit::test_addr("recipient"), "100", Some("ghost:x".into()))];
     let wb = custodial_mint_wb(
         &meta,
         &coord,
@@ -700,11 +700,11 @@ async fn custodial_mint_frozen_recipient_rejected() -> anyhow::Result<()> {
     );
     // Gèle le destinataire.
     store
-        .freeze_address("8e1frozen", "test-block", "test-freeze")
+        .freeze_address(&pms_testkit::test_addr("frozen"), "test-block", "test-freeze")
         .expect("freeze");
 
     let outputs = vec![TxOutput::new(
-        "8e1frozen",
+        &pms_testkit::test_addr("frozen"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -751,7 +751,7 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
 
     // Le créateur signe un mint de 100 vers "8e1legit".
     let signed_outputs = vec![TxOutput::new(
-        "8e1legit",
+        &pms_testkit::test_addr("legit"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -765,7 +765,7 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
 
     // (a) MONTANT gonflé (100 → 999) après signature.
     let tampered_amount = vec![TxOutput::new(
-        "8e1legit",
+        &pms_testkit::test_addr("legit"),
         "999",
         Some("studio:ticket".into()),
     )];
@@ -789,7 +789,7 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
 
     // (b) DESTINATAIRE détourné vers l'adresse du coordinateur.
     let tampered_to = vec![TxOutput::new(
-        "8e1coordinator",
+        &pms_testkit::test_addr("coordinator"),
         "100",
         Some("studio:ticket".into()),
     )];
@@ -812,7 +812,7 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
     );
 
     // (c) TIME-LOCK injecté (locked_until) sur un output par ailleurs identique.
-    let mut locked = TxOutput::new("8e1legit", "100", Some("studio:ticket".into()));
+    let mut locked = TxOutput::new(&pms_testkit::test_addr("legit"), "100", Some("studio:ticket".into()));
     locked.locked_until = Some(1893456000000);
     let wb_lock = custodial_mint_wb_presigned(
         &meta,
@@ -859,70 +859,61 @@ async fn custodial_mint_coordinator_output_tamper_rejected() -> anyhow::Result<(
         "honest signed mint must succeed, got {r_ok:?}"
     );
     let bal = adapter
-        .balance_by_address_and_asset("8e1legit", Some("studio:ticket"))
+        .balance_by_address_and_asset(&pms_testkit::test_addr("legit"), Some("studio:ticket"))
         .await;
     assert_eq!(bal, Decimal::from_str("100").unwrap());
     Ok(())
 }
 
 // ── 11) F1 (audit) : max_supply proche de Decimal::MAX ne PANIQUE pas ──────────
-// Le registry n'impose pas de plafond à `max_supply` ; un `current + mint` près de
-// Decimal::MAX ferait paniquer l'addition non-checkée. Le fix `checked_add` doit
-// renvoyer un rejet propre (MaxSupplyExceeded), jamais un panic du pipeline.
+// Le registry n'impose pas de plafond à `max_supply`. Jusqu'à 0.39.0, un mint de
+// Decimal::MAX passait, et le mint suivant faisait déborder l'addition de la
+// supply (corrigée par `checked_add`). Depuis 0.40.0, la borne des montants du
+// consensus (10^18) refuse le mint de Decimal::MAX lui-même ; le plafond de
+// supply reste un rejet propre (MaxSupplyExceeded), jamais un panic.
 #[tokio::test]
 async fn custodial_mint_near_decimal_max_no_panic() -> anyhow::Result<()> {
     let (_dag, adapter, store, meta) = setup("dmax").await?;
     let coord = wallet(26);
     let minter = wallet(27);
     let minter_addr = minter.get_address(HRP);
-    // max_supply = Decimal::MAX. decimals=0.
     let dmax = "79228162514264337593543950335";
-    register_sft_class(
-        &store,
-        "studio:huge",
-        "studio",
-        "huge",
-        Some(dmax),
-        &minter_addr,
-    );
+    let bound = "1000000000000000000"; // 10^18 = output_form::MAX_AMOUNT
+    let r = pms_testkit::test_addr("r");
+    // max_supply = 10^18 : la borne et le plafond coïncident.
+    register_sft_class(&store, "studio:huge", "studio", "huge", Some(bound), &minter_addr);
+    let mint = |nonce: u64, amount: &str, mint_id: &str| {
+        custodial_mint_wb(
+            &meta,
+            &coord,
+            nonce,
+            genesis(),
+            "studio:huge",
+            vec![TxOutput::new(&r, amount, Some("studio:huge".into()))],
+            &minter,
+            mint_id,
+        )
+    };
 
-    // 1er mint = Decimal::MAX → accepté (0 + MAX == MAX, pas > MAX).
-    let out1 = vec![TxOutput::new("8e1r", dmax, Some("studio:huge".into()))];
-    let wb1 = custodial_mint_wb(
-        &meta,
-        &coord,
-        1,
-        genesis(),
-        "studio:huge",
-        out1,
-        &minter,
-        "m1",
-    );
-    let r1 = adapter.persist_block(&wb1).await?;
-    println!("mint MAX → {r1:?}");
+    // Un mint de Decimal::MAX : refusé par la borne, avant toute addition.
+    let r0 = adapter.persist_block(&mint(1, dmax, "m0")).await?;
+    println!("mint Decimal::MAX → {r0:?}");
     assert!(
-        matches!(r1, PutResult::Inserted),
-        "minting exactly MAX must succeed, got {r1:?}"
+        matches!(&r0, PutResult::Rejected(reason) if reason.starts_with(pms_core::net_adapter::AMOUNT_BOUND_REJECTION)),
+        "an amount above 10^18 is refused by the bound, got {r0:?}"
     );
 
-    // 2e mint = 1 → circulating (MAX) + 1 overflow : DOIT être un rejet propre,
-    // PAS un panic. (Avant le fix : panic `attempt to add with overflow`.)
-    let out2 = vec![TxOutput::new("8e1r", "1", Some("studio:huge".into()))];
-    let wb2 = custodial_mint_wb(
-        &meta,
-        &coord,
-        2,
-        genesis(),
-        "studio:huge",
-        out2,
-        &minter,
-        "m2",
-    );
-    let r2 = adapter.persist_block(&wb2).await?;
-    println!("mint +1 past MAX → {r2:?}");
+    // 1er mint = 10^18 → accepté (0 + 10^18 == max_supply, pas > max_supply).
+    let r1 = adapter.persist_block(&mint(2, bound, "m1")).await?;
+    println!("mint 10^18 → {r1:?}");
+    assert!(matches!(r1, PutResult::Inserted), "minting exactly the cap must succeed, got {r1:?}");
+
+    // 2e mint = 1 → au-delà du plafond : rejet propre, pas un panic.
+    let r2 = adapter.persist_block(&mint(3, "1", "m2")).await?;
+    println!("mint +1 past the cap → {r2:?}");
     assert!(
         matches!(&r2, PutResult::Rejected(reason) if reason.contains("max supply exceeded")),
-        "overflow must be a clean MaxSupplyExceeded reject (no panic), got {r2:?}"
+        "past the cap must be a clean MaxSupplyExceeded reject (no panic), got {r2:?}"
     );
     Ok(())
 }
@@ -947,7 +938,7 @@ async fn custodial_mint_created_at_overwritten_by_system() -> anyhow::Result<()>
 
     // Output avec un created_at ABSURDE (année ~2035). Il ne doit PAS entrer dans
     // le message signé (normalisé à None) ni dans l'UTXO persisté.
-    let mut out = TxOutput::new("8e1recipient", "100", Some("studio:ticket".into()));
+    let mut out = TxOutput::new(&pms_testkit::test_addr("recipient"), "100", Some("studio:ticket".into()));
     out.created_at = Some(2_100_000_000_000);
     let wb = custodial_mint_wb(
         &meta,
@@ -964,7 +955,7 @@ async fn custodial_mint_created_at_overwritten_by_system() -> anyhow::Result<()>
     assert!(matches!(r, PutResult::Inserted), "got {r:?}");
 
     // L'UTXO persisté : created_at ≠ la valeur cliente absurde (écrasé système).
-    let utxos = adapter.utxos_by_address("8e1recipient").await;
+    let utxos = adapter.utxos_by_address(&pms_testkit::test_addr("recipient")).await;
     let (_id, minted) = utxos
         .into_iter()
         .find(|(_, o)| o.asset_id.as_deref() == Some("studio:ticket"))

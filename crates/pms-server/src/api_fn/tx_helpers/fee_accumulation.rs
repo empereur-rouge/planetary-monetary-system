@@ -92,13 +92,16 @@ pub async fn create_reward_block(
 
     let coordinator_address = node_wallet.get_address("8e");
 
-    let treasury_addrs: Vec<String> = if !state.treasury_wallets.is_empty() {
+    let mut treasury_addrs: Vec<String> = if !state.treasury_wallets.is_empty() {
         state.treasury_wallets.list.clone()
     } else if !settings.fees.treasury_addresses.is_empty() {
         settings.fees.treasury_addresses.clone()
     } else {
         settings.admin.wallet_addresses.clone()
     };
+    // Only addresses a key can spend: the consensus refuses the whole block
+    // for any other (0.40.0); `validate_treasury_config` reports them at boot.
+    treasury_addrs.retain(|a| pms_core::validations::output_form::is_output_address_form(a));
 
     let fee_outputs_raw =
         compute_fee_outputs(fee_dec, &treasury_addrs, &coordinator_address, &fee_config);
